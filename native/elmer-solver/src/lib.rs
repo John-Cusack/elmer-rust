@@ -53,6 +53,7 @@ pub mod model;
 pub mod norm;
 mod normalize;
 pub mod reference;
+pub mod remesh;
 pub mod sim;
 pub mod solver;
 pub mod time;
