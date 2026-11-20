@@ -46,6 +46,9 @@ pub fn elmer_registry() -> LinearSolverRegistry {
     for m in ["bicgstabl", "gcr", "idrs"] {
         r.register_iterative(m, itermethods);
     }
+    for m in ["gcr", "idrs"] {
+        r.register_iterative_with_matrix(m, itermethods_for);
+    }
     for m in ["jacobi", "richardson", "sgs"] {
         r.register_iterative(m, stationary);
         r.register_iterative_with_matrix(m, stationary_for);
@@ -74,6 +77,62 @@ fn itermethods(p: &ParamMap) -> Result<Box<dyn IterativeSolver<f64> + Send>, Sol
         "gcr" => Box::new(Gcr::<f64>::new(&cfg)),
         _ => Box::new(Idrs::<f64>::new(&cfg)),
     })
+}
+
+/// GCR and IDR(s) with `Linear System Componentwise Backward Error`: HUTI's
+/// user stop criterion `ComponentwiseBackwardError` (BackwardError.F90:170)
+/// on the assembled matrix. Without the keyword, `None` defers to
+/// [`itermethods`].
+fn itermethods_for(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
+    if p.logical("linear system componentwise backward error") != Some(true) {
+        return itermethods(p);
+    }
+    let cfg = IterMethodsConfig::from_params(p)?;
+    let a = a.clone();
+    let stop: elmer_itermethods::StopFn<f64> = Box::new(move |x: &[f64], b: &[f64], _r: &[f64]| componentwise_backward_error(&a, x, b));
+    Ok(match cfg.method_name.as_str() {
+        "gcr" => Box::new(Gcr::<f64>::new(&cfg).with_stop_criterion(stop)),
+        _ => Box::new(Idrs::<f64>::new(&cfg).with_stop_criterion(stop)),
+    })
+}
+
+/// `ComponentwiseBackwardError( x, b, r )`: `max_i |Ax - b|_i / (|A||x| + |b|)_i`.
+fn componentwise_backward_error(a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> f64 {
+    const AEPS: f64 = 10.0 * f64::EPSILON;
+    let n = a.nrows;
+    let mut res = vec![0.0f64; n];
+    crate::matvec::crs_matrix_vector_multiply(a, 1, x, &mut res);
+    let ax: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+    let mut err = 0.0f64;
+    for i in 0..n {
+        let r = res[i] - b[i];
+        // CRS_ABSMatrixVectorMultiply: unrolled by four.
+        let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
+        let k = hi - lo;
+        let (mut r1, mut r2, mut r3, mut r4) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut j = lo;
+        while j < lo + 4 * (k / 4) {
+            r1 += ax[a.col_idx[j] as usize] * a.values[j].abs();
+            r2 += ax[a.col_idx[j + 1] as usize] * a.values[j + 1].abs();
+            r3 += ax[a.col_idx[j + 2] as usize] * a.values[j + 2].abs();
+            r4 += ax[a.col_idx[j + 3] as usize] * a.values[j + 3].abs();
+            j += 4;
+        }
+        while j < hi {
+            r1 += ax[a.col_idx[j] as usize] * a.values[j].abs();
+            j += 1;
+        }
+        let d = r1 + r2 + r3 + r4 + b[i].abs();
+        if d.abs() < AEPS {
+            if r.abs() > AEPS {
+                return f64::MAX;
+            }
+            err = err.max(0.0);
+        } else {
+            err = err.max(r.abs() / d);
+        }
+    }
+    err
 }
 
 /// Jacobi, Richardson and SGS outside [`LinearSolverRegistry::select_for`]:
