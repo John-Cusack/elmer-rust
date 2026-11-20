@@ -13,10 +13,9 @@ trap 'rm -rf "$work"' EXIT
 # The arm's own Fortran flags, so the shim adds no rounding of its own; it
 # only copies values in and out of the kernels.
 flags=$(sed -n 's/^CMAKE_Fortran_FLAGS_RELEASE:STRING=//p' "$build/CMakeCache.txt")
-# The runner's arm library directories (`arm_lib_dirs`). DT_RPATH, not
-# RUNPATH: libelmersolver's own dependencies (libmatc, libfhuti) resolve
-# through it too, so no LD_LIBRARY_PATH is needed when the shim is loaded.
-rpath=$build/fem/src:$build/matc/src:$build/fhutiter/src:$build/mathlibs/src/arpack:$build/mathlibs/src/parpack
+# libelmersolver's RUNPATH names the container build tree, so its
+# dependencies do not resolve from here; the Rust loader (`o7.rs`) preloads
+# them from <build-dir> by absolute path before it opens the shim.
 gfortran $flags -fPIC -shared -J "$work" -I "$build/fmodules" "$src" \
-  -o "$out" -L "$build/fem/src" -lelmersolver -Wl,--disable-new-dtags,-rpath,"$rpath"
+  -o "$out" -L "$build/fem/src" -lelmersolver
 echo "built $out against $build ($flags)"
