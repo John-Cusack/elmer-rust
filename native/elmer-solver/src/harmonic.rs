@@ -120,10 +120,14 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
     backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
     let mut x = vec![0.0f64; 2 * n];
+    // `A % COMPLEX = .TRUE.`: SolveLinearSystem solves it as the complex
+    // system it interleaves.
+    let mut cp = slot.params.clone();
+    cp.insert("Linear System Complex", elmer_core::Value::Logical(true));
     let converged = crate::solver::solve_other_matrix(
         &sim.backends.linear,
         &sim.model.simulation,
-        &slot.params,
+        &cp,
         &mut a,
         &mut b,
         &mut x,
