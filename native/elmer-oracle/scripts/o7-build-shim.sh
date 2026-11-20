@@ -10,9 +10,9 @@ out=$2
 src=$(dirname "$0")/../o7/o7_shim.f90
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# The arm's own Fortran flags, so the shim adds no rounding of its own; it
-# only copies values in and out of the kernels.
-flags=$(sed -n 's/^CMAKE_Fortran_FLAGS_RELEASE:STRING=//p' "$build/CMakeCache.txt")
+# The arm's own Fortran flags, for a uniform build. The shim only copies
+# values in and out of the kernels, so its flags cannot change a result.
+flags="$(sed -n 's/^CMAKE_Fortran_FLAGS:STRING=//p' "$build/CMakeCache.txt") $(sed -n 's/^CMAKE_Fortran_FLAGS_RELEASE:STRING=//p' "$build/CMakeCache.txt")"
 # libelmersolver's RUNPATH names the container build tree, so its
 # dependencies do not resolve from here; the Rust loader (`o7.rs`) preloads
 # them from <build-dir> by absolute path before it opens the shim.
