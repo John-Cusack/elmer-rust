@@ -210,6 +210,8 @@ pub struct Elem {
     pub case: String,
     pub code: u16,
     pub cdim: usize,
+    /// Trailing header fields after `cdim`, kept verbatim.
+    pub extra: String,
     pub xyz: Vec<[f64; 3]>,
     pub pts: Vec<Pt>,
 }
@@ -290,7 +292,7 @@ pub fn parse_info(text: &str) -> Result<Vec<Elem>> {
         let t: Vec<&str> = l.split_whitespace().collect();
         let bad = || OracleError::Parse(format!("bad line {l:?}"));
         match t.first().copied() {
-            Some("elem") if t.len() == 5 => {
+            Some("elem") if t.len() >= 5 => {
                 let n: usize = t[3].parse().map_err(|_| bad())?;
                 let x = hexes(lines.next(), "xyz")?;
                 if x.len() != 3 * n {
@@ -300,6 +302,7 @@ pub fn parse_info(text: &str) -> Result<Vec<Elem>> {
                     case: t[1].to_string(),
                     code: t[2].parse().map_err(|_| bad())?,
                     cdim: t[4].parse().map_err(|_| bad())?,
+                    extra: t[5..].join(" "),
                     xyz: (0..n).map(|i| [x[i], x[n + i], x[2 * n + i]]).collect(),
                     pts: Vec::new(),
                 });
@@ -327,7 +330,8 @@ pub fn parse_info(text: &str) -> Result<Vec<Elem>> {
 pub fn write_info(elems: &[Elem]) -> String {
     let mut s = String::new();
     for e in elems {
-        s.push_str(&format!("elem {} {} {} {}\n", e.case, e.code, e.xyz.len(), e.cdim));
+        let extra = if e.extra.is_empty() { String::new() } else { format!(" {}", e.extra) };
+        s.push_str(&format!("elem {} {} {} {}{extra}\n", e.case, e.code, e.xyz.len(), e.cdim));
         let coords: Vec<String> = (0..3).flat_map(|c| e.xyz.iter().map(move |p| h(p[c]))).collect();
         s.push_str(&format!("xyz {}\n", coords.join(" ")));
         for p in &e.pts {
@@ -369,7 +373,7 @@ pub fn replay_info(shim: &Shim, elems: &[Elem]) -> Result<Vec<Elem>> {
                     Ok(Pt { tag: p.tag.clone(), uvw: p.uvw, out: shim.info(e.code, e.cdim, &e.xyz, p.uvw)? })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Elem { case: e.case.clone(), code: e.code, cdim: e.cdim, xyz: e.xyz.clone(), pts })
+            Ok(Elem { pts, ..e.clone() })
         })
         .collect()
 }
@@ -458,7 +462,7 @@ mod tests {
         let z = "0000000000000000";
         let one = "3ff0000000000000";
         let text = format!(
-            "elem c1d 202 2 1\nxyz bff0000000000000 {one} {z} {z} {z} {z}\n\
+            "elem c1d 202 2 1 1\nxyz bff0000000000000 {one} {z} {z} {z} {z}\n\
              pt ip {z} {z} {z} {one}\nb 3fe0000000000000 3fe0000000000000\nd bfe0000000000000 {z} {z} 3fe0000000000000 {z} {z}\n"
         );
         let e = parse_info(&text).unwrap();
