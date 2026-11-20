@@ -60,7 +60,7 @@ fn has_prefix(p: &ParamMap, prefix: &str) -> bool {
 
 fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     let p = ctx.params();
-    for k in ["electrodynamics model", "transient restart", "apply integral bcs", "calculate loads"] {
+    for k in ["electrodynamics model", "transient restart"] {
         if p.logical(k) == Some(true) {
             return Err(unsupported(format!("solver option '{k}'")));
         }
