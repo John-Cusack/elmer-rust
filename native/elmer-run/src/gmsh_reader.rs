@@ -212,13 +212,16 @@ impl Solver for GmshOutputReader {
             .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
         let extras = elmer_interp::Extras { body_mask: None, new_mask_perm: mask.as_deref(), old_dg: None, new_dg: None };
         let projector = build_projector(&loc, ctx.mesh, fe.basis.as_ref(), &extras, ctx.log).map_err(|e| fatal(e.to_string()))?;
+        // The reader's `Perm(i) = i`, given explicitly so the projector
+        // writes through the target variable's own permutation.
+        let ident: Vec<u32> = (0..g.coords.len() as u32).collect();
         for (name, vals) in &g.fields {
             let Some(id) = ctx.sim.vars.id(name) else { continue };
             let v = ctx.sim.vars.by_id_mut(id);
             if v.kind != FieldKind::Nodal || v.dofs != 1 {
                 return Err(SolverError::Unsupported(format!("{CALLER}: {name} is not a scalar nodal variable")));
             }
-            let old = FieldData { name: name.clone(), location: Location::Nodes, values: vals.clone(), perm: None, prev_values: Vec::new() };
+            let old = FieldData { name: name.clone(), location: Location::Nodes, values: vals.clone(), perm: Some(ident.clone()), prev_values: Vec::new() };
             let mut new = vec![FieldData {
                 name: name.clone(),
                 location: Location::Nodes,
