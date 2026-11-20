@@ -126,9 +126,12 @@ def main():
                     # stored once, by content, and linked; the runner's
                     # staging follows the link.
                     h = hashlib.sha256()
-                    for f in sorted(os.listdir(mpath)):
-                        with open(os.path.join(mpath, f), "rb") as fh:
-                            h.update(f.encode() + b"\0" + fh.read())
+                    for top, dirs, files in sorted(os.walk(mpath)):
+                        dirs.sort()
+                        for f in sorted(files):
+                            p = os.path.join(top, f)
+                            with open(p, "rb") as fh:
+                                h.update(os.path.relpath(p, mpath).encode() + b"\0" + fh.read())
                     shared = os.path.join(out, "_meshes", f"{mesh}-{h.hexdigest()[:12]}")
                     if not os.path.isdir(shared):
                         shutil.copytree(mpath, shared)
