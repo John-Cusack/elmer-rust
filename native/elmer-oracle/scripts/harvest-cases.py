@@ -54,20 +54,28 @@ def code_lines(text):
 
 
 def referenced_files(text, here):
-    """Quoted names in the sif that are files beside it (data tables,
-    restart inputs), excluding the mesh and procedure libraries."""
+    """Quoted names in the sif that are files or directories beside it
+    (data tables, restart inputs, OpenFOAM case dirs), excluding the mesh
+    and procedure libraries. A file's `.pos`/`.names` companions (binary
+    positions, column names) come with it."""
     names = set()
     for line in code_lines(text):
         low = line.lower()
         if "procedure" in low or "mesh db" in low:
             continue
-        for q in re.findall(r'"([^"]+)"', line):
-            p = os.path.join(here, q)
-            if os.path.isfile(p):
-                names.add(q)
+        cands = re.findall(r'"([^"]+)"', line)
         m = re.search(r"=\s*(?:file\s+)?([A-Za-z0-9_./-]+\.(?:dat|txt|csv|xyz|ep|result))\s*$", line, re.I)
-        if m and os.path.isfile(os.path.join(here, m.group(1))):
-            names.add(m.group(1))
+        if m:
+            cands.append(m.group(1))
+        for q in cands:
+            if q.startswith("/") or ".." in q:
+                continue
+            p = os.path.join(here, q)
+            if os.path.isfile(p) or os.path.isdir(p):
+                names.add(q)
+                for ext in (".pos", ".names"):
+                    if os.path.isfile(p + ext):
+                        names.add(q + ext)
     return sorted(names)
 
 
@@ -146,7 +154,10 @@ def main():
                 extra = referenced_files(text, here)
                 for f in extra:
                     os.makedirs(os.path.dirname(os.path.join(dst, f)) or dst, exist_ok=True)
-                    shutil.copy2(os.path.join(here, f), os.path.join(dst, f))
+                    if os.path.isdir(os.path.join(here, f)):
+                        shutil.copytree(os.path.join(here, f), os.path.join(dst, f), dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(os.path.join(here, f), os.path.join(dst, f))
                 copies = " ".join(["ELMERSOLVER_STARTINFO", row["mesh"].rstrip("/")] + extra)
                 with open(os.path.join(dst, "CMakeLists.txt"), "w") as f:
                     f.write("INCLUDE(test_macros)\nINCLUDE_DIRECTORIES(${CMAKE_BINARY_DIR}/fem/src)\n\n"
