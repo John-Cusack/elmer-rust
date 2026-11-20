@@ -432,7 +432,6 @@ pub(crate) fn refuse_options(p: &ParamMap) -> Result<(), SolverError> {
         "use tree gauge",
         "restricted system norm",
         "restriction system residual mode",
-        "linear system complex",
         "linear system block mode",
         "nonlinear system aitken relaxation",
     ] {
@@ -476,18 +475,26 @@ pub(crate) fn collection(
     }
     let mut rows: Vec<BTreeMap<u32, f64>> = vec![BTreeMap::new(); n + m];
     let mut rhs = vec![0.0; n + m];
+    // A complex system keeps exact 2x2 blocks: every multiplier row gets
+    // its pair partner's entry, and no small entry is dropped.
+    let complex = p.logical("linear system complex") == Some(true);
     log.info(CALLER, "Adding ConstraintMatrix into CollectionMatrix", 10);
     let mut empty = 0;
     for i in (0..m).rev() {
         let k = n + i;
         rows[k].insert(k as u32, 0.0);
+        if complex {
+            // 1-based `MOD(k,2) == 0`: the partner is the row before.
+            let partner = if (k + 1) % 2 == 0 { k - 1 } else { k + 1 };
+            rows[k].entry(partner as u32).or_insert(0.0);
+        }
         let span = c.matrix.row_ptr[i]..c.matrix.row_ptr[i + 1];
         let rowsum = span.clone().rev().fold(0.0, |s, j| s + c.matrix.values[j].abs());
         let mut nonempty = false;
         if rowsum > f64::EPSILON {
             for j in span.rev() {
                 let (col, v) = (c.matrix.col_idx[j] as usize, c.matrix.values[j]);
-                if v.abs() < f64::EPSILON * rowsum {
+                if !complex && v.abs() < f64::EPSILON * rowsum {
                     continue;
                 }
                 match dval.get(col).copied().flatten() {

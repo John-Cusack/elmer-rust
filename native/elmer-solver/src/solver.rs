@@ -2306,13 +2306,23 @@ impl<'a> SolverCtx<'a> {
                     Some(mid) => mid,
                     None => {
                         log.info("SolveWithLinearRestriction", "Creating variable for Lagrange multiplier", 8);
-                        sim.vars.add(crate::Variable::new(
-                            &name,
-                            elmer_core::FieldKind::Global,
-                            1,
-                            None,
-                            vec![0.0; m],
-                        ))?
+                        // A complex system's multipliers are a 2-component
+                        // vector (VariableAddVector, `<name> 1|2`).
+                        if slot.params.logical("linear system complex") == Some(true) {
+                            let comps = [format!("{name} 1"), format!("{name} 2")];
+                            sim.vars.add_with_components(
+                                crate::Variable::new(&name, elmer_core::FieldKind::Global, 2, None, vec![0.0; m]),
+                                &comps,
+                            )?
+                        } else {
+                            sim.vars.add(crate::Variable::new(
+                                &name,
+                                elmer_core::FieldKind::Global,
+                                1,
+                                None,
+                                vec![0.0; m],
+                            ))?
+                        }
                     }
                 };
                 let mv = sim.vars.by_id_mut(mid);
