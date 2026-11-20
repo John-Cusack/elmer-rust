@@ -13,7 +13,8 @@ test:
     <out>/<id>/runtest.cmake   ElmerGrid 1 2 <mesh> (when a .grd), RUN_ELMER_TEST()
     <out>/<id>/ELMERSOLVER_STARTINFO
     <out>/<id>/<case>.sif      verbatim
-    <out>/<id>/<mesh>.grd | <mesh>/   verbatim
+    <out>/<id>/<mesh>.grd      verbatim, or
+    <out>/<id>/<mesh>  ->  <out>/_meshes/<mesh>-<sha12>/  (mesh dirs, stored once)
     <out>/<id>/<other>         files the sif names that sit beside it
 
 It also writes <out>/cases.tsv: id, lane, proof dir, sif, sha256 of the
@@ -72,7 +73,9 @@ def referenced_files(text, here):
 
 def main():
     root, out = sys.argv[1], sys.argv[2]
-    os.makedirs(out, exist_ok=True)
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
     rows = []
     seen = {}
     for lane in LANES:
@@ -119,7 +122,17 @@ def main():
                     row["mesh"] = f"{mesh}.grd"
                     grid = f"execute_process(COMMAND ${{ELMERGRID_BIN}} 1 2 {mesh})\n"
                 elif all(os.path.isfile(os.path.join(mpath, f)) for f in MESH_FILES):
-                    shutil.copytree(mpath, os.path.join(dst, mesh))
+                    # Mesh directories (mostly upstream test meshes) are
+                    # stored once, by content, and linked; the runner's
+                    # staging follows the link.
+                    h = hashlib.sha256()
+                    for f in sorted(os.listdir(mpath)):
+                        with open(os.path.join(mpath, f), "rb") as fh:
+                            h.update(f.encode() + b"\0" + fh.read())
+                    shared = os.path.join(out, "_meshes", f"{mesh}-{h.hexdigest()[:12]}")
+                    if not os.path.isdir(shared):
+                        shutil.copytree(mpath, shared)
+                    os.symlink(os.path.relpath(shared, dst), os.path.join(dst, mesh))
                     row["mesh"] = f"{mesh}/"
                     grid = ""
                 else:
