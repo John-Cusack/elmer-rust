@@ -298,6 +298,13 @@ impl SaveScalars {
                 // Existence only: an operator that needs a nodal field refuses
                 // an elemental or Gauss-point one when it resolves it.
                 match resolve_values(&ctx.sim.vars, &name)? {
+                    Some(Resolved::GlobalComponent(id, k)) => {
+                        old_var = Some(name.clone());
+                        old_variable_name = name.clone();
+                        let val = ctx.sim.vars.by_id(id).values.get(k).copied().unwrap_or(0.0);
+                        list.add(&plan, ctx, &format!("value: {name} scalar variable"), val, false)?;
+                        continue;
+                    }
                     Some(Resolved::Global(id)) => {
                         old_var = Some(name.clone());
                         old_variable_name = name.clone();
