@@ -12,10 +12,9 @@
 //! `Flux` gets the boundary fluxes. The norm is
 //! `SQRT(SUM(Potential**2) / COUNT(Perm > 0))`.
 //!
-//! `SolveFull` solves the dense system by Gaussian elimination with
-//! partial pivoting for both `Linear System Solver` choices: the Fortran's
-//! `iterative` path is HUTI CGS from a random start (`HUTI_RANDOMX`), so it
-//! agrees with any exact solve only up to its convergence tolerance.
+//! `SolveFull`: `direct` is Gaussian elimination with partial pivoting
+//! (`SolveLapack`), `iterative` is `FullIterSolver`'s HUTI CGS, from the
+//! `RANDOM_NUMBER` start when the variable is still zero.
 //!
 //! Refused: 3D, body forces with `Source` (`IntegrateSource`), boundary
 //! elements other than lines.
@@ -102,6 +101,130 @@ fn dense_solve(n: usize, a: &mut [f64], b: &mut [f64]) -> Result<(), SolverError
         b[k] = s / a[k + k * n];
     }
     Ok(())
+}
+
+/// Reference BLAS `DDOT` (unit stride): the `MOD(n,5)` leading terms,
+/// then five products per step.
+fn ddot(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
+    let m = n % 5;
+    let mut t = 0.0;
+    for i in 0..m {
+        t += x[i] * y[i];
+    }
+    let mut i = m;
+    while i < n {
+        t = t + x[i] * y[i] + x[i + 1] * y[i + 1] + x[i + 2] * y[i + 2] + x[i + 3] * y[i + 3] + x[i + 4] * y[i + 4];
+        i += 5;
+    }
+    t
+}
+
+fn nrm2(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for &v in x {
+        s += v * v;
+    }
+    s.sqrt()
+}
+
+/// The module's `Matvec` on the column-major dense matrix.
+fn matvec(n: usize, a: &[f64], u: &[f64], v: &mut [f64]) {
+    for i in 0..n {
+        let mut s = 0.0;
+        for j in 0..n {
+            s += a[i + j * n] * u[j];
+        }
+        v[i] = s;
+    }
+}
+
+/// `FullIterSolver`: `huti_dcgssolv` with the module's Jacobi `Precond`
+/// on the left, the identity on the right, the true residual
+/// `DNRM2(A x - b)` against `Linear System Convergence Tolerance`, and a
+/// random start (`huti_drandvec`, `REAL(4)` harvests) when `x` is zero.
+fn full_iter_solver(ctx: &SolverCtx<'_>, sp: &ParamMap, n: usize, a: &[f64], b: &[f64], mut x: Vec<f64>) -> Result<Vec<f64>, SolverError> {
+    let tol = sp.real("linear system convergence tolerance").unwrap_or(0.0);
+    let maxtol = sp.real("linear system divergence limit").unwrap_or(1.0e20);
+    let maxit = sp.integer("linear system max iterations").unwrap_or(0).max(0) as usize;
+    let abort = sp.logical("linear system abort not converged").unwrap_or(true);
+    if x.iter().all(|&v| v == 0.0) {
+        for v in x.iter_mut() {
+            *v = f64::from(elmer_itermethods::even_random_r4());
+        }
+    }
+    let diag: Vec<f64> = (0..n).map(|i| a[i + i * n]).collect();
+    let precond = |u: &mut [f64], v: &[f64]| {
+        for i in 0..n {
+            u[i] = v[i] / diag[i];
+        }
+    };
+    let mut r = vec![0.0; n];
+    matvec(n, a, &x, &mut r);
+    for i in 0..n {
+        r[i] = b[i] - r[i];
+    }
+    let rtld = r.clone();
+    let (mut u, mut p, mut q) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let (mut t1v, mut t2v) = (vec![0.0; n], vec![0.0; n]);
+    let mut oldrho = 0.0;
+    let mut iter = 1usize;
+    let converged = loop {
+        let rho = ddot(&rtld, &r);
+        if rho == 0.0 {
+            break false;
+        }
+        if iter == 1 {
+            u.copy_from_slice(&r);
+            p.copy_from_slice(&u);
+        } else {
+            let beta = rho / oldrho;
+            for i in 0..n {
+                u[i] = r[i] + beta * q[i];
+                p[i] = u[i] + beta * q[i] + beta * beta * p[i];
+            }
+        }
+        precond(&mut t2v, &p);
+        t1v.copy_from_slice(&t2v);
+        matvec(n, a, &t1v, &mut t2v);
+        let alpha = rho / ddot(&rtld, &t2v);
+        for i in 0..n {
+            q[i] = u[i] - alpha * t2v[i];
+            t2v[i] = u[i] + q[i];
+        }
+        precond(&mut u, &t2v);
+        t1v.copy_from_slice(&u);
+        for i in 0..n {
+            x[i] += alpha * t1v[i];
+        }
+        matvec(n, a, &t1v, &mut t2v);
+        for i in 0..n {
+            r[i] -= alpha * t2v[i];
+        }
+        matvec(n, a, &x, &mut t1v);
+        for i in 0..n {
+            t1v[i] -= b[i];
+        }
+        let residual = nrm2(&t1v);
+        if residual < tol {
+            break true;
+        }
+        if residual.is_nan() || residual > maxtol {
+            break false;
+        }
+        oldrho = rho;
+        iter += 1;
+        if iter > maxit {
+            break false;
+        }
+    };
+    if !converged {
+        if abort {
+            return Err(SolverError::fatal("IterSolve", "Failed convergence tolerances."));
+        }
+        ctx.info("IterSolve", "Failed convergence tolerances.", 0);
+    }
+    Ok(x)
 }
 
 impl Solver for PoissonBem {
@@ -226,8 +349,19 @@ impl Solver for PoissonBem {
             }
         }
 
-        // SolveFull.
-        dense_solve(nb, &mut mat, &mut force)?;
+        // SolveFull: `SolveLapack` or `FullIterSolver` (HUTI CGS) into
+        // `Potential(1:BoundaryNodes)`.
+        let iterative = sp.string("linear system solver").is_some_and(|s| s.trim().eq_ignore_ascii_case("iterative"));
+        if iterative {
+            let x0: Vec<f64> = {
+                let v = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no solver variable"))?;
+                (0..nb).map(|i| v.values.get(i).copied().unwrap_or(0.0)).collect()
+            };
+            let x = full_iter_solver(ctx, &sp, nb, &mat, &force, x0)?;
+            force = x;
+        } else {
+            dense_solve(nb, &mut mat, &mut force)?;
+        }
         let (mut pot, mut flx) = (vec![0.0f64; nb], vec![0.0f64; nb]);
         for i in 0..nb {
             if known[i] {
