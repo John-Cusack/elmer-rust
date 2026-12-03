@@ -460,9 +460,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     if loaded.model.simulation.logical("single mesh") == Some(true) {
         return run_single_mesh(loaded, &*ex, log);
     }
-    if !loaded.reloads.is_empty() {
-        return Err(unsupported("RUN blocks in parallel"));
-    }
+    let reloads = loaded.reloads;
     let mut model = loaded.model;
     let case_dir: PathBuf = loaded.case_dir;
     // The case's test-local plugin ports, as elmer-run's serial path.
@@ -473,6 +471,8 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // the `.pvtu` (VtuOutputSolver.F90:622-633), into the mesh directory.
     let mut outputs = elmer_run::output::prepare_vtu_output(&mut model, &case_dir, &loaded.mesh_dir, np > 1)?;
     preflight(&model, &registry)?;
+    // Later `RUN` blocks, as the serial run composes them.
+    elmer_run::case::check_reloads(&model, &reloads, &registry)?;
     // A solver that never runs and owns no variable is left out, as a gap in
     // the numbering: its procedure would still be built at setup.
     for p in &mut model.solvers {
@@ -562,6 +562,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         sim.set_element_gids(mesh.element_gids().into());
     }
     sim.set_node_gids(mesh.node_gids().into());
+    sim.set_node_parts(mesh.node_parts().into());
     if foreign.iter().any(|&f| f) {
         sim.set_foreign_boundary(foreign.into());
     }
@@ -611,7 +612,27 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
             prepare_slot(&mut slot.params);
         }
     }
-    let report = sim.run(&moving, log, comm)?;
+    let mut report = sim.run(&moving, log, comm)?;
+    // Each further `RUN` block (`ReloadInputFile`), as elmer-run's serial
+    // composition runs it; a block's `Linear System Scaling` goes through
+    // the parallel switch again.
+    for block in &reloads {
+        sim.reload(block, &moving, &registry, log, comm)?;
+        elmer_run::case::rebuild_changed(&mut sim, block, &registry)?;
+        if let Some(assembly) = sim.backends.assembly.as_mut() {
+            assembly.reload_boundary_conditions(&sim.model.boundary_conditions);
+        }
+        for slot in &mut sim.slots {
+            let rescaled = block.solvers.get(slot.id - 1).is_some_and(|b| b.get("linear system scaling").is_some());
+            if slot.variable.is_some() && rescaled {
+                prepare_slot(&mut slot.params);
+            }
+        }
+        if let Some(writer) = elmer_run::result_file::writer(&sim.model, &loaded.mesh_dir, rank, np, log) {
+            sim.set_save_current(Box::new(writer));
+        }
+        report = sim.run(&moving, log, comm)?;
+    }
     let passed = finalize_reference(&sim.reference, &case_dir, log, comm)?;
     let norms = sim
         .slots

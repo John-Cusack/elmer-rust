@@ -3174,6 +3174,13 @@ pub(crate) fn solve_linear(
 ) -> Result<bool, SolverError> {
     let complex = p.logical("linear system complex") == Some(true)
         && p.logical("linear system skip complex") != Some(true);
+    // The complex solves below are rank-local: in parallel each partition
+    // would solve its own piece alone. elmer-mpi-run refuses a section that
+    // sets `Linear System Complex`; this catches a solver that sets it in its
+    // `_Init` (HelmholtzSolve).
+    if complex && comm.size() > 1 {
+        return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
+    }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
         if p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "block") {
@@ -3410,6 +3417,36 @@ pub(crate) fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<
 mod eliminate_tests {
     use super::*;
     use elmer_core::{CsrMatrix, NullLogger, SerialComm, Value};
+
+    /// Two ranks, reductions the identity: enough for a solve that must
+    /// refuse before it communicates.
+    struct TwoRanks;
+
+    impl Communicator for TwoRanks {
+        fn rank(&self) -> usize {
+            0
+        }
+        fn size(&self) -> usize {
+            2
+        }
+        fn sum_f64(&self, _buf: &mut [f64]) {}
+        fn max_f64(&self, _buf: &mut [f64]) {}
+        fn barrier(&self) {}
+    }
+
+    #[test]
+    fn a_complex_system_in_parallel_is_refused() {
+        let mut a = CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 2, 4], col_idx: vec![0, 1, 0, 1], values: vec![2.0, -1.0, 1.0, 2.0], diag: None };
+        let mut p = ParamMap::new();
+        p.insert("Linear System Solver", Value::Str("Iterative".into()));
+        p.insert("Linear System Complex", Value::Logical(true));
+        let linear = crate::linsys::elmer_registry();
+        let sim = ParamMap::new();
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None };
+        let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
+        let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
+        assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
+    }
 
     /// 1D Laplacian on 6 nodes with the end rows Dirichlet (identity times
     /// 2, as Dirichlet scaling leaves them): the reduced solve gives the
