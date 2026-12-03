@@ -52,16 +52,21 @@ pub(crate) fn grad_u_dot_grad_u(
     let d = |k: usize| &du[k * ngp * n..(k + 1) * ngp * n];
     for (a, b) in blocks(ngp) {
         if b - a < SMALL {
+            // Entry (i, j) takes its terms in the plain loops' order (`k`
+            // outer, the point inner), each `((du_i du_j) w) alpha`; with
+            // `j` innermost a row of `G` takes them together, from the
+            // contiguous row `du[k][l][..]`.
             for i in 0..n {
-                for j in 0..n {
-                    let mut s = g[i * n + j];
-                    for k in 0..dim {
-                        let dk = d(k);
-                        for l in a..b {
-                            s += dk[l * n + i] * dk[l * n + j] * weight[l] * alpha[l];
+                let row = &mut g[i * n..(i + 1) * n];
+                for k in 0..dim {
+                    let dk = d(k);
+                    for l in a..b {
+                        let dl = &dk[l * n..(l + 1) * n];
+                        let (di, wl, al) = (dl[i], weight[l], alpha[l]);
+                        for (gj, &dj) in row.iter_mut().zip(dl) {
+                            *gj += di * dj * wl * al;
                         }
                     }
-                    g[i * n + j] = s;
                 }
             }
         } else {
@@ -191,6 +196,51 @@ pub(crate) fn u_dot_f(ngp: usize, n: usize, u: &[f64], weight: &[f64], f: &[f64]
 
 #[cfg(test)]
 mod tests {
+
+    /// The plain loops of `LinearForms_GradUdotGradU` as written there.
+    fn grad_grad_reference(ngp: usize, n: usize, dim: usize, du: &[f64], weight: &[f64], g: &mut [f64], alpha: &[f64]) {
+        let d = |k: usize| &du[k * ngp * n..(k + 1) * ngp * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut s = g[i * n + j];
+                for k in 0..dim {
+                    let dk = d(k);
+                    for l in 0..ngp {
+                        s += dk[l * n + i] * dk[l * n + j] * weight[l] * alpha[l];
+                    }
+                }
+                g[i * n + j] = s;
+            }
+        }
+    }
+
+    #[test]
+    fn grad_grad_small_blocks_bitwise_the_plain_loops() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        for ngp in 1..SMALL {
+            for n in [1, 2, 3, 4, 6, 8, 10, 20, 27] {
+                for dim in 1..=3 {
+                    let du: Vec<f64> = (0..dim * ngp * n).map(|_| rnd() * 7.0).collect();
+                    let weight: Vec<f64> = (0..ngp).map(|_| rnd().abs() / 3.0).collect();
+                    let alpha: Vec<f64> = (0..ngp).map(|_| 1.0 + rnd() * 1e3).collect();
+                    let g0: Vec<f64> = (0..n * n).map(|_| rnd()).collect();
+                    let (mut want, mut got) = (g0.clone(), g0);
+                    grad_grad_reference(ngp, n, dim, &du, &weight, &mut want, &alpha);
+                    grad_u_dot_grad_u(ngp, n, dim, &du, &weight, &mut got, &alpha);
+                    for (w, g) in want.iter().zip(&got) {
+                        assert_eq!(w.to_bits(), g.to_bits(), "ngp {ngp} n {n} dim {dim}");
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
 
     type Form<'a> = &'a dyn Fn(usize, &[usize], &mut [f64]);
