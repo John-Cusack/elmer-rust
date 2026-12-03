@@ -14,9 +14,10 @@
 //! `Velocity Implicity`, the nonlinear iterations, transient runs through
 //! `Default1stOrderTime` (the predictor-corrector Adams schemes
 //! included), `Relaxation Factor` and `Maximum Displacement` in transient
-//! runs. Refused: `Apply Dirichlet` (the limiters), `Compute Local Maximum
-//! Displacement`, relaxation in a steady run, rotated free surfaces, `Use
-//! linear elements` on quadratic elements.
+//! runs, the `Apply Dirichlet` limiters. Refused: the limiters in parallel
+//! or on quadratic elements, `Compute Local Maximum Displacement`,
+//! relaxation in a steady run, rotated free surfaces, `Use linear elements`
+//! on quadratic elements.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -124,10 +125,18 @@ fn relax_values(values: &mut [f64], prev: &[f64], perm: &[u32], relax: f64) {
 }
 
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(FreeSurfaceSolver))
+    Ok(Box::new(FreeSurfaceSolver::default()))
 }
 
-pub struct FreeSurfaceSolver;
+/// The `Apply Dirichlet` limiters' SAVEd state, per mesh node:
+/// `LimitedSolution` (a `Min` / `Max <var>` given), `LowerLimit`,
+/// `UpperLimit` and `ActiveNode` (kept across calls unless `Reset Limiter`).
+#[derive(Default)]
+pub struct FreeSurfaceSolver {
+    limited: Vec<[bool; 2]>,
+    limits: Vec<[f64; 2]>,
+    active: Vec<[bool; 2]>,
+}
 
 impl Solver for FreeSurfaceSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
@@ -168,8 +177,31 @@ impl Solver for FreeSurfaceSolver {
             // PrevValues is not allocated in a steady run.
             return Err(unsupported("Relaxation Factor or Maximum Displacement in a steady run"));
         }
-        if p.logical("apply dirichlet") == Some(true) {
-            return Err(unsupported("Apply Dirichlet (the limiters)"));
+        let linear_tol = p.real("linear system convergence tolerance").unwrap_or(0.0);
+        let apply_dirichlet = p.logical("apply dirichlet") == Some(true);
+        if apply_dirichlet {
+            if ctx.comm.size() > 1 {
+                return Err(unsupported("Apply Dirichlet (the limiters) in a parallel run"));
+            }
+            if nonlinear_iter < 2 {
+                ctx.warn(
+                    &caller,
+                    "Keyword > Apply Dirichlet < set, but > Nonlinear System Max Iterations < set to lower than 2",
+                );
+            }
+            if ctx.variable(&format!("{name} residual")).is_none() {
+                return Err(SolverError::fatal(CALLER, format!(">{name} Residual < not associated")));
+            }
+            let nn = ctx.mesh.n_nodes();
+            if self.active.len() != nn {
+                self.limited = vec![[false; 2]; nn];
+                self.limits = vec![[0.0; 2]; nn];
+                self.active = vec![[false; 2]; nn];
+            }
+            // ResetLimiters: once per call, before the nonlinear iterations.
+            if p.logical("reset limiter") == Some(true) {
+                self.active.iter_mut().for_each(|a| *a = [false; 2]);
+            }
         }
         if p.logical("use linear elements") == Some(true) {
             return Err(unsupported("Use linear elements"));
@@ -226,6 +258,25 @@ impl Solver for FreeSurfaceSolver {
                     .collect();
                 let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, "a surface element without a body"))?;
                 let (mat, bf, eq) = (bp.material.cloned(), bp.body_force.cloned(), bp.equation.cloned());
+                if apply_dirichlet {
+                    // Quadratic elements with an active limiter switch to
+                    // linear ones (UseLinear), which is not ported.
+                    let degree = elmer_fe::element_type(etype.0).map_or(1, |d| d.basis_degree);
+                    if degree == 2 {
+                        return Err(unsupported("Apply Dirichlet (the limiters) on quadratic elements"));
+                    }
+                    // `Min <var>` and `Max <var>` of the Material, LimitedSolution = Found.
+                    for (j, key) in ["min", "max"].iter().enumerate() {
+                        let v = match &mat {
+                            Some(m) => ctx.real_at_nodes(m, &format!("{key} {name}"), e)?,
+                            None => None,
+                        };
+                        for (a, &k) in nodes.iter().enumerate() {
+                            self.limited[k as usize][j] = v.is_some();
+                            self.limits[k as usize][j] = v.as_ref().map_or(0.0, |v| v[a]);
+                        }
+                    }
+                }
                 let flag = eq
                     .as_ref()
                     .and_then(|q| q.string("convection"))
@@ -459,17 +510,114 @@ impl Solver for FreeSurfaceSolver {
             ctx.default_finish_bulk_assembly()?;
             ctx.default_finish_boundary_assembly()?;
             ctx.default_dirichlet()?;
+            // The limiters: an active node's row becomes the identity with
+            // its limit on the right-hand side; the system is kept for the
+            // residual.
+            let mut kept = None;
+            if apply_dirichlet {
+                let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
+                kept = Some((sys.matrix.values.clone(), sys.rhs.clone()));
+                for (i, a) in self.active.iter().enumerate() {
+                    if a[0] && a[1] {
+                        return Err(SolverError::fatal(CALLER, "Upper as well as lower limiter active - this is a deadlock"));
+                    }
+                    let k = perm.get(i).copied().unwrap_or(NO_DOF);
+                    if (a[0] || a[1]) && k != NO_DOF {
+                        let k = k as usize;
+                        let m = &mut sys.matrix;
+                        for v in &mut m.values[m.row_ptr[k]..m.row_ptr[k + 1]] {
+                            *v = 0.0;
+                        }
+                        let d = (m.row_ptr[k]..m.row_ptr[k + 1])
+                            .find(|&t| m.col_idx[t] as usize == k)
+                            .ok_or_else(|| SolverError::fatal(CALLER, "no diagonal entry"))?;
+                        m.values[d] = 1.0;
+                        sys.rhs[k] = if a[0] { self.limits[i][0] } else { self.limits[i][1] };
+                    }
+                }
+            }
             prev_norm = ctx.primary().map_or(0.0, |_| ctx.convergence().map_or(0.0, |c| c.norm));
             let norm = ctx.default_solve()?;
             let change = if prev_norm + norm != 0.0 { 2.0 * (prev_norm - norm).abs() / (prev_norm + norm) } else { 0.0 };
             ctx.info(&caller, &format!(" Result Norm   : {norm:>25.17E}"), 4);
             ctx.info(&caller, &format!(" Relative Change : {change:>25.17E}"), 4);
+            if let Some((values, rhs)) = kept {
+                self.update_limiters(ctx, &name, &perm, values, rhs, linear_tol, iter)?;
+            }
             if need_old {
                 relax = relax_towards_previous(ctx, &caller, &name, &perm, relax, max_disp)?;
             }
             if change < nonlinear_tol {
                 ctx.info(&caller, &format!("Converged after{iter} iterations"), 4);
                 break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FreeSurfaceSolver {
+    /// After the solve (FreeSurfaceSolver.F90:878-920): the residual
+    /// `A x - b` of the system before the limiters, a node going active when
+    /// its value passes a limit, inactive again (from the second iteration)
+    /// when the residual pulls it back past the linear tolerance; `<var>
+    /// Residual` is the residual on the active nodes and zero elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    fn update_limiters(
+        &mut self,
+        ctx: &mut SolverCtx<'_>,
+        name: &str,
+        perm: &[u32],
+        values: Vec<f64>,
+        rhs: Vec<f64>,
+        linear_tol: f64,
+        iter: i32,
+    ) -> Result<(), SolverError> {
+        let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
+        sys.matrix.values = values;
+        sys.rhs = rhs;
+        let x = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?.values.to_vec();
+        let sys = ctx.system().expect("checked above");
+        let mut r = vec![0.0; sys.rhs.len()];
+        elmer_core::LinearOperator::apply(&sys.matrix, &x, &mut r);
+        for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
+            *ri -= bi;
+        }
+        let mut out = Vec::new();
+        for (i, &l) in perm.iter().enumerate() {
+            if l == NO_DOF {
+                continue;
+            }
+            let l = l as usize;
+            let (lim, val) = (self.limited[i], self.limits[i]);
+            let a = &mut self.active[i];
+            if lim[0] && x[l] - val[0] < 0.0 {
+                a[0] = true;
+            }
+            if lim[1] && x[l] - val[1] > 0.0 {
+                a[1] = true;
+            }
+            if lim[0] && r[l] < -linear_tol && iter > 1 {
+                a[0] = false;
+            }
+            if lim[1] && r[l] > linear_tol && iter > 1 {
+                a[1] = false;
+            }
+            out.push((i, if !a[0] && !a[1] { 0.0 } else { r[l] }));
+        }
+        let rname = format!("{name} residual");
+        let rv = ctx
+            .sim
+            .vars
+            .get_mut(&rname)
+            .ok_or_else(|| SolverError::fatal(CALLER, format!(">{name} Residual < not associated")))?;
+        for (i, v) in out {
+            let s = match rv.perm.as_deref() {
+                Some(p) => p.get(i).copied().unwrap_or(NO_DOF),
+                None => i as u32,
+            };
+            if s != NO_DOF {
+                rv.values[s as usize] = v;
             }
         }
         Ok(())
