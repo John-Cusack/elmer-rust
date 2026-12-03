@@ -351,8 +351,8 @@ fn material_magnetization(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]
         for c in 0..3 {
             if let Some(v) = ctx.real_at_nodes(material, &format!("magnetization {}", c + 1), id)? {
                 found = true;
-                for (k, x) in v.into_iter().enumerate() {
-                    m[k][c] = x;
+                for (row, x) in m.iter_mut().zip(v) {
+                    row[c] = x;
                 }
             }
         }

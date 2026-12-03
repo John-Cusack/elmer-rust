@@ -3413,6 +3413,25 @@ pub(crate) fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<
     Some(out)
 }
 
+/// A field lookup at one point: its coordinates for every node (a
+/// constant real procedure's `x, y, z`).
+struct PointLookup<'a> {
+    inner: &'a crate::expr::SimFields<'a>,
+    point: [f64; 3],
+}
+
+impl elmer_expr::FieldLookup for PointLookup<'_> {
+    fn value(&self, _var: &str, _node: u32) -> Option<f64> {
+        None
+    }
+    fn coord(&self, _node: u32) -> [f64; 3] {
+        self.point
+    }
+    fn time(&self) -> f64 {
+        elmer_expr::FieldLookup::time(self.inner)
+    }
+}
+
 #[cfg(test)]
 mod eliminate_tests {
     use super::*;
@@ -3482,24 +3501,5 @@ mod eliminate_tests {
             let r = -x[i - 1] + 2.0 * x[i] - x[i + 1] - b[i];
             assert!(r.abs() < 1e-12, "row {i}: {r}");
         }
-    }
-}
-
-/// A field lookup at one point: its coordinates for every node (a
-/// constant real procedure's `x, y, z`).
-struct PointLookup<'a> {
-    inner: &'a crate::expr::SimFields<'a>,
-    point: [f64; 3],
-}
-
-impl elmer_expr::FieldLookup for PointLookup<'_> {
-    fn value(&self, _var: &str, _node: u32) -> Option<f64> {
-        None
-    }
-    fn coord(&self, _node: u32) -> [f64; 3] {
-        self.point
-    }
-    fn time(&self) -> f64 {
-        elmer_expr::FieldLookup::time(self.inner)
     }
 }

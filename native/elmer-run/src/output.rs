@@ -627,19 +627,19 @@ pub fn asc_bin_sums(bytes: &[u8], buffer: usize) -> Option<[f64; 6]> {
             "Int32" => {
                 for chunk in raw.chunks(4 * buffer) {
                     icount += 1;
-                    isum += chunk.chunks_exact(4).map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap()))).sum::<i64>();
+                    isum += chunk.as_chunks::<4>().0.iter().map(|&b| i64::from(i32::from_le_bytes(b))).sum::<i64>();
                 }
             }
             "Float64" => {
                 for chunk in raw.chunks(8 * buffer) {
                     rcount += chunk.len() / 8;
-                    rsum = chunk.chunks_exact(8).fold(0.0, |s, b| s + f64::from_le_bytes(b.try_into().unwrap()));
+                    rsum = chunk.as_chunks::<8>().0.iter().fold(0.0, |s, &b| s + f64::from_le_bytes(b));
                 }
             }
             "Float32" => {
                 for chunk in raw.chunks(4 * buffer) {
                     rcount += chunk.len() / 4;
-                    rsum = f64::from(chunk.chunks_exact(4).fold(0.0f32, |s, b| s + f32::from_le_bytes(b.try_into().unwrap())));
+                    rsum = f64::from(chunk.as_chunks::<4>().0.iter().fold(0.0f32, |s, &b| s + f32::from_le_bytes(b)));
                 }
             }
             _ => return None,

@@ -421,10 +421,10 @@ impl Solver for PoissonBem {
             v.values.copy_from_slice(&potential);
         }
         if let Some(f) = ctx.variable_mut("flux") {
-            let fperm = f.perm.clone();
+            let fperm = f.perm;
             f.values.fill(0.0);
             for i in 0..nb {
-                let k = match fperm.as_deref() {
+                let k = match fperm {
                     Some(p) if p[bperm[i]] == NO_DOF => continue,
                     Some(p) => p[bperm[i]] as usize,
                     None => bperm[i],

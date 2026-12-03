@@ -41,8 +41,6 @@ pub enum Step {
     Other(String),
 }
 
-/// The prestep a partitioned run with `${VIEWFACTORS_BIN}` reports.
-
 /// A CMake command call: lowercased name and its arguments, quotes removed.
 pub(crate) fn calls(text: &str) -> Vec<(String, Vec<String>)> {
     let src: String = text

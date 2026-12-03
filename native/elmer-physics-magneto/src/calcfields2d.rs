@@ -1469,35 +1469,6 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
     Ok((out, np))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lu_matches_a_direct_solve() {
-        // Column-major [[4, 1, 2], [1, 5, 3], [2, 3, 6]] and b = A [1, 2, 3].
-        let a0 = [4.0, 1.0, 2.0, 1.0, 5.0, 3.0, 2.0, 3.0, 6.0];
-        let mut a = a0;
-        let mut piv = [0usize; 3];
-        assert!(lu_decomp(&mut a, 3, &mut piv));
-        let mut x = [12.0, 20.0, 26.0];
-        lu_solve(3, &a, &mut x, &piv);
-        for (xi, want) in x.iter().zip([1.0, 2.0, 3.0]) {
-            assert!((xi - want).abs() < 1e-13, "{x:?}");
-        }
-    }
-
-    #[test]
-    fn target_follows_init0() {
-        let mut s1 = ParamMap::new();
-        s1.insert("Procedure", Value::Str("\"MagnetoDynamics2D\" \"MagnetoDynamics2DHarmonic\"".into()));
-        let mut s2 = ParamMap::new();
-        s2.insert("Procedure", Value::Str("\"MagnetoDynamics\" \"MagnetoDynamicsCalcFields\"".into()));
-        let solvers = vec![s1, s2.clone()];
-        assert_eq!(target(&solvers, &s2).unwrap(), Target { index: 1, vdofs: 2, hcurl: false });
-    }
-}
-
 /// CalcFields.F90:2279-2400 (`LayerBC`, 2D time-harmonic): the Joule power
 /// of the `Layer Electric Conductivity` boundaries, `HarmPowerCoeff *
 /// REAL(1/Zs) * |E|^2` over each boundary element, with `E_z = omega
@@ -1578,4 +1549,33 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lu_matches_a_direct_solve() {
+        // Column-major [[4, 1, 2], [1, 5, 3], [2, 3, 6]] and b = A [1, 2, 3].
+        let a0 = [4.0, 1.0, 2.0, 1.0, 5.0, 3.0, 2.0, 3.0, 6.0];
+        let mut a = a0;
+        let mut piv = [0usize; 3];
+        assert!(lu_decomp(&mut a, 3, &mut piv));
+        let mut x = [12.0, 20.0, 26.0];
+        lu_solve(3, &a, &mut x, &piv);
+        for (xi, want) in x.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((xi - want).abs() < 1e-13, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn target_follows_init0() {
+        let mut s1 = ParamMap::new();
+        s1.insert("Procedure", Value::Str("\"MagnetoDynamics2D\" \"MagnetoDynamics2DHarmonic\"".into()));
+        let mut s2 = ParamMap::new();
+        s2.insert("Procedure", Value::Str("\"MagnetoDynamics\" \"MagnetoDynamicsCalcFields\"".into()));
+        let solvers = vec![s1, s2.clone()];
+        assert_eq!(target(&solvers, &s2).unwrap(), Target { index: 1, vdofs: 2, hcurl: false });
+    }
 }
