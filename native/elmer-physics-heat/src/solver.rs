@@ -111,8 +111,9 @@ pub(crate) fn real_at_nodes(
     }
 }
 
-/// `Heat Conductivity` by shape: 1x1 scalar, n x 1 diagonal, n x n full.
-/// A scalar may depend on fields; a tensor must be constant.
+/// `Heat Conductivity` by shape: 1x1 scalar, n x 1 diagonal, n x n full,
+/// each at the element nodes (`ListGetRealArray`); any may depend on
+/// fields or coordinates.
 pub(crate) fn conductivity(
     ctx: &SolverCtx<'_>,
     p: &ParamMap,
@@ -124,28 +125,48 @@ pub(crate) fn conductivity(
         None => Ok(None),
         Some(Value::Real { rows, cols, data }) if rows * cols > 1 => {
             let (r, c) = (*rows, *cols);
-            if (2..=3).contains(&r) && c == 1 {
-                let mut d = [0.0; 3];
-                d[..r].copy_from_slice(&data[..r]);
-                Ok(Some(Conductivity::Diagonal(vec![d; n])))
-            } else if (2..=3).contains(&r) && r == c {
-                let mut k = [[0.0; 3]; 3];
-                for i in 0..r {
-                    for j in 0..r {
-                        k[i][j] = data[i * c + j];
-                    }
+            let node = tensor_shape(key, r, c, data)?;
+            Ok(Some(match node {
+                Conductivity::Diagonal(d) => Conductivity::Diagonal(vec![d[0]; n]),
+                Conductivity::Full(k) => Conductivity::Full(vec![k[0]; n]),
+                Conductivity::Scalar(_) => unreachable!("a tensor shape"),
+            }))
+        }
+        Some(Value::Dependent(d)) if d.rows * d.cols > 1 => {
+            let (r, c, data) = ctx.real_array_at_nodes(p, key, e)?.expect("the keyword is present");
+            let nc = r * c;
+            let mut diag = Vec::with_capacity(n);
+            let mut full = Vec::with_capacity(n);
+            for node in data.chunks_exact(nc) {
+                match tensor_shape(key, r, c, node)? {
+                    Conductivity::Diagonal(d) => diag.push(d[0]),
+                    Conductivity::Full(k) => full.push(k[0]),
+                    Conductivity::Scalar(_) => unreachable!("a tensor shape"),
                 }
-                Ok(Some(Conductivity::Full(vec![k; n])))
-            } else {
-                Err(SolverError::Unsupported(format!(
-                    "\"{key}\" with shape {r}x{c}"
-                )))
+            }
+            Ok(Some(if c == 1 { Conductivity::Diagonal(diag) } else { Conductivity::Full(full) }))
+        }
+        Some(_) => Ok(ctx.real_at_nodes(p, key, e)?.map(Conductivity::Scalar)),
+    }
+}
+
+/// One node's `r x c` conductivity (row-major `data`) as a one-node
+/// diagonal (`c == 1`) or full tensor.
+fn tensor_shape(key: &str, r: usize, c: usize, data: &[f64]) -> Result<Conductivity, SolverError> {
+    if (2..=3).contains(&r) && c == 1 {
+        let mut d = [0.0; 3];
+        d[..r].copy_from_slice(&data[..r]);
+        Ok(Conductivity::Diagonal(vec![d]))
+    } else if (2..=3).contains(&r) && r == c {
+        let mut k = [[0.0; 3]; 3];
+        for i in 0..r {
+            for j in 0..r {
+                k[i][j] = data[i * c + j];
             }
         }
-        Some(Value::Dependent(d)) if d.rows * d.cols > 1 => Err(SolverError::Unsupported(format!(
-            "\"{key}\": a non-constant tensor"
-        ))),
-        Some(_) => Ok(ctx.real_at_nodes(p, key, e)?.map(Conductivity::Scalar)),
+        Ok(Conductivity::Full(vec![k]))
+    } else {
+        Err(SolverError::Unsupported(format!("\"{key}\" with shape {r}x{c}")))
     }
 }
 

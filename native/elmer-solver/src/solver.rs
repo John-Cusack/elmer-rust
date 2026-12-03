@@ -609,6 +609,25 @@ impl<'a> SolverCtx<'a> {
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
     }
 
+    /// `ListGetRealArray(section, key, ..., Indexes)` at the nodes of `e`:
+    /// `(rows, cols, values)`, node-major and row-major within a node;
+    /// `None` when the section lacks the keyword.
+    #[allow(clippy::type_complexity)]
+    pub fn real_array_at_nodes(
+        &self,
+        section: &ParamMap,
+        key: &str,
+        e: ElemId,
+    ) -> Result<Option<(usize, usize, Vec<f64>)>, SolverError> {
+        let Some(v) = section.get(key) else { return Ok(None) };
+        let nodes = self.mesh.element(e).nodes;
+        self.set_current_element(e);
+        let b = &self.sim.backends;
+        let fields = self.fields();
+        let sf = crate::expr::SectionFields { inner: &fields, section, matc: b.matc.as_deref(), udfs: &b.udfs, depth: 0 };
+        crate::expr::eval_array_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
+    }
+
     /// `ListGetReal(section, key, n, Indexes)` at arbitrary mesh `nodes`
     /// (an edge's, say), `None` when the section lacks the keyword.
     pub fn real_at_node_list(&self, section: &ParamMap, key: &str, nodes: &[u32]) -> Result<Option<Vec<f64>>, SolverError> {
