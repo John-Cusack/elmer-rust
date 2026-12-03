@@ -94,6 +94,11 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("1dtests_MeshLevels", "Source", "Source", |m| {
         Udf::Node(OneDSource::new(m, OneDTolerances::MESH_LEVELS).into_fn())
     }),
+    // `FsiStuff.f90`: the beam's Young's modulus and the ramped inflow.
+    ("fsi_beam", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
+    ("fsi_beam", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
+    ("fsi_beam_nodalforce", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
+    ("fsi_beam_nodalforce", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
     // Its argument `cpar` exists only through `Apply Explicit Control`,
     // which `elmer-run` refuses by name until it is implemented; with it
     // missing, `elmer-expr` would evaluate the argument as zero.
