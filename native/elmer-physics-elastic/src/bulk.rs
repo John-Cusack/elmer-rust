@@ -589,6 +589,18 @@ fn bulk_impl(
                 out.force[k] +=
                     (bas[p] * force[i] + pressure * db[p][i] - offset_term) * s;
                 let ds = &dstress[k];
+                if !axi && gpa_ip.is_none() {
+                    // The cartesian case without GPA: the same `dot3(dB(q), dS(j))
+                    // * s` added to each entry, the row taken `cdim` columns
+                    // (one node q) at a time.
+                    let row = &mut out.stiff[k * ndof..k * ndof + nd * cdim];
+                    for (dbq, cols) in db[..nd].iter().zip(row.chunks_exact_mut(cdim)) {
+                        for (a, dsj) in cols.iter_mut().zip(ds) {
+                            *a += dot3(dbq, dsj) * s;
+                        }
+                    }
+                    continue;
+                }
                 for q in 0..nd {
                     for j in 0..cdim {
                         let col = cdim * q + j;

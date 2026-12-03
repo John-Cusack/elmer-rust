@@ -77,6 +77,7 @@ struct Opt<'a> {
     strain_load: Option<&'a [[f64; 6]]>,
     want_mass: bool,
     geometric: Option<Geometric<'a>>,
+    gpa: Option<&'a [f64]>,
 }
 
 fn bulk(m: &Mesh, e: usize, s: &Setup, o: &Opt<'_>) -> LocalSystem {
@@ -96,7 +97,7 @@ fn bulk(m: &Mesh, e: usize, s: &Setup, o: &Opt<'_>) -> LocalSystem {
         load: o.load.unwrap_or(&zeros3),
         pressure_load: None,
         stress_load: None,
-        gpa: None,
+        gpa: o.gpa,
         strain_load: o.strain_load,
         temperature: o.temperature,
         heat_expansion: o.heat_expansion,
@@ -110,6 +111,26 @@ fn bulk(m: &Mesh, e: usize, s: &Setup, o: &Opt<'_>) -> LocalSystem {
     let mut out = LocalSystem::zeros(0);
     stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
     out
+}
+
+/// The cartesian stiffness without `GPA Coeff` (a row at a time) is the
+/// general loop's: a zero GPA coefficient takes the general loop, which adds
+/// `0 * dB * B` to the last component's entries and so the same values.
+#[test]
+fn cartesian_stiffness_fast_path_is_the_general_loop() {
+    for (m, cdim) in [(patch2d(false), 2), (patch2d(true), 2), (patch3d(), 3)] {
+        for e in 0..m.elems.len() {
+            let n = m.elems[e].len();
+            let zeros = vec![0.0; n];
+            for plane_stress in [false, true] {
+                let s = Setup { law: iso(210.0, 0.3, n), cdim, coord: CoordSystem::Cartesian, plane_stress };
+                let fast = bulk(&m, e, &s, &Opt::default());
+                let general = bulk(&m, e, &s, &Opt { gpa: Some(&zeros), ..Default::default() });
+                assert_eq!(fast.stiff, general.stiff, "element {e}, cdim {cdim}");
+                assert!(fast.stiff.iter().any(|&v| v != 0.0));
+            }
+        }
+    }
 }
 
 /// The geometric stiffness of a uniaxially stretched patch element: added
