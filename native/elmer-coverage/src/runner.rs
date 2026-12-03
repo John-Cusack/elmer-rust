@@ -261,18 +261,26 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             return record;
         }
     };
+    // `EXECUTE_ELMER_SOLVER(x.sif)` runs ElmerSolver serially even in a
+    // test of several ranks (InternalPartitioning_np8 partitions the mesh
+    // on one); only `RUN_ELMER_TEST()` runs on the test's ranks.
+    let mut serial = Vec::new();
     let mut sifs: Vec<String> = recipe
         .steps
         .iter()
         .filter_map(|s| match s {
-            Step::Solve(Some(sif)) => Some(Some(sif.clone())),
-            Step::Solve(None) => Some(startinfo(&dir)),
+            Step::Solve(Some(sif)) => Some((Some(sif.clone()), true)),
+            Step::Solve(None) => Some((startinfo(&dir), false)),
             _ => None,
         })
-        .map(|s| s.unwrap_or_default())
+        .map(|(s, one)| {
+            serial.push(one);
+            s.unwrap_or_default()
+        })
         .collect();
     if sifs.is_empty() {
         sifs.push(startinfo(&dir).unwrap_or_default());
+        serial.push(false);
     }
     if sifs.iter().any(String::is_empty) {
         record.verdict = Verdict::Error;
@@ -287,7 +295,7 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     for (i, sif) in sifs.iter().enumerate() {
         let r = match mpi_run {
             // The static screen first: a case it refuses is not run.
-            Some(bin) if !static_only => {
+            Some(bin) if !static_only && !serial[i] => {
                 let screen = run_child(cfg, &dir, sif, &recipe, true);
                 if screen.verdict == Verdict::Refused && screen.blockers.is_empty() {
                     ChildReport { libs: screen.libs, ..run_mpi(cfg, bin, &dir, sif, test.nprocs, &recipe) }
