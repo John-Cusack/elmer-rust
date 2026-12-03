@@ -267,6 +267,10 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // No `AdvDiffSolver` in the library: Elmer runs `_bulk` and `_boundary` in steps.
     ("ModelPDEsplitted", "ModelPDEsplitted", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
     ("SD_ModelPDEsplitted", "ModelPDEsplitted", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
+    // The same system vectorised and assembled by mesh colour, up to
+    // rounding (see `model_pde_splitted`).
+    ("ModelPDEthreaded", "ModelPDEthreaded", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
+    ("SD_ModelPDEthreaded", "ModelPDEthreaded", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
     ("PoissonML", "PoissonML", "PoissonSolver", Hook::Solver(poisson_ml::factory)),
     ("StokesPFEM", "Stokes1", "StokesSolver", Hook::Solver(stokes_pfem::factory)),
     ("Q1Q0", "Q1Q0", "StokesSolver", Hook::Solver(q1q0::factory)),

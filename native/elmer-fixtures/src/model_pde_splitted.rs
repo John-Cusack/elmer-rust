@@ -17,6 +17,14 @@
 //! (the cases' `Element = "p:2"`) basis, Gauss rule, node order and dof
 //! counts come from the solver's dof layout (`elmer-pdofs`, through
 //! `SolverCtx::solver_dofs`); without one the element is nodal Lagrange.
+//!
+//! `ModelPDEthreaded/ModelPDEthreaded.F90` is the same solver in one
+//! routine: its loop over the nonlinear iterations is the one above, and
+//! its `LocalMatrixVec` assembles the same forms with the vectorised
+//! `LinearForms_*` kernels (the coefficients projected to the Gauss points
+//! by `LinearForms_ProjectToU`) by mesh colour, then condenses the bubbles.
+//! Its sums run in another order, so the system is the same up to rounding,
+//! not bit for bit.
 
 use elmer_core::{BasisEval, ElemId, ElementBasis, ElementType, LocalSystem, ParamMap, Params, QuadPoint, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
