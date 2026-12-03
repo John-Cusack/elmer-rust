@@ -50,9 +50,8 @@ fn coords(mesh: &dyn MeshView, nodes: &[u32]) -> Vec<[f64; 3]> {
 fn moment_about(ctx: &SolverCtx<'_>, bc: &elmer_core::ParamMap, dim: usize) -> Result<([f64; 3], bool), SolverError> {
     let mut about = [0.0f64; 3];
     if let Some(Value::Real { data, .. }) = bc.get("moment about") {
-        for i in 0..dim.min(data.len()) {
-            about[i] = data[i];
-        }
+        let m = dim.min(data.len());
+        about[..m].copy_from_slice(&data[..m]);
         return Ok((about, true));
     }
     let mut found = false;
@@ -104,7 +103,6 @@ impl Solver for ForceCompute {
         let mut forces = vec![[0.0f64; 3]; nbc];
         let mut moments = vec![[0.0f64; 3]; nbc];
         let mut areas = vec![0.0f64; nbc];
-        let mut about = [0.0f64; 3];
         let mut calc_moment = false;
         let basis = LagrangeBasis::new(dim);
         let (mut ev, mut pev) = (BasisEval::default(), BasisEval::default());
@@ -138,7 +136,8 @@ impl Solver for ForceCompute {
             let pnodes = pel.nodes.to_vec();
             let pn = pnodes.len();
             let visc_nodes = ctx.real_at_nodes(&material, "viscosity", parent)?.unwrap_or_else(|| vec![0.0; pn]);
-            (about, calc_moment) = moment_about(ctx, &bc, dim)?;
+            let (about, moment) = moment_about(ctx, &bc, dim)?;
+            calc_moment = moment;
             let mut velocity = vec![[0.0f64; 3]; pn];
             let mut pressure = vec![0.0f64; pn];
             for (i, &q) in pnodes.iter().enumerate() {
