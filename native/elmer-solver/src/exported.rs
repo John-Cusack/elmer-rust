@@ -464,7 +464,7 @@ pub fn parse_elemental_gauss_rules(def: &str) -> Result<[usize; 9], SolverError>
 /// a dependency is an integration-point variable or `<key> At IP` is set,
 /// when it is evaluated at the point itself (`EvaluateAtIp`).
 #[allow(clippy::too_many_arguments)]
-fn element_real_at_ip(
+pub(crate) fn element_real_at_ip(
     value: &Value,
     section: &ParamMap,
     key: &str,

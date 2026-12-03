@@ -81,6 +81,15 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
     ("1sttime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::First).into_fn())),
     ("2ndtime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::Second).into_fn())),
+    // `KeywordCompare2/RealFunctionTests.F90` and `KeywordCompare3/
+    // RealVecFunctionTests.F90`: `FunA = t`, `FunB` the node's `x + y`,
+    // `FunC` of the coordinates, `x**4 + y**4` and `x**2 + y**2`.
+    ("KeywordCompare2", "RealFunctionTests", "FunA", |_| Udf::Node(Arc::new(|_, t| t[0]))),
+    ("KeywordCompare2", "RealFunctionTests", "FunB", |m| Udf::Node(keyword_compare::node_x_plus_y(m))),
+    ("KeywordCompare2", "RealFunctionTests", "FunC", |_| Udf::Node(Arc::new(|_, x| x[0].powi(4) + x[1].powi(4)))),
+    ("KeywordCompare3", "RealVecFunctionTests", "FunA", |_| Udf::Node(Arc::new(|_, t| t[0]))),
+    ("KeywordCompare3", "RealVecFunctionTests", "FunB", |m| Udf::Node(keyword_compare::node_x_plus_y(m))),
+    ("KeywordCompare3", "RealVecFunctionTests", "FunC", |_| Udf::Node(Arc::new(|_, x| x[0].powi(2) + x[1].powi(2)))),
     ("AdvDiffFCT", "InitDist", "InitDist", |m| Udf::Node(init_dist_fn(m))),
     // `Source.F90` of the 2D mixed Poisson tests: zero, and the source of
     // the manufactured `u = 16 (x - x^2)(y - y^2)`.
@@ -264,6 +273,9 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("SlaveSolverSlots", "CountSolver", "CountSolver", Hook::Solver(count_solver::factory)),
     ("KeywordCompare", "KeywordCompare", "KeywordCompare", Hook::Solver(keyword_compare::factory)),
     ("KeywordCompare4", "KeywordCompareBC", "KeywordCompare", Hook::Solver(keyword_compare::bc_factory)),
+    ("KeywordCompare2", "KeywordCompareReal", "KeywordCompare", Hook::Solver(keyword_compare::real_factory)),
+    ("KeywordCompare3", "KeywordCompareRealVec", "KeywordCompare", Hook::Solver(keyword_compare::real_factory)),
+    ("KeywordCompare5", "KeywordCompareTensor", "KeywordCompare", Hook::Solver(keyword_compare::tensor_factory)),
     // The same source as `CountSolver2.F90`.
     ("SlaveSolverSlotsScan", "CountSolver2", "CountSolver", Hook::Solver(count_solver::factory)),
     ("AdvReactDG_P", "AdvReactDG_P", "AdvectionReactionSolver", Hook::Solver(adv_react_dg_p::factory)),
