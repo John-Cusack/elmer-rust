@@ -26,6 +26,44 @@ pub struct Model {
     /// kind, its 1-based section and the key. `SetNormalizedKeywords`
     /// divides them by the entity's area or volume.
     pub distributed: Vec<(DistEntity, usize, String)>,
+    /// Keywords given with `-rpar <tag>` (`ptr % partag`): the section, its
+    /// 1-based number (1 for the Simulation and the Constants), the key and
+    /// the tag. `ListSetParameters` scales them (`Apply Nonlinear Control`).
+    pub rpar: Vec<(RparSection, usize, String, i64)>,
+}
+
+/// The sections whose `-rpar` keywords `ListSetParameters` reaches.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RparSection {
+    Simulation,
+    Constants,
+    Body,
+    BodyForce,
+    BoundaryCondition,
+    Material,
+    Equation,
+    Component,
+    InitialCondition,
+    Solver,
+}
+
+impl Model {
+    /// The section a `-rpar` keyword is in.
+    pub(crate) fn rpar_section_mut(&mut self, sec: RparSection, id: usize) -> Option<&mut ParamMap> {
+        let i = id.checked_sub(1)?;
+        match sec {
+            RparSection::Simulation => Some(&mut self.simulation),
+            RparSection::Constants => Some(&mut self.constants),
+            RparSection::Body => self.bodies.get_mut(i),
+            RparSection::BodyForce => self.body_forces.get_mut(i),
+            RparSection::BoundaryCondition => self.boundary_conditions.get_mut(i),
+            RparSection::Material => self.materials.get_mut(i),
+            RparSection::Equation => self.equations.get_mut(i),
+            RparSection::Component => self.components.get_mut(i),
+            RparSection::InitialCondition => self.initial_conditions.get_mut(i),
+            RparSection::Solver => self.solvers.get_mut(i),
+        }
+    }
 }
 
 /// The sections whose `-distribute` keywords `ListSetParameters` scales

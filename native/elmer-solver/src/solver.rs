@@ -2440,6 +2440,9 @@ impl<'a> SolverCtx<'a> {
         if self.params().logical("apply source control") == Some(true) {
             return crate::control::solve_controlled(self);
         }
+        if self.params().logical("apply nonlinear control") == Some(true) {
+            return crate::control::solve_nonlinear_controlled(self);
+        }
         if self.params().logical("monolithic slave") == Some(true) {
             return crate::monolithic::solve_merged(self);
         }
