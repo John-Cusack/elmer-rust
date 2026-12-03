@@ -1,9 +1,10 @@
 //! Refusal of model features no provider implements. `Simulation` and the
 //! physics kernels never read these keywords, so a case naming one runs to
 //! a wrong answer instead of failing; each is refused before setup with the
-//! feature it needs. Every rule here was found by a quick test that ran
-//! and missed its reference norm, and confirmed by running the pristine
-//! ElmerSolver without the keyword, which then reproduced the native norm.
+//! feature it needs. Every rule here was found by a test that ran and
+//! missed its reference norm; the quick-suite ones were confirmed by
+//! running the pristine ElmerSolver without the keyword, which then
+//! reproduced the native norm.
 
 use elmer_core::{normalize_key, FieldKind, ParamMap, Params, Value};
 use elmer_solver::sim::parse_variable_spec;
@@ -36,6 +37,13 @@ const SIMULATION: &[Rule] = &[];
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
 const SOLVER: &[Rule] = &[
     flag("Adaptive Mesh Refinement", "mesh refinement is not implemented"),
+    // DefaultSolve's BlockSolveExt: the blocks of `Block Solvers`, the other
+    // solvers' matrices (fluid-structure coupling). The non-quick
+    // ShoeboxFsiStatic cases ran their AdvDiffSolver alone to norm 0.
+    flag(
+        "Linear System Block Mode",
+        "a block system of other solvers' matrices (BlockSolveExt) is not implemented",
+    ),
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
@@ -212,6 +220,14 @@ mod tests {
         };
         assert!(check(&model).is_ok());
 
+    }
+
+    #[test]
+    fn block_mode_of_other_solvers_is_refused() {
+        let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(true))])], ..Model::default() };
+        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("BlockSolveExt")));
+        let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(false))])], ..Model::default() };
+        assert!(check(&model).is_ok());
     }
 
     #[test]

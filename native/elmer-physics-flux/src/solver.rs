@@ -246,6 +246,23 @@ impl Solver for FluxSolver {
             ));
         }
         axisymmetric(ctx)?;
+        // FluxSolver_init makes its fields `Exported Variable`s, so `<field>
+        // Calculate Velocity` (or `Calculate Acceleration`) keeps
+        // their time derivatives (CreateTimeDerivativeVariables); the fields
+        // here are plain variables without them.
+        if let Some(k) = ctx.params().0.keys().find(|k| {
+            ["calculate velocity", "calculate acceleration"]
+                .iter()
+                .any(|s| k.ends_with(&format!(" {s}")) && !k.starts_with("nonlinear "))
+        }) {
+            if ctx.params().logical(k) == Some(true) {
+                return Err(FluxError::Unsupported {
+                    what: format!("{k} = True"),
+                    reason: "time derivatives of the flux fields are not ported",
+                }
+                .into());
+            }
+        }
         if ctx.params().logical("discontinuous galerkin") == Some(true) {
             return Err(FluxError::Unsupported {
                 what: "Discontinuous Galerkin = True".into(),
