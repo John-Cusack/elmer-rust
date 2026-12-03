@@ -52,7 +52,7 @@ use elmer_eigen::{EigenConfig, Mass, Normalize};
 
 use crate::backend::LinearSolverChoice;
 use crate::error::SolverError;
-use crate::solver::{solve_linear, BlockEnv, SolverCtx};
+use crate::solver::{solve_linear, BlockEnv, PrecondCache, SolverCtx};
 
 const CALLER: &str = "EigenSolve";
 
@@ -801,7 +801,11 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         // ArpackEigenSolve's inner solves: a direct solver factors the
         // shifted matrix once (`Linear System Refactorize = False` after
         // the first); IterSolver starts from what `workd(ipntr(2))` holds.
+        // An iterative solve keeps the first solve's preconditioner: every
+        // inner solve is of the same matrix (`kk`, unscaled here), so
+        // IterSolver's recomputed ILU would be the same factor bit for bit.
         let (linear, simulation) = (&sim.backends.linear, &sim.model.simulation);
+        let kept: PrecondCache = Default::default();
         let mut factored = false;
         let mut inner = |a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), SolverError> {
             match direct.as_mut() {
@@ -819,7 +823,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
                     let mut a2 = a.clone();
                     let mut bb = b.to_vec();
                     let bnorm = bb.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    let env = BlockEnv { dofs, ndeg: dofs, simulation, schur: None, multigrid: None, alias: None, precond: None , prec_values: None};
+                    let env = BlockEnv { dofs, ndeg: dofs, simulation, schur: None, multigrid: None, alias: None, precond: Some(&kept), prec_values: None };
                     solve_linear(linear, &env, &q, &mut a2, &mut bb, x, bnorm, false, log, comm).map(|_| ())
                 }
             }
