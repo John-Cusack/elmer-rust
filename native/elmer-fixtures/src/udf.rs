@@ -287,3 +287,43 @@ impl AlternatingSource {
         })
     }
 }
+
+/// `fsi_beam/FsiStuff.f90`'s `Youngs` at a point: `1 / |(x, y) - (11,
+/// 4.9)|`. `4.9` is a default-real literal, so gfortran widens the single
+/// precision `4.9` (`4.900000095367432`).
+pub fn fsi_youngs(x: f64, y: f64) -> f64 {
+    let y0 = 4.9_f32 as f64;
+    1.0 / ((x - 11.0).powi(2) + (y - y0).powi(2)).sqrt()
+}
+
+/// `FsiStuff.f90`'s `InFlow` at height `y` and time `t`: the parabolic
+/// profile `(10 y - y^2) / 25`, ramped linearly over the first 8 time units.
+pub fn fsi_inflow(y: f64, t: f64) -> f64 {
+    let v0 = (-(y * y) + 10.0 * y) / 25.0;
+    let vt = if t < 8.0 { t / 8.0 } else { 1.0 };
+    v0 * vt
+}
+
+fn node_coord(model: &dyn ModelView, node: u32, caller: &str) -> [f64; 3] {
+    if node == u32::MAX {
+        panic!("{caller}: called at an integration point; the Fortran indexes Nodes % x(-gauss point)");
+    }
+    model.coord(node)
+}
+
+/// [`fsi_youngs`] bound to a model; the argument (time) is unused.
+pub fn fsi_youngs_fn(model: Arc<dyn ModelView>) -> NodeFn {
+    Arc::new(move |node, _t| {
+        let c = node_coord(&*model, node, "Youngs");
+        fsi_youngs(c[0], c[1])
+    })
+}
+
+/// [`fsi_inflow`] bound to a model; the argument is time.
+pub fn fsi_inflow_fn(model: Arc<dyn ModelView>) -> NodeFn {
+    Arc::new(move |node, t| {
+        let c = node_coord(&*model, node, "InFlow");
+        let time = *t.first().unwrap_or_else(|| panic!("InFlow: needs the time argument"));
+        fsi_inflow(c[1], time)
+    })
+}
