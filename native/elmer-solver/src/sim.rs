@@ -413,6 +413,9 @@ pub struct Simulation {
     pub(crate) flux_shared_warned: bool,
     /// `SetNormalizedKeywords` has run (`Mesh % EntityWeightsComputed`).
     pub(crate) keywords_normalized: bool,
+    /// `ControlNonlinearSystem`'s saved state, and each `-rpar` keyword's
+    /// value as read and its `ptr % coeff` (by index into `model.rpar`).
+    pub(crate) nl_control: crate::control::NlControl,
     /// The `Output File` writer ([`Simulation::set_save_current`]).
     pub(crate) save_current: Option<Box<dyn SaveCurrent>>,
     /// Whether this rank owns each mesh node ([`Simulation::set_node_owned`]).
@@ -576,6 +579,7 @@ impl Simulation {
             live: None,
             flux_shared_warned: false,
             keywords_normalized: false,
+            nl_control: Default::default(),
             block_tot: None,
             save_current: None,
             node_owned: None,

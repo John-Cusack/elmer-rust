@@ -152,5 +152,6 @@ fn to_model(m: &elmer_sif::Model) -> Model {
         boundary_conditions: numbered(&m.bcs),
         components: Vec::new(),
         distributed: Vec::new(),
+        rpar: Vec::new(),
     }
 }

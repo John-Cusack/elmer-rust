@@ -60,6 +60,35 @@ fn distributed(m: &elmer_sif::Model) -> Vec<(elmer_solver::model::DistEntity, us
     out
 }
 
+/// The `-rpar <tag>` keywords (`ptr % partag`), for `ListSetParameters`.
+fn rpar(m: &elmer_sif::Model) -> Vec<(elmer_solver::model::RparSection, usize, String, i64)> {
+    use elmer_solver::model::RparSection as R;
+    let single = |s: &Option<Section>| s.iter().cloned().collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for (kind, secs) in [
+        (R::Simulation, &single(&m.simulation)),
+        (R::Constants, &single(&m.constants)),
+        (R::Body, &m.bodies),
+        (R::BodyForce, &m.body_forces),
+        (R::BoundaryCondition, &m.bcs),
+        (R::Material, &m.materials),
+        (R::Equation, &m.equations),
+        (R::Component, &m.components),
+        (R::InitialCondition, &m.ics),
+        (R::Solver, &m.solvers),
+    ] {
+        for s in secs.iter() {
+            let id = if matches!(kind, R::Simulation | R::Constants) { 1 } else { s.id as usize };
+            for e in &s.entries {
+                if let Some(t) = e.partag {
+                    out.push((kind, id, normalize_key(&e.name), t));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `elmer-solver`'s view of a parsed and completed model. Sections it has
 /// no place for are refused.
 pub fn to_model(m: &elmer_sif::Model) -> Result<Model, String> {
@@ -82,6 +111,7 @@ pub fn to_model(m: &elmer_sif::Model) -> Result<Model, String> {
         boundary_conditions: numbered("Boundary Condition", &m.bcs)?,
         components: numbered("Component", &m.components)?,
         distributed: distributed(m),
+        rpar: rpar(m),
     })
 }
 

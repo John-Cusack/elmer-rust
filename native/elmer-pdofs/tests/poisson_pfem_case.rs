@@ -48,6 +48,7 @@ fn sif_model(path: &std::path::Path) -> Model {
         boundary_conditions: numbered(&m.bcs),
         components: Vec::new(),
         distributed: Vec::new(),
+        rpar: Vec::new(),
     }
 }
 
