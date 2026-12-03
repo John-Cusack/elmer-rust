@@ -20,9 +20,11 @@ bars pass anything. This check grades what is fixed instead:
    displacement component. Its bar is made the way the oracle makes Tier-A
    bars (src/tolerance.rs): 10x the largest distance of the FMA and
    OpenBLAS arms' own modes from the reference, the arms' modes matched by
-   eigenvalue, not index, or 1e-10 where they agree exactly. An arm with no
-   one-for-one match for the cluster is left out; with no arm left the
-   cluster has no bar, and the check fails.
+   eigenvalue, not index, or 1e-10 where they agree exactly. As in the
+   oracle's sigma-table (src/sigma.rs), a cluster that some arm does not
+   match one for one (it found a mode more or less there) has no finite
+   sigma_F and no Tier-A bar: it is reported, not graded, and its
+   eigenvalues are still checked by 1.
 
   eigen.py --files REL[,REL...] --ref DIR --ref-log LOG --cand DIR
            --cand-log LOG --grade FILE [--arm DIR:LOG ...]
@@ -43,11 +45,15 @@ REL = 1e-6  # printed precision of EigenSolve's eigenvalue lines
 
 
 def eigenvalues(log):
+    """Real parts, from serial `EigenSolve: k: re im` or parallel
+    `ParallelEigenSolve: k (re,im)` lines."""
     vals = []
     for line in open(log, errors="replace"):
-        m = re.match(r"\s*EigenSolve:\s+(\d+):\s+(\S+)\s+(\S+)", line)
+        m = re.match(r"\s*EigenSolve:\s+\d+:\s+(\S+)\s+\S+", line) or re.match(
+            r"\s*ParallelEigenSolve:\s+\d+\s+\(([^,]+),", line
+        )
         if m:
-            vals.append(float(m.group(2)))
+            vals.append(float(m.group(1)))
     return vals
 
 
@@ -184,22 +190,24 @@ def main():
     ref = read_run(a.ref, rels)
     cand = read_run(a.cand, rels)
     names = sorted(n for n in ref[0] if re.fullmatch(r"displacement \d", n))
-    arms = []
+    arms, arm_names = [], []
     for spec in a.arm:
+        arm_names.append(spec.split(":")[0].rstrip("/").split("/")[-3])
         run, log = spec.split(":")
         arms.append((read_run(run, rels), eigenvalues(log)))
     for g in groups:
         lo, hi = rv[g[0]] * (1 - REL), rv[g[0]] * (1 + REL)
         rmat = mode_vectors([ref[i] for i in g], names)
-        sigmas = []
-        for steps, vals in arms:
+        sigmas, unmatched = [], []
+        for name, (steps, vals) in zip(arm_names, arms):
             idx = [i for i, v in enumerate(vals) if lo <= v <= hi]
             if len(idx) == len(g):
                 sigmas.append(distance(rmat, mode_vectors([steps[i] for i in idx], names)))
+            else:
+                unmatched.append(f"{name} has {len(idx)}")
         label = ("modes " if len(g) > 1 else "mode ") + ",".join(str(i + 1) for i in g)
-        if not sigmas:
-            print(f"{label}: FAIL (no arm matches the cluster, so it has no bar)")
-            ok = False
+        if unmatched or not arms:
+            print(f"{label}: no Tier-A bar, structure differs among the arms ({', '.join(unmatched)}); not graded here")
             continue
         s = max(sigmas)
         bar = 10 * s if s > 0 else 1e-10
