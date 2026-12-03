@@ -1146,13 +1146,11 @@ impl Solver for StressSolver {
                         return Err(unsupported("FSI boundary condition"));
                     }
                 }
-                for (prefix, what) in [
-                    ("stress load", "boundary 'Stress Load'"),
-                    ("normal-tangential", "normal-tangential displacement"),
-                ] {
-                    if present_prefix(&bc, prefix) {
-                        return Err(unsupported(what));
-                    }
+                // `Normal-Tangential Displacement`: the n-t system of
+                // DefaultInitialize / DefaultUpdateEquations / DefaultSolve
+                // (elmer_solver::nt), as StressSolve leaves it to them.
+                if present_prefix(&bc, "stress load") {
+                    return Err(unsupported("boundary 'Stress Load'"));
                 }
                 let nodal = |key: &str| -> Result<Option<Vec<f64>>, SolverError> {
                     let v = props::scalar_nodes(ctx, &bc, key, e)?;
