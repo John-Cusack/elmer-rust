@@ -26,6 +26,7 @@ use elmer_solver::{ElementAssembly, Model, Simulation, SolverFactory, SolverRegi
 use crate::adv_react_dg_p;
 use crate::blowers;
 use crate::catenary;
+use crate::sphere_bottom;
 use crate::travelling_heater as heater;
 use crate::benchmark_shell;
 use crate::block_lin_elast;
@@ -128,6 +129,9 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
     }),
     ("TravellingHeater2", "HeatSource", "TravellingSlabVelo", |m, r| {
         Udf::Node(heater::function(m, Arc::new(heater::read(r)), heater::What::SlabVelo))
+    }),
+    ("LimitDisplacement2", "ContactBC", "SphereBottom", |m, r| {
+        Udf::Node(sphere_bottom::function(m, Arc::new(sphere_bottom::read(r))))
     }),
     ("RigidMeshMapperCatenary", "CatenaryCurve", "CatenaryCurve", |m, r| {
         Udf::Node(catenary::function(m, Arc::new(catenary::read(r))))

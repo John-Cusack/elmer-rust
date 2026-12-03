@@ -64,6 +64,7 @@ pub mod poisson_solver;
 pub mod registry;
 pub mod single_edge_elements;
 pub mod single_elements;
+pub mod sphere_bottom;
 pub mod q1q0;
 pub mod stokes_pfem;
 pub mod stokes_proj;
