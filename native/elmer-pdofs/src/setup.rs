@@ -121,6 +121,8 @@ pub struct ModelFacts<'a> {
     /// `BodyId` of boundary element `i` (0-based among boundary elements),
     /// 0 unless the BC gives one.
     pub boundary_body: &'a dyn Fn(usize) -> i32,
+    /// `BodyId` of a bulk element of mesh tag `t` (`MapBodiesAndBCs`).
+    pub bulk_body: &'a dyn Fn(i32) -> i32,
     /// MATC evaluation for `p:%function` degrees.
     pub matc_degree: &'a mut MatcDegree<'a>,
     /// This solver's 1-based id (0 when unknown), which orders it among
@@ -231,6 +233,7 @@ impl PSetup {
                     equation_element: facts.equation_element,
                     matc_degree: facts.matc_degree,
                     boundary_body: facts.boundary_body,
+                    bulk_body: facts.bulk_body,
                 },
             )?
         };
