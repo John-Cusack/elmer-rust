@@ -12,9 +12,10 @@
 //! formulation (`ALE Formulation`, the mesh velocity subtracted),
 //! `Velocity Implicity`, the nonlinear iterations, transient runs through
 //! `Default1stOrderTime` (the predictor-corrector Adams schemes
-//! included). Refused: `bubbles`, `Apply Dirichlet` (the limiters),
-//! relaxation and displacement limits, rotated free surfaces, `Use linear
-//! elements` on quadratic elements.
+//! included), `Relaxation Factor` and `Maximum Displacement` in transient
+//! runs. Refused: `bubbles`, `Apply Dirichlet` (the limiters), `Compute
+//! Local Maximum Displacement`, relaxation in a steady run, rotated free
+//! surfaces, `Use linear elements` on quadratic elements.
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
@@ -23,6 +24,61 @@ const CALLER: &str = "FreeSurfaceSolver";
 
 fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("{CALLER}: {what}"))
+}
+
+/// The relaxation after each solve (FreeSurfaceSolver.F90:928): with
+/// `Maximum Displacement` the factor is first scaled by `MaxDisp / maxdh`
+/// when the largest change from the previous step, `maxdh` (the maximum
+/// over the ranks), exceeds it; then each surface value becomes `Relax *
+/// new + (1 - Relax) * previous`. Returns the factor, which the later
+/// iterations keep.
+fn relax_towards_previous(
+    ctx: &mut SolverCtx<'_>,
+    caller: &str,
+    name: &str,
+    perm: &[u32],
+    mut relax: f64,
+    max_disp: Option<f64>,
+) -> Result<f64, SolverError> {
+    let v = ctx.sim.vars.get(name).ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+    let prev = v.prev_values.first().ok_or_else(|| SolverError::fatal(CALLER, "no history"))?.clone();
+    if let Some(max_disp) = max_disp {
+        let mut b = [max_change(&v.values, &prev, perm)];
+        ctx.comm.max_f64(&mut b);
+        let maxdh = b[0];
+        relax = limited(relax, max_disp, maxdh);
+        ctx.info(caller, &format!("Maximum displacement {maxdh:9.2E}"), 4);
+    }
+    ctx.info(caller, &format!("pp Relaxation factor{relax:9.2}"), 4);
+    let v = ctx.sim.vars.get_mut(name).ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+    relax_values(&mut v.values, &prev, perm, relax);
+    Ok(relax)
+}
+
+/// `maxdh`: the largest `|new - previous|` over the surface nodes, `-HUGE`
+/// without any.
+fn max_change(values: &[f64], prev: &[f64], perm: &[u32]) -> f64 {
+    perm.iter()
+        .filter(|&&j| j != NO_DOF)
+        .fold(-f64::MAX, |m, &j| m.max((values[j as usize] - prev[j as usize]).abs()))
+}
+
+/// The factor scaled by `MaxDisp / maxdh` when `maxdh` exceeds the limit.
+fn limited(relax: f64, max_disp: f64, maxdh: f64) -> f64 {
+    if maxdh > max_disp {
+        relax * max_disp / maxdh
+    } else {
+        relax
+    }
+}
+
+/// `FreeSurf(j) = Relax * FreeSurf(j) + (1-Relax) * PreFreeSurf(j,1)` at
+/// each surface node.
+fn relax_values(values: &mut [f64], prev: &[f64], perm: &[u32], relax: f64) {
+    for &j in perm.iter().filter(|&&j| j != NO_DOF) {
+        let j = j as usize;
+        values[j] = relax * values[j] + (1.0 - relax) * prev[j];
+    }
 }
 
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -56,16 +112,19 @@ impl Solver for FreeSurfaceSolver {
         }
         let nonlinear_tol = p.real("nonlinear system convergence tolerance").unwrap_or(0.0);
         let nonlinear_iter = p.integer("nonlinear system max iterations").unwrap_or(1).max(1);
-        for (key, what) in [
-            ("maximum displacement", "Maximum Displacement"),
-            ("compute local maximum displacement", "Compute Local Maximum Displacement"),
-        ] {
-            if p.get(key).is_some() {
-                return Err(unsupported(what));
-            }
+        if p.get("compute local maximum displacement").is_some() {
+            return Err(unsupported("Compute Local Maximum Displacement"));
         }
-        if ctx.creal(&p, "relaxation factor")?.is_some_and(|r| r < 1.0) {
-            return Err(unsupported("Relaxation Factor"));
+        // `Maximum Displacement` (LimitDisp) and `Relaxation Factor`
+        // (Relax, read once per call: the limit scales it for the later
+        // iterations too); NeedOldValues relaxes towards PrevValues(:,1).
+        let max_disp = p.real("maximum displacement");
+        let relax_given = ctx.creal(&p, "relaxation factor")?;
+        let mut relax = relax_given.unwrap_or(1.0);
+        let need_old = relax_given.is_some_and(|r| r < 1.0) || max_disp.is_some();
+        if need_old && !transient {
+            // PrevValues is not allocated in a steady run.
+            return Err(unsupported("Relaxation Factor or Maximum Displacement in a steady run"));
         }
         if p.logical("apply dirichlet") == Some(true) {
             return Err(unsupported("Apply Dirichlet (the limiters)"));
@@ -292,11 +351,37 @@ impl Solver for FreeSurfaceSolver {
             let change = if prev_norm + norm != 0.0 { 2.0 * (prev_norm - norm).abs() / (prev_norm + norm) } else { 0.0 };
             ctx.info(&caller, &format!(" Result Norm   : {norm:>25.17E}"), 4);
             ctx.info(&caller, &format!(" Relative Change : {change:>25.17E}"), 4);
+            if need_old {
+                relax = relax_towards_previous(ctx, &caller, &name, &perm, relax, max_disp)?;
+            }
             if change < nonlinear_tol {
                 ctx.info(&caller, &format!("Converged after{iter} iterations"), 4);
                 break;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The surface moved by 0.04 at most, against a limit of 0.01: the
+    /// factor drops to a quarter and every surface node moves a quarter of
+    /// its way; the node off the surface keeps its value.
+    #[test]
+    fn the_largest_change_scales_the_relaxation_to_the_limit() {
+        let perm = [1, NO_DOF, 0];
+        let prev = [1.0, 2.0];
+        let mut values = vec![1.02, 2.04];
+        let maxdh = max_change(&values, &prev, &perm);
+        assert!((maxdh - 0.04).abs() < 1e-15);
+        let relax = limited(1.0, 0.01, maxdh);
+        assert!((relax - 0.25).abs() < 1e-14);
+        relax_values(&mut values, &prev, &perm, relax);
+        assert!((values[0] - 1.005).abs() < 1e-15 && (values[1] - 2.01).abs() < 1e-15);
+        assert_eq!(limited(0.5, 0.1, 0.04), 0.5, "under the limit the factor stays");
+        assert_eq!(max_change(&values, &prev, &[NO_DOF]), -f64::MAX);
     }
 }
