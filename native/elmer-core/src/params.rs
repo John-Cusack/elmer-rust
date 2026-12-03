@@ -111,8 +111,65 @@ impl ParamMap {
 
 impl Params for ParamMap {
     fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(&normalize_key(key))
+        // Solvers look keywords up per element with literal, already
+        // normalised names: skip building the normalised copy for those.
+        if is_normalized(key) {
+            return self.0.get(key);
+        }
+        // Short ASCII keys normalise into a stack buffer: no allocation.
+        let mut buf = [0u8; 64];
+        match normalize_ascii_into(key, &mut buf) {
+            Some(k) => self.0.get(k),
+            None => self.0.get(&normalize_key(key)),
+        }
     }
+}
+
+/// [`normalize_key`] for an ASCII `k` into `buf`; `None` when `k` is not
+/// ASCII (Unicode whitespace splits words there) or the result does not fit.
+fn normalize_ascii_into<'b>(k: &str, buf: &'b mut [u8]) -> Option<&'b str> {
+    let mut n = 0;
+    for word in k
+        .as_bytes()
+        .split(|c| c.is_ascii_whitespace() || *c == 0x0b)
+        .filter(|w| !w.is_empty())
+    {
+        if n > 0 {
+            *buf.get_mut(n)? = b' ';
+            n += 1;
+        }
+        for &c in word {
+            if !c.is_ascii() {
+                return None;
+            }
+            *buf.get_mut(n)? = c.to_ascii_lowercase();
+            n += 1;
+        }
+    }
+    std::str::from_utf8(&buf[..n]).ok()
+}
+
+/// Whether [`normalize_key`] would return `k` unchanged: ASCII without
+/// uppercase letters, and no whitespace but single inner spaces.
+fn is_normalized(k: &str) -> bool {
+    let b = k.as_bytes();
+    if b.first() == Some(&b' ') || b.last() == Some(&b' ') {
+        return false;
+    }
+    let mut prev_space = false;
+    for &c in b {
+        let space = c == b' ';
+        if !c.is_ascii()
+            || c.is_ascii_uppercase()
+            || (c.is_ascii_whitespace() && !space)
+            || c == 0x0b
+            || (space && prev_space)
+        {
+            return false;
+        }
+        prev_space = space;
+    }
+    true
 }
 
 /// Elmer keyword normalisation: ASCII lowercase, leading and trailing
@@ -127,4 +184,64 @@ pub fn normalize_key(k: &str) -> String {
         out.extend(word.chars().map(|c| c.to_ascii_lowercase()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_path_agrees_with_normalize_key() {
+        let keys = [
+            "",
+            " ",
+            "a",
+            "body force",
+            "Body Force",
+            "body  force",
+            " body force",
+            "body force ",
+            "body\tforce",
+            "body\u{0b}force",
+            "body\u{a0}force",
+            "heat conductivity(2)",
+            "x\ny",
+            "ä",
+            "a b c",
+        ];
+        for k in keys {
+            if is_normalized(k) {
+                assert_eq!(normalize_key(k), k, "{k:?}");
+            }
+            let mut buf = [0u8; 64];
+            if let Some(n) = normalize_ascii_into(k, &mut buf) {
+                assert_eq!(n, normalize_key(k), "{k:?}");
+            }
+        }
+        let long = "A ".repeat(40);
+        assert!(normalize_ascii_into(&long, &mut [0u8; 64]).is_none());
+        assert!(normalize_ascii_into("body\u{a0}force", &mut [0u8; 64]).is_none());
+        assert!(is_normalized("body force") && is_normalized("target boundaries(2)"));
+        assert!(
+            !is_normalized("Body Force")
+                && !is_normalized("body  force")
+                && !is_normalized("body\u{a0}force")
+        );
+        let mut m = ParamMap::new();
+        m.insert("Body Force", Value::Integer(vec![1]));
+        let long_key = format!("Body Force{}", " x".repeat(40));
+        m.insert(&long_key, Value::Integer(vec![1]));
+        for k in [
+            "body force",
+            "Body Force",
+            "  body\tFORCE ",
+            &long_key,
+            &long_key.to_lowercase(),
+        ] {
+            assert!(
+                matches!(m.get(k), Some(Value::Integer(v)) if v == &[1]),
+                "{k:?}"
+            );
+        }
+    }
 }
