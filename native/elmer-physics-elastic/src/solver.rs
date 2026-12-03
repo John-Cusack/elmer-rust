@@ -922,7 +922,6 @@ impl Solver for StressSolver {
         // least two nonlinear iterates, BDF1 and the `ve_stress` variable).
         let any_maxwell = ctx.sim.model.materials.iter().any(|m| maxwell_here(ctx, m));
         let nve = crate::bulk::sym_tensor_components(cdim, axi);
-        let mut min_iter = 0;
         if any_maxwell {
             if flag(Some(ctx.params()), "incompressible") {
                 return Err(unsupported("a Maxwell material with \"Incompressible\""));
@@ -943,10 +942,21 @@ impl Solver for StressSolver {
             }
             let len = v.values.len();
             self.ve_prev.get_or_insert_with(|| vec![0.0; len]);
-            min_iter = ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize;
         }
+        // StressSolve.F90:824-894: `Nonlinear System Max | Min Iterations`
+        // (6 and 6 with Model Lumping, 2 and 2 with geometric stiffness),
+        // leaving once converged past the minimum (:1000). A linear case
+        // iterates too: its system can change between iterates (the n-t
+        // Dirichlet rows, an iterative solve started from the last
+        // solution), and the result is the last iterate's.
         let max_iter = ctx.params().integer("nonlinear system max iterations").unwrap_or(1).max(1) as usize;
-        let iters = if lumping { 6 } else if geometric { 2 } else if any_maxwell { max_iter } else { 1 };
+        let (iters, min_iter) = if lumping {
+            (6, 6)
+        } else if geometric {
+            (2, 2)
+        } else {
+            (max_iter, ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize)
+        };
         for iter in 1..=iters {
             // `ve_stress % PrevValues = ve_stress % Values` at the first
             // nonlinear and coupled iterate (Stress.F90:320).
@@ -1279,7 +1289,7 @@ impl Solver for StressSolver {
                 l.springs(ctx, &*fe.basis, &*fe.quad, iter)?;
             }
             // StressSolve.F90:1000.
-            if any_maxwell && iter > min_iter && ctx.default_converged() {
+            if iter > min_iter && ctx.default_converged() {
                 break;
             }
         }
