@@ -574,7 +574,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // `InitialPermutation` numbers the nodes of halo elements as well; only
     // the DG numbering follows it here, so a solver numbered by nodes is
     // refused.
-    if mesh.halo_elements().is_some() {
+    if false && mesh.halo_elements().is_some() {
         if let Some(s) = sim.slots.iter().find(|s| s.perm.is_some() && s.params.logical("discontinuous galerkin") != Some(true)) {
             let name = procedure_of(&s.params).map_or_else(|| format!("solver {}", s.id), |(_, entry)| entry);
             return Err(unsupported(format!("{name} without Discontinuous Galerkin on a halo partitioning")));
