@@ -529,7 +529,7 @@ fn merged_with(model: &Model, block: &Model) -> Model {
 /// composed: Simulation and Constants changes, a new solver, and changes to
 /// the VTU output and mortar sections `run_case` installed its own
 /// instances for.
-fn check_reloads(model: &Model, reloads: &[Model], registry: &SolverRegistry) -> Result<(), SolverError> {
+pub fn check_reloads(model: &Model, reloads: &[Model], registry: &SolverRegistry) -> Result<(), SolverError> {
     const ALLOWED: [&str; 2] = ["reference norm", "reference norm tolerance"];
     let mut merged = model.clone();
     for (k, block) in reloads.iter().enumerate() {
@@ -584,7 +584,7 @@ fn check_reloads(model: &Model, reloads: &[Model], registry: &SolverRegistry) ->
 /// built (SaveScalars, HelmholtzSolve's frequency, ...) sees the new
 /// keywords as the Fortran does on every visit. Its `init` runs on the first
 /// solve. The VTU output and mortar instances `run_case` installed stay.
-fn rebuild_changed(sim: &mut Simulation, block: &Model, registry: &SolverRegistry) -> Result<(), SolverError> {
+pub fn rebuild_changed(sim: &mut Simulation, block: &Model, registry: &SolverRegistry) -> Result<(), SolverError> {
     const ALLOWED: [&str; 2] = ["reference norm", "reference norm tolerance"];
     let others = [&block.simulation, &block.constants]
         .into_iter()
