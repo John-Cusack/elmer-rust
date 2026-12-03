@@ -387,6 +387,88 @@ fn spmv_blocked_matches_plain() {
 }
 
 #[test]
+fn spmv_bitwise_four_accumulators() {
+    // Rows of 0..=9 entries cover every tail length.
+    let n = 40usize;
+    let mut t = Vec::new();
+    for i in 0..n {
+        for k in 0..(i % 10) {
+            let c = (i * 7 + k * 3) % n;
+            t.push((i, c as u32, ((i * 31 + k) as f64 * 0.123).sin() * 10f64.powi((k % 5) as i32 - 2)));
+        }
+    }
+    let a = from_triplets(n, n, t);
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 * 1.7).cos() / (i + 1) as f64).collect();
+    let mut y = vec![0.0; n];
+    spmv(&a, &x, &mut y);
+    for i in 0..n {
+        let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
+        let mut r = [0.0f64; 4];
+        let end4 = lo + 4 * ((hi - lo) / 4);
+        let mut j = lo;
+        while j < end4 {
+            for (q, rq) in r.iter_mut().enumerate() {
+                *rq += x[a.col_idx[j + q] as usize] * a.values[j + q];
+            }
+            j += 4;
+        }
+        for j in end4..hi {
+            r[0] += x[a.col_idx[j] as usize] * a.values[j];
+        }
+        assert_eq!(y[i].to_bits(), (r[0] + r[1] + r[2] + r[3]).to_bits(), "row {i}");
+    }
+}
+
+/// `spmv_blocked`'s summation order, written out as the generic loop it
+/// replaced: accumulator `t` of `width` gathers entry `t` of each group.
+fn blocked_reference(a: &elmer_core::CsrMatrix<f64>, width: usize, x: &[f64]) -> Vec<f64> {
+    (0..a.nrows)
+        .map(|i| {
+            let mut r = [0.0f64; 5];
+            let mut j = a.row_ptr[i];
+            while j < a.row_ptr[i + 1] {
+                let l = a.col_idx[j] as usize;
+                for (t, rt) in r.iter_mut().enumerate().take(width) {
+                    *rt += x[l + t] * a.values[j + t];
+                }
+                j += width;
+            }
+            r[1..width].iter().fold(r[0], |s, v| s + v)
+        })
+        .collect()
+}
+
+#[test]
+fn spmv_blocked_bitwise_every_ndeg() {
+    for (ndeg, width) in [(2, 2), (3, 3), (4, 4), (5, 5), (6, 3), (8, 4), (10, 5)] {
+        let nodes = 5usize;
+        let mut t = Vec::new();
+        for nd in 0..nodes {
+            for nb in [nd.wrapping_sub(1), nd, nd + 1] {
+                if nb >= nodes {
+                    continue;
+                }
+                for r in 0..ndeg {
+                    for c in 0..ndeg {
+                        let v = (1.0 + (ndeg * nd + r) as f64 * 0.37 - c as f64 * 0.071).sin() / 3.0;
+                        t.push((ndeg * nd + r, (ndeg * nb + c) as u32, v));
+                    }
+                }
+            }
+        }
+        let n = ndeg * nodes;
+        let a = from_triplets(n, n, t);
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.913).cos() * 1e3 / (i + 1) as f64).collect();
+        let mut y = vec![0.0; n];
+        spmv_blocked(&a, ndeg, &x, &mut y).unwrap();
+        let want = blocked_reference(&a, width, &x);
+        for i in 0..n {
+            assert_eq!(y[i].to_bits(), want[i].to_bits(), "ndeg {ndeg} row {i}");
+        }
+    }
+}
+
+#[test]
 fn triplets_sort_and_element_access() {
     let a = from_triplets(
         3,
