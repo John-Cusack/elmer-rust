@@ -1512,7 +1512,21 @@ impl<'a> SolverCtx<'a> {
         let Some(id) = self.sim.slots[self.slot].variable else {
             return Ok(Vec::new());
         };
-        self.dirichlet_values_of(id, 0)
+        let values = self.dirichlet_values_of(id, 0)?;
+        self.with_body_force_dirichlet(values)
+    }
+
+    /// `values` (sorted by row) with SetDirichletBoundaries' body-force pass
+    /// of the solver's own variable on top: DefaultDirichletBCs makes both,
+    /// whichever way a solver takes its values.
+    fn with_body_force_dirichlet(&self, values: Vec<(u32, f64)>) -> Result<Vec<(u32, f64)>, SolverError> {
+        let bodies = self.body_force_dirichlet()?;
+        if bodies.is_empty() {
+            return Ok(values);
+        }
+        let mut fixed: BTreeMap<u32, f64> = values.into_iter().collect();
+        fixed.extend(bodies);
+        Ok(fixed.into_iter().collect())
     }
 
     /// [`dirichlet_values`](Self::dirichlet_values) of any nodal variable,
@@ -1588,7 +1602,8 @@ impl<'a> SolverCtx<'a> {
         // only keeps one call's components from setting a row twice.
         let m = self.sim.slots[self.slot].nt.as_ref().map_or(0, |n| n.normals.len());
         let mut done = vec![[false; 3]; m];
-        self.dirichlet_values_core(id, 0, &mut done)
+        let (values, rows) = self.dirichlet_values_core(id, 0, &mut done)?;
+        Ok((self.with_body_force_dirichlet(values)?, rows))
     }
 
     /// DefaultDirichletBCs over the components (`DOF` outer, the boundary
@@ -2190,12 +2205,11 @@ impl<'a> SolverCtx<'a> {
         } else {
             Vec::new()
         };
+        // The body-force values are in `values`, after the BCs' own.
         let (values, rows) = self.dirichlet_values_with_rows()?;
-        let bodies = self.body_force_dirichlet()?;
         let mut fixed: BTreeMap<u32, f64> = first.iter().copied().collect();
         fixed.extend(limited);
         fixed.extend(values);
-        fixed.extend(bodies);
         self.passive_values(&mut fixed)?;
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
