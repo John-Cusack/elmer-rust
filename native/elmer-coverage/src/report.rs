@@ -129,7 +129,9 @@ fn verdict_table(out: &mut String, records: &[&Record]) {
     let _ = writeln!(out, "| **total** | **{n}** | |");
 }
 
-pub fn render(records: &[Record], meta: &Meta) -> String {
+/// `COVERAGE.md`: the quick suite, then the non-quick tests outside the
+/// held-out seal when a run of them is at hand.
+pub fn render(records: &[Record], meta: &Meta, nonquick: Option<(&[Record], &Meta)>) -> String {
     let mut out = String::new();
     let all: Vec<&Record> = records.iter().collect();
     let _ = writeln!(out, "# Quick-suite coverage of the Rust-native Elmer\n");
@@ -175,13 +177,38 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
         }
     }
 
+    sections(&mut out, records, "##", 40);
+
+    if let Some((nq, nq_meta)) = nonquick {
+        nonquick_section(&mut out, nq, nq_meta);
+    }
+
+    let _ = writeln!(
+        out,
+        "\n## Refreshing\n\n```\n. native/swarm-env.sh\n\
+         cargo run --release --manifest-path native/Cargo.toml -p elmer-coverage -- run --out native/elmer-coverage\n\
+         cargo run --release --manifest-path native/Cargo.toml -p elmer-coverage -- run --out native/elmer-coverage \\\n    \
+         --suite nonquick --lane-tree /home/john/firstmate/data/elmer-s0-oracle-opus/heldout/lane-tree \\\n    \
+         --golden /home/john/firstmate/data/elmer-s0-oracle-opus/determinism/nonquick-a ...\n```\n\n\
+         Pristine binaries run serially at `nice -n 10`; nothing here builds Fortran. The quick-test list comes \
+         from `ctest-quick.txt` beside this file (the raw `ctest -N -V -L quick` listing); delete it to list again \
+         with ctest (`--ctest-cache` names another file). The non-quick run does the same with `ctest-nonquick.txt` \
+         and `results-nonquick.tsv`, and never lists a sealed test there. Each run rewrites `COVERAGE.md` from \
+         both results files. Rerun after each major merge and commit `COVERAGE.md`, the results and the caches \
+         together."
+    );
+    out
+}
+
+/// The per-test sections of one suite, under headings of level `h`.
+fn sections(out: &mut String, records: &[Record], h: &str, rank_limit: usize) {
     let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
     for r in open(records) {
         if let Some(f) = r.first() {
             *by_class.entry(class_of(f)).or_default() += 1;
         }
     }
-    let _ = writeln!(out, "\n## First missing feature, by class\n");
+    let _ = writeln!(out, "\n{h} First missing feature, by class\n");
     let _ = writeln!(out, "| Class | Tests whose first blocker is of this class |\n|---|---:|");
     for c in CLASS_ORDER {
         if let Some(n) = by_class.get(c) {
@@ -189,7 +216,7 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
         }
     }
 
-    let _ = writeln!(out, "\n## Missing features, ranked by tests unlocked\n");
+    let _ = writeln!(out, "\n{h} Missing features, ranked by tests unlocked\n");
     let _ = writeln!(
         out,
         "Greedy order: each row is the blocker that completes the most tests still blocked after the rows above it. \
@@ -202,7 +229,7 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
         out,
         "| # | Blocker | Unlocks | Cumulative | Lists it | Only blocker | Provider on main, not wired into elmer-run |\n|---:|---|---:|---:|---:|---:|---|"
     );
-    for (i, r) in rank(records, 40).iter().enumerate() {
+    for (i, r) in rank(records, rank_limit).iter().enumerate() {
         let _ = writeln!(
             out,
             "| {} | `{}` | {} | {} | {} | {} | {} |",
@@ -217,14 +244,14 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
     }
 
     let matched: Vec<&str> = records.iter().filter(|r| r.verdict == Verdict::Match).map(|r| r.name.as_str()).collect();
-    let _ = writeln!(out, "\n## Matching tests ({})\n", matched.len());
+    let _ = writeln!(out, "\n{h} Matching tests ({})\n", matched.len());
     let _ = writeln!(out, "{}", if matched.is_empty() { "None.".to_string() } else { matched.join(", ") });
 
     let refused: Vec<&Record> = records.iter().filter(|r| r.verdict == Verdict::Refused).collect();
     if !refused.is_empty() {
         let _ = writeln!(
             out,
-            "\n## Remaining refusals ({})\n\nEach refused test with its first blocker (the run's refusal, else the \
+            "\n{h} Remaining refusals ({})\n\nEach refused test with its first blocker (the run's refusal, else the \
              static screen's first rule) and, where one is recorded, why it stays.\n\n\
              | Test | Processes | First blocker | Detail | Cause |\n|---|---:|---|---|---|",
             refused.len()
@@ -247,7 +274,7 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
         if rows.is_empty() {
             continue;
         }
-        let _ = writeln!(out, "\n## {title} ({})\n\n| Test | Detail | Known blockers | Cause |\n|---|---|---|---|", rows.len());
+        let _ = writeln!(out, "\n{h} {title} ({})\n\n| Test | Detail | Known blockers | Cause |\n|---|---|---|---|", rows.len());
         for r in rows {
             let _ = writeln!(
                 out,
@@ -262,22 +289,35 @@ pub fn render(records: &[Record], meta: &Meta) -> String {
 
     let disagree: Vec<&Record> = records.iter().filter(|r| r.verdict == Verdict::Match && !r.blockers.is_empty()).collect();
     if !disagree.is_empty() {
-        let _ = writeln!(out, "\n## Screen false positives ({})\n\nMatching tests the static screen still listed blockers for:\n", disagree.len());
+        let _ = writeln!(out, "\n{h} Screen false positives ({})\n\nMatching tests the static screen still listed blockers for:\n", disagree.len());
         for r in disagree {
             let _ = writeln!(out, "- {}: {}", r.name, md(&r.blockers.join("; ")));
         }
     }
 
+}
+
+fn nonquick_section(out: &mut String, records: &[Record], meta: &Meta) {
+    let all: Vec<&Record> = records.iter().collect();
+    let _ = writeln!(out, "\n## Non-quick tests outside the held-out seal\n");
     let _ = writeln!(
         out,
-        "\n## Refreshing\n\n```\n. native/swarm-env.sh\n\
-         cargo run --release --manifest-path native/Cargo.toml -p elmer-coverage -- run --out native/elmer-coverage\n```\n\n\
-         Pristine binaries run serially at `nice -n 10`; nothing here builds Fortran. The quick-test list comes \
-         from `ctest-quick.txt` beside this file (the raw `ctest -N -V -L quick` listing); delete it to list again \
-         with ctest (`--ctest-cache` names another file). Rerun after each major merge and commit `COVERAGE.md`, \
-         `results.tsv` and the cache together."
+        "Generated by `elmer-coverage run --suite nonquick` from `main` at `{}` on {}; `results-nonquick.tsv` \
+         beside this file has one row per test.\n\n\
+         The set is every `fem/tests` test of the pristine build without the `quick` label (`ctest -N -LE quick`) \
+         whose directory is in the S0 held-out lane tree (`native/elmer-oracle/heldout`): the sealed directories \
+         are not in that tree, so a sealed test is dropped by name before it is staged, run or graded, and \
+         `ctest-nonquick.txt` lists the kept tests only. Every eligible ElmerIce directory is sealed, so no ice \
+         test is here. Each test runs and is judged exactly as a quick test is, its sources read from the lane \
+         tree. The field check grades against the S0 pristine capture of the non-quick tests \
+         (`determinism/nonquick-a`, Release arm with the O2 injection). No sensitivity arm was captured for \
+         them, so they have no per-field σ_F in `tolerances.json`: each field is graded at the Tier-A \
+         cap of 1e-10 (relative to its variable's scale), the bar a quick field gets when every arm agrees \
+         bitwise.\n",
+        meta.commit, meta.date
     );
-    out
+    verdict_table(out, &all);
+    sections(out, records, "###", 40);
 }
 
 /// Mismatches whose earliest divergence from pristine has been traced and
