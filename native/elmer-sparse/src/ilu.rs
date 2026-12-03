@@ -384,40 +384,33 @@ fn invert_pivots<T: ElmerScalar>(ld: &[usize], lv: &mut [T]) {
 fn lu_solve<T: ElmerScalar>(f: &Ilu<T>, b: &mut [T]) {
     let (rows, cols, diag, vals) = (&f.rows, &f.cols, &f.diag, &f.vals);
     for i in 0..f.n {
-        let (mut s1, mut s2, mut s3, mut s4) = (b[i], T::zero(), T::zero(), T::zero());
-        let k = diag[i] - rows[i];
-        let end4 = rows[i] + 4 * (k / 4);
-        let mut j = rows[i];
-        while j < end4 {
-            s1 = s1 - vals[j] * b[cols[j] as usize];
-            s2 = s2 - vals[j + 1] * b[cols[j + 1] as usize];
-            s3 = s3 - vals[j + 2] * b[cols[j + 2] as usize];
-            s4 = s4 - vals[j + 3] * b[cols[j + 3] as usize];
-            j += 4;
-        }
-        for j in end4..diag[i] {
-            s1 = s1 - vals[j] * b[cols[j] as usize];
-        }
-        b[i] = s1 + s2 + s3 + s4;
+        b[i] = row_minus(b[i], &cols[rows[i]..diag[i]], &vals[rows[i]..diag[i]], b);
     }
     for i in (0..f.n).rev() {
-        let (mut s1, mut s2, mut s3, mut s4) = (b[i], T::zero(), T::zero(), T::zero());
-        let k = rows[i + 1] - diag[i] - 1;
-        let start = diag[i] + 1;
-        let end4 = start + 4 * (k / 4);
-        let mut j = start;
-        while j < end4 {
-            s1 = s1 - vals[j] * b[cols[j] as usize];
-            s2 = s2 - vals[j + 1] * b[cols[j + 1] as usize];
-            s3 = s3 - vals[j + 2] * b[cols[j + 2] as usize];
-            s4 = s4 - vals[j + 3] * b[cols[j + 3] as usize];
-            j += 4;
-        }
-        for j in end4..rows[i + 1] {
-            s1 = s1 - vals[j] * b[cols[j] as usize];
-        }
-        b[i] = vals[diag[i]] * (s1 + s2 + s3 + s4);
+        let (lo, hi) = (diag[i] + 1, rows[i + 1]);
+        b[i] = vals[diag[i]] * row_minus(b[i], &cols[lo..hi], &vals[lo..hi], b);
     }
+}
+
+/// `start - sum(vals[j] * b[cols[j]])` in `CRS_LUSolve`'s order: groups of
+/// four into four accumulators (the first starting from `start`), the tail
+/// into the first, combined as `((s1 + s2) + s3) + s4`. The row is taken as
+/// slices chunked by four, so only the gathers from `b` are bounds-checked.
+#[inline(always)]
+fn row_minus<T: ElmerScalar>(start: T, cols: &[u32], vals: &[T], b: &[T]) -> T {
+    let (mut s1, mut s2, mut s3, mut s4) = (start, T::zero(), T::zero(), T::zero());
+    let (c4, c_tail) = cols.as_chunks::<4>();
+    let (v4, v_tail) = vals.as_chunks::<4>();
+    for (c, v) in c4.iter().zip(v4) {
+        s1 = s1 - v[0] * b[c[0] as usize];
+        s2 = s2 - v[1] * b[c[1] as usize];
+        s3 = s3 - v[2] * b[c[2] as usize];
+        s4 = s4 - v[3] * b[c[3] as usize];
+    }
+    for (&c, &v) in c_tail.iter().zip(v_tail) {
+        s1 = s1 - v * b[c as usize];
+    }
+    s1 + s2 + s3 + s4
 }
 
 fn cholesky_solve<T: ElmerScalar>(f: &Ilu<T>, b: &mut [T]) {
