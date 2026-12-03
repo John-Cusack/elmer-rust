@@ -57,6 +57,15 @@ fn oper_to_par_oper(oper: &str) -> &'static str {
     }
 }
 
+/// `OperToParOperMap` for the mesh and bookkeeping operators: the counts
+/// sum over the ranks, the run's and the solver's own values are kept.
+fn count_par_oper(oper: &str) -> &'static str {
+    match oper {
+        "nodes" | "elements" | "dofs" | "nans" | "partition checksum" | "partition neighbours checksum" => "sum",
+        _ => "none",
+    }
+}
+
 /// `OperToParOperMap` for the bulk integrals: they sum over the ranks.
 fn bulk_par_oper(oper: &str) -> &'static str {
     match oper {
@@ -405,15 +414,14 @@ impl SaveScalars {
                 }
             }
 
-            // The partition operators pass `ParOper` (`Parallel Operator n`,
-            // else OperToParOperMap) to AddToSaveList (SaveScalars.F90:624).
-            let partition_oper = matches!(
-                op.oper.as_str(),
-                "partitions" | "threads" | "partition checksum" | "partition neighbours checksum"
-            );
-            if list.reduce && partition_oper {
-                let map = if op.oper.starts_with("partition ") { "sum" } else { "none" };
-                list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
+            // The mesh and bookkeeping operators pass `ParOper` (`Parallel
+            // Operator n`, else OperToParOperMap) to AddToSaveList
+            // (SaveScalars.F90:624); `bounding box` its own min and max.
+            if list.reduce && matches!(op.kind, OperKind::Mesh | OperKind::Meta) {
+                list.par_oper = Some(
+                    p.string(&format!("parallel operator {n}"))
+                        .map_or_else(|| count_par_oper(&op.oper).to_string(), normalize_key),
+                );
             } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
             }
@@ -425,6 +433,7 @@ impl SaveScalars {
                 OperKind::Meta => {
                     let (val, int) = meta_value(ctx, &variable, &op.oper)?;
                     list.add(&plan, ctx, &save_name, val, int)?;
+                    list.par_oper = None;
                 }
                 OperKind::Statistic | OperKind::Deviation => {
                     // Reduced in parallel: the extrema, which every rank can
@@ -674,8 +683,12 @@ impl SaveScalars {
                     }
                 }
                 let ndim = if ctx.mesh.dim() > 2 { 3 } else { 2 };
+                // `ParallelOperator=MinOper` / `MaxOper`, whatever ParOper is.
+                let reduce = list.reduce;
                 for (d, axis) in ["x", "y", "z"].iter().enumerate().take(ndim) {
+                    list.par_oper = reduce.then(|| "min".to_string());
                     list.add(plan, ctx, &format!("{oper} min {axis}"), lo[d], false)?;
+                    list.par_oper = reduce.then(|| "max".to_string());
                     list.add(plan, ctx, &format!("{oper} max {axis}"), hi[d], false)?;
                 }
                 Ok(())
@@ -1003,4 +1016,24 @@ pub(crate) fn split_output_path(
     let display = format!("{dir}/{file}");
     let path = PathBuf::from(&display);
     Ok((display, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OperToParOperMap (SaveScalars.F90:1591-1606) for the mesh and
+    /// bookkeeping operators.
+    #[test]
+    fn counts_sum_over_the_ranks_and_the_rest_stay() {
+        for o in ["nodes", "elements", "dofs", "nans", "partition checksum", "partition neighbours checksum"] {
+            assert_eq!(count_par_oper(o), "sum", "{o}");
+        }
+        for o in [
+            "partitions", "threads", "cpu time", "wall time", "cpu memory", "norm", "nonlin change",
+            "steady state change", "nonlin iter", "nonlin converged", "steady converged",
+        ] {
+            assert_eq!(count_par_oper(o), "none", "{o}");
+        }
+    }
 }
