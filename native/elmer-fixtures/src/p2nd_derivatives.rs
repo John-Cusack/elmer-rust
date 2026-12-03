@@ -30,14 +30,42 @@ use elmer_solver::{DofsBackend, Solver, SolverCtx, SolverDofs, SolverError};
 
 const CALLER: &str = "TestSolver";
 
+/// The checks of one copy of the test.
+struct Variant {
+    /// The complete polynomial on the line, quad and brick too (`sq`); else
+    /// `i+j+k <= qp` everywhere.
+    tensor_on_squares: bool,
+    /// `ddxFromNodaldx` against `ddBasisddx` skipped on the pyramid and the
+    /// wedge (`GetElementFamily()/=6 .AND. GetElementFamily()/=7`).
+    skip_ddx_pyramid_wedge: bool,
+    /// `CheckValue` returns on `ABS(f1) < 1.d-10` (else on `ABS(f1-f2) < 1.d-12`).
+    skip_small_f1: bool,
+    /// The tolerances of `fx`, of the first and of the second derivatives,
+    /// and of the derivatives of the projected first derivatives (if checked).
+    tol: (f64, f64, f64, Option<f64>),
+}
+
+/// `SD_P2ndDerivatives/P2ndDerivativesTest.f90`.
+const SD: Variant = Variant { tensor_on_squares: false, skip_ddx_pyramid_wedge: false, skip_small_f1: false, tol: (1.0e-8, 4.0e-7, 5.0e-7, Some(7.5e-7)) };
+
+/// `P2ndDerivatives/P2ndDerivativesTest.f90`.
+const P2ND: Variant = Variant { tensor_on_squares: true, skip_ddx_pyramid_wedge: true, skip_small_f1: true, tol: (1.0e-7, 2.5e-7, 2.0e-5, None) };
+
+/// The `SD_P2ndDerivatives` copy.
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(TestSolver { layout: None }))
+    Ok(Box::new(TestSolver { layout: None, v: &SD }))
+}
+
+/// The `P2ndDerivatives` copy.
+pub fn factory_p2nd(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
+    Ok(Box::new(TestSolver { layout: None, v: &P2ND }))
 }
 
 /// The solver has no variable (`No Matrix`), so it lays its p dofs out
 /// itself, as `elmer-pdofs` would for its section.
 struct TestSolver {
     layout: Option<Box<dyn SolverDofs>>,
+    v: &'static Variant,
 }
 
 /// `Element % Type % NodeU/V/W` while a p solver runs: `SwapRefElemNodes(.TRUE.)`
@@ -69,8 +97,8 @@ fn ref_p_node(code: u16, k: usize) -> Result<[f64; 3], SolverError> {
 }
 
 /// `CheckValue(f1, f2, eps, str)`.
-fn check(f1: f64, f2: f64, eps: f64, what: &str) -> Result<(), SolverError> {
-    if (f1 - f2).abs() < 1.0e-12 {
+fn check(v: &Variant, f1: f64, f2: f64, eps: f64, what: &str) -> Result<(), SolverError> {
+    if (v.skip_small_f1 && f1.abs() < 1.0e-10) || (!v.skip_small_f1 && (f1 - f2).abs() < 1.0e-12) {
         return Ok(());
     }
     // `REAL :: scal`: single precision.
@@ -115,8 +143,9 @@ fn matvec(a: &[f64], b: impl Fn(usize) -> f64, n: usize) -> Vec<f64> {
 }
 
 /// The complete polynomial `sum x^i y^j z^k, i+j+k <= qp` of an `edim`
-/// element with its gradient and second derivatives.
-fn poly(edim: usize, qp: i32, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+/// element (every `i, j, k <= qp` if `tensor`) with its gradient and second
+/// derivatives.
+fn poly(edim: usize, qp: i32, tensor: bool, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
     let mut fx = 0.0;
     let mut d = [0.0f64; 3];
     let mut dd = [[0.0f64; 3]; 3];
@@ -129,7 +158,7 @@ fn poly(edim: usize, qp: i32, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 
     for i in 0..=qp {
         for j in 0..=jmax {
             for k in 0..=kmax {
-                if i + j + k > qp {
+                if !tensor && i + j + k > qp {
                     continue;
                 }
                 let (fi, fj, fk) = (i as f64, j as f64, k as f64);
@@ -199,6 +228,10 @@ impl Solver for TestSolver {
                 3 | 4 => 2,
                 _ => 3,
             };
+            let v = self.v;
+            // `sq = i==202 .or. i==404 .or. i==808`.
+            let tensor = v.tensor_on_squares && matches!(code, 202 | 404 | 808);
+            let check_ddx = !(v.skip_ddx_pyramid_wedge && matches!(code / 100, 6 | 7));
             d.element_slots(e, &mut slots);
             let nd = slots.len();
             let nodes = d.element_nodes(e);
@@ -231,7 +264,7 @@ impl Solver for TestSolver {
                     for i in 0..=qp {
                         for j in 0..=if edim > 1 { qp } else { 0 } {
                             for k in 0..=if edim > 2 { qp } else { 0 } {
-                                if i + j + k > qp {
+                                if !tensor && i + j + k > qp {
                                     continue;
                                 }
                                 let t = match edim {
@@ -271,23 +304,26 @@ impl Solver for TestSolver {
                         }
                     }
                     let mx = (0..3).flat_map(|j| (0..3).map(move |k| (j, k))).map(|(j, k)| (from[j][k] - ddb[i][j][k]).abs()).fold(0.0, f64::max);
-                    if mx > 1.0e-8 {
+                    if check_ddx && mx > 1.0e-8 {
                         return Err(SolverError::fatal(
                             CALLER,
                             format!("ddx did not match (element {code}, function {} of {nd}, {} points): {:?} vs {:?}", i + 1, rule.len(), from, ddb[i]),
                         ));
                     }
                 }
-                let (fx, diff, ddiff) = poly(edim, qp, x, y, z);
+                let (fx, diff, ddiff) = poly(edim, qp, tensor, x, y, z);
+                let (tf, td, tdd, tdf) = v.tol;
                 let sum = |g: &dyn Fn(usize) -> f64| (0..nd).fold(0.0, |a, i| a + g(i) * f[i]);
-                check(fx, sum(&|i| ev.basis[i]), 1.0e-8, "fx")?;
+                check(v, fx, sum(&|i| ev.basis[i]), tf, "fx")?;
                 for (c, name) in ["dx", "dy", "dz"].iter().enumerate() {
-                    check(diff[c], sum(&|i| ev.dbasis_dx[i][c]), 4.0e-7, name)?;
+                    check(v, diff[c], sum(&|i| ev.dbasis_dx[i][c]), td, name)?;
                 }
                 for (a, b, name, fname) in [(0, 0, "dxx", "dfxx"), (0, 1, "dxy", "dfxy"), (0, 2, "dxz", "dfxz"), (1, 1, "dyy", "dfyy"), (1, 2, "dyz", "dfyz"), (2, 2, "dzz", "dfzz")] {
-                    check(ddiff[a][b], sum(&|i| ddb[i][a][b]), 5.0e-7, name)?;
-                    let from = |i: usize| (0..nd).fold(0.0, |acc, r| acc + dxp[i * nd + r][a] * ev.dbasis_dx[r][b]);
-                    check(ddiff[a][b], sum(&from), 7.5e-7, fname)?;
+                    check(v, ddiff[a][b], sum(&|i| ddb[i][a][b]), tdd, name)?;
+                    if let Some(tdf) = tdf {
+                        let from = |i: usize| (0..nd).fold(0.0, |acc, r| acc + dxp[i * nd + r][a] * ev.dbasis_dx[r][b]);
+                        check(v, ddiff[a][b], sum(&from), tdf, fname)?;
+                    }
                 }
             }
             line.push_str("PASSED ");
