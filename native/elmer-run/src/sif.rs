@@ -123,6 +123,20 @@ fn load_with_transforms(
     Ok(mesh)
 }
 
+/// The directory a case runs in. ElmerSolver reads its `Mesh DB`, includes
+/// and outputs from its working directory wherever the `.sif` is
+/// (`ElmerSolver sif/case.sif` in the circuits and wire tests), so a
+/// relative case path means the working directory (the empty path, which
+/// paths join onto unchanged); an absolute one stands for a run in its own
+/// directory.
+pub fn case_dir_of(sif: &Path) -> PathBuf {
+    if sif.is_relative() {
+        PathBuf::new()
+    } else {
+        sif.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
 impl Frontend for SifFrontend {
     fn load(&self, sif: &Path) -> Result<LoadedCase, String> {
         let path = sif.to_str().ok_or("non-UTF-8 case path")?;
@@ -145,7 +159,7 @@ impl Frontend for SifFrontend {
             }
             reloads.push(to_model(block)?);
         }
-        let case_dir = sif.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let case_dir = case_dir_of(sif);
         let (db, name) = first.header.mesh_db.clone().ok_or("no Mesh DB in Header")?;
         let mesh_dir = case_dir.join(&db).join(&name);
         // `Mesh % Name`: the Output File goes to `<case>/<name>/`, whatever
@@ -194,6 +208,13 @@ impl Frontend for SifFrontend {
 mod tests {
     use super::*;
     use elmer_core::Params;
+
+    #[test]
+    fn case_dir_is_the_working_directory_for_relative_paths() {
+        assert_eq!(case_dir_of(Path::new("sif/case.sif")), PathBuf::new());
+        assert_eq!(case_dir_of(Path::new("case.sif")), PathBuf::new());
+        assert_eq!(case_dir_of(Path::new("/t/run/case.sif")), PathBuf::from("/t/run"));
+    }
 
     #[test]
     fn numbering_gaps_are_empty_sections() {
