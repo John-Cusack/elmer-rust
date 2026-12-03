@@ -163,3 +163,86 @@ impl Solver for TimeIntTest {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_expr::FieldLookup;
+
+    /// One node: `Time`, its Potential and the writes asked for.
+    #[derive(Default)]
+    struct One(Mutex<(f64, f64, Vec<f64>)>);
+
+    impl FieldLookup for One {
+        fn value(&self, var: &str, node: u32) -> Option<f64> {
+            (var == "potential" && node == 0).then(|| self.0.lock().unwrap().1)
+        }
+        fn coord(&self, _node: u32) -> [f64; 3] {
+            [0.0; 3]
+        }
+        fn time(&self) -> f64 {
+            self.0.lock().unwrap().0
+        }
+    }
+
+    impl ModelView for One {
+        fn n_nodes(&self) -> usize {
+            1
+        }
+        fn assign(&self, var: &str, value: f64) {
+            assert_eq!(var, "potential");
+            self.0.lock().unwrap().2.push(value);
+        }
+    }
+
+    fn at(m: &One, time: f64, p: f64) {
+        let mut s = m.0.lock().unwrap();
+        (s.0, s.1) = (time, p);
+    }
+
+    #[test]
+    fn first_order_source_checks_restarts_and_switches_once_per_unit() {
+        let m = Arc::new(One::default());
+        let src = Source::new(m.clone(), Order::First);
+        at(&m, 0.5, 0.5);
+        assert_eq!(src.eval(0, 0.5), 1.0);
+        // t = 1 is still case 1 (the switch needs t > OldTime + 1 + 1e-8).
+        at(&m, 1.0, 1.0);
+        assert_eq!(src.eval(0, 1.0), 1.0);
+        at(&m, 1.001, 1.0);
+        let h = src.eval(0, 1.0);
+        assert!((h - 0.001).abs() < 1e-12, "{h}");
+        assert_eq!(m.0.lock().unwrap().2, [0.0]);
+        // A second call in the same step does not switch again.
+        assert!((src.eval(0, 0.0) - 0.001).abs() < 1e-12);
+        at(&m, 2.0, 0.5);
+        assert_eq!(src.eval(0, 0.5), 1.0, "a whole time counts as 1");
+        at(&m, 2.001, 0.5);
+        assert_eq!(src.eval(0, 0.5), (2.001f64 - 2.0).cos());
+        at(&m, 3.001, 1.0f64.sin());
+        assert_eq!(src.eval(0, 0.0), 0.0);
+        assert_eq!(m.0.lock().unwrap().2, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn second_order_source_restarts_at_one_and_follows_the_field() {
+        let m = Arc::new(One::default());
+        let src = Source::new(m.clone(), Order::Second);
+        at(&m, 1.001, 0.5);
+        src.eval(0, 0.5);
+        at(&m, 2.001, 1.0 / 6.0);
+        src.eval(0, 0.0);
+        assert_eq!(m.0.lock().unwrap().2, [0.0, 1.0]);
+        at(&m, 2.5, 1.7);
+        assert_eq!(src.eval(0, 1.7), 1.7, "case 3: h = g, the node's Potential");
+    }
+
+    #[test]
+    #[should_panic(expected = "Not able to integrate straight line ?")]
+    fn first_order_source_stops_on_a_wrong_line() {
+        let m = Arc::new(One::default());
+        let src = Source::new(m.clone(), Order::First);
+        at(&m, 1.001, 0.9);
+        src.eval(0, 0.9);
+    }
+}
