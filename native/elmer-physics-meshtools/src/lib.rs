@@ -3,7 +3,8 @@
 //! `StructuredMeshMapper` (StructuredMeshMapper.F90) and
 //! `StructuredProjectToPlane` (StructuredProjectToPlane.F90), and
 //! `MarchingODESolver` (MarchingODESolver.F90), which marches an ODE along
-//! the same extruded structure; `SteadyPhaseChange`
+//! the same extruded structure; `PartitionMeshSolver` (PartitionMesh.F90),
+//! Elmer's internal serial mesh partitioning; `SteadyPhaseChange`
 //! (SteadyPhaseChange.F90), which moves a solid-liquid interface onto the
 //! melting-point isotherm; `TransientPhaseChange`
 //! (TransientPhaseChange.F90), which moves it by the Stefan condition.
@@ -15,6 +16,7 @@
 
 mod checksum;
 mod marching;
+mod partition;
 pub mod mesh_solve;
 pub mod motion;
 mod phase_change;
@@ -43,6 +45,7 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("MeshChecksum", "MeshChecksum", checksum::factory);
     registry.register("MarchingODESolver", "MarchingODESolver", marching::factory);
     registry.register("MeshSolve", "MeshSolver", mesh_solve::factory);
+    registry.register("PartitionMesh", "PartitionMeshSolver", partition::factory);
     registry.register("SteadyPhaseChange", "SteadyPhaseChange", phase_change::factory);
     registry.register(TRANSIENT_PHASE_CHANGE.0, TRANSIENT_PHASE_CHANGE.1, transient_phase::factory);
     registry.register("RigidMeshMapper", "RigidMeshMapper", rigid::factory);
