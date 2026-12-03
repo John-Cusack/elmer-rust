@@ -305,8 +305,8 @@ impl Solver for StlSolver {
             for fa in &facets {
                 this[1] += 1.0;
                 let mut s = 0.0;
-                for k in 0..3 {
-                    s += fa[k];
+                for &x in &fa[..3] {
+                    s += x;
                 }
                 this[2] += s;
                 this[3] += fa[3];
@@ -345,6 +345,9 @@ impl Solver for StlSolver {
     }
 }
 
+#[allow(dead_code)]
+fn _mesh(_: &dyn MeshView) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +360,3 @@ mod tests {
         assert_eq!(es(0.25, 15, 6), "   2.500000E-01");
     }
 }
-
-#[allow(dead_code)]
-fn _mesh(_: &dyn MeshView) {}

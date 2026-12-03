@@ -1250,7 +1250,7 @@ fn run_case_meshes(
     }
     for i in 0..model.solvers.len() {
         if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
-            elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim as usize);
+            elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
         }
     }
     let mut sim = Simulation::new(model);
