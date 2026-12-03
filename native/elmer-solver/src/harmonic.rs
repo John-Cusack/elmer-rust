@@ -20,7 +20,7 @@
 
 use num_complex::Complex64;
 
-use elmer_core::{CsrMatrix, Params};
+use elmer_core::{CsrMatrix, ParamMap, Params};
 
 use crate::error::SolverError;
 use crate::solver::SolverCtx;
@@ -68,6 +68,29 @@ fn doubled(g: &CsrMatrix<f64>, kmw: impl Fn(usize) -> f64) -> CsrMatrix<f64> {
     CsrMatrix { nrows: 2 * n, ncols: 2 * n, row_ptr, col_idx, values, diag: (diag.len() == 2 * n).then_some(diag) }
 }
 
+/// `ListGetAngularFrequency(Solver % Values, Found)` (Lists.F90:10543):
+/// `Frequency` (times 2 pi), else `Angular Frequency`, from the solver, the
+/// simulation, then the equation and the material of the solver's first
+/// active element. (Its `CurrentModel % Solver % Values` is the solver's.)
+fn angular_frequency(ctx: &SolverCtx<'_>, solver: &ParamMap) -> Result<Option<f64>, SolverError> {
+    let first = ctx.active_elements().next().and_then(|e| ctx.body_params(e));
+    let sections = [
+        Some(solver),
+        Some(ctx.simulation_params()),
+        first.as_ref().and_then(|b| b.equation),
+        first.as_ref().and_then(|b| b.material),
+    ];
+    for s in sections.into_iter().flatten() {
+        if let Some(f) = ctx.creal(s, "frequency")? {
+            return Ok(Some(2.0 * std::f64::consts::PI * f));
+        }
+        if let Some(w) = ctx.creal(s, "angular frequency")? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
     if comm.size() > 1 {
@@ -77,9 +100,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     if p.integer("harmonic system values").is_some_and(|n| n > 1) {
         return Err(unsupported("frequency sweeps (Harmonic System Values > 1)"));
     }
-    let omega = ctx
-        .creal(&p, "angular frequency")?
-        .or(ctx.creal(&p, "frequency")?.map(|f| 2.0 * std::f64::consts::PI * f))
+    let omega = angular_frequency(ctx, &p)?
         .ok_or_else(|| SolverError::fatal(CALLER, "> Frequency < must be given for harmonic analysis."))?;
     // `Frequency = ListGetAngularFrequency / (2 PI)`, then `omega = 2 PI
     // Frequency`.
