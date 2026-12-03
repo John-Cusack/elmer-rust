@@ -408,9 +408,11 @@ impl Simulation {
         };
         let mut r = residual(&sys.matrix, values, x, rhs);
         // In a partitioned run (a solver numbered by nodes): the product of
-        // the summed matrix less the owner's own rhs on owned rows, zero on
-        // the others, then summed, so every copy has the owner's load
-        // (ParallelMatrixVector, ParallelSumVector).
+        // the summed matrix less the summed rhs on owned rows, zero on the
+        // others, then summed, so every copy has the owner's load
+        // (ParallelMatrixVector; ParallelInitSolve's ExchangeRHSIf adds the
+        // other holders' rhs into the owner's copy, SolveCore.F90:420-425;
+        // ParallelSumVector).
         if let (Some(nodes), Some(owned), Some(perm), None) =
             (&self.backends.nodes, self.node_owned(), slot.perm.as_deref(), slot.solver_dofs())
         {
@@ -433,8 +435,10 @@ impl Simulation {
                 Ok(())
             };
             each_dof(&mut y, &|_, a| a)?;
-            for (i, yi) in y.iter_mut().enumerate() {
-                *yi -= rhs[i];
+            let mut b = rhs.to_vec();
+            each_dof(&mut b, &|_, a| a)?;
+            for (yi, bi) in y.iter_mut().zip(&b) {
+                *yi -= bi;
             }
             each_dof(&mut y, &|node, a| if owned[node] { a } else { 0.0 })?;
             r = y;
