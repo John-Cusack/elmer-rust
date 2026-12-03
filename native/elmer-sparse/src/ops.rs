@@ -30,23 +30,23 @@ pub fn spmv<T: Scalar>(a: &CsrMatrix<T>, x: &[T], y: &mut [T]) {
 /// (the `UseValues` argument: mass, damping, preconditioner values).
 pub fn spmv_with_values<T: Scalar>(a: &CsrMatrix<T>, values: &[T], x: &[T], y: &mut [T]) {
     check_spmv(a, values, x, y);
-    for i in 0..a.nrows {
+    for (i, yi) in y[..a.nrows].iter_mut().enumerate() {
         let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
         let (mut r1, mut r2, mut r3, mut r4) = (T::zero(), T::zero(), T::zero(), T::zero());
-        let k = hi - lo;
-        let end4 = lo + 4 * (k / 4);
-        let mut j = lo;
-        while j < end4 {
-            r1 = r1 + x[a.col_idx[j] as usize] * values[j];
-            r2 = r2 + x[a.col_idx[j + 1] as usize] * values[j + 1];
-            r3 = r3 + x[a.col_idx[j + 2] as usize] * values[j + 2];
-            r4 = r4 + x[a.col_idx[j + 3] as usize] * values[j + 3];
-            j += 4;
+        // Groups of four by slice chunks (no per-entry bounds checks on the
+        // row), the tail into the first accumulator: the order above.
+        let (cols4, cols_tail) = a.col_idx[lo..hi].as_chunks::<4>();
+        let (vals4, vals_tail) = values[lo..hi].as_chunks::<4>();
+        for (c, v) in cols4.iter().zip(vals4) {
+            r1 = r1 + x[c[0] as usize] * v[0];
+            r2 = r2 + x[c[1] as usize] * v[1];
+            r3 = r3 + x[c[2] as usize] * v[2];
+            r4 = r4 + x[c[3] as usize] * v[3];
         }
-        for j in end4..hi {
-            r1 = r1 + x[a.col_idx[j] as usize] * values[j];
+        for (&c, &v) in cols_tail.iter().zip(vals_tail) {
+            r1 = r1 + x[c as usize] * v;
         }
-        y[i] = r1 + r2 + r3 + r4;
+        *yi = r1 + r2 + r3 + r4;
     }
 }
 
@@ -61,16 +61,27 @@ pub fn spmv_blocked<T: Scalar>(
     y: &mut [T],
 ) -> Result<(), LinalgError> {
     check_spmv(a, &a.values, x, y);
-    let width = match ndeg {
-        5 | 10 => 5,
-        4 | 8 => 4,
-        3 | 6 => 3,
-        2 => 2,
+    match ndeg {
+        5 | 10 => spmv_blocked_w::<T, 5>(a, ndeg, x, y),
+        4 | 8 => spmv_blocked_w::<T, 4>(a, ndeg, x, y),
+        3 | 6 => spmv_blocked_w::<T, 3>(a, ndeg, x, y),
+        2 => spmv_blocked_w::<T, 2>(a, ndeg, x, y),
         _ => {
             spmv(a, x, y);
-            return Ok(());
+            Ok(())
         }
-    };
+    }
+}
+
+/// [`spmv_blocked`]'s loop for one group width `W`, a compile-time constant
+/// so the `W` accumulators unroll. The sums are the same: accumulator `t`
+/// gathers entry `t` of every group in order, then `((r0 + r1) + ...)`.
+fn spmv_blocked_w<T: Scalar, const W: usize>(
+    a: &CsrMatrix<T>,
+    ndeg: usize,
+    x: &[T],
+    y: &mut [T],
+) -> Result<(), LinalgError> {
     for i in 0..a.nrows {
         let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
         if (hi - lo) % ndeg != 0 {
@@ -79,17 +90,18 @@ pub fn spmv_blocked<T: Scalar>(
                 hi - lo
             )));
         }
-        let mut r = [T::zero(); 5];
-        let mut j = lo;
-        while j < hi {
-            let l = a.col_idx[j] as usize;
-            for (t, rt) in r.iter_mut().enumerate().take(width) {
-                *rt = *rt + x[l + t] * a.values[j + t];
+        let mut r = [T::zero(); W];
+        let (cols, _) = a.col_idx[lo..hi].as_chunks::<W>();
+        let (vals, _) = a.values[lo..hi].as_chunks::<W>();
+        for (cols, vals) in cols.iter().zip(vals) {
+            let l = cols[0] as usize;
+            let xs = &x[l..l + W];
+            for t in 0..W {
+                r[t] = r[t] + xs[t] * vals[t];
             }
-            j += width;
         }
         let mut s = r[0];
-        for rt in &r[1..width] {
+        for rt in &r[1..] {
             s = s + *rt;
         }
         y[i] = s;
