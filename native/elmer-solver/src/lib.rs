@@ -51,6 +51,7 @@ pub mod linsys;
 pub mod live;
 mod loads;
 mod lumped;
+mod mesh_pieces;
 mod matvec;
 mod monolithic;
 mod multigrid;
