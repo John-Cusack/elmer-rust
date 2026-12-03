@@ -28,8 +28,9 @@
 //!
 //! Refused: bubbles, `Manning Model`, `Gap Sensitivity`, `Calculate
 //! Sensitivity`, artificial compressibility, line searches, non-Cartesian
-//! coordinates, p elements, and a surface velocity with a normal component
-//! on elements outside the `xy` plane or on line elements.
+//! coordinates, p elements, and the normal (`NormalVector`, taken at each
+//! Gauss point) of a line element in a 3D mesh or of a boundary element
+//! outside the `xy` plane.
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
@@ -151,9 +152,8 @@ fn velocity(
     Ok((velo, use_velocity))
 }
 
-/// `NormalVector(Element, Nodes, u, v, .FALSE.)` of a bulk element in the
-/// `xy` plane: `(0, 0, ±1)` by the element's orientation. `None` for other
-/// elements.
+/// The normal of a surface element in the `xy` plane: `(0, 0, ±1)` by the
+/// element's orientation. `None` for other elements.
 /// The sign is that of the corner polygon's area, which a valid element
 /// shares with its Jacobian `dx/du dy/dv - dx/dv dy/du`.
 fn plane_normal(xyz: &[[f64; 3]], code: u16) -> Option<[f64; 3]> {
@@ -166,6 +166,56 @@ fn plane_normal(xyz: &[[f64; 3]], code: u16) -> Option<[f64; 3]> {
         a[0] * b[1] - b[0] * a[1]
     }).sum();
     Some([0.0, 0.0, if area < 0.0 { -1.0 } else { 1.0 }])
+}
+
+/// `NormalVector(Element, Nodes, u, v, .FALSE.)` at `(u, v)`
+/// (ElementGeometry.F90:634): a surface element's `dx/du x dx/dv` scaled by
+/// `1/sqrt(Auu Avv - Auv^2)`, a line's `(-dy/du, dx/du, 0)` normalised
+/// (zero when degenerate). `None` for a line in a 3D mesh, whose normal
+/// lies in its parent's plane, and for points and volumes.
+fn normal_vector(code: u16, xyz: &[[f64; 3]], u: f64, v: f64, mesh_dim: usize) -> Option<[f64; 3]> {
+    let def = elmer_fe::element_type(code).ok()?;
+    let n = def.n_nodes;
+    let mut dl = vec![[0.0f64; 3]; n];
+    let d = |dl: &[[f64; 3]], k: usize, c: usize| (0..n).fold(0.0, |acc, i| acc + dl[i][k] * xyz[i][c]);
+    match def.dim {
+        1 if mesh_dim != 3 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, 0.0, 0.0, &mut dl);
+            let (dxdu, dydu) = (d(&dl, 0, 0), d(&dl, 0, 1));
+            let det = dxdu * dxdu + dydu * dydu;
+            if det <= 0.0 {
+                return Some([0.0; 3]);
+            }
+            let det = 1.0 / det.sqrt();
+            Some([-dydu * det, dxdu * det, 0.0])
+        }
+        2 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            let (dxdu, dydu, dzdu) = (d(&dl, 0, 0), d(&dl, 0, 1), d(&dl, 0, 2));
+            let (dxdv, dydv, dzdv) = (d(&dl, 1, 0), d(&dl, 1, 1), d(&dl, 1, 2));
+            let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+            let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+            let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+            let det = 1.0 / (auu * avv - auv * auv).sqrt();
+            Some([
+                (dydu * dzdv - dydv * dzdu) * det,
+                (dxdv * dzdu - dxdu * dzdv) * det,
+                (dxdu * dydv - dxdv * dydu) * det,
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// The normal at a Gauss point: [`normal_vector`] of a bulk element; a
+/// boundary element (whose normal Elmer turns by `CheckNormalDirection`)
+/// only in the `xy` plane, by [`plane_normal`].
+fn gauss_normal(boundary: bool, code: u16, xyz: &[[f64; 3]], uvw: [f64; 3], mesh_dim: usize) -> Option<[f64; 3]> {
+    if boundary {
+        plane_normal(xyz, code)
+    } else {
+        normal_vector(code, xyz, uvw[0], uvw[1], mesh_dim)
+    }
 }
 
 fn element_dim(code: u16) -> usize {
@@ -260,7 +310,11 @@ impl Solver for Reynolds {
             None => 1.0,
         };
         let iterations = p.integer("nonlinear system max iterations").unwrap_or(1).max(1);
+        // `Mesh % MeshDim` for NormalVector, `CoordinateSystemDimension()`
+        // for the gradient sums: a surface mesh in `Cartesian 3D` sums over z.
         let cdim = ctx.mesh.dim();
+        let coord_dim = elmer_fe::CoordinateSystem::from_keyword(ctx.simulation_params().string("coordinate system"), cdim)
+            .map_or(cdim, |c| c.dim);
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut be = BasisEval::default();
         ctx.info(CALLER, "-------------------------------------------------", 5);
@@ -305,15 +359,9 @@ impl Solver for Reynolds {
                     mat_old = Some(mat_id);
                     (reference, visc_model, compress) = models(&mat, linear)?;
                 }
-                let normal = if use_velocity {
-                    Some(plane_normal(&xyz, etype.0).ok_or_else(|| {
-                        SolverError::Unsupported("ReynoldsSolver: a surface velocity on line elements or elements outside the xy plane".into())
-                    })?)
-                } else {
-                    None
-                };
+                let boundary = e.0 as usize >= ctx.mesh.n_bulk();
                 let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| fatal("no FE backend"))?;
-                let dim = cdim;
+                let dim = coord_dim;
                 let mut local = LocalSystem::zeros(n);
                 let mut mass = vec![0.0; n * n];
                 for qp in fe.quadrature.gauss_points(etype, None) {
@@ -321,6 +369,15 @@ impl Solver for Reynolds {
                     let (b, g) = (&be.basis[..n], &be.dbasis_dx[..n]);
                     let s = qp.weight * be.det_j;
                     let mut normal_velo = dot(b, &vn);
+                    let normal = if use_velocity {
+                        Some(gauss_normal(boundary, etype.0, &xyz, qp.uvw, cdim).ok_or_else(|| {
+                            SolverError::Unsupported(
+                                "ReynoldsSolver: a surface velocity on line elements of a 3D mesh or on boundary elements outside the xy plane".into(),
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
                     let tangent: [f64; 3] = match normal {
                         Some(nv) => {
                             let v: [f64; 3] = std::array::from_fn(|i| (0..n).fold(0.0, |acc, k| acc + b[k] * velo[k][i]));
@@ -581,20 +638,18 @@ impl Solver for ReynoldsPost {
                         visc_model = models(&mat, true)?.1;
                         opposing = mat.logical("opposing wall") == Some(true);
                     }
-                    let normal = match plane_normal(&xyz, etype.0) {
-                        Some(nv) => nv,
-                        None => {
-                            return Err(SolverError::Unsupported(
-                                "ReynoldsPostprocess: elements outside the xy plane or line elements".into(),
-                            ))
-                        }
-                    };
+                    let boundary = e.0 as usize >= ctx.mesh.n_bulk();
                     let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| SolverError::fatal(POST, "no FE backend"))?;
                     let mut local = LocalSystem::zeros(n);
                     for qp in fe.quadrature.gauss_points(etype, None) {
                         fe.basis.eval(etype, &xyz, qp.uvw, &mut be).map_err(|m| SolverError::fatal("ElementInfo", m))?;
                         let (b, g) = (&be.basis[..n], &be.dbasis_dx[..n]);
                         let s = qp.weight * be.det_j;
+                        let normal = gauss_normal(boundary, etype.0, &xyz, qp.uvw, ctx.mesh.dim()).ok_or_else(|| {
+                            SolverError::Unsupported(
+                                "ReynoldsPostprocess: line elements of a 3D mesh or boundary elements outside the xy plane".into(),
+                            )
+                        })?;
                         let radius = moment_about.map(|m| {
                             let x: [f64; 3] = std::array::from_fn(|a| (0..n).fold(0.0, |acc, k| acc + xyz[k][a] * b[k]));
                             [x[0] - m[0], x[1] - m[1], x[2] - m[2]]
@@ -708,5 +763,37 @@ impl Solver for ReynoldsPost {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod normal_tests {
+    use super::*;
+
+    /// A unit square tilted about the x axis (the side from node 1 to 4
+    /// rising in z): `dx/du x dx/dv`, unit length, at any Gauss point; the
+    /// same element in the `xy` plane gives `(0, 0, 1)`.
+    #[test]
+    fn a_tilted_quadrilateral_has_its_cross_product_normal() {
+        let (c, s) = (0.6, 0.8);
+        let xyz = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, c, s], [0.0, c, s]];
+        let nv = normal_vector(404, &xyz, 0.3, -0.2, 3).unwrap();
+        for (a, b) in nv.iter().zip([0.0, -s, c]) {
+            assert!((a - b).abs() < 1e-15, "{nv:?}");
+        }
+        let flat = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        assert_eq!(normal_vector(404, &flat, 0.0, 0.0, 2), Some([0.0, 0.0, 1.0]));
+        assert_eq!(plane_normal(&flat, 404), Some([0.0, 0.0, 1.0]));
+    }
+
+    /// A line in a 2D mesh: `(-dy/du, dx/du, 0)` normalised; in a 3D mesh
+    /// it needs its parent, which a bulk line lacks.
+    #[test]
+    fn a_line_normal_is_its_tangent_turned_left() {
+        let xyz = [[0.0, 0.0, 0.0], [3.0, 4.0, 0.0]];
+        let nv = normal_vector(202, &xyz, 0.1, 0.0, 2).unwrap();
+        assert!((nv[0] + 0.8).abs() < 1e-15 && (nv[1] - 0.6).abs() < 1e-15 && nv[2] == 0.0);
+        assert_eq!(normal_vector(202, &xyz, 0.1, 0.0, 3), None);
+        assert_eq!(normal_vector(202, &[[1.0; 3], [1.0; 3]], 0.0, 0.0, 2), Some([0.0; 3]));
     }
 }
