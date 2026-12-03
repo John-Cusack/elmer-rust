@@ -86,35 +86,48 @@ fn ilu1_pattern(
     cols: &[u32],
     diag: &[usize],
 ) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
-    let mut c = vec![0u8; n];
+    // `InitializeILU1` marks the row's columns, scans the band `row_min..i`
+    // for marked ones and adds the upper part of each such row, then reads
+    // the marks back over `row_min..=row_max`. The columns it finds marked in
+    // the band are exactly the row's stored strictly lower ones (fill marks
+    // are never followed), and the read-back yields the sorted union of the
+    // row and its fill, so walking the stored entries and merging the sorted
+    // fill gives the same pattern without the two band scans.
+    let mut mark = vec![false; n];
+    let mut fill: Vec<u32> = Vec::new();
     let mut out_rows = vec![0usize; n + 1];
     let mut out_cols: Vec<u32> = Vec::with_capacity(cols.len() * 2);
     let mut out_diag = vec![0usize; n];
     for i in 0..n {
-        for k in rows[i]..rows[i + 1] {
-            c[cols[k] as usize] = 1;
+        let row = &cols[rows[i]..rows[i + 1]];
+        for &j in row {
+            mark[j as usize] = true;
         }
-        let row_min = cols[rows[i]] as usize;
-        let mut row_max = cols[rows[i + 1] - 1] as usize;
-        for k in row_min..i {
-            if c[k] == 1 {
-                for l in diag[k] + 1..rows[k + 1] {
-                    let j = cols[l] as usize;
-                    if c[j] == 0 {
-                        c[j] = 2;
-                        row_max = row_max.max(j);
-                    }
+        fill.clear();
+        for &k in &cols[rows[i]..diag[i]] {
+            let k = k as usize;
+            for &j in &cols[diag[k] + 1..rows[k + 1]] {
+                if !mark[j as usize] {
+                    mark[j as usize] = true;
+                    fill.push(j);
                 }
             }
         }
-        for k in row_min..=row_max {
-            if c[k] > 0 {
-                c[k] = 0;
-                if k == i {
-                    out_diag[i] = out_cols.len();
-                }
-                out_cols.push(k as u32);
+        fill.sort_unstable();
+        let (mut a, mut b) = (0, 0);
+        while a < row.len() || b < fill.len() {
+            let j = if b == fill.len() || (a < row.len() && row[a] < fill[b]) {
+                a += 1;
+                row[a - 1]
+            } else {
+                b += 1;
+                fill[b - 1]
+            };
+            mark[j as usize] = false;
+            if j as usize == i {
+                out_diag[i] = out_cols.len();
             }
+            out_cols.push(j);
         }
         out_rows[i + 1] = out_cols.len();
     }
@@ -527,5 +540,104 @@ impl<T: ElmerScalar> Preconditioner<T> for Ilu<T> {
         z[..self.n].copy_from_slice(&r[..self.n]);
         self.solve_transpose_in_place(z);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ilu1_pattern;
+
+    /// `InitializeILU1` as CRSMatrix.F90 writes it, with the band scans.
+    fn ilu1_pattern_band(
+        n: usize,
+        rows: &[usize],
+        cols: &[u32],
+        diag: &[usize],
+    ) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
+        let mut c = vec![0u8; n];
+        let mut out_rows = vec![0usize; n + 1];
+        let mut out_cols: Vec<u32> = Vec::new();
+        let mut out_diag = vec![0usize; n];
+        for i in 0..n {
+            for k in rows[i]..rows[i + 1] {
+                c[cols[k] as usize] = 1;
+            }
+            let row_min = cols[rows[i]] as usize;
+            let mut row_max = cols[rows[i + 1] - 1] as usize;
+            for k in row_min..i {
+                if c[k] == 1 {
+                    for l in diag[k] + 1..rows[k + 1] {
+                        let j = cols[l] as usize;
+                        if c[j] == 0 {
+                            c[j] = 2;
+                            row_max = row_max.max(j);
+                        }
+                    }
+                }
+            }
+            for k in row_min..=row_max {
+                if c[k] > 0 {
+                    c[k] = 0;
+                    if k == i {
+                        out_diag[i] = out_cols.len();
+                    }
+                    out_cols.push(k as u32);
+                }
+            }
+            out_rows[i + 1] = out_cols.len();
+        }
+        (out_rows, out_cols, out_diag)
+    }
+
+    /// A sorted pattern with a stored diagonal and `per_row` random
+    /// off-diagonals within `band` of it (or anywhere when `band == n`).
+    fn random_pattern(
+        n: usize,
+        per_row: usize,
+        band: usize,
+        seed: u64,
+    ) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
+        let mut x = seed;
+        let mut next = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as usize
+        };
+        let (mut rows, mut cols, mut diag) = (vec![0], Vec::new(), Vec::new());
+        for i in 0..n {
+            let mut r = vec![i];
+            for _ in 0..per_row {
+                let lo = i.saturating_sub(band);
+                let hi = (i + band).min(n - 1);
+                r.push(lo + next() % (hi - lo + 1));
+            }
+            r.sort_unstable();
+            r.dedup();
+            diag.push(cols.len() + r.iter().position(|&j| j == i).unwrap());
+            cols.extend(r.iter().map(|&j| j as u32));
+            rows.push(cols.len());
+        }
+        (rows, cols, diag)
+    }
+
+    #[test]
+    fn fill_from_stored_entries_is_the_band_scan_pattern() {
+        for (n, per_row, band, seed) in [
+            (1, 0, 1, 1),
+            (7, 2, 7, 2),
+            (40, 3, 5, 3),
+            (200, 6, 30, 4),
+            (300, 4, 300, 5),
+            (500, 10, 60, 6),
+        ] {
+            let mut p = random_pattern(n, per_row, band, seed);
+            let mut q = p.clone();
+            for level in 1..=3 {
+                p = ilu1_pattern(n, &p.0, &p.1, &p.2);
+                q = ilu1_pattern_band(n, &q.0, &q.1, &q.2);
+                assert_eq!(p, q, "n {n} per_row {per_row} band {band} level {level}");
+            }
+        }
     }
 }
