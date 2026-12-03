@@ -4,6 +4,8 @@
 //! * [`ops`]: `spmv` (Elmer's accumulator order), sorting, triplet assembly,
 //!   element access, `glue_local` (`CRS_GlueLocalMatrix`), [`CsrOp`].
 //! * [`scaling`]: `ScaleLinearSystem` / `BackScaleLinearSystem`.
+//! * [`par`]: row-parallel loops (`OMP_NUM_THREADS` threads) for the
+//!   products, bit for bit the serial ones.
 //! * [`ilu`]: ILU(n), ILUT, incomplete Cholesky and the diagonal
 //!   preconditioner, real and complex, with `CRS_LUSolve`.
 //! * [`save`]: the `Linear System Save` file format, read and write.
@@ -21,6 +23,7 @@
 
 pub mod ilu;
 pub mod ops;
+pub mod par;
 pub mod save;
 pub mod scalar;
 pub mod scaling;
@@ -29,7 +32,8 @@ pub use ilu::Ilu;
 pub use ops::{
     add_to_element, contains, find_diag, find_entry, from_triplets, get_element, glue_local,
     glue_local_into, row_sum, row_sum_abs, set_element, sort_rows, spmv, spmv_blocked,
-    spmv_transpose, spmv_with_values, zero_matrix, zero_row, CsrOp, NO_DIAG, NO_INDEX,
+    spmv_blocked_threads, spmv_transpose, spmv_with_values, spmv_with_values_threads, zero_matrix,
+    zero_row, CsrOp, NO_DIAG, NO_INDEX,
 };
 pub use save::{
     read_linear_system_save, write_linear_system_save, Columns, SaveOptions, SavedSystem,

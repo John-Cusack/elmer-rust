@@ -28,9 +28,43 @@ pub fn spmv<T: Scalar>(a: &CsrMatrix<T>, x: &[T], y: &mut [T]) {
 
 /// [`spmv`] against another coefficient array sharing `a`'s structure
 /// (the `UseValues` argument: mass, damping, preconditioner values).
+/// Rows are shared among [`crate::par::threads`] threads when the matrix
+/// is large; each row's sum is the serial one, so `y` is too.
 pub fn spmv_with_values<T: Scalar>(a: &CsrMatrix<T>, values: &[T], x: &[T], y: &mut [T]) {
+    spmv_with_values_threads(a, values, x, y, auto_threads(a));
+}
+
+/// Threads for a product with `a`: one below [`crate::par::PAR_MIN_NNZ`].
+fn auto_threads<T: Scalar>(a: &CsrMatrix<T>) -> usize {
+    if a.col_idx.len() < crate::par::PAR_MIN_NNZ {
+        1
+    } else {
+        crate::par::threads()
+    }
+}
+
+/// [`spmv_with_values`] on `nt` threads.
+pub fn spmv_with_values_threads<T: Scalar>(
+    a: &CsrMatrix<T>,
+    values: &[T],
+    x: &[T],
+    y: &mut [T],
+    nt: usize,
+) {
     check_spmv(a, values, x, y);
-    for (i, yi) in y[..a.nrows].iter_mut().enumerate() {
+    if nt <= 1 {
+        spmv_rows(a, values, x, 0, &mut y[..a.nrows]);
+    } else {
+        crate::par::for_row_ranges(&a.row_ptr, &mut y[..a.nrows], nt, |r0, ys| {
+            spmv_rows(a, values, x, r0, ys)
+        });
+    }
+}
+
+/// Rows `r0..r0 + ys.len()` of `y = A x`.
+fn spmv_rows<T: Scalar>(a: &CsrMatrix<T>, values: &[T], x: &[T], r0: usize, ys: &mut [T]) {
+    for (k, yi) in ys.iter_mut().enumerate() {
+        let i = r0 + k;
         let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
         let (mut r1, mut r2, mut r3, mut r4) = (T::zero(), T::zero(), T::zero(), T::zero());
         // Groups of four by slice chunks (no per-entry bounds checks on the
@@ -54,35 +88,58 @@ pub fn spmv_with_values<T: Scalar>(a: &CsrMatrix<T>, values: &[T], x: &[T], y: &
 /// of the `SELECT CASE( A % ndeg )` branches (`ndeg` in 2, 3, 4, 5, 6, 8, 10).
 /// Each row must hold a multiple of `ndeg` entries and the columns of each
 /// group of `w` entries must be consecutive. `ndeg = 1` is plain [`spmv`].
+/// Threaded as [`spmv_with_values`]; on an error `y` is unspecified.
 pub fn spmv_blocked<T: Scalar>(
     a: &CsrMatrix<T>,
     ndeg: usize,
     x: &[T],
     y: &mut [T],
 ) -> Result<(), LinalgError> {
-    check_spmv(a, &a.values, x, y);
-    match ndeg {
-        5 | 10 => spmv_blocked_w::<T, 5>(a, ndeg, x, y),
-        4 | 8 => spmv_blocked_w::<T, 4>(a, ndeg, x, y),
-        3 | 6 => spmv_blocked_w::<T, 3>(a, ndeg, x, y),
-        2 => spmv_blocked_w::<T, 2>(a, ndeg, x, y),
-        _ => {
-            spmv(a, x, y);
-            Ok(())
-        }
-    }
+    spmv_blocked_threads(a, ndeg, x, y, auto_threads(a))
 }
 
-/// [`spmv_blocked`]'s loop for one group width `W`, a compile-time constant
-/// so the `W` accumulators unroll. The sums are the same: accumulator `t`
-/// gathers entry `t` of every group in order, then `((r0 + r1) + ...)`.
-fn spmv_blocked_w<T: Scalar, const W: usize>(
+/// [`spmv_blocked`] on `nt` threads.
+pub fn spmv_blocked_threads<T: Scalar>(
     a: &CsrMatrix<T>,
     ndeg: usize,
     x: &[T],
     y: &mut [T],
+    nt: usize,
 ) -> Result<(), LinalgError> {
-    for i in 0..a.nrows {
+    check_spmv(a, &a.values, x, y);
+    let rows = match ndeg {
+        5 | 10 => spmv_blocked_rows::<T, 5>,
+        4 | 8 => spmv_blocked_rows::<T, 4>,
+        3 | 6 => spmv_blocked_rows::<T, 3>,
+        2 => spmv_blocked_rows::<T, 2>,
+        _ => {
+            spmv_with_values_threads(a, &a.values, x, y, nt);
+            return Ok(());
+        }
+    };
+    if nt <= 1 {
+        return rows(a, ndeg, x, 0, &mut y[..a.nrows]);
+    }
+    crate::par::for_row_ranges(&a.row_ptr, &mut y[..a.nrows], nt, |r0, ys| {
+        rows(a, ndeg, x, r0, ys)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Rows `r0..r0 + ys.len()` of [`spmv_blocked`] for one group width `W`, a
+/// compile-time constant so the `W` accumulators unroll. The sums are the
+/// same: accumulator `t` gathers entry `t` of every group in order, then
+/// `((r0 + r1) + ...)`.
+fn spmv_blocked_rows<T: Scalar, const W: usize>(
+    a: &CsrMatrix<T>,
+    ndeg: usize,
+    x: &[T],
+    r0: usize,
+    ys: &mut [T],
+) -> Result<(), LinalgError> {
+    for (k, yi) in ys.iter_mut().enumerate() {
+        let i = r0 + k;
         let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
         if (hi - lo) % ndeg != 0 {
             return Err(LinalgError::Dim(format!(
@@ -104,7 +161,7 @@ fn spmv_blocked_w<T: Scalar, const W: usize>(
         for rt in &r[1..] {
             s = s + *rt;
         }
-        y[i] = s;
+        *yi = s;
     }
     Ok(())
 }

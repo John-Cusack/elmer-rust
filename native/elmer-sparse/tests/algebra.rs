@@ -651,3 +651,39 @@ fn save_with_damp_mass_and_sum_round_trips() {
         Some(1.5e-100)
     );
 }
+
+#[test]
+fn threaded_spmv_is_bitwise_serial() {
+    // 3-dof blocks on a 1-D chain of 400 nodes (1200 rows), with uneven
+    // row lengths at the ends, so the nnz split lands mid-chain.
+    let (nodes, ndeg) = (400usize, 3usize);
+    let mut t = Vec::new();
+    for nd in 0..nodes {
+        for nb in [nd.wrapping_sub(2), nd.wrapping_sub(1), nd, nd + 1] {
+            if nb >= nodes {
+                continue;
+            }
+            for r in 0..ndeg {
+                for c in 0..ndeg {
+                    let v = ((ndeg * nd + r) as f64 * 0.731 + c as f64 * 1.37 + nb as f64).sin();
+                    t.push((ndeg * nd + r, (ndeg * nb + c) as u32, v));
+                }
+            }
+        }
+    }
+    let n = ndeg * nodes;
+    let a = from_triplets(n, n, t);
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).cos() * 1e2 / (1 + i % 17) as f64).collect();
+    let (mut y1, mut b1) = (vec![0.0; n], vec![0.0; n]);
+    spmv_with_values_threads(&a, &a.values, &x, &mut y1, 1);
+    spmv_blocked_threads(&a, ndeg, &x, &mut b1, 1).unwrap();
+    for nt in 2..10 {
+        let (mut y, mut b) = (vec![0.0; n], vec![0.0; n]);
+        spmv_with_values_threads(&a, &a.values, &x, &mut y, nt);
+        spmv_blocked_threads(&a, ndeg, &x, &mut b, nt).unwrap();
+        assert!(y.iter().zip(&y1).all(|(p, q)| p.to_bits() == q.to_bits()), "plain, {nt} threads");
+        assert!(b.iter().zip(&b1).all(|(p, q)| p.to_bits() == q.to_bits()), "blocked, {nt} threads");
+    }
+    // A bad row is reported whichever thread meets it.
+    assert!(spmv_blocked_threads(&tridiag(50), 2, &vec_n(50), &mut [0.0; 50], 4).is_err());
+}
