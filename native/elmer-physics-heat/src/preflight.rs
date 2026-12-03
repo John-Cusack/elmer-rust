@@ -93,10 +93,6 @@ const BOUNDARY: &[Rule] = &[
         "Farfield Temperature",
         "far-field condition is not implemented",
     ),
-    present(
-        "Infinity BC Temperature",
-        "far-field condition is not implemented",
-    ),
     present("Temperature Nitsche", "weak conditions are not implemented"),
 ];
 

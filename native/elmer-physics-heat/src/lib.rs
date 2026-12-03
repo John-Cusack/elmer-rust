@@ -59,7 +59,7 @@ pub use bulk_vec::heat_bulk_local_vec;
 pub use error::HeatError;
 pub use info_vec::ElementInfoVec;
 pub use material::{
-    CompressModel, Compressibility, Conductivity, HeatBcAtNodes, HeatBoundaryConfig,
+    CompressModel, Compressibility, Conductivity, HeatBcAtNodes, HeatBoundaryConfig, InfinityBc,
     HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, Stabilization,
 };
 pub use preflight::{check_supported, HeatSections, PROCEDURE};
