@@ -8,19 +8,61 @@
 //! element is projected to the horizontal plane (the vertical coordinate
 //! set to zero) before the integration.
 //!
-//! Ported: the `stabilized` method, the Eulerian and the horizontal ALE
+//! Ported: the `stabilized` method, the residual-free bubbles (the
+//! default without a `Stabilization Method`), the Eulerian and the horizontal ALE
 //! formulation (`ALE Formulation`, the mesh velocity subtracted),
 //! `Velocity Implicity`, the nonlinear iterations, transient runs through
 //! `Default1stOrderTime` (the predictor-corrector Adams schemes
 //! included), `Relaxation Factor` and `Maximum Displacement` in transient
-//! runs. Refused: `bubbles`, `Apply Dirichlet` (the limiters), `Compute
-//! Local Maximum Displacement`, relaxation in a steady run, rotated free
-//! surfaces, `Use linear elements` on quadratic elements.
+//! runs. Refused: `Apply Dirichlet` (the limiters), `Compute Local Maximum
+//! Displacement`, relaxation in a steady run, rotated free surfaces, `Use
+//! linear elements` on quadratic elements.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
 
 const CALLER: &str = "FreeSurfaceSolver";
+
+/// FreeSurfaceSolver's `Bubbles` (declared `= .TRUE.`, so SAVEd across
+/// calls and instances): set by `Stabilization Method = stabilized` or
+/// `bubbles`, otherwise left as the last call set it.
+static BUBBLES: AtomicBool = AtomicBool::new(true);
+
+/// `CondensateP( N, N, K, F )` (MatrixAssembly.F90:937) on the row-major
+/// `2n`-square `stiff` and `force`: the trailing `n` bubble dofs are
+/// eliminated, `Kbb` inverted by `InvertMatrix` and the products nested as
+/// the `MATMUL`s; returns the leading `n x n` block and `n` entries.
+fn condensate(n: usize, stiff: &[f64], force: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let m = 2 * n;
+    let k = |i: usize, j: usize| stiff[i * m + j];
+    // Kbb column-major, as InvertMatrix takes it.
+    let mut kbb = vec![0.0; n * n];
+    for j in 0..n {
+        for i in 0..n {
+            kbb[i + j * n] = k(n + i, n + j);
+        }
+    }
+    elmer_fe::invert_matrix(&mut kbb, n)?;
+    let kbb_at = |i: usize, j: usize| kbb[i + j * n];
+    let kfb: Vec<f64> = (0..n).map(|i| (0..n).fold(0.0, |s, j| s + kbb_at(i, j) * force[n + j])).collect();
+    let mut kkbl = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            kkbl[i * n + j] = (0..n).fold(0.0, |s, l| s + kbb_at(i, l) * k(n + l, j));
+        }
+    }
+    let mut ks = vec![0.0; n * n];
+    let mut fs = vec![0.0; n];
+    for i in 0..n {
+        fs[i] = force[i] - (0..n).fold(0.0, |s, l| s + k(i, n + l) * kfb[l]);
+        for j in 0..n {
+            ks[i * n + j] = k(i, j) - (0..n).fold(0.0, |s, l| s + k(i, n + l) * kkbl[l * n + j]);
+        }
+    }
+    Some((ks, fs))
+}
 
 fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("{CALLER}: {what}"))
@@ -133,11 +175,24 @@ impl Solver for FreeSurfaceSolver {
             return Err(unsupported("Use linear elements"));
         }
         let ale = p.logical("ale formulation") == Some(true);
-        let bubbles = match p.string("stabilization method").map(elmer_core::normalize_key).as_deref() {
-            Some("bubbles") => return Err(unsupported("Stabilization Method = bubbles")),
-            _ => false,
-        };
-        let _ = bubbles;
+        match p.string("stabilization method").map(elmer_core::normalize_key).as_deref() {
+            Some("stabilized") => BUBBLES.store(false, Ordering::Relaxed),
+            Some("bubbles") => BUBBLES.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+        let bubbles = BUBBLES.load(Ordering::Relaxed);
+        // Add1stOrderTime's Timestepping Method, from the solver or the
+        // Simulation section.
+        let bdf = p
+            .string("timestepping method")
+            .or_else(|| ctx.sim.model.simulation.string("timestepping method"))
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("bdf"));
+        if bubbles
+            && transient
+            && (p.logical("use global mass matrix") == Some(true) || p.logical("lumped mass matrix") == Some(true))
+        {
+            return Err(unsupported("bubbles with a global or lumped mass matrix"));
+        }
         if ctx.variable(&format!("{name} orientation")).is_some() {
             return Err(unsupported("rotated free surfaces (Orientation)"));
         }
@@ -281,11 +336,27 @@ impl Solver for FreeSurfaceSolver {
                 // LocalMatrix.
                 let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "no FE backend"))?;
                 let hk = elmer_fe::element_diameter(etype, &xyz, false);
-                let mut local = LocalSystem::zeros(n);
-                let mut mass = vec![0.0; n * n];
-                for qp in fe.quadrature.gauss_points(etype, None) {
+                // With bubbles: 2n basis functions (the nodal ones times the
+                // element bubble after them) on the gausspoints2 rule; SU and
+                // SW stay zero, so the Tau terms vanish.
+                let nb = if bubbles { 2 * n } else { n };
+                let np = if bubbles {
+                    Some(elmer_fe::element_type(etype.0).map_err(|m| SolverError::fatal("GaussPoints", m.to_string()))?.gauss_points2)
+                } else {
+                    None
+                };
+                let mut stiff = vec![0.0; nb * nb];
+                let mut force = vec![0.0; nb];
+                let mut mass = vec![0.0; nb * nb];
+                for qp in fe.quadrature.gauss_points(etype, np) {
                     fe.basis.eval(etype, &xyz, qp.uvw, &mut be).map_err(|m| SolverError::fatal("ElementInfo", m))?;
-                    let (b, g) = (&be.basis[..n], &be.dbasis_dx[..n]);
+                    let (bb, gb) = if bubbles {
+                        crate::bulk::bubble_basis(etype, &be.basis[..n], &be.dbasis_dx[..n])
+                            .map_err(|m| SolverError::fatal("ElementInfo", m.to_string()))?
+                    } else {
+                        (be.basis[..n].to_vec(), be.dbasis_dx[..n].to_vec())
+                    };
+                    let (b, g) = (&bb[..], &gb[..]);
                     let s = qp.weight * be.det_j;
                     let mut grad_fs = [0.0; 3];
                     for (i, gi) in grad_fs.iter_mut().enumerate().take(dim - 1) {
@@ -307,11 +378,15 @@ impl Solver for FreeSurfaceSolver {
                     };
                     let unorm = vg[..dim - 1].iter().map(|v| v * v).sum::<f64>().sqrt();
                     let tau = if unorm != 0.0 { hk / (2.0 * unorm) } else { 0.0 };
-                    let su: Vec<f64> = (0..n).map(|p| (0..dim - 1).fold(0.0, |acc, i| acc + vg[i] * g[p][i])).collect();
+                    let su: Vec<f64> = if bubbles {
+                        vec![0.0; nb]
+                    } else {
+                        (0..n).map(|p| (0..dim - 1).fold(0.0, |acc, i| acc + vg[i] * g[p][i])).collect()
+                    };
                     let sw = su.clone();
-                    for pp in 0..n {
-                        for q in 0..n {
-                            let a = &mut local.stiff[pp * n + q];
+                    for pp in 0..nb {
+                        for q in 0..nb {
+                            let a = &mut stiff[pp * nb + q];
                             for i in 0..dim - 1 {
                                 *a += s * vg[i] * g[q][i] * b[pp];
                             }
@@ -319,9 +394,9 @@ impl Solver for FreeSurfaceSolver {
                         }
                     }
                     if transient {
-                        for pp in 0..n {
-                            for q in 0..n {
-                                mass[pp * n + q] += s * b[q] * (b[pp] + tau * sw[pp]);
+                        for pp in 0..nb {
+                            for q in 0..nb {
+                                mass[pp * nb + q] += s * b[q] * (b[pp] + tau * sw[pp]);
                             }
                         }
                     }
@@ -332,15 +407,53 @@ impl Solver for FreeSurfaceSolver {
                     } else {
                         (0..dim).fold(0.0, |acc, i| acc + (0..n).fold(0.0, |a2, k| a2 + b[k] * flux[k][i]) * grad_fs[i])
                     };
-                    for pp in 0..n {
-                        local.force[pp] += (vg[dim - 1] + src) * (b[pp] + tau * sw[pp]) * s;
+                    for pp in 0..nb {
+                        force[pp] += (vg[dim - 1] + src) * (b[pp] + tau * sw[pp]) * s;
                     }
                 }
+                // Default1stOrderTime, then Condensate. Add1stOrderTime
+                // takes the element's n dofs, but BDFLocal and VBDFLocal
+                // loop over the whole local matrix (SIZE(StiffMatrix)), the
+                // force over the first n columns of the mass: with bubbles
+                // and BDF the other three blocks get the same treatment.
+                let block = |m: &[f64], r0: usize, c0: usize| -> Vec<f64> {
+                    (0..n).flat_map(|pp| m[(r0 + pp) * nb + c0..(r0 + pp) * nb + c0 + n].to_vec()).collect()
+                };
+                let mut local = LocalSystem::zeros(n);
+                local.stiff = block(&stiff, 0, 0);
+                local.force = force[..n].to_vec();
                 if transient {
-                    local.mass = Some(mass);
+                    local.mass = Some(block(&mass, 0, 0));
                     ctx.default_first_order_time(&mut local, e, dt)?;
+                    if bubbles && bdf {
+                        for (r0, c0) in [(n, 0), (0, n), (n, n)] {
+                            let mut blk = LocalSystem::zeros(n);
+                            blk.stiff = block(&stiff, r0, c0);
+                            blk.mass = Some(block(&mass, r0, c0));
+                            if (r0, c0) == (n, 0) {
+                                blk.force = force[n..].to_vec();
+                            }
+                            ctx.default_first_order_time(&mut blk, e, dt)?;
+                            for pp in 0..n {
+                                stiff[(r0 + pp) * nb + c0..(r0 + pp) * nb + c0 + n].copy_from_slice(&blk.stiff[pp * n..(pp + 1) * n]);
+                            }
+                            if (r0, c0) == (n, 0) {
+                                force[n..].copy_from_slice(&blk.force);
+                            }
+                        }
+                    }
                 }
                 local.mass = None;
+                if bubbles {
+                    for pp in 0..n {
+                        force[pp] = local.force[pp];
+                        stiff[pp * nb..pp * nb + n].copy_from_slice(&local.stiff[pp * n..(pp + 1) * n]);
+                    }
+                    let (ks, fs) = condensate(n, &stiff, &force)
+                        .ok_or_else(|| SolverError::fatal("InvertMatrix", "singular bubble block"))?;
+                    local.stiff = ks;
+                    local.force = fs;
+                }
                 ctx.default_update(&local, e)?;
             }
             ctx.default_finish_bulk_assembly()?;
@@ -383,5 +496,18 @@ mod tests {
         assert!((values[0] - 1.005).abs() < 1e-15 && (values[1] - 2.01).abs() < 1e-15);
         assert_eq!(limited(0.5, 0.1, 0.04), 0.5, "under the limit the factor stays");
         assert_eq!(max_change(&values, &prev, &[NO_DOF]), -f64::MAX);
+    }
+
+    #[test]
+    fn the_condensed_system_keeps_the_nodal_solution_of_the_full_one() {
+        // A 4 x 4 system, two nodal and two bubble dofs, with solution x.
+        let k = [4.0, 1.0, 0.5, 0.2, 1.0, 3.0, 0.3, 0.1, 0.5, 0.3, 2.0, 0.4, 0.2, 0.1, 0.4, 5.0];
+        let x = [1.0, -2.0, 0.5, 3.0];
+        let f: Vec<f64> = (0..4).map(|i| (0..4).map(|j| k[i * 4 + j] * x[j]).sum()).collect();
+        let (ks, fs) = condensate(2, &k, &f).expect("regular bubble block");
+        for i in 0..2 {
+            let r = ks[i * 2] * x[0] + ks[i * 2 + 1] * x[1];
+            assert!((r - fs[i]).abs() < 1e-12, "row {i}: {r} != {}", fs[i]);
+        }
     }
 }

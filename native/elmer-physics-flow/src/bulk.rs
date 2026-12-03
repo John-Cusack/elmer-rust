@@ -460,7 +460,7 @@ pub fn flow_bulk_local(
 /// Bubble` after the nodal ones, `Bubble` the product of the linear
 /// element's functions at opposite corners (all of them on a simplex).
 #[allow(clippy::type_complexity)]
-fn bubble_basis(etype: ElementType, phi: &[f64], dphi: &[[f64; 3]]) -> Result<(Vec<f64>, Vec<[f64; 3]>), FlowError> {
+pub(crate) fn bubble_basis(etype: ElementType, phi: &[f64], dphi: &[[f64; 3]]) -> Result<(Vec<f64>, Vec<[f64; 3]>), FlowError> {
     let n = phi.len();
     // The factors of the bubble: LinBasis indices (0-based).
     let f: &[usize] = match etype.0 {
