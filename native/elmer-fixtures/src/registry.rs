@@ -24,6 +24,10 @@ use elmer_solver::solver::procedure_of;
 use elmer_solver::{ElementAssembly, Model, Simulation, SolverFactory, SolverRegistry};
 
 use crate::adv_react_dg_p;
+use crate::blowers;
+use crate::catenary;
+use crate::sphere_bottom;
+use crate::travelling_heater as heater;
 use crate::benchmark_shell;
 use crate::block_lin_elast;
 use crate::bentonite;
@@ -115,10 +119,43 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     }),
 ];
 
+/// `GetCReal(Model % Simulation, key)` before the run: `None` when the
+/// keyword is missing.
+type SimReal<'a> = dyn FnMut(&str) -> Result<Option<f64>, String> + 'a;
+
+/// Fixtures that also read the Simulation section (`GetCReal(Model %
+/// Simulation, ...)`): `(case, library, entry, builder)`, the builder given
+/// the section's reals.
+type SimBuild = fn(Arc<dyn ModelView>, &mut SimReal<'_>) -> Udf;
+
+const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
+    ("bodydir2", "Blowers", "BlowerVelox", |m, r| Udf::Node(blowers::function(m, Arc::new(blowers::read(r)), blowers::What::Vx))),
+    ("bodydir2", "Blowers", "BlowerVeloy", |m, r| Udf::Node(blowers::function(m, Arc::new(blowers::read(r)), blowers::What::Vy))),
+    ("bodydir2", "Blowers", "BlowerVeloCond", |m, r| {
+        Udf::Node(blowers::function(m, Arc::new(blowers::read(r)), blowers::What::Cond))
+    }),
+    ("TravellingHeater", "HeatSource", "TravellingHeatSource", |m, r| {
+        Udf::Node(heater::function(m, Arc::new(heater::read(r)), heater::What::Travelling))
+    }),
+    ("TravellingHeater2", "HeatSource", "FixedHeatSource", |m, r| {
+        Udf::Node(heater::function(m, Arc::new(heater::read(r)), heater::What::Fixed))
+    }),
+    ("TravellingHeater2", "HeatSource", "TravellingSlabVelo", |m, r| {
+        Udf::Node(heater::function(m, Arc::new(heater::read(r)), heater::What::SlabVelo))
+    }),
+    ("LimitDisplacement2", "ContactBC", "SphereBottom", |m, r| {
+        Udf::Node(sphere_bottom::function(m, Arc::new(sphere_bottom::read(r))))
+    }),
+    ("RigidMeshMapperCatenary", "CatenaryCurve", "CatenaryCurve", |m, r| {
+        Udf::Node(catenary::function(m, Arc::new(catenary::read(r))))
+    }),
+];
+
 /// The `(library, entry)` pairs ported for `case`, empty when none are.
 pub fn procedures(case: &str) -> Vec<(&'static str, &'static str)> {
     let case = source_case(case);
-    FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)).collect()
+    let plain = FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2));
+    plain.chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2))).collect()
 }
 
 /// A new instance of the fixture `case` uses for `Procedure "library" "entry"`,
@@ -131,7 +168,8 @@ pub fn lookup(case: &str, library: &str, entry: &str, model: Arc<dyn ModelView>)
         .map(|f| f.3(model))
 }
 
-/// Registers every fixture of `case` into `registry` under the names the
+/// Registers every fixture of `case` (but the Simulation-reading ones,
+/// [`install_live`]) into `registry` under the names the
 /// case's SIF uses, as new instances. Returns how many were registered; zero
 /// means the case has no ported plugins.
 pub fn install(case: &str, model: Arc<dyn ModelView>, registry: &UdfRegistry) -> usize {
@@ -149,9 +187,26 @@ pub fn install(case: &str, model: Arc<dyn ModelView>, registry: &UdfRegistry) ->
 /// [`install`] with the simulation's own live model view and function
 /// registry (`Simulation::live_model`, `Backends::udfs`). Call it before
 /// `Simulation::setup`, so initial conditions can use the functions too.
+/// The Simulation-reading fixtures are installed here only, with the
+/// Simulation section's values as `GetCReal` gives them before the run.
 pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> usize {
     let model: Arc<dyn ModelView> = sim.live_model(mesh);
-    install(case, model, &sim.backends.udfs)
+    let mut n = install(case, Arc::clone(&model), &sim.backends.udfs);
+    let c = source_case(case);
+    if SIM_FIXTURES.iter().any(|f| f.0 == c) {
+        let simulation = sim.model.simulation.clone();
+        let mut creal = |k: &str| sim.creal(&simulation, k, mesh).map_err(|e| e.to_string());
+        let built: Vec<_> = SIM_FIXTURES
+            .iter()
+            .filter(|f| f.0 == c)
+            .map(|(_, lib, entry, build)| (*lib, *entry, build(Arc::clone(&model), &mut creal)))
+            .collect();
+        for (lib, entry, udf) in built {
+            sim.backends.udfs.register_fortran(lib, entry, udf);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// A solver procedure or an element assembly routine.
