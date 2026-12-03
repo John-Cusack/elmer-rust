@@ -24,21 +24,25 @@ pub struct FileMesh {
     n_bulk: usize,
 }
 
-fn rows(path: &Path) -> Result<Vec<Vec<String>>, String> {
-    Ok(std::fs::read_to_string(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .lines()
-        .map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>())
-        .filter(|l| !l.is_empty())
-        .collect())
+fn read_text(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn num<T: std::str::FromStr>(row: &[String], i: usize, what: &str) -> Result<T, String> {
+/// The non-empty lines of `text` as their whitespace-separated words,
+/// borrowed from `text`.
+fn rows(text: &str) -> Vec<Vec<&str>> {
+    text.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn num<T: std::str::FromStr>(row: &[&str], i: usize, what: &str) -> Result<T, String> {
     row.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| format!("mesh: bad {what} in `{}`", row.join(" ")))
 }
 
 /// `first` is the column of the element type; node ids follow it.
-fn elem(row: &[String], first: usize) -> Result<Elem, String> {
+fn elem(row: &[&str], first: usize) -> Result<Elem, String> {
     let nodes = row
         .get(first + 1..)
         .unwrap_or(&[])
@@ -53,11 +57,12 @@ impl FileMesh {
     /// `scale` the `Coordinate Scaling` factor (MeshUtils applies a scalar
     /// factor at load).
     pub fn read(dir: &Path, dim: usize, scale: f64) -> Result<Self, String> {
-        let coords = rows(&dir.join("mesh.nodes"))?
+        let coords = rows(&read_text(&dir.join("mesh.nodes"))?)
             .iter()
             .map(|l| Ok([scale * num::<f64>(l, 2, "x")?, scale * num::<f64>(l, 3, "y")?, scale * num::<f64>(l, 4, "z")?]))
             .collect::<Result<Vec<_>, String>>()?;
-        let bulk_rows = rows(&dir.join("mesh.elements"))?;
+        let bulk_text = read_text(&dir.join("mesh.elements"))?;
+        let bulk_rows = rows(&bulk_text);
         // Parent columns hold mesh.elements ids, which need not be 1..n.
         let mut index = std::collections::HashMap::new();
         for (i, r) in bulk_rows.iter().enumerate() {
@@ -65,7 +70,7 @@ impl FileMesh {
         }
         let mut elems = bulk_rows.iter().map(|r| elem(r, 2)).collect::<Result<Vec<_>, _>>()?;
         let n_bulk = elems.len();
-        for r in rows(&dir.join("mesh.boundary"))? {
+        for r in rows(&read_text(&dir.join("mesh.boundary"))?) {
             let mut e = elem(&r, 4)?;
             // A parent id <= 0 (`-1` on point elements) is no parent.
             for k in 0..2 {
