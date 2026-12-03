@@ -144,6 +144,9 @@ pub fn dist_solve(
 /// matrix's ILU factors, which `No Precondition Recompute` reuses).
 pub type KeptPrecond = Option<Box<dyn Preconditioner<f64>>>;
 
+/// The diagonal scaling a solve applied and its rhs scaling.
+pub type Scaling = (Vec<f64>, f64);
+
 /// [`dist_solve`] that keeps its preconditioner in `kept`, and with `reuse`
 /// solves with the one already there (IterSolve.F90:1108, `No Precondition
 /// Recompute`) instead of computing it from this matrix. Also returns the
@@ -161,7 +164,7 @@ pub fn dist_solve_kept(
     sink: Option<OutputSink>,
     kept: &mut KeptPrecond,
     reuse: bool,
-) -> Result<(SolveStats, Option<(Vec<f64>, f64)>), DistError> {
+) -> Result<(SolveStats, Option<Scaling>), DistError> {
     let n = layout.n_local();
     agree(
         comm,
