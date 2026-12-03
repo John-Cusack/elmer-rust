@@ -91,9 +91,8 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         if matches!(*k, "use piola transform" | "quadratic approximation") {
             continue;
         }
-        match sp.get(k) {
-            None | Some(Value::Logical(false)) => {}
-            Some(_) => return Err(unsupported(format!("option '{k}'"))),
+        if crate::steady::sets_refused(sp, k) {
+            return Err(unsupported(format!("option '{k}'")));
         }
     }
     if sp.logical("bubbles in global system") == Some(false) {

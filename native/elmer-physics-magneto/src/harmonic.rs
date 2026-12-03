@@ -12,7 +12,7 @@
 //! `ComputeNorm` over all real components of the interleaved variable
 //! (`[re, im]` per slot), as this solver sets no `Norm Permutation`.
 
-use elmer_core::{CsrMatrix, IterativeSolver, NullLogger, ParamMap, Params, Preconditioner, SerialComm, Value};
+use elmer_core::{CsrMatrix, IterativeSolver, NullLogger, ParamMap, Params, Preconditioner, SerialComm};
 use num_complex::Complex64;
 
 use crate::case::{has_prefix, Case};
@@ -83,9 +83,8 @@ fn angular_frequency(case: &Case, sp: &ParamMap, body: i32) -> Result<Option<f64
 
 fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable"]) {
-        match sp.get(k) {
-            None | Some(Value::Logical(false)) => {}
-            Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVHarmonicSolver option '{k}'"))),
+        if crate::steady::sets_refused(sp, k) {
+            return Err(MagnetoError::unsupported(format!("WhitneyAVHarmonicSolver option '{k}'")));
         }
     }
     // `_Init0`'s own `n:1 e:1` (elmer-run sets it) is the basis ported.
@@ -496,6 +495,7 @@ fn solve_complex(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elmer_core::Value;
 
     #[test]
     fn component_names_of_the_variable_spec() {

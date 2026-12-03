@@ -61,6 +61,16 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "nonlinear system relaxation factor",
 ];
 
+/// Whether the section sets the refused keyword `k` ([`REFUSED_SOLVER_KEYS`]):
+/// a true logical or any other value. A `Nonlinear System Relaxation
+/// Factor` of 1 is not refused: it keeps the new solution as it is.
+pub(crate) fn sets_refused(sp: &ParamMap, k: &str) -> bool {
+    match sp.get(k) {
+        None | Some(elmer_core::Value::Logical(false)) => false,
+        Some(_) => !(k == "nonlinear system relaxation factor" && sp.real(k) == Some(1.0)),
+    }
+}
+
 pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "perfect electric conductor",
     "outflow bc",
@@ -73,9 +83,8 @@ pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
 
 fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
-        match sp.get(k) {
-            None | Some(elmer_core::Value::Logical(false)) => {}
-            Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVSolver option '{k}'"))),
+        if sets_refused(sp, k) {
+            return Err(MagnetoError::unsupported(format!("WhitneyAVSolver option '{k}'")));
         }
     }
     // `_Init0`'s own `n:1 e:1` / `n:0 e:1` (elmer-run sets it) for the
@@ -404,4 +413,25 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
     }
     solved?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::Value;
+
+    #[test]
+    fn a_relaxation_factor_of_one_is_not_refused() {
+        let k = "nonlinear system relaxation factor";
+        let mut p = ParamMap::new();
+        assert!(!sets_refused(&p, k));
+        p.insert("Nonlinear System Relaxation Factor", Value::real(1.0));
+        assert!(!sets_refused(&p, k));
+        p.insert("Nonlinear System Relaxation Factor", Value::real(0.7));
+        assert!(sets_refused(&p, k));
+        p.insert("Use Tree Gauge", Value::Logical(false));
+        assert!(!sets_refused(&p, "use tree gauge"));
+        p.insert("Use Tree Gauge", Value::Logical(true));
+        assert!(sets_refused(&p, "use tree gauge"));
+    }
 }
