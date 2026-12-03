@@ -349,7 +349,7 @@ pub fn refine_mesh(
     let mut error_limit = p.real("adaptive error limit").unwrap_or(0.5);
     // With recovery the estimate is compared with the limit, then the limit
     // is spread over the elements.
-    let recovery_conv = with_recovery.then(|| error_estimate < error_limit);
+    let recovery_conv = with_recovery.then_some(error_estimate < error_limit);
     if with_recovery {
         error_limit /= (n as f64).sqrt();
     }

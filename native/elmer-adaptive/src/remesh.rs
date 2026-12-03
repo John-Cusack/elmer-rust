@@ -56,6 +56,9 @@ pub(crate) fn check(p: &elmer_core::ParamMap, sim: &elmer_core::ParamMap, temper
 
 /// `HValueF`: the desired size at the nodes whose error is above `100 AEPS`
 /// (`-1` elsewhere).
+// `MIN` then `MAX`, not `clamp`: a NaN ratio goes to the upper bound as
+// before instead of propagating.
+#[allow(clippy::manual_clamp)]
 fn desired_h(inp: &RemeshInput<'_>) -> Vec<f64> {
     let mut out = vec![-1.0f64; inp.hvalue.len()];
     for (i, o) in out.iter_mut().enumerate() {
@@ -121,7 +124,8 @@ pub(crate) fn external_remesh(ctx: &mut SolverCtx<'_>, inp: &RemeshInput<'_>) ->
     let mut s = String::new();
     let _ = writeln!(s, "{}", list_int(hf.iter().filter(|&&h| h > 0.0).count()));
     for (i, &h) in hf.iter().enumerate() {
-        if !(h > 0.0) {
+        // Not positive, NaN included.
+        if h.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         let x = ctx.mesh.coord(i as u32);
