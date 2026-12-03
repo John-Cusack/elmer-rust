@@ -310,7 +310,11 @@ impl Solver for Reynolds {
             None => 1.0,
         };
         let iterations = p.integer("nonlinear system max iterations").unwrap_or(1).max(1);
+        // `Mesh % MeshDim` for NormalVector, `CoordinateSystemDimension()`
+        // for the gradient sums: a surface mesh in `Cartesian 3D` sums over z.
         let cdim = ctx.mesh.dim();
+        let coord_dim = elmer_fe::CoordinateSystem::from_keyword(ctx.simulation_params().string("coordinate system"), cdim)
+            .map_or(cdim, |c| c.dim);
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut be = BasisEval::default();
         ctx.info(CALLER, "-------------------------------------------------", 5);
@@ -357,7 +361,7 @@ impl Solver for Reynolds {
                 }
                 let boundary = e.0 as usize >= ctx.mesh.n_bulk();
                 let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| fatal("no FE backend"))?;
-                let dim = cdim;
+                let dim = coord_dim;
                 let mut local = LocalSystem::zeros(n);
                 let mut mass = vec![0.0; n * n];
                 for qp in fe.quadrature.gauss_points(etype, None) {
