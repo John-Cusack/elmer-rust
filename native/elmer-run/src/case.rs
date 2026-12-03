@@ -720,7 +720,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 29] = [
+    const P_DOFS: [(&str, &str); 31] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
@@ -742,6 +742,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("poissonml", "poissonsolver"),
         ("modelpde", "advdiffsolver"),
         ("modelpdesplitted", "advdiffsolver"),
+        ("modelpdethreaded", "advdiffsolver"),
+        ("modelpdeevol", "advdiffsolver"),
         ("singleelements", "singleelements"),
         ("modelmixedpoisson", "mixedpoisson"),
         ("facefeinterpolationtest", "bestapproximationsolver"),

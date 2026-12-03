@@ -18,7 +18,8 @@
 //! counts come from the solver's dof layout (`elmer-pdofs`, through
 //! `SolverCtx::solver_dofs`); without one the element is nodal Lagrange.
 //!
-//! `ModelPDEthreaded/ModelPDEthreaded.F90` is the same solver in one
+//! `ModelPDEthreaded/ModelPDEthreaded.F90` (and `ModelPDEevol`, the same
+//! source) is the same solver in one
 //! routine: its loop over the nonlinear iterations is the one above, and
 //! its `LocalMatrixVec` assembles the same forms with the vectorised
 //! `LinearForms_*` kernels (the coefficients projected to the Gauss points
