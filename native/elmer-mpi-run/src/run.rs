@@ -180,6 +180,30 @@ impl elmer_solver::NodeInterface for ParNodes {
     }
 }
 
+/// [`elmer_solver::ParMatrixVector`] over the thread's [`RankContext`]:
+/// the matrix's split form ([`elmer_dist::DistCsr`], with the dofs per node
+/// it was registered with) times the owned part of `x`, less the rhs summed
+/// to the owners ([`elmer_dist::DofLayout::sum_to_owned`]).
+struct ParMatVec;
+
+impl elmer_solver::ParMatrixVector for ParMatVec {
+    fn owned_residual(&self, a: &elmer_core::CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError> {
+        let ctx = RankContext::current().ok_or_else(|| unsupported("a parallel matrix product outside a partitioned run"))?;
+        let layout = ctx.layout_of(a).map_err(crate::backend::dist_err)?;
+        let m = elmer_dist::DistCsr::from_local(&*ctx.ex, &layout, a).map_err(crate::backend::dist_err)?;
+        let m = m.with_ndeg(ctx.dofs_of(a));
+        let b_own = layout.sum_to_owned(&*ctx.ex, b);
+        let x_own = layout.gather_owned(x);
+        let mut y = vec![0.0; x_own.len()];
+        m.matvec(&*ctx.ex, &x_own, &mut y);
+        let mut r = vec![0.0; layout.n_local()];
+        for ((&i, yi), bi) in layout.owned().iter().zip(&y).zip(&b_own) {
+            r[i as usize] = yi - bi;
+        }
+        Ok(r)
+    }
+}
+
 /// [`elmer_solver::PointExchange`] over the thread's [`RankContext`]: the
 /// bounding boxes to every rank, each rank's unfound points to the ranks
 /// whose box holds them, the values found back (InterpolateMeshToMesh.F90).
@@ -540,6 +564,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         sim.add_solver_mesh(&name, Arc::new(m));
     }
     sim.backends.points = Some(Box::new(ParPoints));
+    sim.backends.matvec = Some(Box::new(ParMatVec));
     sim.set_matc(Rc::new(SifMatc));
     sim.backends.assembly = Some(Box::new(ParAssembly));
     sim.backends.linear = linear_registry();

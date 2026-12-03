@@ -547,6 +547,9 @@ pub struct Backends {
     /// Point evaluation on the other partitions (the parallel part of
     /// `InterpolateMeshToMesh`); `None` in a serial run.
     pub points: Option<Box<dyn PointExchange>>,
+    /// The split matrix-vector product of a partitioned run; `None` in a
+    /// serial run.
+    pub matvec: Option<Box<dyn ParMatrixVector>>,
 }
 
 /// The parallel part of `InterpolateMeshToMesh` (InterpolateMeshToMesh.F90):
@@ -604,6 +607,19 @@ pub trait NodeInterface: Send + Sync {
     fn max_shared(&self, v: &mut [f64]) -> Result<(), SolverError>;
 }
 
+/// `ParallelInitSolve` and `ParallelMatrixVector(A, x, y, Update=.TRUE.)`
+/// of a partitioned run, as `CalculateLoads` uses them
+/// (SolveCore.F90:419-490).
+pub trait ParMatrixVector: Send + Sync {
+    /// A local-length vector that holds, at each dof this rank owns, the
+    /// split matrix's product (`SParMatrixVector`: the owned rows summed over
+    /// the partitions, then the interface parts the other ranks send) less
+    /// the rhs summed over the dof's copies (`ExchangeRHSIf`), and zero at
+    /// the others. `a` is a matrix registered for the partitioned solve, with
+    /// the values to multiply by (`BulkValues` or `Values`). Collective.
+    fn owned_residual(&self, a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError>;
+}
+
 /// The three places the library calls into mortar contact during a
 /// solver's nonlinear iteration (DefUtils.F90). The backend keeps its own
 /// per-solver state.
@@ -649,6 +665,7 @@ impl Default for Backends {
             nodes: None,
             eigen: None,
             points: None,
+            matvec: None,
         }
     }
 }

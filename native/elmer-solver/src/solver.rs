@@ -3389,7 +3389,7 @@ pub(crate) fn solve_linear(
                         .map(|s| matches!(s.status, elmer_core::SolveStatus::Converged))
                         .map_err(SolverError::from)
                 });
-                solver.after_solve(matrix);
+                solver.after_solve(matrix, b);
                 r
             }
             }

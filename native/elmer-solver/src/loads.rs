@@ -407,16 +407,18 @@ impl Simulation {
             (&sys.matrix.values[..], &sys.rhs[..n])
         };
         let mut r = residual(&sys.matrix, values, x, rhs);
-        // In a partitioned run (a solver numbered by nodes): the product of
-        // the summed matrix less the owner's own rhs on owned rows, zero on
-        // the others, then summed, so every copy has the owner's load
-        // (ParallelMatrixVector, ParallelSumVector).
+        // In a partitioned run (a solver numbered by nodes): on the owned
+        // rows the split matrix's product less the rhs summed over the
+        // copies (ParallelInitSolve, whose ExchangeRHSIf adds the other
+        // holders' rhs into the owner's; ParallelMatrixVector), zero on the
+        // others, then summed, so every copy has the owner's load
+        // (ParallelSumVector, SolveCore.F90:419-490). Without the split
+        // product (a matrix with rows past the solver's dofs), each rank's
+        // own product summed over the copies stands in for it.
         if let (Some(nodes), Some(owned), Some(perm), None) =
             (&self.backends.nodes, self.node_owned(), slot.perm.as_deref(), slot.solver_dofs())
         {
             let dofs = self.vars.by_id(id).dofs;
-            let zero = vec![0.0; n];
-            let mut y = residual(&sys.matrix, values, x, &zero);
             let mut v = vec![0.0; perm.len()];
             let mut each_dof = |y: &mut [f64], f: &dyn Fn(usize, f64) -> f64| -> Result<(), SolverError> {
                 for k in 0..dofs {
@@ -432,10 +434,28 @@ impl Simulation {
                 }
                 Ok(())
             };
-            each_dof(&mut y, &|_, a| a)?;
-            for (i, yi) in y.iter_mut().enumerate() {
-                *yi -= rhs[i];
-            }
+            let mut y = match &self.backends.matvec {
+                Some(mv) if sys.matrix.nrows == n => {
+                    if std::ptr::eq(values, &sys.matrix.values[..]) {
+                        mv.owned_residual(&sys.matrix, x, rhs)?
+                    } else {
+                        let mut a = sys.matrix.clone();
+                        a.values.copy_from_slice(values);
+                        mv.owned_residual(&a, x, rhs)?
+                    }
+                }
+                _ => {
+                    let zero = vec![0.0; n];
+                    let mut y = residual(&sys.matrix, values, x, &zero);
+                    each_dof(&mut y, &|_, a| a)?;
+                    let mut b = rhs.to_vec();
+                    each_dof(&mut b, &|_, a| a)?;
+                    for (yi, bi) in y.iter_mut().zip(&b) {
+                        *yi -= bi;
+                    }
+                    y
+                }
+            };
             each_dof(&mut y, &|node, a| if owned[node] { a } else { 0.0 })?;
             r = y;
         }

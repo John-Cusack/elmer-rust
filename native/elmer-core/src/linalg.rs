@@ -75,11 +75,12 @@ pub trait IterativeSolver<T: Scalar = f64> {
         comm: &dyn Communicator,
     ) -> Result<SolveStats, LinalgError>;
 
-    /// Called with the system's own matrix after [`solve`](Self::solve). A
-    /// solver that scaled a copy of it (a partitioned run's
-    /// `ScaleLinearSystem`) leaves on it what `BackScaleLinearSystem` leaves
-    /// on Elmer's matrix, scaled and back in place. Default: nothing.
-    fn after_solve(&mut self, _a: &mut CsrMatrix<T>) {}
+    /// Called with the system's own matrix and rhs after
+    /// [`solve`](Self::solve). A solver that scaled copies of them (a
+    /// partitioned run's `ScaleLinearSystem`) leaves on them what
+    /// `BackScaleLinearSystem` leaves on Elmer's, scaled and back in place.
+    /// Default: nothing.
+    fn after_solve(&mut self, _a: &mut CsrMatrix<T>, _b: &mut [T]) {}
 }
 
 pub trait DirectSolver<T: Scalar = f64> {
