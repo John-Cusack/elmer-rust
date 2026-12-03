@@ -133,7 +133,7 @@ for c in ${cases//,/ }; do
         # Equal eigenvalues leave the modes' rotation free: eigen.py grades
         # those clusters by subspace and every other mode at its Tier-A bar.
         g=$ref/$c/run
-        rels=$(cd "$g" && find . -name 'case.result*' | sed 's|^\./||' | sort -V | paste -sd,)
+        rels=$(cd "$g" && find . -name 'case.result*' ! -name '*.pos' | sed 's|^\./||' | sort -V | paste -sd,)
         : > "$w/grade-$r.fields"
         for f in ${rels//,/ }; do
           "$oracle" grade-fields "$g/$f" "$w/$f" --tolerances "$ref/tolerances.json" --test "$c" --file "$f" >> "$w/grade-$r.fields" || true
