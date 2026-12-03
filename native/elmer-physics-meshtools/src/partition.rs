@@ -5,12 +5,13 @@
 //! under `<Output Directory>/partitioning.<n>`, and the solver's variable is
 //! set to each node's partition.
 //!
-//! Ported is the path with one bulk set and no boundary sets: no `Partition
-//! Set` in a boundary condition or equation, no `Partition Connected BCs`,
-//! no equation balance or interface, partitioned `uniform`ly
-//! (`ClusterElementsUniform`) or `directional`ly
-//! (`ClusterElementsByDirection`, ClusteringMethods.F90). The rest is
-//! refused as unsupported.
+//! Ported are boundary sets (`Partition Set` in a boundary condition, merged
+//! with `Partition Mesh Merge Boundaries` and extended by `Partition Mesh
+//! Extend Layers`) and one bulk set (no `Partition Set` in an equation),
+//! partitioned `uniform`ly (`ClusterElementsUniform`) or `directional`ly
+//! (`ClusterElementsByDirection`, ClusteringMethods.F90). Equation sets,
+//! balance and interface, connected BCs, halos, coordinate transformations
+//! and node clustering are refused as unsupported.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -73,8 +74,8 @@ fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("{SERIAL}: {what}"))
 }
 
-/// `PartitionMeshSerial` with no boundary sets: the partition (1-based) of
-/// every element, bulk then boundary (`Mesh % RePartition`).
+/// `PartitionMeshSerial`: the partition (1-based) of every element, bulk
+/// then boundary (`Mesh % RePartition`).
 fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Result<Vec<i32>, SolverError> {
     let model = &ctx.sim.model;
     let sim = &model.simulation;
@@ -84,11 +85,16 @@ fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Re
     if sim.logical("partition equation interface") == Some(true) {
         return Err(unsupported("Partition Equation Interface"));
     }
-    if model.boundary_conditions.iter().any(|bc| bc.get("partition set").is_some()) {
-        return Err(unsupported("boundary sets (Partition Set in a Boundary Condition)"));
+    if sim.logical("boundary partition halo master") == Some(true) {
+        return Err(unsupported("Boundary Partition Halo Master"));
     }
     if params.logical("partition connected bcs") == Some(true) {
         return Err(unsupported("Partition Connected BCs"));
+    }
+    for k in ["boundary partition halo", "boundary bounding box halo"] {
+        if params.logical(k) == Some(true) {
+            return Err(unsupported(k));
+        }
     }
     if model.equations.iter().any(|eq| eq.integer("partition set").is_some_and(|k| k > 0)) {
         return Err(unsupported("bulk sets (Partition Set in an Equation)"));
@@ -97,37 +103,106 @@ fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Re
         return Err(unsupported("Discontinuous Galerkin halo"));
     }
     let mesh = ctx.mesh;
-    let n = mesh.n_bulk() + mesh.n_boundary();
-    // `InitializeBulkElementSet` without equation sets: every element is in
-    // the one set, boundary elements included.
-    let cand = vec![true; n];
+    let nb = mesh.n_bulk();
+    let n = nb + mesh.n_boundary();
     let mut part = vec![0i32; n];
-    partition_mesh_part(ctx, params, &cand, &mut part)?;
+    let mut set = vec![0i32; n];
+    let mut offsets = Offsets::default();
+
+    // `InitializeBoundaryElementSet`: the boundary elements of a BC with a
+    // `Partition Set`.
+    let mut bc_part = vec![0i32; model.boundary_conditions.len()];
+    let mut parameter_ind = std::collections::HashMap::new();
+    for (bc_id, bc) in model.boundary_conditions.iter().enumerate() {
+        if let Some(k) = bc.integer("partition set") {
+            bc_part[bc_id] = k;
+            parameter_ind.insert(k, bc_id);
+        }
+    }
+    let boundary_sets = bc_part.iter().copied().max().unwrap_or(0).max(0);
+    if boundary_sets > 0 {
+        for t in nb..n {
+            let el = mesh.element(ElemId(t as u32));
+            if let Some(bc) = model.bc_of_tag(el.tag) {
+                if bc_part[bc - 1] > 0 {
+                    set[t] = bc_part[bc - 1];
+                }
+            }
+        }
+        for set_no in 1..=boundary_sets {
+            let local = parameter_ind.get(&set_no).map(|&bc| &model.boundary_conditions[bc]);
+            partition_mesh_part(ctx, params, &set, set_no, local, true, &mut part, &mut offsets)?;
+        }
+        if params.logical("partition mesh merge boundaries") == Some(true) {
+            merge_joined_partitions(mesh, &mut part, true);
+            offsets.part = part.iter().copied().max().unwrap_or(0);
+            offsets.bc = offsets.part;
+        }
+        inherit_boundary_to_bulk_part(mesh, &mut part);
+        extend_boundary_part(mesh, params, &mut part, true);
+    }
+
+    // `InitializeBulkElementSet` without equation sets: every element not
+    // yet in a partition is in the one bulk set, boundary elements included.
+    for (s, &p) in set.iter_mut().zip(&part) {
+        *s = if p == 0 { boundary_sets + 1 } else { 0 };
+    }
+    partition_mesh_part(ctx, params, &set, boundary_sets + 1, None, false, &mut part, &mut offsets)?;
     inherit_bulk_to_boundary_part(mesh, &mut part);
     Ok(part)
 }
 
-/// `PartitionMeshPart(SetNo, NULL, .FALSE., PartOffset = 0, PartOffsetBC = 0)`.
-fn partition_mesh_part(ctx: &SolverCtx<'_>, params: &ParamMap, cand: &[bool], part: &mut [i32]) -> Result<(), SolverError> {
+/// `PartOffset` and `PartOffsetBC`.
+#[derive(Default)]
+struct Offsets {
+    part: i32,
+    bc: i32,
+}
+
+/// `PartitionMeshPart(SetNo, LocalParams, IsBoundary, PartOffset, PartOffsetBC)`.
+#[allow(clippy::too_many_arguments)]
+fn partition_mesh_part(
+    ctx: &SolverCtx<'_>,
+    params: &ParamMap,
+    set: &[i32],
+    set_no: i32,
+    local: Option<&ParamMap>,
+    is_boundary: bool,
+    part: &mut [i32],
+    offsets: &mut Offsets,
+) -> Result<(), SolverError> {
     let mesh = ctx.mesh;
     let nbulk = mesh.n_bulk();
+    let cand: Vec<bool> = set.iter().map(|&s| s == set_no).collect();
     let no_cand = cand.iter().filter(|&&c| c).count();
+    ctx.info(SERIAL, &format!("Doing element set: {set_no}"), 4);
     ctx.info(SERIAL, &format!("Number of elements in set: {no_cand}"), 4);
     if no_cand == 0 {
         return Ok(());
     }
-    let method = params.string("partitioning method").map(str::to_ascii_lowercase);
-    let mut no_partitions = params.integer("number of partitions").unwrap_or(0);
+    // A keyword of the set's own section, else of the solver (with the
+    // `Boundary ` prefix for a boundary set).
+    let own = |k: &str| local.and_then(|l| l.get(k)).is_some();
+    let global = |k: &str| if is_boundary { format!("boundary {k}") } else { k.to_string() };
+    let method = local
+        .and_then(|l| l.string("partitioning method"))
+        .or_else(|| params.string(&global("partitioning method")))
+        .map(str::to_ascii_lowercase);
+    let mut no_partitions = if own("number of partitions") {
+        local.and_then(|l| l.integer("number of partitions")).unwrap_or(0)
+    } else if is_boundary {
+        params.integer("boundary number of partitions").unwrap_or(0)
+    } else {
+        params.integer("number of partitions").map_or(0, |k| k - offsets.bc)
+    };
     if no_partitions == 0 {
-        if let (Some("uniform" | "directional"), Some(Value::Integer(divs))) =
-            (method.as_deref(), params.get("partitioning divisions"))
-        {
+        if let (Some("uniform" | "directional"), Some(divs)) = (method.as_deref(), int_array(params, "partitioning divisions")) {
             no_partitions = divs.iter().map(|&d| d.max(1)).product();
         }
     }
     if no_partitions == 0 {
         // `ParEnv % PEs - PartOffsetBC` on one processor.
-        no_partitions = 1;
+        no_partitions = if is_boundary { 1 } else { 1 - offsets.bc };
     }
     if let Some(frac) = ctx.creal(params, "boundary partitioning maximum fraction")? {
         if no_cand as f64 <= frac * nbulk as f64 {
@@ -137,9 +212,13 @@ fn partition_mesh_part(ctx: &SolverCtx<'_>, params: &ParamMap, cand: &[bool], pa
         }
     }
     if no_partitions == 1 {
-        for (p, &c) in part.iter_mut().zip(cand) {
+        offsets.part += 1;
+        if is_boundary {
+            offsets.bc = offsets.part;
+        }
+        for (p, &c) in part.iter_mut().zip(&cand) {
             if c {
-                *p = 1;
+                *p = offsets.part;
             }
         }
         return Ok(());
@@ -147,19 +226,147 @@ fn partition_mesh_part(ctx: &SolverCtx<'_>, params: &ParamMap, cand: &[bool], pa
     let Some(method) = method else {
         return Err(SolverError::fatal(SERIAL, "Undefined > Partitioning Method < e.g. \"uniform\", \"directional\""));
     };
-    if params.get("partitioning coordinate transformation").is_some() {
+    if own("partitioning coordinate transformation") || params.get(&global("partitioning coordinate transformation")).is_some() {
         return Err(unsupported("Partitioning Coordinate Transformation"));
     }
+    let nodes_key = if is_boundary { "boundary partition nodes" } else { "partition nodes" };
+    let set_nodes = if own("partition nodes") {
+        local.and_then(|l| l.logical("partition nodes"))
+    } else {
+        params.logical(nodes_key)
+    } == Some(true);
     ctx.info(SERIAL, &format!("Using partitioning method: {method}"), 4);
     match method.as_str() {
-        "directional" if params.logical("partition nodes") == Some(true) => {
-            return Err(unsupported("Partition Nodes (ClusterNodesByDirection)"))
-        }
-        "directional" => cluster_elements_by_direction(params, mesh, part, cand)?,
-        "uniform" => cluster_elements_uniform(params, mesh, part, cand)?,
+        "directional" if set_nodes => return Err(unsupported("Partition Nodes (ClusterNodesByDirection)")),
+        "directional" => cluster_elements_by_direction(params, mesh, part, &cand)?,
+        "uniform" => cluster_elements_uniform(params, mesh, part, &cand)?,
         m => return Err(unsupported(&format!("Partitioning Method {m}"))),
     }
+    // The offset goes on the bulk elements of the set only.
+    if offsets.part > 0 {
+        for t in (0..nbulk).filter(|&t| cand[t]) {
+            part[t] += offsets.part;
+        }
+    }
+    offsets.part = part.iter().copied().max().unwrap_or(0);
+    if is_boundary {
+        offsets.bc = offsets.part;
+    }
     Ok(())
+}
+
+/// `InheritBoundaryToBulkPart`: an unpartitioned parent takes the partition
+/// of its boundary element; of several, the first.
+fn inherit_boundary_to_bulk_part(mesh: &dyn MeshView, part: &mut [i32]) {
+    let nb = mesh.n_bulk();
+    for t in nb..nb + mesh.n_boundary() {
+        let bound_part = part[t];
+        if bound_part == 0 {
+            continue;
+        }
+        for p in mesh.element(ElemId(t as u32)).parents.iter().flatten() {
+            let e = p.0 as usize;
+            if part[e] == 0 {
+                part[e] = bound_part;
+            }
+        }
+    }
+}
+
+/// `ExtendBoundaryPart(StartFromBC)`: `Partition Mesh Extend Layers` layers
+/// of bulk elements around each partition join it, an element touching
+/// several the one it shares most nodes with.
+fn extend_boundary_part(mesh: &dyn MeshView, params: &ParamMap, part: &mut [i32], start_from_bc: bool) {
+    let layers = params.integer("partition mesh extend layers").unwrap_or(0);
+    if layers <= 0 {
+        return;
+    }
+    let nb = mesh.n_bulk();
+    let n = nb + mesh.n_boundary();
+    let number_of_parts = part.iter().copied().max().unwrap_or(0);
+    let mut bc_first = start_from_bc;
+    let mut active = vec![false; mesh.n_nodes()];
+    let mut ref_hits = vec![0usize; nb];
+    for _ in 0..layers {
+        ref_hits.iter_mut().for_each(|r| *r = 0);
+        for test_part in 1..=number_of_parts {
+            active.iter_mut().for_each(|a| *a = false);
+            // Only the first partition of the first layer starts from the
+            // boundary elements.
+            let from = if bc_first { nb..n } else { 0..nb };
+            bc_first = false;
+            for t in from.filter(|&t| part[t] == test_part) {
+                for &k in mesh.element(ElemId(t as u32)).nodes {
+                    active[k as usize] = true;
+                }
+            }
+            for t in 0..nb {
+                if part[t] > 0 {
+                    continue;
+                }
+                let hits = mesh.element(ElemId(t as u32)).nodes.iter().filter(|&&k| active[k as usize]).count();
+                if hits == 0 {
+                    continue;
+                }
+                if number_of_parts > 1 {
+                    if hits <= ref_hits[t] {
+                        continue;
+                    }
+                    ref_hits[t] = hits;
+                }
+                part[t] = -test_part;
+            }
+        }
+        part.iter_mut().for_each(|p| *p = p.abs());
+    }
+}
+
+/// `MergeJoinedPartitions(IsBoundary)`: partitions whose elements share a
+/// node become one, numbered as the lowest of them.
+fn merge_joined_partitions(mesh: &dyn MeshView, part: &mut [i32], is_boundary: bool) {
+    let nb = mesh.n_bulk();
+    let n = nb + mesh.n_boundary();
+    let range = if is_boundary { nb..n } else { 0..nb };
+    let max_part = part.iter().copied().max().unwrap_or(0).max(0) as usize;
+    let mut coupling = vec![vec![false; max_part + 1]; max_part + 1];
+    let mut flag = vec![false; mesh.n_nodes()];
+    for i in 1..=max_part {
+        flag.iter_mut().for_each(|f| *f = false);
+        for t in range.clone().filter(|&t| part[t] == i as i32) {
+            for &k in mesh.element(ElemId(t as u32)).nodes {
+                flag[k as usize] = true;
+            }
+        }
+        for t in range.clone() {
+            let j = part[t];
+            if j > i as i32 {
+                let j = j as usize;
+                if coupling[i][j] {
+                    continue;
+                }
+                if mesh.element(ElemId(t as u32)).nodes.iter().any(|&k| flag[k as usize]) {
+                    coupling[i][j] = true;
+                    coupling[j][i] = true;
+                }
+            }
+        }
+    }
+    if !coupling.iter().flatten().any(|&c| c) {
+        return;
+    }
+    let mut map: Vec<i32> = (0..=max_part as i32).collect();
+    for i in 1..=max_part {
+        for j in i + 1..=max_part {
+            if coupling[i][j] && map[i] != map[j] {
+                map[j] = map[i];
+            }
+        }
+    }
+    // Through the last boundary element either way (a bulk merge maps the
+    // boundary elements too).
+    for p in part[range.start..].iter_mut().filter(|p| **p > 0) {
+        *p = map[*p as usize];
+    }
 }
 
 /// A constant integer array keyword, `None` when absent.
@@ -481,6 +688,96 @@ fn write_mesh_to_disk_partitioned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elmer_core::{ElementRef, ElementType};
+
+    /// `m x m` unit quads on the unit square, then the bottom edge's
+    /// `m` boundary lines (tag 1).
+    struct Grid {
+        m: usize,
+        elements: Vec<Vec<u32>>,
+    }
+
+    impl Grid {
+        fn new(m: usize) -> Self {
+            let id = |i: usize, j: usize| (j * (m + 1) + i) as u32;
+            let mut elements = Vec::new();
+            for j in 0..m {
+                for i in 0..m {
+                    elements.push(vec![id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]);
+                }
+            }
+            for i in 0..m {
+                elements.push(vec![id(i, 0), id(i + 1, 0)]);
+            }
+            Grid { m, elements }
+        }
+    }
+
+    impl MeshView for Grid {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn n_nodes(&self) -> usize {
+            (self.m + 1) * (self.m + 1)
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            let k = node as usize;
+            let h = 1.0 / self.m as f64;
+            [(k % (self.m + 1)) as f64 * h, (k / (self.m + 1)) as f64 * h, 0.0]
+        }
+        fn n_bulk(&self) -> usize {
+            self.m * self.m
+        }
+        fn n_boundary(&self) -> usize {
+            self.m
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            let t = e.0 as usize;
+            let nb = self.n_bulk();
+            ElementRef {
+                etype: ElementType(if t < nb { 404 } else { 202 }),
+                nodes: &self.elements[t],
+                tag: 1,
+                parents: if t < nb { [None, None] } else { [Some(ElemId((t - nb) as u32)), None] },
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_clusters_by_bounding_box_cell() {
+        let g = Grid::new(4);
+        let mut p = ParamMap::new();
+        p.insert("Partitioning Divisions", Value::Integer(vec![2, 2, 1]));
+        let mut part = vec![0; 20];
+        cluster_elements_uniform(&p, &g, &mut part, &[true; 20]).unwrap();
+        // `(Ix - 1) * Dy + Iy`: x picks the pair of cells.
+        assert_eq!(&part[..4], &[1, 1, 3, 3]);
+        assert_eq!(&part[12..16], &[2, 2, 4, 4]);
+        // The bottom lines' centres lie on y = 0, in the first row of cells.
+        assert_eq!(&part[16..], &[1, 1, 3, 3]);
+        part[16] = 4;
+        inherit_bulk_to_boundary_part(&g, &mut part);
+        assert_eq!(part[16], 1);
+        let nl = neighbour_list(&g, &part);
+        // The centre node: elements 6 (part 1), 7 (part 3), 10, 11.
+        assert_eq!(nl[12], vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn extend_layers_grow_a_boundary_partition() {
+        let g = Grid::new(4);
+        let mut part = vec![0; 20];
+        part[16..].fill(1);
+        inherit_boundary_to_bulk_part(&g, &mut part);
+        assert_eq!(&part[..5], &[1, 1, 1, 1, 0]);
+        let mut p = ParamMap::new();
+        p.insert("Partition Mesh Extend Layers", Value::Integer(vec![1]));
+        extend_boundary_part(&g, &p, &mut part, true);
+        // From the boundary nodes only: the first row again, not the second.
+        assert_eq!(&part[4..8], &[0, 0, 0, 0]);
+        extend_boundary_part(&g, &p, &mut part, false);
+        assert_eq!(&part[4..12], &[1, 1, 1, 1, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn es17_10_matches_fortran() {
