@@ -58,8 +58,8 @@ pub fn parse_ctest(text: &str) -> Vec<QuickTest> {
 pub enum Suite {
     /// `ctest -L quick`.
     Quick,
-    /// Every `fem/tests` test without the `quick` label (`ctest -LE quick`)
-    /// whose directory is in the held-out lane tree.
+    /// Every `fem/tests` test without the `quick` label whose directory is
+    /// in the held-out lane tree.
     NonQuick,
 }
 
@@ -69,13 +69,6 @@ impl Suite {
             "quick" => Some(Suite::Quick),
             "nonquick" => Some(Suite::NonQuick),
             _ => None,
-        }
-    }
-
-    fn ctest_args(self) -> [&'static str; 2] {
-        match self {
-            Suite::Quick => ["-L", "quick"],
-            Suite::NonQuick => ["-LE", "quick"],
         }
     }
 }
@@ -131,11 +124,61 @@ pub fn list_unsealed(build_dir: &Path, lane_tree: &Path, cache: &Path) -> Result
     }
     let tests = match std::fs::read_to_string(cache) {
         Ok(t) => parse_ctest(&t),
-        Err(_) => parse_ctest(&ctest_listing(build_dir, Suite::NonQuick.ctest_args())?),
+        Err(_) => registered(&build_dir.join("fem/tests"))?,
     };
     let kept = unsealed(tests, lane_tree);
     std::fs::write(cache, render_ctest(&kept)).map_err(|e| format!("{}: {e}", cache.display()))?;
     Ok(kept)
+}
+
+/// The tests registered in `<dir>/*/CTestTestfile.cmake`, as `ctest -N -V`
+/// would list them. Reading the files writes nothing, where `ctest -N`
+/// leaves `Testing/Temporary/LastTest.log` in the build tree.
+pub fn registered(dir: &Path) -> Result<Vec<QuickTest>, String> {
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path().join("CTestTestfile.cmake"))
+        .filter(|p| p.is_file())
+        .collect();
+    subdirs.sort();
+    let mut tests = Vec::new();
+    for f in subdirs {
+        let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        tests.extend(parse_testfile(&text));
+    }
+    Ok(tests)
+}
+
+/// The `add_test` / `set_tests_properties` pairs of one `CTestTestfile.cmake`.
+pub fn parse_testfile(text: &str) -> Vec<QuickTest> {
+    let mut tests: Vec<QuickTest> = Vec::new();
+    for (name, args) in crate::stage::calls(text) {
+        match name.as_str() {
+            "add_test" if args.len() > 1 => {
+                let command = format!("\"{}\"", args[1..].join("\" \""));
+                tests.push(QuickTest {
+                    name: args[0].clone(),
+                    work_dir: PathBuf::new(),
+                    source_dir: PathBuf::from(define(&command, "TEST_SOURCE").unwrap_or("")),
+                    nprocs: define(&command, "MPIEXEC_NTASKS").and_then(|n| n.parse().ok()).unwrap_or(1),
+                    labels: vec![],
+                });
+            }
+            "set_tests_properties" => {
+                let Some(t) = args.first().and_then(|n| tests.iter_mut().find(|t| &t.name == n)) else { continue };
+                for pair in args[1..].windows(2) {
+                    match pair[0].as_str() {
+                        "LABELS" => t.labels = pair[1].split(';').filter(|l| !l.is_empty()).map(str::to_string).collect(),
+                        "WORKING_DIRECTORY" => t.work_dir = PathBuf::from(&pair[1]),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tests
 }
 
 /// The tests of `tests` whose `fem/tests` directory the lane tree holds,
@@ -206,6 +249,23 @@ Labels: quick parallel
         assert_eq!(t[0].nprocs, 1);
         assert_eq!(t[0].labels, ["heateq", "quick", "serial"]);
         assert_eq!((t[1].name.as_str(), t[1].nprocs), ("Foo_np2", 2));
+    }
+
+    #[test]
+    fn reads_ctest_testfiles() {
+        let text = r#"# CMake generated Testfile for
+add_test(Foo_np2 "/usr/bin/cmake" "-DTEST_SOURCE=/src/fem/tests/Foo" "-DMPIEXEC_PREFLAGS=" "-DMPIEXEC_NTASKS=2" "-P" "/src/fem/tests/Foo/runtest.cmake")
+set_tests_properties(Foo_np2 PROPERTIES  LABELS "parallel;mortar" PROCESSORS "2" WORKING_DIRECTORY "/b/fem/tests/Foo" _BACKTRACE_TRIPLES "a;89;ADD_TEST")
+add_test(Foo "/usr/bin/cmake" "-DTEST_SOURCE=/src/fem/tests/Foo" "-P" "/src/fem/tests/Foo/runtest.cmake")
+set_tests_properties(Foo PROPERTIES  LABELS "quick;serial" WORKING_DIRECTORY "/b/fem/tests/Foo")
+"#;
+        let t = parse_testfile(text);
+        assert_eq!(t.len(), 2);
+        assert_eq!((t[0].name.as_str(), t[0].nprocs), ("Foo_np2", 2));
+        assert_eq!(t[0].source_dir, PathBuf::from("/src/fem/tests/Foo"));
+        assert_eq!(t[0].work_dir, PathBuf::from("/b/fem/tests/Foo"));
+        assert_eq!(t[0].labels, ["parallel", "mortar"]);
+        assert_eq!((t[1].nprocs, t[1].labels.as_slice()), (1, &["quick".to_string(), "serial".to_string()][..]));
     }
 
     /// Only directories the lane tree holds survive, quick tests never do,
