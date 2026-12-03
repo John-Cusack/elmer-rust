@@ -24,8 +24,6 @@ const UNSUPPORTED_PRESENT: &[&str] = &[
     "active eigenmodes",
     "number of eigenmodes",
     "active constraint modes",
-    "scalar field 1 complement",
-    "vector field 1 complement",
     "tensor field 1",
 ];
 
@@ -128,6 +126,12 @@ pub struct VtuOptions {
     /// `Scalar Field 1..n` / `Vector Field 1..n`, in keyword order.
     pub scalar_fields: Vec<String>,
     pub vector_fields: Vec<String>,
+    /// `Scalar Field n Complement` / `Vector Field n Complement`, indexed
+    /// like the fields (`None` where absent): a variable whose values a
+    /// point takes where the field has none (`Mesh Update` for
+    /// `Displacement`, VtuOutputSolver.F90:1095-1133).
+    pub scalar_complements: Vec<Option<String>>,
+    pub vector_complements: Vec<Option<String>>,
     /// `Output File Name`, default `Output`. (`ResultOutputSolver` fills in
     /// `Case` first when absent; see [`crate::result_output_prefix`].)
     pub output_file_name: String,
@@ -212,6 +216,8 @@ impl Default for VtuOptions {
             bc_id_offset: None,
             scalar_fields: Vec::new(),
             vector_fields: Vec::new(),
+            scalar_complements: Vec::new(),
+            vector_complements: Vec::new(),
             output_file_name: "Output".to_string(),
             output_count: None,
             fileindex_step: None,
@@ -277,6 +283,9 @@ impl VtuOptions {
                 None => break,
             }
         }
+        let complement = |rank: &str, n: usize| p.string(&format!("{rank} field {n} complement")).map(str::to_string);
+        o.scalar_complements = (1..=o.scalar_fields.len()).map(|n| complement("scalar", n)).collect();
+        o.vector_complements = (1..=o.vector_fields.len()).map(|n| complement("vector", n)).collect();
 
         o.output_file_name = p
             .string("output file name")

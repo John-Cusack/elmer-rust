@@ -158,6 +158,31 @@ fn fixed_mesh_removes_displacement_then_scales() {
 }
 
 #[test]
+fn vector_complement_fills_nodes_the_field_lacks() {
+    // Displacement on nodes 1 and 2 only; Mesh Update (packed, 2 dofs)
+    // fills nodes 3 and 4; a component-vector complement writes zeros.
+    let mut d = OwnedField::nodal("displacement", 2, vec![1., 2., 3., 4.]);
+    d.perm = Some(vec![0, 1, elmer_core::NO_DOF, elmer_core::NO_DOF, elmer_core::NO_DOF]);
+    let mut u = OwnedField::nodal("mesh update", 2, vec![5., 6., 7., 8.]);
+    u.perm = Some(vec![elmer_core::NO_DOF, elmer_core::NO_DOF, 1, 0, elmer_core::NO_DOF]);
+    let mut p = ParamMap::new();
+    p.insert("Ascii Output", Value::Logical(true));
+    p.insert("Vector Field 1", Value::Str("displacement".into()));
+    p.insert("Vector Field 1 Complement", Value::Str("mesh update".into()));
+    let o = VtuOptions::from_params(&p);
+    let a = parse_vtu(text(&o, &mesh(), &TestFields::new(vec![d, u]), None).as_bytes());
+    let v = a.array("PointData", Some("displacement"));
+    assert_eq!(v.reals, vec![1., 2., 0., 3., 4., 0., 7., 8., 0., 5., 6., 0.]);
+
+    let mut d = OwnedField::nodal("displacement", 2, vec![1., 2., 3., 4.]);
+    d.perm = Some(vec![0, 1, elmer_core::NO_DOF, elmer_core::NO_DOF, elmer_core::NO_DOF]);
+    let f = vec![d, OwnedField::nodal("mesh update 1", 1, vec![9.; 5]), OwnedField::nodal("mesh update 2", 1, vec![9.; 5])];
+    let a = parse_vtu(text(&o, &mesh(), &TestFields::new(f), None).as_bytes());
+    let v = a.array("PointData", Some("displacement"));
+    assert_eq!(v.reals, vec![1., 2., 0., 3., 4., 0., 0., 0., 0., 0., 0., 0.]);
+}
+
+#[test]
 fn unsupported_keywords_and_dg_fields_are_refused_not_approximated() {
     let f = TestFields::new(vec![]);
     let mut p = ParamMap::new();
