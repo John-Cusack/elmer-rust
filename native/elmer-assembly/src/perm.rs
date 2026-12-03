@@ -114,7 +114,11 @@ pub fn initial_permutation(mesh: &dyn MeshView, active: &dyn Fn(ElemId) -> bool)
 /// (AddEquationBasics): on a mesh carrying p dofs of another solver it
 /// exceeds the node count, and `CreateMatrix` keeps the element order even
 /// when every node is used (`k == SIZE(Perm)` is false).
-pub fn initial_permutation_ndeg(mesh: &dyn MeshView, active: &dyn Fn(ElemId) -> bool, ndeg: usize) -> Perm {
+pub fn initial_permutation_ndeg(
+    mesh: &dyn MeshView,
+    active: &dyn Fn(ElemId) -> bool,
+    ndeg: usize,
+) -> Perm {
     initial_permutation_radiation(mesh, active, ndeg, &[])
 }
 
@@ -170,22 +174,58 @@ pub fn list_matrix(
     active: &dyn Fn(ElemId) -> bool,
     perm: &Perm,
 ) -> ListMatrix {
-    let mut list = ListMatrix::new(perm.n_dofs);
-    let mut ind = Vec::new();
+    // `PackSortAdd` adds each active element's slot set to each of its
+    // rows, so row `i` is the sorted union of the slot sets of the active
+    // elements on slot `i`. Build that union once per row from a slot to
+    // element incidence instead of merging every element into every row.
+    let n = perm.n_dofs;
+    let mut eptr = vec![0usize];
+    let mut eslots: Vec<u32> = Vec::new();
     for e in all_elements(mesh) {
         if !active(e) {
             continue;
         }
-        ind.clear();
-        ind.extend(
+        eslots.extend(
             mesh.element(e)
                 .nodes
                 .iter()
                 .map(|&n| perm.perm[n as usize])
                 .filter(|&p| p != NO_DOF),
         );
-        list.add_clique(&mut ind);
+        eptr.push(eslots.len());
     }
+    let mut start = vec![0usize; n + 1];
+    for &p in &eslots {
+        start[p as usize + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut fill = start.clone();
+    let mut inc = vec![0u32; eslots.len()];
+    for el in 0..eptr.len() - 1 {
+        for &p in &eslots[eptr[el]..eptr[el + 1]] {
+            inc[fill[p as usize]] = el as u32;
+            fill[p as usize] += 1;
+        }
+    }
+    let mut seen = vec![u32::MAX; n];
+    let mut rows = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = Vec::new();
+        for &el in &inc[start[i]..start[i + 1]] {
+            let el = el as usize;
+            for &p in &eslots[eptr[el]..eptr[el + 1]] {
+                if seen[p as usize] != i as u32 {
+                    seen[p as usize] = i as u32;
+                    row.push(p);
+                }
+            }
+        }
+        row.sort_unstable();
+        rows.push(row);
+    }
+    let mut list = ListMatrix::from_rows(rows);
     // Point-family boundary elements couple their first node to the rest.
     for e in boundary_elements(mesh) {
         let el = mesh.element(e);
@@ -551,6 +591,67 @@ mod tests {
         assert_eq!(list.row(0), &[0, 1, 3]);
         assert_eq!(list.row(3), &[0, 3]);
         assert_eq!(list.row(2), &[1, 2]);
+    }
+
+    /// `MakeListMatrix` as before: every element merged into every row.
+    fn list_by_cliques(m: &Mesh, active: &dyn Fn(ElemId) -> bool, perm: &Perm) -> ListMatrix {
+        let mut list = ListMatrix::new(perm.n_dofs);
+        for e in all_elements(m) {
+            if !active(e) {
+                continue;
+            }
+            let mut ind: Vec<u32> = m
+                .element(e)
+                .nodes
+                .iter()
+                .map(|&n| perm.perm[n as usize])
+                .filter(|&p| p != NO_DOF)
+                .collect();
+            list.add_clique(&mut ind);
+        }
+        list
+    }
+
+    #[test]
+    fn rows_from_incidence_are_the_clique_merges() {
+        let mut x = 11u64;
+        let mut next = |k: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) % k) as u32
+        };
+        for (n_nodes, n_el, span) in [
+            (1, 1, 1),
+            (9, 6, 4),
+            (60, 80, 12),
+            (400, 700, 40),
+            (300, 200, 300),
+        ] {
+            let mut el = |_| {
+                let k = 1 + next(8) as usize;
+                let base = next(n_nodes as u64);
+                // Repeated nodes allowed, as in a degenerate element.
+                let nodes = (0..k)
+                    .map(|_| (base + next(span)) % n_nodes as u32)
+                    .collect();
+                (404, nodes)
+            };
+            let m = Mesh {
+                n_nodes,
+                bulk: (0..n_el).map(&mut el).collect(),
+                boundary: (0..n_el / 5).map(&mut el).collect(),
+            };
+            let active = |e: ElemId| e.0 % 7 != 3;
+            for perm in [
+                initial_permutation(&m, &active),
+                build_perm(&m, &active, true),
+            ] {
+                let want = list_by_cliques(&m, &active, &perm);
+                let got = list_matrix(&m, &active, &perm);
+                assert_eq!(got, want, "n_nodes {n_nodes} n_el {n_el}");
+            }
+        }
     }
 
     #[test]

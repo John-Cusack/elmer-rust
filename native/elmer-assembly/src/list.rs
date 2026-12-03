@@ -18,6 +18,12 @@ impl ListMatrix {
         }
     }
 
+    /// Rows given whole, each ascending without duplicates.
+    pub fn from_rows(rows: Vec<Vec<u32>>) -> Self {
+        debug_assert!(rows.iter().all(|r| r.windows(2).all(|w| w[0] < w[1])));
+        Self { rows }
+    }
+
     pub fn nrows(&self) -> usize {
         self.rows.len()
     }
