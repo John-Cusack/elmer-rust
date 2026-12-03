@@ -82,7 +82,6 @@ fn mesh_levels_refusals() {
 fn extrusion_refusals() {
     let levels = ("Extruded Mesh Levels", Value::Integer(vec![3]));
     for (k, v) in [
-        ("Extruded Mesh Slices", Value::Logical(true)),
         ("Extruded Mesh Rotational", Value::Logical(true)),
         ("Extruded Mesh End Map", Value::real(1.0)),
     ] {
@@ -125,6 +124,30 @@ fn extruded_square_is_a_brick_column() {
     // Bottom gets BC 3 (after the largest side BC 2), top BC 4.
     let planes: Vec<i32> = m.boundary()[8..].iter().map(|e| e.tag).collect();
     assert_eq!(planes, [3, 4]);
+}
+
+/// `MeshExtrudeSlices` in serial: the bricks and planes of `MeshExtrude`,
+/// but no `Extruded BC Layers` and the untagged sides kept.
+#[test]
+fn extruded_slices_keep_untagged_sides() {
+    let levels = ("Extruded Mesh Levels", Value::Integer(vec![3]));
+    let slices = ("Extruded Mesh Slices", Value::Logical(true));
+    let sim = params(&[levels.clone(), slices.clone(), ("Extruded BC Layers", Value::Integer(vec![1]))]);
+    let opts = ExtrudeOptions::from_params(&sim, 2, None).unwrap().unwrap();
+    assert!(opts.slices);
+    assert_eq!(opts.bc_layers, [0, 2]);
+    let mut sq = square();
+    sq.elements[4].tag = 0;
+    let m = extrude(&sq, &opts).unwrap();
+    // 4 sides (one untagged) x 2 layers, bottom and top.
+    assert_eq!((m.n_bulk, m.boundary().len()), (2, 10));
+    let tags: Vec<i32> = m.boundary().iter().map(|e| e.tag).collect();
+    assert_eq!(tags, [1, 2, 1, 0, 1, 2, 1, 0, 3, 4]);
+    let plain = ExtrudeOptions::from_params(&params(std::slice::from_ref(&levels)), 2, None).unwrap().unwrap();
+    assert_eq!(extrude(&sq, &plain).unwrap().boundary().len(), 8);
+
+    let baseline = params(&[levels, slices, ("Preserve Baseline", Value::Logical(true))]);
+    assert!(matches!(ExtrudeOptions::from_params(&baseline, 2, None), Err(MeshLevelsError::Invalid(_))));
 }
 
 #[test]

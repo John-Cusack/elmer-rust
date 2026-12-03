@@ -1135,6 +1135,10 @@ fn run_case_meshes(
     let registry = solver_registry_for(&fixture_case);
     read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
         .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))?;
+    // MeshExtrudeSlices gives each rank its own share of the layers.
+    if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
+    }
     let mut discont_perm: Option<Vec<u32>> = None;
     let transformed = transform_mesh(&mut model, mesh, &mut discont_perm)?;
     // ReadSurfaceDirector: ShellSolver's `Mesh % Name/mesh.director`.
