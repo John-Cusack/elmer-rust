@@ -6,6 +6,14 @@
 # OpenBLAS sensitivity arms on the same case, and each field's bar is
 # max(10·σ_F, 1e-10 where the arms agree bitwise).
 #
+# One arm more in OpenMP mode with more than one thread: the same Release
+# build on one thread (`serial`). The thread count reorders Fortran's
+# threaded sums, a legitimate reordering (report 4.5 frees threaded
+# assembly and SpMV), and the Rust kernels follow the serial Fortran order,
+# so σ_F must see it: at medium scale the 8-thread and 1-thread Release runs
+# of eigen3d find different modes, and Rust matches the 1-thread run bit
+# for bit.
+#
 #   reference.sh --arms DIR --oracle BIN --out DIR [--scale small|medium|full]
 #                [--mode omp|mpi] [--threads T] [--np P] [--cpus LIST] [--cases a,b]
 #
@@ -16,7 +24,7 @@
 # scale, mode and worker count (untimed). Writes, under <out>:
 #   registry.tsv, <case>/run      the Release run (the reference), in the
 #                                 layout `elmer-oracle grade-tree` reads
-#   arms/{fma,openblas}/<case>/run
+#   arms/{fma,openblas[,serial]}/<case>/run
 #   tolerances.json               `elmer-oracle sigma-table` over the arms
 #   sigma.tsv                     its per-case worst σ_F
 #   meta                          "<scale> <mode> <workers>", checked by run.sh
@@ -39,16 +47,23 @@ pass=(--scale "$scale" --mode "$mode" --threads "$threads" --np "$np" --cases "$
 for a in release fma openblas; do
   "$here/run.sh" --arm "$arms/build-$a" --out "$out/raw/$a" "${pass[@]}" > "$out/raw-$a.log"
 done
+sens=(fma openblas)
+if [ "$mode" = omp ] && [ "$threads" -gt 1 ]; then
+  first=$( [ -n "$cpus" ] && echo "${cpus%%[-,]*}" || echo 0 )
+  "$here/run.sh" --arm "$arms/build-release" --out "$out/raw/serial" "${pass[@]}" --threads 1 --cpus "$first" > "$out/raw-serial.log"
+  sens+=(serial)
+fi
 : > "$out/registry.tsv"
 for c in ${cases//,/ }; do
   printf '%s\t%s\t%s\n' "$c" "$c" "$([ "$mode" = omp ] && echo 1 || echo "$np")" >> "$out/registry.tsv"
-  rm -rf "$out/$c" "$out/arms/fma/$c" "$out/arms/openblas/$c"
-  mkdir -p "$out/$c" "$out/arms/fma/$c" "$out/arms/openblas/$c"
+  rm -rf "$out/$c"; mkdir -p "$out/$c"
   ln -s "../raw/release/$scale-$mode-$c" "$out/$c/run"
-  ln -s "../../../raw/fma/$scale-$mode-$c" "$out/arms/fma/$c/run"
-  ln -s "../../../raw/openblas/$scale-$mode-$c" "$out/arms/openblas/$c/run"
+  for a in "${sens[@]}"; do
+    rm -rf "$out/arms/$a/$c"; mkdir -p "$out/arms/$a/$c"
+    ln -s "../../../raw/$a/$scale-$mode-$c" "$out/arms/$a/$c/run"
+  done
 done
 "$oracle" sigma-table "$here/cases" "$out/tolerances.json" "$out" \
-  fma="$out/arms/fma" openblas="$out/arms/openblas" > "$out/sigma.tsv"
+  $(for a in "${sens[@]}"; do echo "$a=$out/arms/$a"; done) > "$out/sigma.tsv"
 echo "$scale $mode $workers" > "$out/meta"
 column -t -s $'\t' "$out/sigma.tsv"

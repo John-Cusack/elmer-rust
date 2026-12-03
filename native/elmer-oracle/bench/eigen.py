@@ -18,8 +18,8 @@ bars pass anything. This check grades what is fixed instead:
    the candidate's modes of |w - P w|_inf / |w|_inf, P the orthogonal
    projector onto the reference modes, in node space over every
    displacement component. Its bar is made the way the oracle makes Tier-A
-   bars (src/tolerance.rs): 10x the largest distance of the FMA and
-   OpenBLAS arms' own modes from the reference, the arms' modes matched by
+   bars (src/tolerance.rs): 10x the largest distance of the sensitivity
+   arms' own modes from the reference (reference.sh's arms), the arms' modes matched by
    eigenvalue, not index, or 1e-10 where they agree exactly. As in the
    oracle's sigma-table (src/sigma.rs), a cluster that some arm does not
    match one for one (it found a mode more or less there) has no finite

@@ -138,9 +138,10 @@ for c in ${cases//,/ }; do
         for f in ${rels//,/ }; do
           "$oracle" grade-fields "$g/$f" "$w/$f" --tolerances "$ref/tolerances.json" --test "$c" --file "$f" >> "$w/grade-$r.fields" || true
         done
+        armargs=()
+        for a in "$ref"/arms/*/"$c"/run; do armargs+=(--arm "$a:$a/run-1.log"); done
         "$here/eigen.py" --files "$rels" --ref "$g" --ref-log "$g/run-1.log" --cand "$w" --cand-log "$w/run-$r.log" \
-          --grade "$w/grade-$r.fields" --arm "$ref/arms/fma/$c/run:$ref/arms/fma/$c/run/run-1.log" \
-          --arm "$ref/arms/openblas/$c/run:$ref/arms/openblas/$c/run/run-1.log" > "$w/eigen-$r.txt" 2>&1 || true
+          --grade "$w/grade-$r.fields" "${armargs[@]}" > "$w/eigen-$r.txt" 2>&1 || true
         tier=$(tail -1 "$w/eigen-$r.txt")
       fi
       [ "$tier" = tier-a-pass ] || [ "$tier" = eigen-pass ] || { echo "$c run $r graded '${tier:-nothing}'; see $w/grade-$r.tsv" >&2; exit 1; }
