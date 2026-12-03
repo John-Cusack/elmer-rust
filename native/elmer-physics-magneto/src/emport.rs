@@ -23,7 +23,8 @@
 //! (`LocalMatrix`, element `n:1 e:1 ...`); its power uses `grad E_z / (i
 //! Beta)`.
 //!
-//! Ported: 2D, first-order Piola triangles, no port indices, `Calculate
+//! Ported: 2D, first-order Piola triangles and quadrilaterals (with
+//! their two bubbles), no port indices, `Calculate
 //! Nodal Field` with the potential only. Refused otherwise.
 
 // Index loops mirror the Fortran's.
@@ -169,8 +170,12 @@ fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
 }
 
-/// `GaussPointsTriangle(3, PReferenceElement=.TRUE.)`.
-fn rule() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+/// `EdgeElementGaussPoints` of the first-order Piola basis:
+/// `GaussPointsTriangle(3, PReferenceElement=.TRUE.)`, `GaussPointsQuad(9)`.
+fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+    if code == 404 {
+        return elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(|e| SolverError::fatal(CALLER, e.to_string()));
+    }
     let mut p = elmer_fe::quadrature::gauss_points(ElementType(303), Some(3)).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
     let sqrt3 = 3.0f64.sqrt();
     for i in 0..p.len() {
@@ -220,7 +225,7 @@ fn points(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Vec<Pt>, SolverError> {
     let el = ctx.mesh.element(e);
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
-    let r = rule()?;
+    let r = rule(el.etype.0)?;
     let mut out = Vec::with_capacity(r.len());
     for t in 0..r.len() {
         let (ev, basis, db) = crate::piola::edge_info_cdim(el.etype, &xyz, &gindex, [r.u[t], r.v[t], r.w[t]], 1, ctx.mesh.dim())?;
@@ -526,7 +531,7 @@ impl Solver for EmPort {
         let mut slots = Vec::new();
         for &e in &active {
             let el = ctx.mesh.element(e);
-            if el.etype.0 != 303 {
+            if !matches!(el.etype.0, 303 | 404) {
                 return Err(unsupported(format!("element type {}", el.etype.0)));
             }
             ctx.element_slots(e, &mut slots);
