@@ -57,6 +57,19 @@ fn oper_to_par_oper(oper: &str) -> &'static str {
     }
 }
 
+/// `OperToParOperMap` for the mesh and meta operators: the counts sum over
+/// the ranks, the rest are left as each rank has them. `None`: the
+/// operator is not one of them (`bounding box` reduces each extent with
+/// its own min or max).
+fn count_par_oper(oper: &str) -> Option<&'static str> {
+    match oper {
+        "nodes" | "elements" | "dofs" | "nans" | "partition checksum" | "partition neighbours checksum" => Some("sum"),
+        "partitions" | "threads" | "cpu time" | "wall time" | "cpu memory" | "norm" | "nonlin change"
+        | "steady state change" | "nonlin iter" | "nonlin converged" | "steady converged" => Some("none"),
+        _ => None,
+    }
+}
+
 /// `OperToParOperMap` for the bulk integrals: they sum over the ranks.
 fn bulk_par_oper(oper: &str) -> &'static str {
     match oper {
@@ -405,14 +418,16 @@ impl SaveScalars {
                 }
             }
 
-            // The partition operators pass `ParOper` (`Parallel Operator n`,
-            // else OperToParOperMap) to AddToSaveList (SaveScalars.F90:624).
-            let partition_oper = matches!(
-                op.oper.as_str(),
-                "partitions" | "threads" | "partition checksum" | "partition neighbours checksum"
-            );
-            if list.reduce && partition_oper {
-                let map = if op.oper.starts_with("partition ") { "sum" } else { "none" };
+            // The mesh and meta operators pass `ParOper` (`Parallel Operator
+            // n`, else OperToParOperMap) to AddToSaveList (SaveScalars.F90:624).
+            // The counts are each rank's own: refused on a halo partitioning,
+            // whose extra elements and nodes this port's mesh may not count
+            // as Elmer's does.
+            let count_oper = matches!(op.kind, OperKind::Mesh | OperKind::Meta)
+                .then(|| count_par_oper(&op.oper))
+                .flatten()
+                .filter(|&m| m == "none" || ctx.sim.halo_elements().is_none() || op.oper.starts_with("partition "));
+            if let (true, Some(map)) = (list.reduce, count_oper) {
                 list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
             } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
@@ -425,6 +440,7 @@ impl SaveScalars {
                 OperKind::Meta => {
                     let (val, int) = meta_value(ctx, &variable, &op.oper)?;
                     list.add(&plan, ctx, &save_name, val, int)?;
+                    list.par_oper = None;
                 }
                 OperKind::Statistic | OperKind::Deviation => {
                     // Reduced in parallel: the extrema, which every rank can

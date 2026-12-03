@@ -202,6 +202,63 @@ fn parallel_reduce_takes_the_extrema_over_the_ranks() {
     assert_eq!(s.real("min: temperature : mpi_min"), Some(-5.0));
 }
 
+/// Two ranks with the same values: a sum doubles.
+struct TwinRanks;
+
+impl Communicator for TwinRanks {
+    fn rank(&self) -> usize {
+        0
+    }
+    fn size(&self) -> usize {
+        2
+    }
+    fn sum_f64(&self, buf: &mut [f64]) {
+        buf.iter_mut().for_each(|x| *x *= 2.0);
+    }
+    fn max_f64(&self, _: &mut [f64]) {}
+    fn barrier(&self) {}
+}
+
+/// OperToParOperMap: the counts sum over the ranks; the iteration and
+/// timing values stay as each rank has them; the bounding box (its own
+/// min/max per extent) is still refused.
+#[test]
+fn parallel_reduce_sums_the_counts() {
+    let m = mesh();
+    let (nodes, bulk) = (m.coords.len() as f64, m.bulk.len() as f64);
+    let mut c = Case::bare(m, mesh_model());
+    c.field("Temperature", 1, |x| vec![x[0]]);
+    let ix = c
+        .hook(
+            "SaveScalars",
+            sec(&[
+                ("Variable 1", st("temperature")),
+                ("Operator 1", st("dofs")),
+                ("Operator 2", st("elements")),
+                ("Operator 3", st("nodes")),
+                ("Operator 4", st("partitions")),
+                ("Operator 5", st("nonlin iter")),
+                ("Parallel Reduce", yes()),
+            ]),
+        )
+        .unwrap();
+    c.visit_with(ix, &TwinRanks).unwrap();
+    let s = &c.sim.model.simulation;
+    assert_eq!(s.real("dofs: temperature : mpi_sum"), Some(2.0 * nodes));
+    assert_eq!(s.real("elements: temperature : mpi_sum"), Some(2.0 * bulk));
+    assert_eq!(s.real("nodes: temperature : mpi_sum"), Some(2.0 * nodes));
+    assert_eq!(s.real("value: number of partitions"), Some(2.0));
+    assert!(s.real("nonlin iter: temperature").is_some());
+
+    let mut p = with_oper("bounding box");
+    p.insert("Parallel Reduce", yes());
+    let ix = c.hook("SaveScalars", p).unwrap();
+    match c.visit_with(ix, &TwinRanks) {
+        Err(SolverError::Unsupported(m)) => assert!(m.contains("bounding box in parallel"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Polylines are kept only with `Polyline Divisions`; with them the points
 /// along the line are located and interpolated, and `Show Norm Index` sums
 /// a column into the solver's norm.
