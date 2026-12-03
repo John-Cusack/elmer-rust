@@ -479,27 +479,30 @@ impl PElementBasis {
 }
 
 impl PElementBasis {
-    /// The scalar `ElementInfo` of a triangle or a quad: the
-    /// functions `scalar.rs` ports from PElementBase.F90, H1Basis values for
-    /// the rest, geometry from `ElementMetric`.
-    #[allow(clippy::too_many_arguments)]
-    fn eval_scalar_2d(
-        &self,
-        ecode: u16,
-        nodal_xyz: &[[f64; 3]],
-        uvw: [f64; 3],
-        mut val: Vec<f64>,
-        mut grad: Vec<[f64; 3]>,
-        nb: usize,
-        out: &mut BasisEval,
-    ) -> Result<(), String> {
+    /// The reference functions and gradients of the scalar `ElementInfo`
+    /// of a line, a triangle or a quad, written over the H1Basis ones in `val` /
+    /// `grad` (those not ported keep the H1Basis values). Returns the
+    /// number of nodal functions.
+    fn scalar_2d_reference(&self, ecode: u16, uvw: [f64; 3], val: &mut [f64], grad: &mut [[f64; 3]], nb: usize) -> usize {
         let (u, v) = (uvw[0], uvw[1]);
+        if ecode == 202 {
+            // `LineNodalPBasisAll` are H1Basis's LineNodal; the bubbles
+            // `LineBubblePBasis(i+1, u, invert)`, i = 1..BDOFs
+            // (ElemInfo.F90:814).
+            for (q, i) in (2..nb).zip(2..) {
+                if let Some((value, g, _)) = crate::scalar::line_bubble(i, u, self.spec.invert_bubble) {
+                    val[q] = value;
+                    grad[q] = [g, 0.0, 0.0];
+                }
+            }
+            return 2;
+        }
         let tri = ecode == 303;
         // The nodal functions: the triangle's differ from H1Basis's; the
         // quad's QuadNodalPBasisAll are H1Basis's QuadNodal already.
         let nn = if tri { 3 } else { 4 };
         if tri {
-            crate::scalar::triangle_nodal(u, v, &mut val, &mut grad);
+            crate::scalar::triangle_nodal(u, v, val, grad);
         }
         // Edge functions in H1Basis order: edge by edge, degree 2 up.
         // ElemInfo.F90:854-860 / the 404 case: invert when the edge's first
@@ -585,6 +588,115 @@ impl PElementBasis {
                 }
             }
         }
+        let _ = q;
+        nn
+    }
+
+    /// The reference second derivatives `ddLBasisddx` of the scalar
+    /// `ElementInfo` (EvalSecondDerivativesRef and EvalPElementBasis,
+    /// ElemInfo.F90:528, :814) of a line, a triangle or a serendipity quad,
+    /// in the order of [`Self::scalar_2d_reference`]: the nodal functions'
+    /// from `SecondDerivatives1D` / `2D` (zero for the linear ones, the
+    /// constant mixed derivative +-1/4 for the bilinear quad's), then
+    /// `ddLineBubblePBasis`, `ddTriangleEdgePBasis` /
+    /// `ddTriangleBubblePBasis` or `SD_ddQuadEdgePBasis` /
+    /// `SD_ddQuadBubblePBasis`. `Err` for degrees not ported.
+    fn scalar_2d_dd(&self, ecode: u16, uvw: [f64; 3], nb: usize) -> Result<Vec<[[f64; 3]; 3]>, String> {
+        let (u, v) = (uvw[0], uvw[1]);
+        let mut dd = vec![[[0.0f64; 3]; 3]; nb];
+        let put = |d: &mut [[f64; 3]; 3], g: [[f64; 2]; 2]| {
+            for a in 0..2 {
+                for b in 0..2 {
+                    d[a][b] = g[a][b];
+                }
+            }
+        };
+        let not_ported = |what: &str, k: usize| format!("second derivatives of the scalar {what} of degree {k} not ported");
+        if ecode == 202 {
+            for (q, i) in (2..nb).zip(2..) {
+                let (_, _, g) = crate::scalar::line_bubble(i, u, self.spec.invert_bubble).ok_or_else(|| not_ported("line bubble", i))?;
+                dd[q][0][0] = g;
+            }
+            return Ok(dd);
+        }
+        let tri = ecode == 303;
+        let (nn, maps): (usize, &[[usize; 2]]) = if tri {
+            (3, &[[1, 2], [2, 3], [3, 1]])
+        } else {
+            (4, &[[1, 2], [2, 3], [4, 3], [1, 4]])
+        };
+        if !tri {
+            for (q, d) in dd.iter_mut().enumerate().take(nn) {
+                let c = if q % 2 == 0 { 0.25 } else { -0.25 };
+                d[0][1] = c;
+                d[1][0] = c;
+            }
+        }
+        let mut q = nn;
+        'edges: for (i, map) in maps.iter().enumerate() {
+            let invert = self.spec.edge_dir[i][0] != map[0];
+            for k in 2..=self.spec.edge_degree[i].max(1) as usize {
+                if q >= nb {
+                    break 'edges;
+                }
+                let g = if tri {
+                    crate::scalar::dd_triangle_edge(i + 1, k, u, v, invert)
+                } else {
+                    crate::scalar::dd_sd_quad_edge(i + 1, k, u, v, invert)
+                };
+                put(&mut dd[q], g.ok_or_else(|| not_ported("edge function", k))?);
+                q += 1;
+            }
+        }
+        if self.spec.bubble_p > 0 {
+            let bp = self.spec.bubble_p as usize;
+            if tri {
+                if self.spec.bubble_face_dir.is_some() {
+                    return Err("second derivatives of face-directed triangle bubbles not ported".into());
+                }
+                'tb: for i in 0..=bp.saturating_sub(3) {
+                    for j in 0..=(bp.saturating_sub(3)).saturating_sub(i) {
+                        if bp < 3 || q >= nb {
+                            break 'tb;
+                        }
+                        put(&mut dd[q], crate::scalar::dd_triangle_bubble(i, j, u, v));
+                        q += 1;
+                    }
+                }
+            } else {
+                'sd: for i in 2..=bp.saturating_sub(2) {
+                    for j in 2..=bp.saturating_sub(i) {
+                        if q >= nb {
+                            break 'sd;
+                        }
+                        put(&mut dd[q], crate::scalar::dd_sd_quad_bubble(i, j, u, v).ok_or_else(|| not_ported("quad bubble", i + j))?);
+                        q += 1;
+                    }
+                }
+            }
+        }
+        if q != nb {
+            return Err(format!("scalar p element {ecode}: {q} second derivatives, the layout has {nb}"));
+        }
+        Ok(dd)
+    }
+
+    /// The scalar `ElementInfo` of a line, a triangle or a quad: the
+    /// functions `scalar.rs` ports from PElementBase.F90, H1Basis values for
+    /// the rest, geometry from `ElementMetric`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_scalar_2d(
+        &self,
+        ecode: u16,
+        nodal_xyz: &[[f64; 3]],
+        uvw: [f64; 3],
+        mut val: Vec<f64>,
+        mut grad: Vec<[f64; 3]>,
+        nb: usize,
+        out: &mut BasisEval,
+    ) -> Result<(), String> {
+        let nn = self.scalar_2d_reference(ecode, uvw, &mut val, &mut grad, nb);
+        let dim = if ecode == 202 { 1 } else { 2 };
         let cdim = if nodal_xyz[..nn].iter().all(|x| x[2] == 0.0) {
             2
         } else {
@@ -595,7 +707,7 @@ impl PElementBasis {
         // them (a p mesh whose `Mesh % Nodes` hold every dof, as one whose
         // geometry a solver has curved).
         let ng = nodal_xyz.len().clamp(nn, nb);
-        let (det_j, l2g) = crate::scalar::element_metric(2, cdim, &nodal_xyz[..ng], &grad[..nb])?;
+        let (det_j, l2g) = crate::scalar::element_metric(dim, cdim, &nodal_xyz[..ng], &grad[..nb])?;
         out.det_j = det_j;
         out.basis.clear();
         out.basis.extend_from_slice(&val[..nb]);
@@ -604,7 +716,7 @@ impl PElementBasis {
             let mut r = [0.0; 3];
             for (j, rj) in r.iter_mut().enumerate() {
                 let mut acc = 0.0;
-                for l in 0..2 {
+                for l in 0..dim {
                     acc += gl[l] * l2g[j][l];
                 }
                 *rj = acc;
@@ -615,7 +727,258 @@ impl PElementBasis {
     }
 }
 
+impl PElementBasis {
+    /// Second derivatives in the reference coordinates (`ddLBasisddx`):
+    /// along each reference axis a basis function's gradient is a
+    /// polynomial of degree at most its p, so the derivative of its
+    /// interpolant through `p + 3` Chebyshev-Lobatto points around `uvw`
+    /// (half width 1/8) is the exact one up to rounding; the result is
+    /// symmetrized.
+    fn reference_second_derivatives(&self, uvw: [f64; 3], dim: usize, nb: usize) -> Result<Vec<[[f64; 3]; 3]>, String> {
+        let s = &self.spec;
+        let pmax = s
+            .edge_degree
+            .iter()
+            .chain(&s.face_degree)
+            .copied()
+            .chain([s.bubble_p, 1])
+            .max()
+            .unwrap_or(1)
+            .max(1) as usize;
+        let m = pmax + 3;
+        let h = 0.125;
+        let t: Vec<f64> = (0..m).map(|j| h * (std::f64::consts::PI * j as f64 / (m - 1) as f64).cos()).collect();
+        // L_j'(0) of the Lagrange basis on the points t.
+        let w: Vec<f64> = (0..m)
+            .map(|j| {
+                let mut sum = 0.0;
+                for i in (0..m).filter(|&i| i != j) {
+                    let mut prod = 1.0 / (t[j] - t[i]);
+                    for l in (0..m).filter(|&l| l != i && l != j) {
+                        prod *= (0.0 - t[l]) / (t[j] - t[l]);
+                    }
+                    sum += prod;
+                }
+                sum
+            })
+            .collect();
+        let cap = s.capacity();
+        let mut val = vec![0.0; cap];
+        let mut grad = vec![[0.0; 3]; cap];
+        let mut dd = vec![[[0.0f64; 3]; 3]; nb];
+        for k in 0..dim {
+            for (j, &tj) in t.iter().enumerate() {
+                let mut p = uvw;
+                p[k] += tj;
+                let n2 = h1_p_basis_spec(s, p, &mut val, &mut grad)?;
+                if n2 != nb {
+                    return Err("p basis size changed along the axis".into());
+                }
+                for q in 0..nb {
+                    for l in 0..dim {
+                        dd[q][l][k] += w[j] * grad[q][l];
+                    }
+                }
+            }
+        }
+        for d in dd.iter_mut() {
+            for l in 0..dim {
+                for k in l + 1..dim {
+                    let a = 0.5 * (d[l][k] + d[k][l]);
+                    d[l][k] = a;
+                    d[k][l] = a;
+                }
+            }
+        }
+        Ok(dd)
+    }
+}
+
+/// [`PElementBasis::scalar_tetra`]'s result.
+struct ScalarTetra {
+    det_j: f64,
+    basis: Vec<f64>,
+    dbasis_dx: Vec<[f64; 3]>,
+    ddbasis: Option<Vec<[[f64; 3]; 3]>>,
+}
+
+impl PElementBasis {
+    /// `ElementInfo` (ElemInfo.F90:331) of a p tetrahedron on the scalar
+    /// path: the PElementBase basis ([`crate::scalar_tetra`]),
+    /// `ElementMetric`, `dBasisdx = dLBasisdx . LtoGMap`, and with `dd`
+    /// `GlobalSecondDerivatives` of the reference second derivatives (the
+    /// linear nodal functions' are zero). The geometry is the coordinates
+    /// given, those past them zero (`Nodes % x(1:nd)`).
+    fn scalar_tetra(&self, nodal_xyz: &[[f64; 3]], uvw: [f64; 3], nb: usize, dd: bool) -> Result<ScalarTetra, String> {
+        let s = &self.spec;
+        // `Element % PDefs % TetraType`: type 2 reverses edge 2.
+        let t = if s.edge_dir[1] == [3, 2] { 2 } else { 1 };
+        let edofs = (s.edge_degree[0] - 1).max(0) as usize;
+        let face_p = s.face_degree[0].max(0) as usize;
+        let bubble_p = s.bubble_p.max(0) as usize;
+        let (val, dl, ddl) = crate::scalar_tetra::tetra_basis(uvw, edofs, face_p, bubble_p, t, dd)?;
+        if val.len() != nb {
+            return Err(format!("scalar p tetrahedron: {} functions, the layout has {nb}", val.len()));
+        }
+        let ng = nodal_xyz.len().clamp(4, nb);
+        let (det_j, metric, l2g) = crate::scalar::element_metric_full(3, 3, &nodal_xyz[..ng], &dl)?;
+        let mut dbasis_dx = vec![[0.0f64; 3]; nb];
+        for (q, r) in dbasis_dx.iter_mut().enumerate() {
+            for j in 0..3 {
+                let mut acc = 0.0;
+                for k in 0..3 {
+                    acc += dl[q][k] * l2g[j][k];
+                }
+                r[j] = acc;
+            }
+        }
+        let ddbasis = dd.then(|| crate::scalar::global_second_derivatives(3, 3, &nodal_xyz[..ng], &dl, &ddl, &metric, nb));
+        Ok(ScalarTetra { det_j, basis: val, dbasis_dx, ddbasis })
+    }
+}
+
+impl PElementBasis {
+    /// `ddBasisddx` before the finiteness check. On the scalar `ElementInfo`
+    /// path the line, triangle, serendipity quad and tetrahedron take
+    /// PElementBase's analytic reference second derivatives
+    /// ([`Self::scalar_2d_dd`], [`crate::scalar_tetra`]) through
+    /// `ElementMetric` and `GlobalSecondDerivatives` (ElemInfo.F90:10663) as
+    /// the Fortran does; the other elements take the numerical
+    /// [`Self::reference_second_derivatives`] of the H1Basis functions to
+    /// the global coordinates the same way, with the element's geometry from
+    /// all the coordinates given (as `eval`).
+    fn second_derivatives_unchecked(&self, etype: ElementType, nodal_xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<Vec<[[f64; 3]; 3]>, String> {
+        let nn = n_nodes(etype.0)?;
+        if nodal_xyz.len() < nn {
+            return Err(format!("{} nodal coordinates given, {nn} needed", nodal_xyz.len()));
+        }
+        let cap = self.spec.capacity();
+        let mut val = vec![0.0; cap];
+        let mut grad = vec![[0.0; 3]; cap];
+        let nb = h1_p_basis_spec(&self.spec, uvw, &mut val, &mut grad)?;
+        if self.spec.scalar_element_info && etype.0 == 504 {
+            return self.scalar_tetra(nodal_xyz, uvw, nb, true)?.ddbasis.ok_or_else(|| "no second derivatives".to_string());
+        }
+        if self.spec.scalar_element_info && (matches!(etype.0, 202 | 303) || (etype.0 == 404 && self.spec.serendipity)) {
+            let nn = self.scalar_2d_reference(etype.0, uvw, &mut val, &mut grad, nb);
+            let ddl = self.scalar_2d_dd(etype.0, uvw, nb)?;
+            let dim = if etype.0 == 202 { 1 } else { 2 };
+            let cdim = if nodal_xyz[..nn].iter().all(|x| x[2] == 0.0) { 2 } else { 3 };
+            let ng = nodal_xyz.len().clamp(nn, nb);
+            let (_, metric, _) = crate::scalar::element_metric_full(dim, cdim, &nodal_xyz[..ng], &grad[..nb])?;
+            return Ok(crate::scalar::global_second_derivatives(dim, cdim, &nodal_xyz[..ng], &grad[..nb], &ddl, &metric, nb));
+        }
+        let dim = match etype.family() {
+            2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        };
+        let ddl = self.reference_second_derivatives(uvw, dim, nb)?;
+        let ng = nodal_xyz.len().clamp(nn, nb);
+        let x = &nodal_xyz[..ng];
+        let mut dx = [[0.0f64; 3]; 3];
+        for r in 0..3 {
+            for i in 0..dim {
+                dx[r][i] = (0..ng).fold(0.0, |a, q| a + x[q][r] * grad[q][i]);
+            }
+        }
+        // Metric = the inverse of G = dx^T dx.
+        let mut g = [[0.0f64; 3]; 3];
+        for i in 0..dim {
+            for j in 0..dim {
+                g[i][j] = (0..3).fold(0.0, |a, r| a + dx[r][i] * dx[r][j]);
+            }
+        }
+        let metric: [[f64; 3]; 3] = match dim {
+            1 => [[1.0 / g[0][0], 0.0, 0.0], [0.0; 3], [0.0; 3]],
+            2 => {
+                let s = 1.0 / (g[0][0] * g[1][1] - g[0][1] * g[1][0]);
+                [[s * g[1][1], -s * g[0][1], 0.0], [-s * g[1][0], s * g[0][0], 0.0], [0.0; 3]]
+            }
+            _ => {
+                let d = g[0][0] * (g[1][1] * g[2][2] - g[1][2] * g[2][1]) - g[0][1] * (g[1][0] * g[2][2] - g[1][2] * g[2][0])
+                    + g[0][2] * (g[1][0] * g[2][1] - g[1][1] * g[2][0]);
+                let s = 1.0 / d;
+                let c = |a: usize, b: usize, c2: usize, d2: usize| g[a][b] * g[c2][d2] - g[a][d2] * g[c2][b];
+                [
+                    [s * c(1, 1, 2, 2), -s * c(0, 1, 2, 2), s * c(0, 1, 1, 2)],
+                    [-s * c(1, 0, 2, 2), s * c(0, 0, 2, 2), -s * c(0, 0, 1, 2)],
+                    [s * c(1, 0, 2, 1), -s * c(0, 0, 2, 1), s * c(0, 0, 1, 1)],
+                ]
+            }
+        };
+        // ddx(r,i,j), C2(i,j,k) = ddx . dx, C1(i,j,k) = Metric(k,:) . C2(i,j,:).
+        let mut ddx = [[[0.0f64; 3]; 3]; 3];
+        for r in 0..3 {
+            for i in 0..dim {
+                for j in 0..dim {
+                    ddx[r][i][j] = (0..ng).fold(0.0, |a, q| a + ddl[q][i][j] * x[q][r]);
+                }
+            }
+        }
+        let mut c1 = [[[0.0f64; 3]; 3]; 3];
+        for i in 0..dim {
+            for j in 0..dim {
+                let mut c2 = [0.0f64; 3];
+                for (k, c) in c2.iter_mut().enumerate().take(dim) {
+                    *c = (0..3).fold(0.0, |a, r| a + ddx[r][i][j] * dx[r][k]);
+                }
+                for k in 0..dim {
+                    c1[i][j][k] = (0..dim).fold(0.0, |a, l| a + metric[k][l] * c2[l]);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(nb);
+        for q in 0..nb {
+            let df = grad[q];
+            let mut ddf = ddl[q];
+            for i in 0..dim {
+                for j in 0..dim {
+                    ddf[i][j] -= (0..dim).fold(0.0, |a, k| a + c1[i][j][k] * df[k]);
+                }
+            }
+            let mut cddf = [[0.0f64; 3]; 3];
+            for i in 0..dim {
+                for j in 0..dim {
+                    let mut s = 0.0;
+                    for k in 0..dim {
+                        for l in 0..dim {
+                            s += metric[i][k] * metric[j][l] * ddf[k][l];
+                        }
+                    }
+                    cddf[i][j] = s;
+                }
+            }
+            let mut v = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    let mut s = 0.0;
+                    for k in 0..dim {
+                        for l in 0..dim {
+                            s += dx[i][k] * dx[j][l] * cddf[k][l];
+                        }
+                    }
+                    v[i][j] = s;
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+}
+
 impl ElementBasis for PElementBasis {
+    /// `ddBasisddx` ([`Self::second_derivatives_unchecked`]); a non-finite
+    /// value is an error, not a result a comparison would let through.
+    fn second_derivatives(&self, etype: ElementType, nodal_xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<Vec<[[f64; 3]; 3]>, String> {
+        let dd = self.second_derivatives_unchecked(etype, nodal_xyz, uvw)?;
+        if dd.iter().flatten().flatten().all(|x| x.is_finite()) {
+            Ok(dd)
+        } else {
+            Err(format!("non-finite second derivatives of the p element {} at {uvw:?}", etype.0))
+        }
+    }
+
     fn eval(
         &self,
         etype: ElementType,
@@ -640,7 +1003,16 @@ impl ElementBasis for PElementBasis {
         let mut val = vec![0.0; cap];
         let mut grad = vec![[0.0; 3]; cap];
         let nb = h1_p_basis_spec(&self.spec, uvw, &mut val, &mut grad)?;
-        if self.spec.scalar_element_info && (etype.0 == 303 || etype.0 == 404) {
+        if self.spec.scalar_element_info && etype.0 == 504 {
+            let t = self.scalar_tetra(nodal_xyz, uvw, nb, false)?;
+            out.det_j = t.det_j;
+            out.basis.clear();
+            out.basis.extend_from_slice(&t.basis);
+            out.dbasis_dx.clear();
+            out.dbasis_dx.extend_from_slice(&t.dbasis_dx);
+            return Ok(());
+        }
+        if self.spec.scalar_element_info && matches!(etype.0, 202 | 303 | 404) {
             return self.eval_scalar_2d(etype.0, nodal_xyz, uvw, val, grad, nb, out);
         }
         let dim = match etype.family() {
