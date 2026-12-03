@@ -100,13 +100,13 @@ for c in ${cases//,/ }; do
     # No result file may survive from the previous run to be graded again.
     find "$w" -name 'case.result*' -delete
     if [ "$mode" = omp ]; then
-      (cd "$w" && taskset -c "$cpus" /usr/bin/time -v -o time.0 "$solver" case.sif > run-$r.log 2>&1) || true
+      (cd "$w" && taskset -c "$cpus" /usr/bin/time -v -o time.0 "$solver" case.sif > run-$r.log 2>&1) && st=0 || st=$?
       rss=$(awk -F': ' '/Maximum resident set size/{print $2}' "$w/time.0")
       wall=$(awk -F': ' '/Elapsed \(wall clock\)/{print $2}' "$w/time.0")
     else
       t0=$(date +%s.%N)
       (cd "$w" && mpirun --cpu-set "$cpus" --bind-to core -np "$np" \
-        sh -c '/usr/bin/time -v -o time.$OMPI_COMM_WORLD_RANK "$0" case.sif' "$solver" > run-$r.log 2>&1) || true
+        sh -c '/usr/bin/time -v -o time.$OMPI_COMM_WORLD_RANK "$0" case.sif' "$solver" > run-$r.log 2>&1) && st=0 || st=$?
       t1=$(date +%s.%N)
       # Ranks' RSS summed; wall from the launcher.
       rss=$(cat "$w"/time.* | awk -F': ' '/Maximum resident set size/{s+=$2} END{print s}')
@@ -114,7 +114,14 @@ for c in ${cases//,/ }; do
     fi
     wall=$(echo "$wall" | awk -F: '{ if (NF==3) print $1*3600+$2*60+$3; else if (NF==2) print $1*60+$2; else print $1 }')
     real=$(awk '/SOLVER TOTAL TIME\(CPU,REAL\)/{print $NF}' "$w/run-$r.log" | tail -1)
-    grep -q "ELMER SOLVER FINISHED" "$w/run-$r.log" || { echo "$c run $r did not finish; see $w/run-$r.log" >&2; exit 1; }
+    # Fortran prints its trailer; the Rust engine prints none, so its finish
+    # check is the exit status (and the grade below), and it has no
+    # SOLVER TOTAL TIME of its own.
+    if [ "$kind" = fortran ]; then
+      grep -q "ELMER SOLVER FINISHED" "$w/run-$r.log" || { echo "$c run $r did not finish; see $w/run-$r.log" >&2; exit 1; }
+    else
+      [ "$st" = 0 ] || { echo "$c run $r exited $st; see $w/run-$r.log" >&2; exit 1; }
+    fi
     tier=-
     if [ "$kind" = rust ]; then
       # A fast wrong answer does not count: grade this run's fields against
@@ -138,7 +145,9 @@ for r in rows:
 with open(sys.argv[2], "w") as f:
     f.write("case\tkind\tmode\tscale\tworkers\tdofs\truns\tmedian_wall_s\tmedian_elmer_real_s\tmedian_max_rss_kb\n")
     for k, rs in sorted(groups.items()):
-        med = lambda key: statistics.median(float(r[key]) for r in rs if r[key])
-        f.write("\t".join(k) + f"\t{len(rs)}\t{med('wall_s'):.3f}\t{med('elmer_real_s'):.3f}\t{med('max_rss_kb'):.0f}\n")
+        def med(key, fmt):
+            xs = [float(r[key]) for r in rs if r.get(key)]
+            return format(statistics.median(xs), fmt) if xs else "-"
+        f.write("\t".join(k) + f"\t{len(rs)}\t{med('wall_s', '.3f')}\t{med('elmer_real_s', '.3f')}\t{med('max_rss_kb', '.0f')}\n")
 PY
 column -t -s $'\t' "$out/summary.tsv"
