@@ -44,6 +44,7 @@ use crate::poisson_solver;
 use crate::compute_error;
 use crate::face_fe_interpolation;
 use crate::count_solver;
+use crate::keyword_compare;
 use crate::sun_angle;
 use crate::mesh_colour;
 use crate::curved_bndry_pfem;
@@ -261,6 +262,8 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("StokesPFEM", "Stokes1", "StokesSolver", Hook::Solver(stokes_pfem::factory)),
     ("Q1Q0", "Q1Q0", "StokesSolver", Hook::Solver(q1q0::factory)),
     ("SlaveSolverSlots", "CountSolver", "CountSolver", Hook::Solver(count_solver::factory)),
+    ("KeywordCompare", "KeywordCompare", "KeywordCompare", Hook::Solver(keyword_compare::factory)),
+    ("KeywordCompare4", "KeywordCompareBC", "KeywordCompare", Hook::Solver(keyword_compare::bc_factory)),
     // The same source as `CountSolver2.F90`.
     ("SlaveSolverSlotsScan", "CountSolver2", "CountSolver", Hook::Solver(count_solver::factory)),
     ("AdvReactDG_P", "AdvReactDG_P", "AdvectionReactionSolver", Hook::Solver(adv_react_dg_p::factory)),
