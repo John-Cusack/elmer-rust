@@ -290,12 +290,6 @@ const KNOWN_CAUSES: &[(&str, &str)] = &[
     ("ElasticStressLoad", "displacement bitwise; stress/strain nodal projection differs by ulps"),
     ("StressStressLoad", "displacement within 4e-16 of pristine (not yet traced; UMFPACK solve is the port)"),
     (
-        "SD_P2ndDerivatives",
-        "kept refused (firstmate decision 040): the test's own L2 projection of the 165x165 p:8 tetrahedron mass \
-         matrix is rounding-chaotic (1.0e-8 against its 1e-8 bar, pristine 5e-10) while the second derivatives are \
-         ~1e-15 from exact; port on fm/elmer-lane-integrator-p2nd",
-    ),
-    (
         "StressEigen2_np8",
         "kept refused (firstmate decision, inbox 024): the golden is a crash. Rank 7 has no Solver 2 (Potential) \
          elements, and Elmer segfaults there in SaveCurrent (signal 11, test-stderr_8.log) after writing Solver 1's 12 \
