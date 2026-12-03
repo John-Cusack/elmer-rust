@@ -526,11 +526,36 @@ const CHANGE_CREALS: &[&str] = &[
 /// The globals `ExecSimulation` keeps (ElmerSolver.F90:1091-1107).
 const GLOBALS: [&str; 6] = ["time", "timestep", "timestep size", "timestep interval", "nonlin iter", "coupled iter"];
 
+/// `IsPeriodic` (ElmerSolver.F90:1750, :2848): a Simulation keyword with
+/// the prefix `Periodic Time` (`Periodic Timesteps` too), or `Time Period`.
+fn is_periodic(simulation: &ParamMap) -> bool {
+    simulation.0.keys().any(|k| k.starts_with("periodic time")) || simulation.get("time period").is_some()
+}
+
+/// The globals of a periodic run and their initial values
+/// (ElmerSolver.F90:1100-1110, :1753-1758).
+const PERIODIC_GLOBALS: [(&str, f64); 4] = [("periodic time", 0.0), ("periodic cycle", 0.0), ("finish", -1.0), ("produce", -1.0)];
+
+/// gfortran's real `MODULO(a, p)`: `fmod`, moved to the sign of `p`.
+fn modulo(a: f64, p: f64) -> f64 {
+    let r = a % p;
+    if r != 0.0 && ((r < 0.0) != (p < 0.0)) {
+        r + p
+    } else {
+        r
+    }
+}
+
 impl Simulation {
     pub fn new(model: Model) -> Self {
         let mut vars = VariableStore::new();
         for g in GLOBALS {
             vars.set_scalar(g, 0.0);
+        }
+        if is_periodic(&model.simulation) {
+            for (g, v) in PERIODIC_GLOBALS {
+                vars.set_scalar(g, v);
+            }
         }
         // ElmerSolver.F90:1766: `scan` when any solver has `Scanning Loops`.
         if model.solvers.iter().any(|p| p.get("scanning loops").is_some()) {
@@ -1205,6 +1230,11 @@ impl Simulation {
 
         for g in ["time", "timestep", "timestep size", "timestep interval", "coupled iter", "nonlin iter"] {
             self.vars.set_scalar(g, 0.0);
+        }
+        if is_periodic(&self.model.simulation) {
+            for (g, v) in PERIODIC_GLOBALS {
+                self.vars.set_scalar(g, v);
+            }
         }
         // ElmerSolver.F90:1766: `scan` when any solver has `Scanning Loops`.
         if self.slots.iter().any(|s| s.params.get("scanning loops").is_some()) {
@@ -2456,7 +2486,8 @@ impl Simulation {
     /// fixed-size transient stepping, then `CompareToReferenceSolution`.
     /// A scanning run steps like a transient one (`Timestep Intervals`,
     /// unit sizes by default, `time` advancing, no steady-state exit) but
-    /// its solvers run steady. Periodic time is refused.
+    /// its solvers run steady. A periodic run keeps `Periodic Time` and
+    /// `Periodic Cycle`, and stops once `Finish` is positive.
     pub fn run(&mut self, first_mesh: &dyn MeshView, log: &dyn Logger, comm: &dyn Communicator) -> Result<RunReport, SolverError> {
         // The mesh a solver moved the run to (adaptive mesh refinement).
         let mut current: Option<Arc<dyn MeshView + Send + Sync>> = None;
@@ -2465,11 +2496,11 @@ impl Simulation {
         let transient = self.is_transient();
         let scanning = self.is_scanning();
         let timed = transient || scanning;
-        for k in ["periodic time", "parallel timestepping"] {
-            if simp.get(k).is_some_and(|v| *v != Value::Logical(false)) {
-                return Err(SolverError::Unsupported(format!("Simulation keyword {k}")));
-            }
+        if simp.get("parallel timestepping").is_some_and(|v| *v != Value::Logical(false)) {
+            return Err(SolverError::Unsupported("Simulation keyword parallel timestepping".into()));
         }
+        let periodic = is_periodic(&simp);
+        let n_periodic = simp.integer("periodic timesteps").unwrap_or(0);
         let real_array = |k: &str| match simp.get(k) {
             Some(Value::Real { data, .. }) => Some(data.clone()),
             _ => None,
@@ -2530,6 +2561,14 @@ impl Simulation {
         let mut last_saved = false;
         'outer: for (interval, &nsteps) in intervals.iter().enumerate() {
             let mut real_timestep = 1usize;
+            // ElmerSolver.F90:2900: read at each interval, HUGE without it.
+            let mut time_period = {
+                let mesh: &dyn MeshView = match &current {
+                    Some(m) => &**m,
+                    None => first_mesh,
+                };
+                self.creal(&simp, "time period", mesh)?.unwrap_or(f64::MAX)
+            };
             for timestep in 1..=nsteps {
                 let held = current.clone();
                 let mesh: &dyn MeshView = match &held {
@@ -2549,6 +2588,14 @@ impl Simulation {
                     t += dt;
                 }
                 self.vars.set_scalar("time", t);
+                // ElmerSolver.F90:3045-3062.
+                if n_periodic > 0 {
+                    time_period = n_periodic as f64 * dt;
+                }
+                if periodic {
+                    self.vars.set_scalar("periodic cycle", t / time_period);
+                    self.vars.set_scalar("periodic time", modulo(t, time_period));
+                }
                 if timestep > 1 || interval > 0 {
                     self.prev_sizes.pop();
                     let old = self.vars.scalar("timestep size").unwrap_or(0.0);
@@ -2645,6 +2692,10 @@ impl Simulation {
                 };
                 if self.creal(&simp, "exit condition", mesh)?.is_some_and(|c| c > 0.0) {
                     log.info("MAIN", "Found a positive exit condition, exiting...", 3);
+                    break 'outer;
+                }
+                if periodic && self.vars.scalar("finish").is_some_and(|f| f > 0.0) {
+                    log.info("MAIN", "Finishing condition \"finish\" found to be positive, exiting...", 3);
                     break 'outer;
                 }
                 if reached && !timed && timestep >= coupled_min {
@@ -3100,6 +3151,27 @@ pub(crate) fn read_pred_corr_params(simulation: &ParamMap, p: &mut ParamMap) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `IsPeriodic` and the globals it adds; `MODULO` keeps the sign of the
+    /// period.
+    #[test]
+    fn periodic_globals() {
+        let mut m = Model::default();
+        assert!(!is_periodic(&m.simulation));
+        assert!(Simulation::new(m.clone()).vars.scalar("periodic time").is_none());
+        m.simulation.insert("Time Period", Value::real(1.0));
+        assert!(is_periodic(&m.simulation));
+        let sim = Simulation::new(m);
+        assert_eq!(sim.vars.scalar("periodic cycle"), Some(0.0));
+        assert_eq!(sim.vars.scalar("finish"), Some(-1.0));
+        let mut m = Model::default();
+        m.simulation.insert("Periodic Timesteps", Value::Integer(vec![10]));
+        assert!(is_periodic(&m.simulation));
+        assert_eq!(modulo(2.5, 1.0), 0.5);
+        assert_eq!(modulo(-0.25, 1.0), 0.75);
+        assert_eq!(modulo(0.25, -1.0), -0.75);
+        assert_eq!(modulo(3.0, 1.0), 0.0);
+    }
 
     #[test]
     fn variable_specs() {
