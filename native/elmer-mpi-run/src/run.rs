@@ -562,6 +562,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         sim.set_element_gids(mesh.element_gids().into());
     }
     sim.set_node_gids(mesh.node_gids().into());
+    sim.set_node_parts(mesh.node_parts().into());
     if foreign.iter().any(|&f| f) {
         sim.set_foreign_boundary(foreign.into());
     }

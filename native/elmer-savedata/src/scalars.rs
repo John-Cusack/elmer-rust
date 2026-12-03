@@ -405,11 +405,23 @@ impl SaveScalars {
                 }
             }
 
-            if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
+            // The partition operators pass `ParOper` (`Parallel Operator n`,
+            // else OperToParOperMap) to AddToSaveList (SaveScalars.F90:624).
+            let partition_oper = matches!(
+                op.oper.as_str(),
+                "partitions" | "threads" | "partition checksum" | "partition neighbours checksum"
+            );
+            if list.reduce && partition_oper {
+                let map = if op.oper.starts_with("partition ") { "sum" } else { "none" };
+                list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
+            } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
             }
             match op.kind {
-                OperKind::Mesh => self.mesh_operator(ctx, list, &plan, &op.oper, &variable)?,
+                OperKind::Mesh => {
+                    self.mesh_operator(ctx, list, &plan, &op.oper, &variable)?;
+                    list.par_oper = None;
+                }
                 OperKind::Meta => {
                     let (val, int) = meta_value(ctx, &variable, &op.oper)?;
                     list.add(&plan, ctx, &save_name, val, int)?;
@@ -628,9 +640,28 @@ impl SaveScalars {
             "cpu time" => list.add(plan, ctx, "value: cpu time (s)", crate::timing::cpu_time(), false),
             "wall time" => list.add(plan, ctx, "value: real time (s)", crate::timing::real_time(), false),
             "cpu memory" => list.add(plan, ctx, "value: maximum memory usage (kb)", crate::timing::cpu_memory(), false),
-            // Serial runs: the Fortran only fills these in for parallel meshes.
-            "partition checksum" => list.add(plan, ctx, "value: partition checksum", 0.0, false),
-            "partition neighbours checksum" => list.add(plan, ctx, "value: partition neighbours checksum", 0.0, false),
+            // (MyPe+1) times the sum of the global node ids, or of every
+            // node's neighbour partitions; 0 in a serial run.
+            "partition checksum" => {
+                let val = match ctx.sim.node_gids().filter(|_| ctx.comm.size() > 1) {
+                    Some(g) => (ctx.comm.rank() + 1) as f64 * g.iter().map(|&x| x as f64).sum::<f64>(),
+                    None => 0.0,
+                };
+                list.add(plan, ctx, "value: partition checksum", val, false)
+            }
+            "partition neighbours checksum" => {
+                let val = match ctx.sim.node_parts().filter(|_| ctx.comm.size() > 1) {
+                    Some(parts) => {
+                        let mut v = 0.0;
+                        for p in parts {
+                            v += p.iter().map(|&r| r as f64).sum::<f64>();
+                        }
+                        (ctx.comm.rank() + 1) as f64 * v
+                    }
+                    None => 0.0,
+                };
+                list.add(plan, ctx, "value: partition neighbours checksum", val, false)
+            }
             "nodes" => list.add(plan, ctx, &format!("{oper}: {variable}"), ctx.mesh.n_nodes() as f64, true),
             "elements" => list.add(plan, ctx, &format!("{oper}: {variable}"), ctx.mesh.n_bulk() as f64, true),
             "bounding box" => {
