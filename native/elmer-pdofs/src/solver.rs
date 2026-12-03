@@ -390,6 +390,7 @@ impl PDofsBackend {
                 equation_activates: &|q| other.equation_activates(q),
                 active: &|e: ElemId| is_active[e.0 as usize],
                 boundary_body: &|_| 0,
+                bulk_body: &|t| model.body_of_tag(t).map_or(0, |b| b as i32),
                 matc_degree: &mut matc_degree,
                 solver_id: other.id,
                 other_solvers: &other_solvers,

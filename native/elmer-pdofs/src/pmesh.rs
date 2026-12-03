@@ -325,6 +325,10 @@ pub struct PMeshOptions<'a> {
     /// `BodyId` of boundary element `i` (0-based among boundary elements);
     /// Elmer leaves it 0 unless the BC gives a `Body Id`.
     pub boundary_body: &'a dyn Fn(usize) -> i32,
+    /// `BodyId` of a bulk element of mesh tag `t`: the Body section that
+    /// `MapBodiesAndBCs` (MeshLoad.F90:230) maps it to through `Target
+    /// Bodies`, 0 when none.
+    pub bulk_body: &'a dyn Fn(i32) -> i32,
 }
 
 /// A mesh prepared for p elements.
@@ -398,7 +402,7 @@ impl PMesh {
                 body: if boundary {
                     (opts.boundary_body)(i - n_bulk)
                 } else {
-                    el.tag
+                    (opts.bulk_body)(el.tag)
                 },
                 boundary_tag: if boundary { el.tag } else { 0 },
                 parents: el.parents.map(|p| p.map(|e| e.0)),
@@ -1512,6 +1516,10 @@ mod tests {
     }
 
     fn prepare(def: &str, f: &mut MatcDegree<'_>) -> (PMesh, ElementDefs) {
+        prepare_mapped(def, f, &|t| t)
+    }
+
+    fn prepare_mapped(def: &str, f: &mut MatcDegree<'_>, bulk_body: &dyn Fn(i32) -> i32) -> (PMesh, ElementDefs) {
         let mesh = TwoQuads::new();
         let mut max = initial_max_defs();
         let mut defs = ElementDefs::from_solver_element(Some(def), 2, false, &mut max).unwrap();
@@ -1537,11 +1545,19 @@ mod tests {
                     equation_element: &|_| None,
                     matc_degree: f,
                     boundary_body: &|_| 0,
+                    bulk_body,
                 },
             )
             .unwrap()
         };
         (pm, defs)
+    }
+
+    #[test]
+    fn bulk_bodies_are_the_mapped_body_sections() {
+        // `Target Bodies` mapping mesh tag 1 to Body 2 and tag 2 to Body 1.
+        let (pm, _) = prepare_mapped("p:2", &mut |_, _| unreachable!(), &|t| 3 - t);
+        assert_eq!((pm.elements[0].body, pm.elements[1].body), (2, 1));
     }
 
     #[test]

@@ -44,6 +44,7 @@ fn setup() -> (PMesh, ElementDefs, PSystem) {
                     Ok(if cx[0] > 1.0 { 8.0 } else { 4.0 })
                 },
                 boundary_body: &|_| 0,
+                bulk_body: &|t| t,
             },
         )
         .unwrap()
