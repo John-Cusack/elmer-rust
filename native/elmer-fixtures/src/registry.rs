@@ -91,6 +91,8 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("MixedPoisson3D", "Source", "SourceFun", |_| Udf::Node(Arc::new(|_, _| 0.0))),
     ("MixedPoisson3D_Brick", "Source", "SourceFun", |_| Udf::Node(Arc::new(|_, _| 0.0))),
     ("RaviartThomas3D", "Source", "SourceFun", |m| Udf::Node(mixed_source_3d_fn(m))),
+    // BDM3D compiles the same `Source.F90` as RaviartThomas3D.
+    ("BDM3D", "Source", "SourceFun", |m| Udf::Node(mixed_source_3d_fn(m))),
     ("1dtests", "Source", "Source", |m| {
         Udf::Node(OneDSource::new(m, OneDTolerances::ONE_D_TESTS).into_fn())
     }),
@@ -267,6 +269,9 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("p-FEM_with_varying_p", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("SD_p-FEM_with_varying_p", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("SD_Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
+    // The same source as `SD_Classical2DShell`; the case sets `Serendipity
+    // P Elements = False`.
+    ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
     ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
@@ -284,6 +289,8 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("RaviartThomas2D", "ComputeError", "IntegrateError", Hook::Solver(compute_error::factory)),
     ("BDM2D", "ComputeError", "IntegrateError", Hook::Solver(compute_error::factory)),
     ("RaviartThomas3D", "ComputeError", "IntegrateError", Hook::Solver(compute_error::factory_3d)),
+    // RaviartThomas3D's source up to the sizes of its local arrays.
+    ("BDM3D", "ComputeError", "IntegrateError", Hook::Solver(compute_error::factory_3d)),
     ("SecondOrderEdgeElement2D", "EdgeElementTest", "EdgeElementSolver", Hook::Solver(edge_element_test::factory_2d)),
     ("HelmholtzEdge", "Hrot", "HrotSolver", Hook::Solver(hrot::factory)),
     ("HelmholtzFace", "Helmholtz", "HelmholtzHDIVSolver", Hook::Solver(hrot::factory_hdiv)),
