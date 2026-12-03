@@ -100,6 +100,14 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("HeatControlExplicit", "AlternatingSource", "AlternatingSource", |_| {
         Udf::Node(AlternatingSource::new(true, stdout_sink()).into_fn())
     }),
+    // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
+    // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
+    ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {
+        Udf::Array(Arc::new(|_, args, f| {
+            let t = args.first().copied().unwrap_or(0.0);
+            f.copy_from_slice(&[1.0 + t / 5.0, 0.0, 0.0, 20.0 - 2.0 * t]);
+        }))
+    }),
 ];
 
 /// The `(library, entry)` pairs ported for `case`, empty when none are.
