@@ -1,7 +1,8 @@
-# S0 benchmark baselines (strategy report 4.5)
+# Benchmarks: Fortran baselines and the Rust arm (strategy report 4.5)
 
 These are the reference timings of the Fortran Elmer that later speed claims
-are compared against. Report 4.5 sets the rules:
+are compared against, and the Rust-native Elmer timed on the same cases
+(see "The Rust arm" below). Report 4.5 sets the rules:
 - Release Fortran with OpenMP, and Release with MPI, on the same pinned BLAS;
 - 4–6 scaled cases;
 - the median of at least 5 runs on a quiesced, pinned host, with RSS.
@@ -20,7 +21,8 @@ from `cases/*.grd.in`.
 | `eigen3d` | StressSolve, 10 lowest modes (ARPACK) | 30³ hexahedra | 89,373 | BiCGStab(4) + ILU0 |
 
 `--scale small` runs the same cases on small meshes as a smoke test (each
-under a second).
+under a second). `--scale medium` (heat3d 50³, elast3d 30³, poisson2d 700²,
+ns2d 100², eigen3d 15³; about 1/8 of the full DOF count) is for profiling.
 
 ## Running
 
@@ -44,13 +46,82 @@ bench/run.sh --arm $A --out OUT --scale full --runs 5 --mode mpi --np 8 --cpus 0
 
 | File | Columns |
 |---|---|
-| `OUT/runs.tsv` (one row per run) | case, mode, scale, workers, run, DOF, wall time, ElmerSolver's own `SOLVER TOTAL TIME` (real), max RSS |
+| `OUT/runs.tsv` (one row per run) | case, kind (`fortran` or `rust`), mode, scale, workers, run, DOF, wall time, ElmerSolver's own `SOLVER TOTAL TIME` (real), max RSS, the Rust run's grade |
 | `OUT/summary.tsv` | the median of each |
+
+The 2026-11-21 files predate the `kind` and grade columns.
 
 **Wall time and RSS:**
 - **OpenMP:** wall time is `/usr/bin/time -v`'s.
 - **MPI:** wall time is the launcher's, and RSS is the sum over the ranks.
 - **Check:** a run that does not reach `ELMER SOLVER FINISHED` stops the script.
+
+## The Rust arm
+
+`run.sh --kind rust` times `elmer-run` (OpenMP mode) or `elmer-mpi-run`
+under `mpirun` (MPI mode) from `--rust DIR`. It runs with `ELMER_NATIVE=1`
+and without `ELMER_FORTRAN_SOLVER`, so no case can fall back to Fortran.
+Everything else is the Fortran arm's:
+- the same `case.sif`;
+- the same mesh, made by the Fortran arm's `ElmerGrid`;
+- the same pinning, `OMP_NUM_THREADS` and MPI partitioning;
+- the same output columns.
+
+Two differences:
+- **Output file.** Every Rust run also writes `Output File`, so that it can
+  be graded. The timed Fortran runs do not, so the Rust times include the
+  write.
+- **Trailer.** The Rust engine prints no `ELMER SOLVER FINISHED` or
+  `SOLVER TOTAL TIME` lines, so its finish check is the exit status, and
+  its solver-time column is empty.
+
+**A fast wrong answer does not count.** Every Rust run is graded before
+its row is written, and a run that does not pass stops the script.
+
+`reference.sh` makes the reference for one scale, mode and worker count:
+- **Runs:** the Release, FMA and OpenBLAS arms each run every case once
+  (`run.sh --capture`, untimed).
+- **Bars:** `elmer-oracle sigma-table` turns the arms' distances from
+  Release into per-field Tier-A bars, the way the oracle's
+  `tolerances.json` was made: 10·σ_F, or 1e-10 where the arms agree
+  bitwise.
+- **Serial arm.** In OpenMP mode with more than one thread, the Release
+  build on one thread is a third sensitivity arm. The thread count
+  reorders Fortran's threaded sums, a reordering report 4.5 permits. The
+  Rust kernels follow the serial Fortran order, so σ_F has to include it.
+  - At medium scale, the 8-thread and the 1-thread Release runs of eigen3d
+    find different 10th modes (7671.165 and 7611.540), and Rust matches the
+    1-thread run bit for bit.
+  - On every other case Fortran's bars hardly move.
+
+`run.sh` grades each run's result files against the Release run with
+`elmer-oracle grade-tree`, and needs `tier-a-pass`.
+
+**Eigen cases** are graded by `eigen.py` instead:
+- **Why.** An eigenvector's sign is arbitrary. Among equal eigenvalues
+  (the box's square cross-section gives pairs) so is its rotation. An arm
+  that finds one mode more or less also shifts every later index. Fortran's
+  own arms differ in all three ways, so per-mode σ_F reaches O(1) there.
+- **Eigenvalues:** each must equal Release's to printed precision.
+- **Modes outside a pair:** each field must pass its Tier-A bar.
+- **Every cluster of equal eigenvalues, single modes included:** the
+  candidate's modes must lie in Release's span. The bar is 10× the
+  sensitivity arms' own distance, with the arms' modes matched by
+  eigenvalue, not by index.
+- **Not graded:** a mode where some arm finds a different eigenvalue has no
+  bar, as in `sigma-table`. It is listed in the run's `eigen-N.txt`.
+
+```
+A=/home/john/firstmate/data/elmer-s0-oracle
+O=<elmer-oracle built from this repo>/release/elmer-oracle
+R=<native target dir>/release
+bench/reference.sh --arms $A --oracle $O --out REF --scale medium --mode omp --threads 8 --cpus 0-7
+bench/run.sh --kind rust --rust $R --ref REF --oracle $O --arm $A/build-release \
+  --out OUT --scale medium --runs 5 --mode omp --threads 8 --cpus 0-7
+```
+
+At main `62ad75e` the Rust engine runs on one thread; the OpenMP mode's
+thread count reaches only the Fortran arm.
 
 ## State
 
