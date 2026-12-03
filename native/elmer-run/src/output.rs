@@ -245,10 +245,10 @@ impl VtuOutput {
     /// mesh's variable list ([`ElmerVariables`]) in order. Multi-dof
     /// variables are saved through their components; components that make
     /// up a `dim`- or 3-vector (`velocity 1..3`) become one vector field.
-    /// `Displacement` and `Mesh Update` are vectors, and the `Mesh Update`
-    /// complement of `Displacement` is refused (`elmer-vtu` has no `Vector
-    /// Field n Complement`). Call after `Simulation::setup`, before the run;
-    /// `dim` is the mesh dimension (`Mesh % MeshDim`).
+    /// `Displacement` and `Mesh Update` are vectors, and `Mesh Update`
+    /// becomes the complement of `Displacement` ([`apply_saving`]). Call
+    /// after `Simulation::setup`, before the run; `dim` is the mesh
+    /// dimension (`Mesh % MeshDim`).
     pub fn select_fields(&mut self, sim: &Simulation, dim: usize) -> Result<(), SolverError> {
         if !self.opts.scalar_fields.is_empty() || !self.opts.vector_fields.is_empty() {
             return Ok(());
@@ -259,9 +259,8 @@ impl VtuOutput {
             Some(ix) => sim.slot_vars(ix),
             None => &sim.vars,
         };
-        let (scalars, vectors) = fields_for_saving(store, enforce_vectors, dim)?;
-        self.opts.scalar_fields = scalars;
-        self.opts.vector_fields = vectors;
+        let saving = fields_for_saving(store, enforce_vectors, dim)?;
+        apply_saving(&mut self.opts, saving, &sim.model.solvers[self.index]);
         self.auto_fields = Some((enforce_vectors, dim));
         Ok(())
     }
@@ -496,9 +495,8 @@ impl Solver for VtuSolver {
         }
         let mut owned = self.out.opts.clone();
         if let Some((enforce_vectors, dim)) = self.out.auto_fields {
-            let (scalars, vectors) = fields_for_saving(&ctx.sim.vars, enforce_vectors, dim)?;
-            owned.scalar_fields = scalars;
-            owned.vector_fields = vectors;
+            let saving = fields_for_saving(&ctx.sim.vars, enforce_vectors, dim)?;
+            apply_saving(&mut owned, saving, &ctx.sim.model.solvers[self.out.index]);
         }
         prepare_discontinuous(ctx, &mut owned)?;
         let mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
@@ -674,15 +672,33 @@ pub fn asc_bin_compare_norm(reference: &[f64; 6], this: &[f64; 6]) -> f64 {
     norm / 6.0
 }
 
-/// [`VtuOutput::select_fields`]'s lists: `(Scalar Field n, Vector Field n)`.
-fn fields_for_saving(
-    store: &VariableStore,
-    enforce_vectors: bool,
-    dim: usize,
-) -> Result<(Vec<String>, Vec<String>), SolverError> {
+/// [`VtuOutput::select_fields`]'s lists: `Scalar Field n`, `Vector Field n`
+/// and the `Vector Field n Complement`s it adds.
+struct Saving {
+    scalars: Vec<String>,
+    vectors: Vec<String>,
+    /// `(n - 1, name)` of each `Vector Field n Complement`.
+    complements: Vec<(usize, String)>,
+}
+
+/// Sets `opts`' field lists to `saving`; the complements are the section's
+/// own `<rank> Field n Complement` with `saving`'s added over them
+/// (`ListAddString` into the section, Lists.F90:10228).
+fn apply_saving(opts: &mut VtuOptions, saving: Saving, section: &ParamMap) {
+    let given = |rank: &str, n: usize| section.string(&format!("{rank} field {n} complement")).map(str::to_string);
+    opts.scalar_complements = (1..=saving.scalars.len()).map(|n| given("scalar", n)).collect();
+    opts.vector_complements = (1..=saving.vectors.len()).map(|n| given("vector", n)).collect();
+    for (i, name) in saving.complements {
+        opts.vector_complements[i] = Some(name);
+    }
+    opts.scalar_fields = saving.scalars;
+    opts.vector_fields = saving.vectors;
+}
+
+fn fields_for_saving(store: &VariableStore, enforce_vectors: bool, dim: usize) -> Result<Saving, SolverError> {
     let exists = |name: &str| store.resolve(name).is_some();
     let variables = ElmerVariables::new(store);
-    let (mut scalars, mut vectors) = (Vec::new(), Vec::new());
+    let (mut scalars, mut vectors, mut complements) = (Vec::new(), Vec::new(), Vec::new());
     let fields = variables.fields();
     let displacement_v = fields.iter().any(|f| f.name == "displacement");
     for f in &fields {
@@ -694,11 +710,10 @@ fn fields_for_saving(
             "coordinate 1" | "coordinate 2" | "coordinate 3" => false,
             "mesh update 1" | "mesh update 2" | "mesh update 3" => false,
             "mesh update" => !exists("displacement"),
+            // `Mesh Update` complements `Displacement` where it has no dofs.
             "displacement" => {
                 if exists("mesh update") {
-                    return Err(SolverError::Unsupported(
-                        "VTU output of Displacement with its Mesh Update complement".into(),
-                    ));
+                    complements.push((vectors.len(), "mesh update".to_string()));
                 }
                 true
             }
@@ -738,7 +753,7 @@ fn fields_for_saving(
             }
         }
     }
-    Ok((scalars, vectors))
+    Ok(Saving { scalars, vectors, complements })
 }
 
 
@@ -1075,9 +1090,9 @@ mod tests {
         store.add(nodal("coordinate 1", 1, vec![0.0, 1.0])).unwrap();
         store.add(Variable::new("time", FieldKind::Global, 1, None, vec![0.0])).unwrap();
 
-        let (scalars, vectors) = fields_for_saving(&store, true, 2).unwrap();
-        assert_eq!(scalars, ["temperature", "potential"]);
-        assert_eq!(vectors, ["velocity"]);
+        let s = fields_for_saving(&store, true, 2).unwrap();
+        assert_eq!(s.scalars, ["temperature", "potential"]);
+        assert_eq!(s.vectors, ["velocity"]);
 
         let variables = ElmerVariables::new(&store);
         let fields = variables.fields();
@@ -1137,10 +1152,16 @@ mod tests {
     }
 
     #[test]
-    fn displacement_with_mesh_update_complement_is_refused() {
+    fn mesh_update_complements_displacement() {
         let mut store = VariableStore::new();
+        store.add(nodal("velocity", 2, vec![0.0; 4])).unwrap();
         store.add(nodal("displacement", 2, vec![0.0; 4])).unwrap();
         store.add(nodal("mesh update", 2, vec![0.0; 4])).unwrap();
-        assert!(matches!(fields_for_saving(&store, true, 2), Err(SolverError::Unsupported(_))));
+        let s = fields_for_saving(&store, true, 2).unwrap();
+        assert_eq!(s.vectors, ["velocity", "displacement"]);
+        assert_eq!(s.complements, [(1, "mesh update".to_string())]);
+        let mut opts = VtuOptions::default();
+        apply_saving(&mut opts, s, &ParamMap::new());
+        assert_eq!(opts.vector_complements, [None, Some("mesh update".to_string())]);
     }
 }
