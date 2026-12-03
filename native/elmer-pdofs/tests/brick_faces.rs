@@ -31,6 +31,7 @@ fn setup(def: &str, serendipity: bool) -> (TestMesh, PSetup) {
             equation_activates: &|_| Some(true),
             active: &active,
             boundary_body: &|_| 0,
+            bulk_body: &|t| t,
             matc_degree: &mut matc,
             solver_id: 1,
             other_solvers: &[],

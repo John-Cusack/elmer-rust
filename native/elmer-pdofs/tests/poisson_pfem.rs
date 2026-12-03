@@ -58,6 +58,7 @@ fn setup() -> Case {
                 equation_element: &|_| None,
                 matc_degree: &mut |_, _| unreachable!("no MATC degree"),
                 boundary_body: &|_| 0,
+                bulk_body: &|t| t,
             },
         )
         .unwrap()
@@ -269,6 +270,7 @@ fn psetup_from_keywords_runs_end_to_end() {
             equation_activates: &|_| Some(true),
             active: &active,
             boundary_body: &|_| 0,
+            bulk_body: &|t| t,
             matc_degree: &mut matc,
             solver_id: 1,
             other_solvers: &[],
