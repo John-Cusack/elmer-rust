@@ -95,14 +95,30 @@ pub fn boundary_normal(
             let det = 1.0 / det.sqrt();
             [-dydu * det, dxdu * det, 0.0]
         }
-        303 | 404 => {
-            let (du, dv): (Vec<f64>, Vec<f64>) = if el.etype.0 == 303 {
-                (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0])
-            } else {
-                (
+        303 | 404 | 408 => {
+            let (du, dv): (Vec<f64>, Vec<f64>) = match el.etype.0 {
+                303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
+                404 => (
                     vec![-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0],
                     vec![-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0],
-                )
+                ),
+                // The serendipity quadrilateral: corners
+                // (1 + u ui)(1 + v vi)(u ui + v vi - 1)/4, midsides
+                // (1 - u^2)(1 + v vi)/2 and (1 + u ui)(1 - v^2)/2.
+                _ => {
+                    let corner = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+                    let mut du: Vec<f64> = corner
+                        .iter()
+                        .map(|&[a, b]| a * (1.0 + v * b) * (2.0 * u * a + v * b) / 4.0)
+                        .collect();
+                    let mut dv: Vec<f64> = corner
+                        .iter()
+                        .map(|&[a, b]| b * (1.0 + u * a) * (u * a + 2.0 * v * b) / 4.0)
+                        .collect();
+                    du.extend([-u * (1.0 - v), (1.0 - v * v) / 2.0, -u * (1.0 + v), -(1.0 - v * v) / 2.0]);
+                    dv.extend([-(1.0 - u * u) / 2.0, -v * (1.0 + u), (1.0 - u * u) / 2.0, -v * (1.0 - u)]);
+                    (du, dv)
+                }
             };
             let (xu, yu, zu) = (dot(&du, 0), dot(&du, 1), dot(&du, 2));
             let (xv, yv, zv) = (dot(&dv, 0), dot(&dv, 1), dot(&dv, 2));
@@ -553,5 +569,69 @@ pub(crate) fn rotate_local(local: &mut LocalSystem, normal: &[u32], nt: &NtSyste
             *qj = s;
         }
         f.copy_from_slice(&qv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{ElementRef, ElementType};
+
+    /// One 408 boundary element without parents, on `(u, v, z)`.
+    struct Quad8(Vec<[f64; 3]>, Vec<u32>);
+
+    impl MeshView for Quad8 {
+        fn dim(&self) -> usize {
+            3
+        }
+        fn n_nodes(&self) -> usize {
+            8
+        }
+        fn coord(&self, n: u32) -> [f64; 3] {
+            self.0[n as usize]
+        }
+        fn n_bulk(&self) -> usize {
+            0
+        }
+        fn n_boundary(&self) -> usize {
+            1
+        }
+        fn element(&self, _: ElemId) -> ElementRef<'_> {
+            ElementRef { etype: ElementType(408), nodes: &self.1, tag: 1, parents: [None, None] }
+        }
+    }
+
+    /// The serendipity shape functions, for finite differences.
+    fn shape(u: f64, v: f64) -> [f64; 8] {
+        let c = |a: f64, b: f64| (1.0 + u * a) * (1.0 + v * b) * (u * a + v * b - 1.0) / 4.0;
+        [
+            c(-1.0, -1.0),
+            c(1.0, -1.0),
+            c(1.0, 1.0),
+            c(-1.0, 1.0),
+            (1.0 - u * u) * (1.0 - v) / 2.0,
+            (1.0 + u) * (1.0 - v * v) / 2.0,
+            (1.0 - u * u) * (1.0 + v) / 2.0,
+            (1.0 - u) * (1.0 - v * v) / 2.0,
+        ]
+    }
+
+    /// The 408 normal is the unit `dx/du x dx/dv` of the curved surface.
+    #[test]
+    fn serendipity_quad_normal_follows_the_surface() {
+        let uv = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+        let z = [0.0, 0.1, -0.2, 0.05, 0.3, -0.1, 0.2, 0.15];
+        let mesh = Quad8((0..8).map(|i| [uv[i][0], uv[i][1], z[i]]).collect(), (0..8).collect());
+        let (u, v) = (0.3, -0.6);
+        let zf = |u: f64, v: f64| shape(u, v).iter().zip(z).map(|(n, z)| n * z).sum::<f64>();
+        let h = 1e-6;
+        let zu = (zf(u + h, v) - zf(u - h, v)) / (2.0 * h);
+        let zv = (zf(u, v + h) - zf(u, v - h)) / (2.0 * h);
+        let len = (zu * zu + zv * zv + 1.0).sqrt();
+        let want = [-zu / len, -zv / len, 1.0 / len];
+        let got = boundary_normal(&mesh, &Model::default(), ElemId(0), [u, v]).unwrap();
+        for a in 0..3 {
+            assert!((got[a] - want[a]).abs() < 1e-8, "{got:?} vs {want:?}");
+        }
     }
 }
