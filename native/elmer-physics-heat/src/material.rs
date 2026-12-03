@@ -198,6 +198,24 @@ pub struct HeatBcAtNodes {
     pub heat_transfer_coefficient: Option<Vec<f64>>,
     /// Read only together with the coefficient; absent reads as zero.
     pub external_temperature: Option<Vec<f64>>,
+    /// `Infinity BC <variable>`: replaces the coefficient's Robin term.
+    pub infinity: Option<InfinityBc>,
+}
+
+/// `Infinity BC <variable>` (HeatSolve.F90 `LocalMatrixBC`, `InfBC`): a
+/// far-field Robin term `c (T - Text)` with
+/// `c = k (x . n) / (x . x)`, `x` the point, `n` the outward normal and
+/// `k` the parent material's `Heat Conductivity`
+/// (`ListGetElementRealParent`); `Text` is `Infinity BC <variable> Offset`.
+/// Cartesian only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InfinityBc {
+    /// The parent material's `Heat Conductivity` at the boundary nodes.
+    pub conductivity: Vec<f64>,
+    /// `Infinity BC <variable> Offset` at the nodes; absent reads as zero.
+    pub offset: Option<Vec<f64>>,
+    /// `NormalVector(Element, Nodes, u, v, .TRUE.)` at each Gauss point.
+    pub normals: Vec<[f64; 3]>,
 }
 
 pub(crate) fn check_len(what: &'static str, expected: usize, got: usize) -> Result<(), HeatError> {

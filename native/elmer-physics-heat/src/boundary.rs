@@ -12,8 +12,9 @@ use crate::material::{check_len, check_opt, interp, HeatBcAtNodes, HeatBoundaryC
 /// `w * c * phi_p * phi_q`. The weight is the quadrature weight times the
 /// boundary Jacobian, times `r` when axisymmetric.
 ///
-/// Radiation, `Farfield Temperature`, `Infinity BC`, `Phase Change` and
-/// radiator conditions are not implemented (see [`crate::check_supported`]).
+/// `Infinity BC <variable>` ([`crate::InfinityBc`]) takes the Robin term's
+/// place. Radiation, `Farfield Temperature`, `Phase Change` and radiator
+/// conditions are not implemented here (see [`crate::check_supported`]).
 pub fn heat_boundary_local(
     basis: &dyn ElementBasis,
     quad: &dyn Quadrature,
@@ -48,6 +49,11 @@ pub fn heat_boundary_local(
     if let Some(q) = &bc.heat_flux_at_ips {
         check_len("heat flux at the Gauss points", ips.len(), q.len())?;
     }
+    if let Some(inf) = &bc.infinity {
+        check_len("Infinity BC conductivity", n, inf.conductivity.len())?;
+        check_opt("Infinity BC offset", n, &inf.offset)?;
+        check_len("Infinity BC normals at the Gauss points", ips.len(), inf.normals.len())?;
+    }
     let mut be = BasisEval::default();
     for (k, qp) in ips.iter().enumerate() {
         basis
@@ -71,12 +77,26 @@ pub fn heat_boundary_local(
             }
         }
 
-        if let Some(h) = &bc.heat_transfer_coefficient {
-            let c = interp(phi, h);
-            let text = bc
-                .external_temperature
-                .as_deref()
-                .map_or(0.0, |t| interp(phi, t));
+        let robin = match (&bc.infinity, &bc.heat_transfer_coefficient) {
+            (Some(inf), _) => {
+                let text = inf.offset.as_deref().map_or(0.0, |t| interp(phi, t));
+                let x: [f64; 3] = std::array::from_fn(|a| {
+                    phi.iter().zip(xyz).map(|(b, p)| p[a] * b).sum()
+                });
+                let nrm = inf.normals[k];
+                let xn = x[0] * nrm[0] + x[1] * nrm[1] + x[2] * nrm[2];
+                let xx = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+                Some((interp(phi, &inf.conductivity) * xn / xx, text))
+            }
+            (None, Some(h)) => Some((
+                interp(phi, h),
+                bc.external_temperature
+                    .as_deref()
+                    .map_or(0.0, |t| interp(phi, t)),
+            )),
+            (None, None) => None,
+        };
+        if let Some((c, text)) = robin {
             for p in 0..n {
                 for q in 0..n {
                     out.stiff[p * n + q] += w * c * phi[q] * phi[p];

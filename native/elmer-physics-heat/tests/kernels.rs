@@ -2,10 +2,10 @@
 
 mod support;
 
-use elmer_core::{ElementType, LocalSystem};
+use elmer_core::{ElementType, LocalSystem, Quadrature};
 use elmer_physics_heat::{
     heat_boundary_local, heat_bulk_local, CompressModel, Compressibility, Conductivity,
-    HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, HeatError, HeatMaterialAtNodes,
+    HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, HeatError, HeatMaterialAtNodes, InfinityBc,
     Stabilization,
 };
 use support::{TestBasis, TestQuadrature};
@@ -300,6 +300,39 @@ fn boundary_flux_and_robin_on_a_line() {
     close(out.stiff[1], 2.0 * 2.0 / 6.0);
     close(out.force[0], 2.0 * 5.0);
     assert!(out.mass.is_none());
+}
+
+/// `Infinity BC <variable>`: `c = k (x.n)/(x.x)` replaces the transfer
+/// coefficient; the offset is the external temperature.
+#[test]
+fn infinity_bc_replaces_the_transfer_coefficient() {
+    let xyz = vec![[2.0, -1.0, 0.0], [2.0, 1.0, 0.0]];
+    let ips = TestQuadrature.gauss_points(LINE, None).len();
+    let inf = |k: f64, nx: f64| HeatBcAtNodes {
+        heat_transfer_coefficient: Some(vec![7.0; 2]),
+        infinity: Some(InfinityBc {
+            conductivity: vec![k; 2],
+            offset: Some(vec![5.0; 2]),
+            normals: vec![[nx, 0.0, 0.0]; ips],
+        }),
+        ..Default::default()
+    };
+    // A zero normal: no far-field term, and the coefficient is not used.
+    let zero = bnd(&xyz, &inf(1.0, 0.0), &HeatBoundaryConfig::default());
+    assert_eq!(zero.stiff, vec![0.0; 4]);
+    assert_eq!(zero.force, vec![0.0; 2]);
+    let one = bnd(&xyz, &inf(1.0, 1.0), &HeatBoundaryConfig::default());
+    let three = bnd(&xyz, &inf(3.0, 1.0), &HeatBoundaryConfig::default());
+    // x.n/(x.x) = 2/(4+y^2) on the line, between 0.4 and 0.5: the matrix is
+    // below what the constant 0.5 gives (L/3 = 2/3 on the diagonal).
+    assert!(one.stiff[0] > 0.4 * 2.0 / 3.0 && one.stiff[0] < 0.5 * 2.0 / 3.0);
+    for i in 0..4 {
+        close(three.stiff[i], 3.0 * one.stiff[i]);
+    }
+    // A constant offset: force = stiff . (Text, Text).
+    for p in 0..2 {
+        close(one.force[p], 5.0 * (one.stiff[2 * p] + one.stiff[2 * p + 1]));
+    }
 }
 
 #[test]

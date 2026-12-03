@@ -22,7 +22,7 @@ use crate::radiation::{is_diffuse_gray, temps4, DiffuseGray};
 use crate::radiators::{is_radiator_bc, Radiators};
 use crate::{
     check_supported, heat_boundary_local, heat_bulk_local_vec, CompressModel, Compressibility,
-    HeatError, HeatMaterialAtNodes, HeatSections, JouleHeat, PROCEDURE,
+    HeatError, HeatMaterialAtNodes, HeatSections, InfinityBc, JouleHeat, PROCEDURE,
 };
 
 /// Builds the element basis and quadrature the solver integrates with. The
@@ -880,6 +880,59 @@ fn check_bubble_time_integration(ctx: &SolverCtx<'_>) -> Result<(), SolverError>
     Ok(())
 }
 
+/// The [`InfinityBc`] of boundary element `e`: the parent material's `Heat
+/// Conductivity` (`ListGetElementRealParent`: the left parent's material,
+/// else the right one's; zero when neither has it), the offset, and the
+/// checked normal at each Gauss point of the boundary quadrature.
+fn infinity_bc(
+    ctx: &SolverCtx<'_>,
+    quad: &dyn Quadrature,
+    cfg: &HeatBoundaryConfig,
+    bc: &ParamMap,
+    var_name: &str,
+    e: ElemId,
+) -> Result<InfinityBc, SolverError> {
+    let el = ctx.mesh.element(e);
+    let n = el.nodes.len();
+    let materials: Vec<&ParamMap> = el
+        .parents
+        .iter()
+        .flatten()
+        .filter_map(|&p| ctx.body_params(p).and_then(|b| b.material))
+        .filter(|m| m.get("Heat Conductivity").is_some())
+        .collect();
+    if let [a, b] = materials[..] {
+        if !std::ptr::eq(a, b) {
+            // ListGetElementRealParent remembers the side that last had the
+            // keyword; which one that is here is not followed.
+            return Err(SolverError::Unsupported(
+                "HeatSolver: Infinity BC between two materials with a Heat Conductivity".into(),
+            ));
+        }
+    }
+    let conductivity = match materials.first() {
+        None => vec![0.0; n],
+        Some(m) => {
+            if let Some(Value::Real { rows, cols, .. }) = m.get("Heat Conductivity") {
+                if rows * cols > 1 {
+                    return Err(SolverError::Unsupported("HeatSolver: Infinity BC with a tensor Heat Conductivity".into()));
+                }
+            }
+            ctx.real_at_nodes(m, "Heat Conductivity", e)?.unwrap_or_else(|| vec![0.0; n])
+        }
+    };
+    let normals = quad
+        .gauss_points(el.etype, cfg.quad_points)
+        .iter()
+        .map(|q| elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [q.uvw[0], q.uvw[1]]))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(InfinityBc {
+        conductivity,
+        offset: ctx.real_at_nodes(bc, &format!("Infinity BC {var_name} Offset"), e)?,
+        normals,
+    })
+}
+
 impl Solver for HeatSolver {
     /// Refuses every keyword in the sections this solver reads that the
     /// kernels would otherwise ignore (see [`check_supported`]).
@@ -916,6 +969,18 @@ impl Solver for HeatSolver {
                 boundaries: bcs.clone(),
             };
             check_supported(&sections)?;
+        }
+        // `Infinity BC <variable>`: HeatSolveLegacy has its own (not
+        // ported); HeatSolver's is Cartesian only.
+        let var_name = ctx.variable_name().unwrap_or_default().to_string();
+        let infinity = format!("infinity bc {var_name}");
+        if ctx.sim.model.boundary_conditions.iter().any(|b| b.logical(&infinity) == Some(true)) {
+            if ctx.params().logical("Legacy Assembly") == Some(true) {
+                return Err(SolverError::Unsupported(format!("HeatSolver: Legacy Assembly with Infinity BC {var_name}")));
+            }
+            if axisymmetric(ctx)? {
+                return Err(SolverError::fatal("HeatSolver", "Infinity BC only implemented for the Cartesian case!"));
+            }
         }
         // The bubble element of `HeatSolver_Init0` (see [`solver_defaults`])
         // must have been added before the solver's dofs were numbered.
@@ -1152,6 +1217,12 @@ impl Solver for HeatSolver {
                             e,
                         )?,
                         external_temperature: real_at_nodes(ctx, p, "External Temperature", e)?,
+                        infinity: match p {
+                            Some(p) if p.logical(&format!("infinity bc {var_name}")) == Some(true) => {
+                                Some(infinity_bc(ctx, &*self.quad, &bnd_cfg, p, &var_name, e)?)
+                            }
+                            _ => None,
+                        },
                     }
                 };
                 // Radiator BC: the radiators' power adds to the flux, unless
@@ -1170,7 +1241,11 @@ impl Solver for HeatSolver {
                         }
                     }
                 }
-                if bc.heat_flux.is_some() || bc.heat_flux_at_ips.is_some() || bc.heat_transfer_coefficient.is_some() {
+                if bc.heat_flux.is_some()
+                    || bc.heat_flux_at_ips.is_some()
+                    || bc.heat_transfer_coefficient.is_some()
+                    || bc.infinity.is_some()
+                {
                     let el = ctx.mesh.element(e);
                     // LocalMatrixBC spans the boundary's p DOFs, which this
                     // nodal boundary assembly leaves out.
