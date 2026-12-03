@@ -183,51 +183,49 @@ fn coefficient(
     n: usize,
     dim: usize,
 ) -> Result<FluxCoefficient, SolverError> {
-    let Some(v) = material.and_then(|m| m.get(key)) else {
+    let Some(m) = material.filter(|m| m.get(key).is_some()) else {
         return Ok(FluxCoefficient::Identity);
     };
-    match v {
-        Value::Real { rows, cols, data } => {
-            let (r, c) = (*rows, *cols);
-            if r == 1 {
-                Ok(FluxCoefficient::Scalar(vec![data[0]; n]))
-            } else if c == 1 {
-                if r < dim {
-                    return Err(SolverError::fatal(
-                        CALLER,
-                        format!("\"{key}\" has {r} rows, the problem has {dim} dimensions"),
-                    ));
-                }
-                let mut d = [0.0; 3];
-                d[..dim].copy_from_slice(&data[..dim]);
-                Ok(FluxCoefficient::Diagonal(vec![d; n]))
-            } else {
-                if r < dim || c < dim {
-                    return Err(SolverError::fatal(
-                        CALLER,
-                        format!("\"{key}\" is {r}x{c}, the problem has {dim} dimensions"),
-                    ));
-                }
-                let mut k = [[0.0; 3]; 3];
-                for (i, row) in k.iter_mut().enumerate().take(dim) {
-                    for (j, kij) in row.iter_mut().enumerate().take(dim) {
-                        *kij = data[i * c + j];
-                    }
-                }
-                Ok(FluxCoefficient::Full(vec![k; n]))
-            }
-        }
-        Value::Dependent(d) if d.rows == 1 && d.cols == 1 => {
-            let m = material.expect("a value came from the material");
-            let vals = ctx
-                .real_at_nodes(m, key, e)?
-                .expect("the keyword is present");
-            Ok(FluxCoefficient::Scalar(vals))
-        }
-        _ => Err(SolverError::Unsupported(format!(
-            "\"{key}\" as a tensor-valued dependent property"
-        ))),
+    // GetRealArray at the element nodes, constant or not.
+    let (r, c, data) = match m.get(key) {
+        Some(Value::Real { rows, cols, data }) => (*rows, *cols, data.repeat(n)),
+        _ => ctx.real_array_at_nodes(m, key, e)?.expect("the keyword is present"),
+    };
+    let nc = r * c;
+    if r > 1 && r < dim {
+        return Err(SolverError::fatal(CALLER, format!("\"{key}\" has {r} rows, the problem has {dim} dimensions")));
     }
+    if r > 1 && c > 1 && c < dim {
+        return Err(SolverError::fatal(CALLER, format!("\"{key}\" is {r}x{c}, the problem has {dim} dimensions")));
+    }
+    let nodes = data.chunks_exact(nc).take(n);
+    Ok(if r == 1 {
+        FluxCoefficient::Scalar(nodes.map(|v| v[0]).collect())
+    } else if c == 1 {
+        FluxCoefficient::Diagonal(
+            nodes
+                .map(|v| {
+                    let mut d = [0.0; 3];
+                    d[..dim].copy_from_slice(&v[..dim]);
+                    d
+                })
+                .collect(),
+        )
+    } else {
+        FluxCoefficient::Full(
+            nodes
+                .map(|v| {
+                    let mut k = [[0.0; 3]; 3];
+                    for (i, row) in k.iter_mut().enumerate().take(dim) {
+                        for (j, kij) in row.iter_mut().enumerate().take(dim) {
+                            *kij = v[i * c + j];
+                        }
+                    }
+                    k
+                })
+                .collect(),
+        )
+    })
 }
 
 impl Solver for FluxSolver {

@@ -212,6 +212,21 @@ pub fn eval_at_nodes_with(
     Ok(out)
 }
 
+/// `ListGetRealArray` of a keyword at `nodes`: `(rows, cols, values)`, the
+/// values node-major and row-major within a node.
+pub fn eval_array_at_nodes_with(
+    v: &Value,
+    nodes: &[u32],
+    fields: &dyn FieldLookup,
+    matc: Option<&dyn MatcEngine>,
+    udfs: &UdfRegistry,
+) -> Result<(usize, usize, Vec<f64>), SolverError> {
+    let c = compile_value(v, udfs);
+    let mut out = vec![0.0; nodes.len() * c.ncomp()];
+    c.eval_nodes(nodes, fields, matc.unwrap_or(&NoMatc), &mut out)?;
+    Ok((c.rows(), c.cols(), out))
+}
+
 /// The fields a keyword of `section` sees: a dependency that names no field
 /// but another keyword of the section is that keyword at the same node
 /// (`VarTable % Keyword`, `ListGetRealInside`, Lists.F90:5008), so a
