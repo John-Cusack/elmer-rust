@@ -13,6 +13,7 @@ pub mod line;
 pub mod maps;
 pub mod pbasis;
 mod scalar;
+mod scalar_tetra;
 pub mod pyramid;
 pub mod quad;
 pub mod tetra;
