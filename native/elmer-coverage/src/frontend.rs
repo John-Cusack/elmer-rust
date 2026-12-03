@@ -42,7 +42,7 @@ pub fn read_model(sif: &Path) -> Result<(Model, Option<String>), String> {
     elmer_sif::complete(&mut parsed.sif, path)?;
     let merged = parsed.sif.merged();
     let mut model = to_model(&merged)?;
-    let case_dir = sif.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let case_dir = Some(elmer_run::sif::case_dir_of(sif)).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
     let mesh_dir = match &merged.header.mesh_db {
         Some((db, name)) => case_dir.join(db).join(name),
         None => case_dir.clone(),
