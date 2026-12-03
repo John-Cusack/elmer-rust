@@ -55,21 +55,42 @@ impl ListMatrix {
             row.dedup();
             return;
         }
-        let mut merged = Vec::with_capacity(row.len() + ind.len());
-        let (mut a, mut b) = (0, 0);
-        while a < row.len() || b < ind.len() {
-            let next = if b == ind.len() || (a < row.len() && row[a] <= ind[b]) {
+        // Count the new distinct columns, then merge from the back into the
+        // grown row: no allocation per call, and nothing written when every
+        // column is already there.
+        let old = row.len();
+        let (mut new, mut a) = (0, 0);
+        for (b, &x) in ind.iter().enumerate() {
+            if b > 0 && ind[b - 1] == x {
+                continue;
+            }
+            while a < old && row[a] < x {
                 a += 1;
-                row[a - 1]
-            } else {
-                b += 1;
-                ind[b - 1]
-            };
-            if merged.last() != Some(&next) {
-                merged.push(next);
+            }
+            if a == old || row[a] != x {
+                new += 1;
             }
         }
-        *row = merged;
+        if new == 0 {
+            return;
+        }
+        row.resize(old + new, 0);
+        let (mut a, mut w) = (old, old + new);
+        for (b, &x) in ind.iter().enumerate().rev() {
+            if b > 0 && ind[b - 1] == x {
+                continue;
+            }
+            while a > 0 && row[a - 1] > x {
+                a -= 1;
+                w -= 1;
+                row[w] = row[a];
+            }
+            if a == 0 || row[a - 1] != x {
+                w -= 1;
+                row[w] = x;
+            }
+        }
+        debug_assert_eq!(w, a);
     }
 
     /// `PackSortAdd` (ElementUtils.F90:1038) for element indices already
@@ -97,6 +118,56 @@ mod tests {
         l.add(0, 4);
         assert_eq!(l.row(0), &[1, 2, 3, 4, 5, 9]);
         assert_eq!(l.degree(0), 6);
+    }
+
+    /// The allocating forward merge `add_sorted` used to do.
+    fn merge_reference(row: &[u32], ind: &[u32]) -> Vec<u32> {
+        if row.is_empty() {
+            let mut r = ind.to_vec();
+            r.dedup();
+            return r;
+        }
+        let mut merged = Vec::new();
+        let (mut a, mut b) = (0, 0);
+        while a < row.len() || b < ind.len() {
+            let next = if b == ind.len() || (a < row.len() && row[a] <= ind[b]) {
+                a += 1;
+                row[a - 1]
+            } else {
+                b += 1;
+                ind[b - 1]
+            };
+            if merged.last() != Some(&next) {
+                merged.push(next);
+            }
+        }
+        merged
+    }
+
+    #[test]
+    fn in_place_merge_is_the_forward_merge() {
+        let mut x = 7u64;
+        let mut next = |m: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) % m) as u32
+        };
+        let mut l = ListMatrix::new(5);
+        let mut want = vec![Vec::new(); 5];
+        for it in 0..20000 {
+            if it % 60 == 0 {
+                l = ListMatrix::new(5);
+                want = vec![Vec::new(); 5];
+            }
+            let k = next(5) as usize;
+            let width = 1 + next(40) as u64;
+            let mut ind: Vec<u32> = (0..next(12)).map(|_| next(width)).collect();
+            ind.sort_unstable();
+            want[k] = merge_reference(&want[k], &ind);
+            l.add_sorted(k, &ind);
+            assert_eq!(l.row(k), &want[k][..], "ind {ind:?}");
+        }
     }
 
     #[test]
