@@ -10,8 +10,9 @@ const DEFAULT_BUILD: &str = "/home/john/runs/elmer-fork/orig_src/build";
 
 const USAGE: &str = "usage:\n  \
      elmer-coverage run [--build-dir D] [--scratch D] [--out D] [--ctest-cache F] [--only a,b] [--timeout S] [--commit SHA] [--keep] [--mpi-run BIN]\n                       \
-     [--golden ROOT --tolerances JSON --oracle BIN]   (field check of matches)\n  \
-     elmer-coverage report --results results.tsv [--out COVERAGE.md] [--commit SHA]\n  \
+     [--golden ROOT --tolerances JSON --oracle BIN]   (field check of matches)\n                       \
+     [--suite quick|nonquick] [--lane-tree D]   (nonquick: the tests outside the held-out seal; needs --lane-tree)\n  \
+     elmer-coverage report --results results.tsv [--nonquick results-nonquick.tsv] [--out COVERAGE.md] [--commit SHA]\n  \
      elmer-coverage one --dir D --sif S [--modules a,b] [--static]   (internal)\n\n\
      --scratch defaults to a new directory under the system temp dir. A scratch\n\
      directory must be new, empty or one elmer-coverage created (it holds a\n\
@@ -38,10 +39,12 @@ fn flags(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str])
                 "--golden",
                 "--tolerances",
                 "--oracle",
+                "--suite",
+                "--lane-tree",
             ],
             &["--keep"],
         ),
-        "report" => (&["--results", "--out", "--commit"], &[]),
+        "report" => (&["--results", "--nonquick", "--out", "--commit"], &[]),
         "one" => (&["--dir", "--sif", "--modules"], &["--static"]),
         _ => return None,
     })
@@ -122,6 +125,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "run" => {
+            let Some(suite) = discover::Suite::parse(args.value("--suite").unwrap_or("quick")) else { return usage() };
+            let lane_tree = args.value("--lane-tree").map(PathBuf::from);
+            if (suite == discover::Suite::NonQuick) != lane_tree.is_some() {
+                eprintln!("elmer-coverage: --suite nonquick needs --lane-tree, and only it takes one");
+                return usage();
+            }
             let build = PathBuf::from(args.value("--build-dir").unwrap_or(DEFAULT_BUILD));
             let out = PathBuf::from(args.value("--out").unwrap_or("."));
             let cfg = runner::Config {
@@ -153,8 +162,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let only: Vec<&str> = args.value("--only").map(|o| o.split(',').collect()).unwrap_or_default();
-            let cache = args.value("--ctest-cache").map(PathBuf::from).unwrap_or_else(|| out.join("ctest-quick.txt"));
-            let tests = match discover::list_cached(&build, "quick", &cache) {
+            let cache = args.value("--ctest-cache").map(PathBuf::from).unwrap_or_else(|| out.join(suite_file(suite, "ctest")));
+            let listed = match &lane_tree {
+                Some(lt) => discover::list_unsealed(&build, lt, &cache),
+                None => discover::list_cached(&build, "quick", &cache),
+            };
+            let tests = match listed {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("elmer-coverage: {e}");
@@ -169,7 +182,7 @@ fn main() -> ExitCode {
             }
             records.sort_by(|a, b| a.name.cmp(&b.name));
             let meta = report::Meta { commit: args.value("--commit").unwrap_or("unknown").to_string(), date: today() };
-            if let Err(e) = write_outputs(&out, &records, &meta) {
+            if let Err(e) = write_outputs(&out, suite, &records, &meta) {
                 eprintln!("elmer-coverage: {e}");
                 return ExitCode::FAILURE;
             }
@@ -177,15 +190,22 @@ fn main() -> ExitCode {
         }
         "report" => {
             let Some(results) = args.value("--results") else { return usage() };
-            let records = match std::fs::read_to_string(results).map_err(|e| e.to_string()).and_then(|t| record::from_tsv(&t)) {
+            let commit = Some(args.value("--commit").unwrap_or("unknown"));
+            let (records, meta) = match load(Path::new(results), commit) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("elmer-coverage: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let meta = report::Meta { commit: args.value("--commit").unwrap_or("unknown").to_string(), date: today() };
-            let md = report::render(&records, &meta);
+            let nonquick = match args.value("--nonquick").map(|p| load(Path::new(p), commit)).transpose() {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("elmer-coverage: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let md = report::render(&records, &meta, nonquick.as_ref().map(|(r, m)| (r.as_slice(), m)));
             match args.value("--out") {
                 Some(p) => std::fs::write(p, md).map_err(|e| eprintln!("elmer-coverage: {e}")).map(|_| ExitCode::SUCCESS).unwrap_or(ExitCode::FAILURE),
                 None => {
@@ -198,10 +218,47 @@ fn main() -> ExitCode {
     }
 }
 
-fn write_outputs(out: &Path, records: &[record::Record], meta: &report::Meta) -> std::io::Result<()> {
-    std::fs::create_dir_all(out)?;
-    std::fs::write(out.join("results.tsv"), record::to_tsv(records))?;
-    std::fs::write(out.join("COVERAGE.md"), report::render(records, meta))
+/// `ctest-quick.txt` / `results.tsv`, or their `-nonquick` siblings.
+fn suite_file(suite: discover::Suite, what: &str) -> String {
+    match (suite, what) {
+        (discover::Suite::Quick, "results") => "results.tsv".into(),
+        (discover::Suite::Quick, w) => format!("{w}-quick.txt"),
+        (discover::Suite::NonQuick, "results") => "results-nonquick.tsv".into(),
+        (discover::Suite::NonQuick, w) => format!("{w}-nonquick.txt"),
+    }
+}
+
+/// A results file with its stamp; an unstamped one takes `commit` and
+/// today, or `unknown` for both when `commit` is `None`.
+fn load(path: &Path, commit: Option<&str>) -> Result<(Vec<record::Record>, report::Meta), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let records = record::from_tsv(&text)?;
+    let meta = match record::stamp_of(&text) {
+        Some((commit, date)) => report::Meta { commit, date },
+        None => match commit {
+            Some(c) => report::Meta { commit: c.to_string(), date: today() },
+            None => report::Meta { commit: "unknown".into(), date: "an unknown date".into() },
+        },
+    };
+    Ok((records, meta))
+}
+
+/// Writes this suite's results, then `COVERAGE.md` from both suites'
+/// results files as they now stand in `out`.
+fn write_outputs(out: &Path, suite: discover::Suite, records: &[record::Record], meta: &report::Meta) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let path = out.join(suite_file(suite, "results"));
+    std::fs::write(&path, record::to_tsv_stamped(records, &meta.commit, &meta.date)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let quick_path = out.join(suite_file(discover::Suite::Quick, "results"));
+    if !quick_path.is_file() {
+        eprintln!("elmer-coverage: no {}: COVERAGE.md not written", quick_path.display());
+        return Ok(());
+    }
+    let (quick, quick_meta) = load(&quick_path, None)?;
+    let nonquick_path = out.join(suite_file(discover::Suite::NonQuick, "results"));
+    let nonquick = if nonquick_path.is_file() { Some(load(&nonquick_path, None)?) } else { None };
+    let md = report::render(&quick, &quick_meta, nonquick.as_ref().map(|(r, m)| (r.as_slice(), m)));
+    std::fs::write(out.join("COVERAGE.md"), md).map_err(|e| format!("{}: {e}", out.display()))
 }
 
 #[cfg(test)]
