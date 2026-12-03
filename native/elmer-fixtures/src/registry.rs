@@ -238,6 +238,11 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("1dtests_MeshLevels", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::nodal_factory)),
     ("ExtrudedMesh", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::condensing_factory)),
     ("ExtrudedMeshBaseline1", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::condensing_factory)),
+    // ExtrudedMesh's Poisson, vectorised and assembled by mesh colour; the
+    // same system up to rounding (see `poisson_solver`).
+    ("PoissonThreaded", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::condensing_factory)),
+    ("PoissonThreaded2", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::condensing_factory)),
+    ("PoissonThreaded3", "Poisson", "PoissonSolver", Hook::Solver(poisson_solver::condensing_factory)),
     ("tresca", "Tresca", "TrescaSolver", Hook::Solver(tresca::factory)),
     ("ElementUnitTest_h1", "SingleElements", "SingleElements", Hook::Solver(single_elements::factory)),
     // The same source as `_h1`, on `Element = "p:1"`.

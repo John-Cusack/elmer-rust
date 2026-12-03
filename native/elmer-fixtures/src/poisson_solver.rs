@@ -15,6 +15,17 @@
 //! `DefaultFinishAssembly`, `DefaultDirichletBCs`, `DefaultSolve`. It has no
 //! boundary loop and no time term, so a transient case solves the same
 //! steady problem with each step's source.
+//!
+//! The `PoissonThreaded`, `PoissonThreaded2` and `PoissonThreaded3`
+//! sources compute the same system as `ExtrudedMesh/Poisson.f90`, assembled
+//! another way. They use the vectorised `LocalMatrix` (`ElementInfoVec`,
+//! `LinearForms`) and go one mesh colour at a time (`MultiColour Solver`).
+//! `PoissonThreaded3` lets the library drive the colour loop through
+//! `PoissonSolver_bulk`. Only rounding separates them from the condensing
+//! path here: the arithmetic and the order elements are added in differ.
+//! On their 64000-brick cube the fields agree with the pristine capture
+//! within 1e-13 (relative to the field scale), so the condensing solver
+//! serves them; this is not a bit-for-bit port of that assembly.
 
 use elmer_core::{BasisEval, ElementBasis, LocalSystem, ParamMap, Params, Quadrature};
 use elmer_fe::ElmerQuadrature;
