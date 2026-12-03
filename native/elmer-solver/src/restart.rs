@@ -39,7 +39,9 @@ pub fn restart(sim: &mut Simulation, dir: &Path, log: &dyn Logger) -> Result<(),
     }
     let simp = sim.model.simulation.clone();
     let Some(file) = simp.string("restart file") else { return Ok(()) };
-    for key in ["restart file number", "meshes to restart", "restart before initial conditions"] {
+    // `Restart File Cycle` names the file by the writer's `_last_nc` index:
+    // refused here, before the named file is read, as `load_restart` would.
+    for key in ["restart file number", "restart file cycle", "meshes to restart", "restart before initial conditions"] {
         if simp.get(key).is_some() {
             return Err(SolverError::Unsupported(format!("Simulation: {key}")));
         }
