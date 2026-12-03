@@ -2567,6 +2567,11 @@ impl Simulation {
         let stepcount: i32 = intervals.iter().sum();
 
         self.exec_slots(ExecWhen::BeforeAll, 0.0, transient, mesh, log, comm)?;
+        // ElmerSolver.F90:2756.
+        let desired = simp.integer("desired mesh pieces");
+        if simp.logical("calculate mesh pieces") == Some(true) || simp.get("desired mesh pieces").is_some() {
+            crate::mesh_pieces::calculate_mesh_pieces(mesh, desired, comm.size() > 1, &mut self.vars, log)?;
+        }
 
         let mut report = RunReport::default();
         let mut cum = 0;
