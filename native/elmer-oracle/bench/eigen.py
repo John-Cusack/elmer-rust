@@ -10,7 +10,10 @@ sigma-table's per-mode sigma_F reaches O(1) on those modes and their Tier-A
 bars pass anything. This check grades what is fixed instead:
 
 1. eigenvalues: the candidate prints the same number of modes, each equal
-   to the reference's within printed precision (7 digits, 1e-6 relative);
+   to the reference's within printed precision (7 digits, 1e-6 relative),
+   except at a mode index where a sensitivity arm's eigenvalue differs from
+   the reference's (Fortran found another mode there): that index is
+   reported, not graded;
 2. every mode: no field over its Tier-A bar (`elmer-oracle grade-fields`
    output, given as --grade), except modes in a cluster of 2+;
 3. every cluster of equal eigenvalues, a single mode included: the
@@ -168,12 +171,17 @@ def main():
     ok = True
 
     rv, cv = eigenvalues(a.ref_log), eigenvalues(a.cand_log)
-    bad = [i + 1 for i, (r, c) in enumerate(zip(rv, cv)) if abs(c - r) > REL * abs(r)]
+    same = lambda x, r: abs(x - r) <= REL * abs(r)
+    arm_vals = [eigenvalues(spec.split(":")[1]) for spec in a.arm]
+    unstable = [i + 1 for i, r in enumerate(rv) if any(len(v) <= i or not same(v[i], r) for v in arm_vals)]
+    bad = [i + 1 for i, (r, c) in enumerate(zip(rv, cv)) if not same(c, r) and i + 1 not in unstable]
     if len(rv) != len(cv) or not rv or bad:
         print(f"eigenvalues: FAIL ({len(cv)} vs {len(rv)} modes, differing: {bad})")
         ok = False
     else:
-        print(f"eigenvalues: {len(rv)} modes equal within {REL:g}")
+        print(f"eigenvalues: {len(rv) - len(unstable)} modes equal within {REL:g}")
+    if unstable:
+        print(f"eigenvalues: modes {unstable} differ among the arms; not graded here")
 
     groups = clusters(rv)
     multi = {i for g in groups if len(g) > 1 for i in g}
