@@ -98,7 +98,8 @@ fn drop_never_savedata(model: &mut Model) {
 /// for the ones whose procedure this build has. Others stay without a
 /// procedure and are refused by [`preflight`].
 /// `ReynoldsSolver_init` and `ReynoldsPostprocess_Init`
-/// (ReynoldsSolver.F90:983, :1639): the film pressure variable, and the
+/// (ReynoldsSolver.F90:983, :1639): the film pressure variable and the
+/// negative limiter load sign, and the
 /// postprocessor's `<p> Heating` variable, `-dofs d <p> Force / Flux / Mean
 /// Velocity` exports (`d` = 2 in 1D or for a `Dim` of 2, else 3) and its
 /// linear system defaults.
@@ -111,6 +112,9 @@ fn reynolds_init(params: &mut ParamMap, cdim: usize) {
         if params.get("variable").is_none() {
             params.insert("Variable", Value::Str("FilmPressure".into()));
         }
+        // The equation is assembled with the opposite sign, so the generic
+        // limiter's loads are too (ReynoldsSolver.F90:1009).
+        params.insert("Limiter Load Sign Negative", Value::Logical(true));
         return;
     }
     if !entry.eq_ignore_ascii_case("reynoldspostprocess") {
