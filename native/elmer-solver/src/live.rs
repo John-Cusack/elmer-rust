@@ -10,8 +10,13 @@
 //! visit, every `DefaultInitialize` and after every `DefaultSolve`
 //! ([`crate::SolverCtx::sync_model`] does it on demand). Nothing is
 //! published until [`crate::Simulation::live_model`] creates the view.
+//!
+//! A function that writes a field (`P % Values = c` and `P % PrevValues =
+//! c`, the 1sttime and 2ndtime `Source`) queues the write with
+//! [`LiveModel::assign`]; the solver that evaluated it applies the queue
+//! ([`crate::SolverCtx::apply_assignments`]).
 
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use elmer_core::MeshView;
 use elmer_expr::FieldLookup;
@@ -23,6 +28,8 @@ use crate::variable::VariableStore;
 pub struct LiveModel {
     coords: Vec<[f64; 3]>,
     vars: RwLock<VariableStore>,
+    /// Whole-field writes queued by user functions, in call order.
+    assigned: Mutex<Vec<(String, f64)>>,
 }
 
 impl LiveModel {
@@ -30,7 +37,20 @@ impl LiveModel {
         Self {
             coords: (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect(),
             vars: RwLock::new(vars.values_snapshot()),
+            assigned: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Queues `var % Values = value` and `var % PrevValues(:,:) = value`
+    /// for the evaluating solver to apply.
+    pub fn assign(&self, var: &str, value: f64) {
+        let mut q = self.assigned.lock().unwrap_or_else(PoisonError::into_inner);
+        q.push((elmer_core::normalize_key(var), value));
+    }
+
+    /// The queued writes, oldest first, leaving the queue empty.
+    pub(crate) fn take_assignments(&self) -> Vec<(String, f64)> {
+        std::mem::take(&mut *self.assigned.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn publish(&self, vars: &VariableStore) {

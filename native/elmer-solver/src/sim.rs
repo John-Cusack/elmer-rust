@@ -408,7 +408,7 @@ pub struct Simulation {
     /// `PredictorCorrectorControl`'s SAVEd `dtOld`, `etaOld`, `zeta`.
     pub pred_corr: (f64, f64, f64),
     /// The model view handed to user functions, once asked for.
-    live: Option<Arc<LiveModel>>,
+    pub(crate) live: Option<Arc<LiveModel>>,
     /// `SharedWarned` of `CalculateLoads`: warn about shared boundary dofs once.
     pub(crate) flux_shared_warned: bool,
     /// `SetNormalizedKeywords` has run (`Mesh % EntityWeightsComputed`).

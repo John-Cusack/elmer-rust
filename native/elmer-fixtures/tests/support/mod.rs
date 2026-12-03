@@ -158,6 +158,11 @@ impl ModelView for TestModel {
     fn n_nodes(&self) -> usize {
         self.0.lock().unwrap().x.len()
     }
+    fn assign(&self, var: &str, value: f64) {
+        let mut s = self.0.lock().unwrap();
+        assert_eq!(var, "potential", "the test model has only Potential");
+        s.potential.iter_mut().for_each(|p| *p = Some(value));
+    }
 }
 
 /// MATC is not used by the fixtures.

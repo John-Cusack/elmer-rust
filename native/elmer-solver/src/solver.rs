@@ -663,6 +663,26 @@ impl<'a> SolverCtx<'a> {
         self.sim.publish_live();
     }
 
+    /// Applies the field writes user functions queued on the live model
+    /// ([`crate::LiveModel::assign`]) since the last call: every value and
+    /// every `PrevValues` column of the named variable takes the value, as
+    /// the Fortran function's own `P % Values = c; P % PrevValues(:,:) = c`
+    /// did during the keyword fetch. Call it right after the fetch. An
+    /// unknown variable is a fatal error (`VariableGet` gives a null
+    /// pointer).
+    pub fn apply_assignments(&mut self) -> Result<(), SolverError> {
+        let Some(live) = self.sim.live.clone() else { return Ok(()) };
+        for (name, value) in live.take_assignments() {
+            let id = self.sim.vars.id(&name).ok_or_else(|| SolverError::fatal("VariableGet", format!("no variable '{name}'")))?;
+            let v = self.sim.vars.by_id_mut(id);
+            v.values.iter_mut().for_each(|x| *x = value);
+            v.prev_values.iter_mut().flatten().for_each(|x| *x = value);
+            v.values_changed = true;
+        }
+        self.sim.publish_live();
+        Ok(())
+    }
+
     /// Asks the run to move to another mesh once this steady-state
     /// iteration is saved (adaptive mesh refinement, [`crate::remesh`]).
     pub fn request_mesh_change(&mut self, change: crate::remesh::MeshChange) {
