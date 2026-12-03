@@ -193,7 +193,6 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
     if let Some(b) = bf {
         for (key, what) in [
             ("lorentz force", "Lorentz force"),
-            ("boussinesq", "Boussinesq body force"),
             ("potential force", "potential force"),
         ] {
             if flag(Some(b), key) {
@@ -250,6 +249,53 @@ fn thermal_density(ctx: &SolverCtx<'_>, mat: Option<&ParamMap>, e: ElemId, n: us
     }
     for k in 0..n {
         density[k] *= 1.0 - beta[k] * (temp[k] - t0[k]);
+    }
+    Ok(())
+}
+
+/// FlowSolve.F90:976-1005: the `Boussinesq` body force at each node in the
+/// `Temperature` variable's perm, `Gravity * Tdiff` in place of the
+/// hydrostatic gravity: `Tdiff = 1 - beta (T - T0)` with `Hydrostatic
+/// Pressure`, else `-beta (T - T0)`, the material's `Heat Expansion
+/// Coefficient` and `Reference Temperature` (zero when absent). The other
+/// nodes keep no gravity. Without a `Temperature` variable the Fortran
+/// indexes an unset perm; that is refused.
+fn boussinesq(
+    ctx: &SolverCtx<'_>,
+    mat: Option<&ParamMap>,
+    e: ElemId,
+    hydrostatic: bool,
+    grav: [f64; 3],
+    vdim: usize,
+    load: &mut [[f64; 4]],
+) -> Result<(), SolverError> {
+    let n = load.len();
+    let beta = nodal(ctx, mat, "heat expansion coefficient", e, n)?;
+    let t0 = nodal(ctx, mat, "reference temperature", e, n)?;
+    let v = ctx.variable("temperature").ok_or_else(|| unsupported("Boussinesq body force without a Temperature variable"))?;
+    let nodes = ctx.mesh.element(e).nodes;
+    for (i, l) in load.iter_mut().enumerate() {
+        let k = nodes[i] as usize;
+        let slot = match v.perm {
+            None => Some(k),
+            Some(p) => p.get(k).copied().filter(|&s| s != NO_DOF).map(|s| s as usize),
+        };
+        let Some(s) = slot else {
+            l[..vdim].fill(0.0);
+            continue;
+        };
+        let tdiff = if hydrostatic {
+            let t = 1.0 - beta[i] * (v.values[s * v.dofs] - t0[i]);
+            if t <= 0.0 {
+                ctx.warn("FlowSolve", "Zero or negative density.");
+            }
+            t
+        } else {
+            -beta[i] * (v.values[s * v.dofs] - t0[i])
+        };
+        for c in 0..vdim {
+            l[c] = grav[c] * tdiff;
+        }
     }
     Ok(())
 }
@@ -689,7 +735,11 @@ impl Solver for FlowSolver {
                         .logical("hydrostatic pressure")
                         .or_else(|| eq.and_then(|q| q.logical("hydrostatic pressure")))
                         .unwrap_or(false);
-                    if hydrostatic {
+                    // Under adaptive refinement, elmer-adaptive refuses it
+                    // (the residual estimator's buoyancy).
+                    if b.logical("boussinesq") == Some(true) {
+                        boussinesq(ctx, mat, e, hydrostatic, grav, vdim, &mut load)?;
+                    } else if hydrostatic {
                         for l in load.iter_mut() {
                             l[..vdim].copy_from_slice(&grav[..vdim]);
                         }
