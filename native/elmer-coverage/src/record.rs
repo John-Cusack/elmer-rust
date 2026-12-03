@@ -30,6 +30,19 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
+/// [`to_tsv`] preceded by a `# commit <sha> date <date>` line naming the
+/// build the rows came from, which [`stamp_of`] reads back.
+pub fn to_tsv_stamped(records: &[Record], commit: &str, date: &str) -> String {
+    format!("# commit {} date {}\n{}", clean(commit), clean(date), to_tsv(records))
+}
+
+/// The commit and date of a [`to_tsv_stamped`] file.
+pub fn stamp_of(text: &str) -> Option<(String, String)> {
+    let rest = text.lines().next()?.strip_prefix("# commit ")?;
+    let (commit, date) = rest.split_once(" date ")?;
+    Some((commit.to_string(), date.to_string()))
+}
+
 pub fn to_tsv(records: &[Record]) -> String {
     let mut out = format!("{HEADER}\n");
     for r in records {
@@ -48,7 +61,7 @@ pub fn to_tsv(records: &[Record]) -> String {
 }
 
 pub fn from_tsv(text: &str) -> Result<Vec<Record>, String> {
-    let mut lines = text.lines();
+    let mut lines = text.lines().skip_while(|l| l.starts_with('#'));
     if lines.next() != Some(HEADER) {
         return Err("results.tsv: unexpected header".into());
     }
@@ -90,5 +103,9 @@ mod tests {
             Record { name: "B".into(), nprocs: 2, verdict: Verdict::Match, secs: 1.25, libs: vec![], blockers: vec![], detail: String::new() },
         ];
         assert_eq!(from_tsv(&to_tsv(&rs)).unwrap(), rs);
+        let stamped = to_tsv_stamped(&rs, "abc1234", "2026-12-03");
+        assert_eq!(from_tsv(&stamped).unwrap(), rs);
+        assert_eq!(stamp_of(&stamped), Some(("abc1234".into(), "2026-12-03".into())));
+        assert_eq!(stamp_of(&to_tsv(&rs)), None);
     }
 }
