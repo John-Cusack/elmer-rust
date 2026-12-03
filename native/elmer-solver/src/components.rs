@@ -15,9 +15,41 @@ use elmer_core::{Communicator, ElemId, FieldKind, Logger, MeshView, Params, Valu
 use crate::error::SolverError;
 use crate::expr::SimFields;
 use crate::sim::Simulation;
+use crate::variable::{VarHandle, Variable, VariableStore};
 
 
 const CALLER: &str = "UpdateDependentComponents";
+
+/// `VariableGet(Mesh % Variables, name)` of a component's field: a
+/// variable, or one component of a multi-dof one (`Flow Solution Loads 1`),
+/// which Elmer adds as a 1-dof variable over the same Perm
+/// (`ComponentName`, MainUtils.F90:2366-2373).
+struct CompVar<'a> {
+    v: &'a Variable,
+    comp: Option<usize>,
+}
+
+fn comp_var<'a>(vars: &'a VariableStore, name: &str) -> Option<CompVar<'a>> {
+    Some(match vars.resolve(name)? {
+        VarHandle::Primary(id) => CompVar { v: vars.by_id(id), comp: None },
+        VarHandle::Component { parent, component } => CompVar { v: vars.by_id(parent), comp: Some(component) },
+    })
+}
+
+impl CompVar<'_> {
+    fn dofs(&self) -> usize {
+        if self.comp.is_some() {
+            1
+        } else {
+            self.v.dofs
+        }
+    }
+
+    /// Dof `k` (0-based) at Perm slot `slot`.
+    fn at(&self, slot: usize, k: usize) -> f64 {
+        self.v.values[self.v.dofs * slot + self.comp.unwrap_or(k)]
+    }
+}
 
 /// The master entities of a component: `(ids, boundary mode)`.
 fn masters(comp: &elmer_core::ParamMap) -> Option<(Vec<i32>, bool)> {
@@ -61,11 +93,12 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<f64, SolverError> {
         let Some((ids, bc_mode)) = masters(comp) else { return Ok(0.0) };
-        let v = self.vars.get(var).ok_or_else(|| SolverError::fatal(CALLER, format!("no variable {var}")))?;
+        let cv = comp_var(&self.vars, var).ok_or_else(|| SolverError::fatal(CALLER, format!("no variable {var}")))?;
+        let v = cv.v;
         if v.kind != FieldKind::Nodal {
             return Err(SolverError::Unsupported(format!("component reduction of the {:?} variable {var}", v.kind)));
         }
-        let dofs = v.dofs;
+        let dofs = cv.dofs();
         let mut visited = vec![false; mesh.n_nodes()];
         let (mut sumi, mut sumx, mut sumxx, mut sumabsx) = (0usize, 0.0f64, 0.0f64, 0.0f64);
         let (mut maximum, mut minimum, mut absmax, mut absmin) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -87,11 +120,11 @@ impl Simulation {
                     continue;
                 }
                 let x = if dofs <= 1 {
-                    v.values[k]
+                    cv.at(k, 0)
                 } else {
                     let mut x = 0.0;
                     for l in 0..dofs {
-                        x += v.values[dofs * k + l] * v.values[dofs * k + l];
+                        x += cv.at(k, l) * cv.at(k, l);
                     }
                     x.sqrt()
                 };
@@ -172,7 +205,8 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<f64, SolverError> {
         let Some((ids, bc_mode)) = masters(comp) else { return Ok(0.0) };
-        let v = self.vars.get(var).ok_or_else(|| SolverError::fatal(CALLER, format!("no variable {var}")))?;
+        let cv = comp_var(&self.vars, var).ok_or_else(|| SolverError::fatal(CALLER, format!("no variable {var}")))?;
+        let v = cv.v;
         if v.kind != FieldKind::Nodal {
             return Err(SolverError::Unsupported(format!("component integral of the {:?} variable {var}", v.kind)));
         }
@@ -182,7 +216,7 @@ impl Simulation {
             .as_ref()
             .ok_or_else(|| SolverError::NotWired("basis and quadrature for component integrals (elmer-fe)".into()))?;
         let fields = SimFields { vars: &self.vars, mesh, dg: self.dg_indexes.as_ref() };
-        let dofs = v.dofs;
+        let dofs = cv.dofs();
         let (mut integral, mut vol) = (0.0f64, 0.0f64);
         let mut ev = elmer_core::BasisEval::default();
         for t in self.elements(mesh, bc_mode) {
@@ -226,7 +260,7 @@ impl Simulation {
                 let interp = |k: usize| -> f64 {
                     let mut f = 0.0;
                     for i in 0..n {
-                        f += v.values[dofs * perm[i] + k] * ev.basis[i];
+                        f += cv.at(perm[i], k) * ev.basis[i];
                     }
                     f
                 };
@@ -239,7 +273,8 @@ impl Simulation {
                         for (j, gj) in g.iter_mut().enumerate() {
                             let mut x = 0.0;
                             for i in 0..n {
-                                x += ev.dbasis_dx[i][j] * v.values[perm[i]];
+                                // `Var % Values(Perm(i))`, whatever its dofs.
+                                x += ev.dbasis_dx[i][j] * if cv.comp.is_some() { cv.at(perm[i], 0) } else { v.values[perm[i]] };
                             }
                             *gj = x;
                         }
@@ -293,7 +328,7 @@ impl Simulation {
                 }
                 let (Some(oper), Some(var)) = (oper, var) else { break };
                 let oper = oper.trim().to_ascii_lowercase();
-                if self.vars.get(&var).is_none() {
+                if self.vars.resolve(&var).is_none() {
                     log.info(CALLER, &format!("Variable not available: {var}"), 4);
                     continue;
                 }
@@ -326,5 +361,24 @@ impl Simulation {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Flow Solution Loads 2` reads the second dof of `Flow Solution Loads`
+    /// as a scalar; the parent reads all three.
+    #[test]
+    fn a_component_of_a_vector_variable_is_a_scalar_over_its_perm() {
+        let mut vars = VariableStore::new();
+        let vals: Vec<f64> = (0..6).map(f64::from).collect();
+        vars.add(Variable::new("Flow Solution Loads", FieldKind::Nodal, 3, None, vals)).unwrap();
+        let get = |name: &str| comp_var(&vars, name).unwrap();
+        let c = get("flow solution loads 2");
+        assert_eq!((c.dofs(), c.at(0, 0), c.at(1, 0)), (1, 1.0, 4.0));
+        let p = get("Flow Solution Loads");
+        assert_eq!((p.dofs(), p.at(1, 0), p.at(1, 2)), (3, 3.0, 5.0));
     }
 }
