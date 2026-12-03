@@ -21,8 +21,13 @@
 //! extremes along the tangent `Tangent1` of the z axis and the node farthest
 //! from both; each node is then scaled radially onto it.
 //!
-//! Refused: the cylinder, sphere, torus and function boundaries, and circles
-//! on 3D boundaries.
+//! `Follow Cylinder Boundary` (3D boundaries) does the same in the plane
+//! normal to the given `Cylinder Normal`, and scales each node radially
+//! from the axis.
+//!
+//! Refused: the sphere, torus and function boundaries, circles on 3D
+//! boundaries, cylinders on 2D boundaries and cylinders without `Cylinder
+//! Normal` (the axis fit).
 
 use elmer_core::{ElementBasis, MeshView, ParamMap, Params, Value};
 use elmer_mesh_levels::Mesh as LevelsMesh;
@@ -254,7 +259,11 @@ pub(crate) fn follow_curved_boundary(mesh: &mut LevelsMesh, model: &mut Model) -
             follow_circle(mesh, model, b + 1)?;
             continue;
         }
-        for mode in ["follow cylinder boundary", "follow sphere boundary", "follow function boundary", "follow toroid boundary"] {
+        if bc.logical("follow cylinder boundary") == Some(true) {
+            follow_cylinder(mesh, model, b + 1)?;
+            continue;
+        }
+        for mode in ["follow sphere boundary", "follow function boundary", "follow toroid boundary"] {
             if bc.logical(mode) == Some(true) {
                 return Err(SolverError::Unsupported(format!("Boundary Condition {}: {mode}", b + 1)));
             }
@@ -309,6 +318,66 @@ fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (t1, t2)
 }
 
+/// The circle part of `CylinderFit` (GeometryFitting.F90:68) for the axis
+/// `axis`, over the `active` nodes: in the plane of `TangentDirections(axis)`,
+/// the extremes along `Tangent1` and the node farthest from both, and the
+/// circle through the three. Returns the centre `x0 Tangent1 + y0 Tangent2`
+/// and the radius.
+fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3]) -> Result<([f64; 3], f64), SolverError> {
+    let (t1, t2) = tangent_directions(axis);
+    let (mut min_d, mut max_d) = (f64::MAX, -f64::MAX);
+    let mut ind = [0usize; 3];
+    for (i, p) in x.iter().enumerate() {
+        if !active[i] {
+            continue;
+        }
+        let d1 = dot(t1, *p);
+        if d1 < min_d {
+            min_d = d1;
+            ind[0] = i;
+        }
+        if d1 > max_d {
+            max_d = d1;
+            ind[1] = i;
+        }
+    }
+    let mut cc = [[0.0f64; 3]; 3];
+    for j in 0..2 {
+        let p = x[ind[j]];
+        cc[j] = [dot(t1, p), dot(t2, p), dot(axis, p)];
+    }
+    let mut maxdist = 0.0;
+    for (i, p) in x.iter().enumerate() {
+        if !active[i] {
+            continue;
+        }
+        let (d1, d2) = (dot(t1, *p), dot(t2, *p));
+        let mut mind = f64::MAX;
+        for c in cc.iter().take(2) {
+            mind = mind.min((d1 - c[0]).powi(2) + (d2 - c[1]).powi(2));
+        }
+        if maxdist < mind {
+            maxdist = mind;
+            ind[2] = i;
+        }
+    }
+    let p = x[ind[2]];
+    cc[2] = [dot(t1, p), dot(t2, p), dot(axis, p)];
+    let sq = |k: usize| cc[k][0] * cc[k][0] + cc[k][1] * cc[k][1];
+    let m11 = det3x3(std::array::from_fn(|k| [cc[k][0], cc[k][1], 1.0]));
+    let m12 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][1], 1.0]));
+    let m13 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][0], 1.0]));
+    let m14 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][0], cc[k][1]]));
+    if m11.abs() < f64::EPSILON {
+        return Err(SolverError::fatal("CylinderFit", "Points cannot be an a circle"));
+    }
+    let x0 = 0.5 * m12 / m11;
+    let y0 = -0.5 * m13 / m11;
+    let rad = (x0 * x0 + y0 * y0 + m14 / m11).sqrt();
+    let c: [f64; 3] = std::array::from_fn(|a| x0 * t1[a] + y0 * t2[a]);
+    Ok((c, rad))
+}
+
 /// `CylinderFit(Mesh, BC, bc, 2, FitParams)` then `SetCurvedBoundary` in
 /// mode 1 (circle).
 fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<(), SolverError> {
@@ -330,58 +399,7 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<
     let (orig, rad) = match (center, radius) {
         (Some(c), Some(r)) if c.len() >= 2 => ([c[0], c[1]], r),
         _ => {
-            let axis = [0.0, 0.0, 1.0];
-            let (t1, t2) = tangent_directions(axis);
-            let (mut min_d, mut max_d) = (f64::MAX, -f64::MAX);
-            let mut ind = [0usize; 3];
-            for (i, p) in x.iter().enumerate() {
-                if !active[i] {
-                    continue;
-                }
-                let d1 = dot(t1, *p);
-                if d1 < min_d {
-                    min_d = d1;
-                    ind[0] = i;
-                }
-                if d1 > max_d {
-                    max_d = d1;
-                    ind[1] = i;
-                }
-            }
-            let mut cc = [[0.0f64; 3]; 3];
-            for j in 0..2 {
-                let p = x[ind[j]];
-                cc[j] = [dot(t1, p), dot(t2, p), dot(axis, p)];
-            }
-            let mut maxdist = 0.0;
-            for (i, p) in x.iter().enumerate() {
-                if !active[i] {
-                    continue;
-                }
-                let (d1, d2) = (dot(t1, *p), dot(t2, *p));
-                let mut mind = f64::MAX;
-                for c in cc.iter().take(2) {
-                    mind = mind.min((d1 - c[0]).powi(2) + (d2 - c[1]).powi(2));
-                }
-                if maxdist < mind {
-                    maxdist = mind;
-                    ind[2] = i;
-                }
-            }
-            let p = x[ind[2]];
-            cc[2] = [dot(t1, p), dot(t2, p), dot(axis, p)];
-            let sq = |k: usize| cc[k][0] * cc[k][0] + cc[k][1] * cc[k][1];
-            let m11 = det3x3(std::array::from_fn(|k| [cc[k][0], cc[k][1], 1.0]));
-            let m12 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][1], 1.0]));
-            let m13 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][0], 1.0]));
-            let m14 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][0], cc[k][1]]));
-            if m11.abs() < f64::EPSILON {
-                return Err(SolverError::fatal("CylinderFit", "Points cannot be an a circle"));
-            }
-            let x0 = 0.5 * m12 / m11;
-            let y0 = -0.5 * m13 / m11;
-            let rad = (x0 * x0 + y0 * y0 + m14 / m11).sqrt();
-            let c: [f64; 3] = std::array::from_fn(|a| x0 * t1[a] + y0 * t2[a]);
+            let (c, rad) = fit_circle(x, &active, [0.0, 0.0, 1.0])?;
             let bcp = &mut model.boundary_conditions[bc - 1];
             bcp.insert("Cylinder Center", column(&c));
             bcp.insert("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![rad] });
@@ -399,14 +417,97 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<
     Ok(())
 }
 
+/// `CylinderFit(Mesh, BC, bc, dim, FitParams)` on a 3D boundary, then
+/// `SetCurvedBoundary` in mode 2 (cylinder): each node of the BC is scaled
+/// radially onto the cylinder in the frame of its axis and the axis'
+/// `TangentDirections`.
+///
+/// `Cylinder Normal`, `Cylinder Center` and `Cylinder Radius` together are
+/// used as given. Otherwise the circle is fitted for the given normal and
+/// the centre and radius are kept in the BC, as the Fortran adds them to
+/// its list, so later calls (each `Mesh Levels` split) reuse them. Without
+/// `Cylinder Normal` the Fortran first fits the axis from the boundary
+/// normals (`NormalVector`, `InvertMatrix`); that fit is refused.
+fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<(), SolverError> {
+    let Some(first) = bc_elements(mesh, model, bc).next() else { return Ok(()) };
+    // cdim 2 (line elements): CylinderFit returns a circle's three
+    // parameters where the cylinder mode reads seven.
+    if first.etype.0 < 300 {
+        return Err(SolverError::Unsupported(format!("Boundary Condition {bc}: Follow Cylinder Boundary on a 2D boundary")));
+    }
+    let mut active = vec![false; mesh.coords.len()];
+    for el in bc_elements(mesh, model, bc) {
+        for &k in &el.nodes {
+            active[k as usize] = true;
+        }
+    }
+    let params = &model.boundary_conditions[bc - 1];
+    let vec3 = |k: &str| reals(params, k).filter(|v| v.len() >= 3).map(|v| [v[0], v[1], v[2]]);
+    let (normal, center, radius) = (vec3("cylinder normal"), vec3("cylinder center"), params.real("cylinder radius"));
+    let Some(nrm) = normal else {
+        return Err(SolverError::Unsupported(format!(
+            "Boundary Condition {bc}: Follow Cylinder Boundary without Cylinder Normal (the axis fit of CylinderFit)"
+        )));
+    };
+    let (orig, rad) = match (center, radius) {
+        (Some(c), Some(r)) => (c, r),
+        _ => {
+            let (c, rad) = fit_circle(&mesh.coords, &active, nrm)?;
+            let bcp = &mut model.boundary_conditions[bc - 1];
+            bcp.insert("Cylinder Center", column(&c));
+            bcp.insert("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![rad] });
+            (c, rad)
+        }
+    };
+    let (t1, t2) = tangent_directions(nrm);
+    for (j, p) in mesh.coords.iter_mut().enumerate() {
+        if !active[j] {
+            continue;
+        }
+        let c = sub(*p, orig);
+        let mut nt = [dot(nrm, c), dot(t1, c), dot(t2, c)];
+        let rat = rad / (nt[1] * nt[1] + nt[2] * nt[2]).sqrt();
+        nt[1] *= rat;
+        nt[2] *= rat;
+        *p = std::array::from_fn(|a| nt[0] * nrm[a] + nt[1] * t1[a] + nt[2] * t2[a] + orig[a]);
+    }
+    Ok(())
+}
+
+/// `ConvertToACTetra` of the p tetrahedra: LoadMesh2 reorders the nodes of
+/// each bulk 504 element with p definitions (MeshLoad.F90:1046), and
+/// SplitMeshEqual each new one (MeshSplit.F90:1617). The order fixes the
+/// edges' numbering and so the nodes each split adds. A tetrahedron is a p
+/// element when a solver active on its body has a p `Element` definition.
+fn ac_tetra(mesh: &mut LevelsMesh, model: &Model) -> Result<(), SolverError> {
+    let p_solvers: Vec<usize> =
+        model.solvers.iter().enumerate().filter(|(_, s)| elmer_pdofs::is_p_section(*s)).map(|(i, _)| i + 1).collect();
+    if p_solvers.is_empty() {
+        return Ok(());
+    }
+    let n_bulk = mesh.n_bulk;
+    for el in &mut mesh.elements[..n_bulk] {
+        if el.etype.0 != 504 {
+            continue;
+        }
+        let Some(body) = model.body_of_tag(el.tag) else { continue };
+        if p_solvers.iter().any(|&s| model.solver_active_on_body(s, body)) {
+            elmer_pdofs::convert_to_ac_tetra(&mut el.nodes).map_err(|e| SolverError::fatal("ConvertToACTetra", e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The loaded mesh as a [`LevelsMesh`] followed onto its curved boundaries,
-/// then `Mesh Levels - 1` equal splits, each followed again.
+/// then `Mesh Levels - 1` equal splits, each followed again. p tetrahedra
+/// are reordered on load and after each split ([`ac_tetra`]).
 pub(crate) fn follow_levels(mesh: &dyn MeshView, model: &mut Model) -> Result<LevelsMesh, SolverError> {
     let err = |e: elmer_mesh_levels::MeshLevelsError| match e {
         elmer_mesh_levels::MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
         elmer_mesh_levels::MeshLevelsError::Invalid(m) => SolverError::fatal("LoadModel", m),
     };
     let mut cur = LevelsMesh::from_view(mesh);
+    ac_tetra(&mut cur, model)?;
     follow_curved_boundary(&mut cur, model)?;
     let levels = model.simulation.integer("mesh levels").unwrap_or(1);
     if levels > 1 {
@@ -421,6 +522,7 @@ pub(crate) fn follow_levels(mesh: &dyn MeshView, model: &mut Model) -> Result<Le
             .collect();
         for _ in 1..levels {
             cur = elmer_mesh_levels::mesh_levels(&cur, &sim, &bcs).map_err(err)?.ok_or_else(|| fatal("no split"))?;
+            ac_tetra(&mut cur, model)?;
             follow_curved_boundary(&mut cur, model)?;
         }
     }
@@ -443,4 +545,95 @@ mod tests {
         let c = lifted.apply([1.0, 1.0, 0.0]).unwrap();
         assert!((c[2] - 2.0).abs() < 1e-12, "{c:?}");
     }
+
+    fn el(code: u16, nodes: &[u32], tag: i32) -> elmer_mesh_levels::Element {
+        elmer_mesh_levels::Element { etype: elmer_core::ElementType(code), nodes: nodes.to_vec(), tag, parents: [None, None] }
+    }
+
+    fn cylinder_bc(extra: &[(&str, Value)]) -> ParamMap {
+        let mut bc = ParamMap::default();
+        bc.insert("Target Boundaries", Value::Integer(vec![1]));
+        bc.insert("Follow Cylinder Boundary", Value::Logical(true));
+        for (k, v) in extra {
+            bc.insert(k, v.clone());
+        }
+        bc
+    }
+
+    #[test]
+    fn a_cylinder_boundary_is_scaled_radially_about_its_axis() {
+        let mut mesh = LevelsMesh {
+            dim: 3,
+            coords: vec![[2.0, 0.0, 0.5], [0.0, 3.0, 1.0], [-1.5, 0.0, 0.0], [5.0, 5.0, 5.0]],
+            elements: vec![el(303, &[0, 1, 2], 1)],
+            n_bulk: 0,
+        };
+        let mut model = Model {
+            boundary_conditions: vec![cylinder_bc(&[
+                ("Cylinder Normal", column(&[0.0, 0.0, 1.0])),
+                ("Cylinder Center", column(&[0.0, 0.0, 0.0])),
+                ("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![1.0] }),
+            ])],
+            ..Default::default()
+        };
+        follow_curved_boundary(&mut mesh, &mut model).unwrap();
+        let want = [[1.0, 0.0, 0.5], [0.0, 1.0, 1.0], [-1.0, 0.0, 0.0], [5.0, 5.0, 5.0]];
+        for (p, w) in mesh.coords.iter().zip(want) {
+            assert!((0..3).all(|a| (p[a] - w[a]).abs() < 1e-15), "{p:?} vs {w:?}");
+        }
+    }
+
+    #[test]
+    fn a_cylinder_without_centre_and_radius_is_fitted_and_kept_in_the_bc() {
+        // Four nodes on the circle of radius 2 about (1, 1), at several heights.
+        let coords = vec![[3.0, 1.0, 0.0], [1.0, 3.0, 0.4], [-1.0, 1.0, 0.5], [1.0, -1.0, 0.2]];
+        let mut mesh = LevelsMesh { dim: 3, coords: coords.clone(), elements: vec![el(404, &[0, 1, 2, 3], 1)], n_bulk: 0 };
+        let mut model =
+            Model { boundary_conditions: vec![cylinder_bc(&[("Cylinder Normal", column(&[0.0, 0.0, 1.0]))])], ..Default::default() };
+        follow_curved_boundary(&mut mesh, &mut model).unwrap();
+        for (p, w) in mesh.coords.iter().zip(&coords) {
+            assert!((0..3).all(|a| (p[a] - w[a]).abs() < 1e-12), "{p:?} vs {w:?}");
+        }
+        let bc = &model.boundary_conditions[0];
+        let c = reals(bc, "cylinder center").unwrap();
+        assert!((c[0] - 1.0).abs() < 1e-12 && (c[1] - 1.0).abs() < 1e-12 && c[2].abs() < 1e-12, "{c:?}");
+        assert!((bc.real("cylinder radius").unwrap() - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_cylinder_without_its_normal_is_refused() {
+        let mut mesh = LevelsMesh { dim: 3, coords: vec![[1.0, 0.0, 0.0]; 3], elements: vec![el(303, &[0, 1, 2], 1)], n_bulk: 0 };
+        let mut model = Model { boundary_conditions: vec![cylinder_bc(&[])], ..Default::default() };
+        let e = follow_curved_boundary(&mut mesh, &mut model).unwrap_err();
+        assert!(matches!(e, SolverError::Unsupported(ref m) if m.contains("without Cylinder Normal")), "{e:?}");
+    }
+
+    #[test]
+    fn p_tetrahedra_are_reordered_as_convert_to_ac_tetra_does_and_nodal_ones_are_not() {
+        let mesh0 = LevelsMesh {
+            dim: 3,
+            coords: vec![[0.0; 3]; 10],
+            elements: vec![el(504, &[5, 2, 9, 1], 1), el(504, &[5, 2, 9, 1], 2)],
+            n_bulk: 2,
+        };
+        let section = |k: &str, v: Value| {
+            let mut p = ParamMap::default();
+            p.insert(k, v);
+            p
+        };
+        let model = Model {
+            solvers: vec![section("Element", Value::Str("p:2".into())), section("Equation", Value::Str("other".into()))],
+            equations: vec![section("Active Solvers", Value::Integer(vec![1])), section("Active Solvers", Value::Integer(vec![2]))],
+            bodies: vec![section("Equation", Value::Integer(vec![1])), section("Equation", Value::Integer(vec![2]))],
+            ..Default::default()
+        };
+        let mut mesh = mesh0.clone();
+        ac_tetra(&mut mesh, &model).unwrap();
+        let mut want = vec![5, 2, 9, 1];
+        elmer_pdofs::convert_to_ac_tetra(&mut want).unwrap();
+        assert_ne!(want, vec![5, 2, 9, 1]);
+        assert_eq!(mesh.elements[0].nodes, want);
+        assert_eq!(mesh.elements[1].nodes, vec![5, 2, 9, 1]);
+    }
+
 }
