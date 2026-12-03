@@ -40,6 +40,8 @@ bench/run.sh --arm $A --out OUT --scale full --runs 5 --mode mpi --np 8 --cpus 0
 **Pinning:**
 - **OpenMP:** `taskset -c CPUS`, with `OMP_PROC_BIND=true` and `OMP_PLACES=cores`.
 - **MPI:** `mpirun --cpu-list CPUS --bind-to cpu-list:ordered`, rank k on the k-th cpu of the list, with `OMP_NUM_THREADS=1` and `OMP_PROC_BIND=false`, on an `ElmerGrid -partition 2 np/2 1` mesh.
+  - Open MPI reads the list as core numbers (0-15 on the super server) and binds each rank to that core's first hardware thread, which is the cpu of the same number. Keep `--cpus` within 0-15, so both modes use the same cpus; 16-31 are refused in MPI mode.
+  - Checked with `taskset -cp` on a 4-rank run on `--cpus 8-11`: the ranks were on cpus 8, 9, 10 and 11.
   - Until 2026-12-03 this was `mpirun --cpu-set CPUS --bind-to core`, which binds no rank: `--report-bindings` prints "not bound".
   - Each rank then had one OpenMP thread under `OMP_PROC_BIND=true` and `OMP_PLACES=cores`, and libgomp pinned it to the first core of its mask. Every rank ran on one core.
 - `HWLOC_COMPONENTS=-gl` is set, because hwloc's GL probe hangs without an X server.
