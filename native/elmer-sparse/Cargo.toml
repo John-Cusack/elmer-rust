@@ -9,3 +9,4 @@ description = "CRS matrix operations, scaling, ILU family and Linear System Save
 [dependencies]
 elmer-core.workspace = true
 num-complex.workspace = true
+rayon.workspace = true

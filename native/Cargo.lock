@@ -913,6 +913,7 @@ version = "0.1.0"
 dependencies = [
  "elmer-core",
  "num-complex",
+ "rayon",
 ]
 
 [[package]]
