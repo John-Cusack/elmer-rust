@@ -129,7 +129,21 @@ for c in ${cases//,/ }; do
       rm -rf "$w/grade"; mkdir -p "$w/grade/$c"; ln -s "$w" "$w/grade/$c/run"
       "$oracle" grade-tree "$here/cases" "$ref" "$w/grade" "$ref/tolerances.json" > "$w/grade-$r.tsv" 2> "$w/grade-$r.err" || true
       tier=$(awk -F'\t' -v c="$c" '$1 == c { print $2 }' "$w/grade-$r.tsv")
-      [ "$tier" = tier-a-pass ] || { echo "$c run $r graded '${tier:-nothing}'; see $w/grade-$r.tsv" >&2; exit 1; }
+      if [ "$tier" = tier-a-FAIL ] && [ "${c#eigen}" != "$c" ]; then
+        # Equal eigenvalues leave the modes' rotation free: eigen.py grades
+        # those clusters by subspace and every other mode at its Tier-A bar.
+        g=$ref/$c/run
+        rels=$(cd "$g" && find . -name 'case.result*' | sed 's|^\./||' | sort -V | paste -sd,)
+        : > "$w/grade-$r.fields"
+        for f in ${rels//,/ }; do
+          "$oracle" grade-fields "$g/$f" "$w/$f" --tolerances "$ref/tolerances.json" --test "$c" --file "$f" >> "$w/grade-$r.fields" || true
+        done
+        "$here/eigen.py" --files "$rels" --ref "$g" --ref-log "$g/run-1.log" --cand "$w" --cand-log "$w/run-$r.log" \
+          --grade "$w/grade-$r.fields" --arm "$ref/arms/fma/$c/run:$ref/arms/fma/$c/run/run-1.log" \
+          --arm "$ref/arms/openblas/$c/run:$ref/arms/openblas/$c/run/run-1.log" > "$w/eigen-$r.txt" 2>&1 || true
+        tier=$(tail -1 "$w/eigen-$r.txt")
+      fi
+      [ "$tier" = tier-a-pass ] || [ "$tier" = eigen-pass ] || { echo "$c run $r graded '${tier:-nothing}'; see $w/grade-$r.tsv" >&2; exit 1; }
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$c" "$kind" "$mode" "$scale" "$workers" "$r" "$dofs" "$wall" "$real" "$rss" "$tier" >> "$out/runs.tsv"
   done
