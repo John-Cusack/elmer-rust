@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Grade an eigen case where modes share an eigenvalue.
+"""Grade an eigen case: mode by mode, the oracle's Tier-A bars compare
+choices the eigenproblem leaves free.
 
-Inside a cluster of equal eigenvalues (the unit box's two bending modes,
-for one) any rotation of the eigenvectors is an equally valid answer, so
-per-mode Tier-A bars compare arbitrary choices: Fortran's own arms disagree
-there (sigma-table gives sigma_F up to O(1)). This check replaces the
-per-mode field grade on those modes only, and keeps it everywhere else:
+An eigenvector's sign is arbitrary, and inside a cluster of equal
+eigenvalues (the unit box's two bending modes, for one) so is any rotation;
+an arm that finds one mode more or less than another also shifts every
+later mode's index. Fortran's own arms differ in all three ways, so
+sigma-table's per-mode sigma_F reaches O(1) on those modes and their Tier-A
+bars pass anything. This check grades what is fixed instead:
 
 1. eigenvalues: the candidate prints the same number of modes, each equal
    to the reference's within printed precision (7 digits, 1e-6 relative);
-2. modes alone in their cluster: no field over its Tier-A bar
-   (`elmer-oracle grade-fields` output, given as --grade);
-3. clusters of 2+ modes: the candidate's modes lie in the reference's
-   span. The distance is max over the candidate's modes of
-   |w - P w|_inf / |w|_inf, P the orthogonal projector onto the reference
-   modes, in node space over every displacement component. Its bar is made
-   the way the oracle makes Tier-A bars (src/tolerance.rs): 10x the largest
-   distance of the FMA and OpenBLAS arms' own clusters from the reference,
-   or 1e-10 where they agree exactly. An arm whose modes do not match the
-   cluster's eigenvalues one for one is left out; with no arm left the
-   cluster cannot be graded, and the check fails.
+2. every mode: no field over its Tier-A bar (`elmer-oracle grade-fields`
+   output, given as --grade), except modes in a cluster of 2+;
+3. every cluster of equal eigenvalues, a single mode included: the
+   candidate's modes lie in the reference's span. The distance is max over
+   the candidate's modes of |w - P w|_inf / |w|_inf, P the orthogonal
+   projector onto the reference modes, in node space over every
+   displacement component. Its bar is made the way the oracle makes Tier-A
+   bars (src/tolerance.rs): 10x the largest distance of the FMA and
+   OpenBLAS arms' own modes from the reference, the arms' modes matched by
+   eigenvalue, not index, or 1e-10 where they agree exactly. An arm with no
+   one-for-one match for the cluster is left out; with no arm left the
+   cluster has no bar, and the check fails.
 
   eigen.py --files REL[,REL...] --ref DIR --ref-log LOG --cand DIR
            --cand-log LOG --grade FILE [--arm DIR:LOG ...]
@@ -172,10 +175,10 @@ def main():
     over = sorted({int(m.group(1)) for m in re.finditer(r" step (\d+): ", open(a.grade).read())})
     alone = [k + 1 for k in over if k not in multi]
     if alone:
-        print(f"modes alone in their cluster over a Tier-A bar: FAIL {alone}")
+        print(f"modes over a Tier-A bar outside a cluster: FAIL {alone}")
         ok = False
     else:
-        print(f"modes alone in their cluster: Tier-A pass ({len(rv) - len(multi)} modes)")
+        print(f"modes outside a cluster: Tier-A pass ({len(rv) - len(multi)} modes)")
 
     rels = a.files.split(",")
     ref = read_run(a.ref, rels)
@@ -186,8 +189,6 @@ def main():
         run, log = spec.split(":")
         arms.append((read_run(run, rels), eigenvalues(log)))
     for g in groups:
-        if len(g) < 2:
-            continue
         lo, hi = rv[g[0]] * (1 - REL), rv[g[0]] * (1 + REL)
         rmat = mode_vectors([ref[i] for i in g], names)
         sigmas = []
@@ -195,7 +196,7 @@ def main():
             idx = [i for i, v in enumerate(vals) if lo <= v <= hi]
             if len(idx) == len(g):
                 sigmas.append(distance(rmat, mode_vectors([steps[i] for i in idx], names)))
-        label = "modes " + ",".join(str(i + 1) for i in g)
+        label = ("modes " if len(g) > 1 else "mode ") + ",".join(str(i + 1) for i in g)
         if not sigmas:
             print(f"{label}: FAIL (no arm matches the cluster, so it has no bar)")
             ok = False

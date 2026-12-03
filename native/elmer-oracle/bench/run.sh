@@ -129,9 +129,9 @@ for c in ${cases//,/ }; do
       rm -rf "$w/grade"; mkdir -p "$w/grade/$c"; ln -s "$w" "$w/grade/$c/run"
       "$oracle" grade-tree "$here/cases" "$ref" "$w/grade" "$ref/tolerances.json" > "$w/grade-$r.tsv" 2> "$w/grade-$r.err" || true
       tier=$(awk -F'\t' -v c="$c" '$1 == c { print $2 }' "$w/grade-$r.tsv")
-      if [ "$tier" = tier-a-FAIL ] && [ "${c#eigen}" != "$c" ]; then
-        # Equal eigenvalues leave the modes' rotation free: eigen.py grades
-        # those clusters by subspace and every other mode at its Tier-A bar.
+      if [ "${c#eigen}" != "$c" ]; then
+        # An eigenvector's sign, and its rotation among equal eigenvalues,
+        # are free: eigen.py grades eigen cases (see there).
         g=$ref/$c/run
         rels=$(cd "$g" && find . -name 'case.result*' ! -name '*.pos' | sed 's|^\./||' | sort -V | paste -sd,)
         : > "$w/grade-$r.fields"
