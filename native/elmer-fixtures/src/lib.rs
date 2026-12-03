@@ -42,6 +42,7 @@ pub mod benchmark_shell;
 pub mod block_lin_elast;
 pub mod bentonite;
 pub mod blowers;
+pub mod catenary;
 pub mod compute_error;
 pub mod count_solver;
 pub mod sun_angle;
@@ -67,6 +68,7 @@ pub mod q1q0;
 pub mod stokes_pfem;
 pub mod stokes_proj;
 pub mod tangent_force;
+pub mod travelling_heater;
 pub mod tresca;
 pub mod udf;
 
