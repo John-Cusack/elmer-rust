@@ -275,7 +275,8 @@ pub fn flow_bulk_local(
             let re = (rho * mk * hk * vnorm / (4.0 * mu)).min(1.0);
             (hk * re / (2.0 * rho * vnorm), rho * re * hk * vnorm)
         } else {
-            (mk * hk * hk / (8.0 * mu), 0.0)
+            // `Tau = mK * hK**2 / (8 * mu)`: the square first.
+            (mk * (hk * hk) / (8.0 * mu), 0.0)
         };
         for p in 0..n {
             for i in 0..3 {
