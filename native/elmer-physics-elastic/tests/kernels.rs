@@ -546,3 +546,90 @@ fn unsupported_shapes_are_refused() {
         Err(StressError::Unsupported(_))
     ));
 }
+
+/// One triangle, `Incompressible`, with and without a Maxwell material:
+/// `ViscoElasticLoad` scales the displacement block by `xPhi = 1/(1 +
+/// (Y/3)/eta dt)` and leaves the pressure couplings; the lag stress less the
+/// previous pressure, relaxed by xPhi, loads the nodes through the shape
+/// gradients; the new lag stress is `(1-xPhi) C:u + xPhi (d - p0 I) + p I`.
+#[test]
+fn incompressible_maxwell_relaxes_shear_and_carries_the_lag_stress() {
+    use elmer_physics_elastic::bulk::Maxwell;
+    use std::cell::RefCell;
+    let xyz = [[0.0, 0.0, 0.0], [2.0, 0.2, 0.0], [0.3, 1.5, 0.0]];
+    let law = iso(3.0, 0.0, 3);
+    let zeros3 = vec![[0.0; 3]; 3];
+    let ones = vec![1.0; 3];
+    let visc = vec![2.0; 3];
+    let lag = [0.3, -0.2, 0.1];
+    let new_lag = RefCell::new(Vec::new());
+    let disp: Vec<[f64; 3]> = xyz.iter().map(|p| [0.1 * p[0], 0.0, 0.0]).collect();
+    let (pn, p0) = (vec![0.7; 3], vec![0.5; 3]);
+    let run = |maxwell: Option<Maxwell<'_>>| {
+        let inp = StressBulkInput {
+            etype: ElementType(303),
+            xyz: &xyz,
+            cdim: 2,
+            coord: CoordSystem::Cartesian,
+            plane_stress: true,
+            law: &law,
+            density: &ones,
+            damping: None,
+            load: &zeros3,
+            pressure_load: None,
+            stress_load: None,
+            gpa: None,
+            strain_load: None,
+            temperature: None,
+            heat_expansion: None,
+            want_mass: false,
+            np: Some(1),
+            ip: None,
+            geometric: None,
+            incompressible: true,
+            maxwell,
+        };
+        let mut out = LocalSystem::zeros(0);
+        stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
+        out
+    };
+    let plain = run(None);
+    let mx = run(Some(Maxwell {
+        viscosity: &visc,
+        dt: 0.5,
+        lag: &lag,
+        new_lag: &new_lag,
+        disp: &disp,
+        pressure: Some((&pn, &p0)),
+    }));
+    let x_phi = 1.0 / (1.0 + 1.0 / 2.0 * 0.5);
+    let nd = 9;
+    for r in 0..nd {
+        for c in 0..nd {
+            let scale = if r % 3 < 2 && c % 3 < 2 { x_phi } else { 1.0 };
+            let (a, b) = (mx.stiff[r * nd + c], scale * plain.stiff[r * nd + c]);
+            assert!((a - b).abs() < TOL, "stiff[{r}][{c}] {a} vs {b}");
+        }
+    }
+    // Shape gradients and area of the triangle.
+    let (e1, e2) = ([xyz[1][0] - xyz[0][0], xyz[1][1] - xyz[0][1]], [xyz[2][0] - xyz[0][0], xyz[2][1] - xyz[0][1]]);
+    let det = e1[0] * e2[1] - e1[1] * e2[0];
+    let d1 = [e2[1] / det, -e2[0] / det];
+    let d2 = [-e1[1] / det, e1[0] / det];
+    let dn = [[-d1[0] - d2[0], -d1[1] - d2[1]], d1, d2];
+    let relaxed = [[x_phi * (0.3 - 0.5), x_phi * 0.1], [x_phi * 0.1, x_phi * (-0.2 - 0.5)]];
+    for p in 0..3 {
+        for i in 0..2 {
+            let want = det / 2.0 * (relaxed[i][0] * dn[p][0] + relaxed[i][1] * dn[p][1]);
+            let got = mx.force[3 * p + i];
+            assert!((got - want).abs() < TOL, "force[{p}][{i}] {got} vs {want}");
+        }
+        assert_eq!(mx.force[3 * p + 2], 0.0);
+    }
+    // Plane stress with nu = 0: sigma_xx = Y * 0.1.
+    let want = [(1.0 - x_phi) * 0.3 + relaxed[0][0] + 0.7, relaxed[1][1] + 0.7, relaxed[0][1]];
+    let got = new_lag.borrow();
+    for k in 0..3 {
+        assert!((got[k] - want[k]).abs() < TOL, "new lag {k}: {} vs {}", got[k], want[k]);
+    }
+}

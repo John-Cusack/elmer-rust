@@ -1500,6 +1500,7 @@ impl Solver for ElasticSolver {
                             lag: &self.ve_prev.as_deref().expect("allocated")[nve * lo..nve * hi],
                             new_lag: &new_lag,
                             disp: &disp,
+                            pressure: None,
                         }),
                     };
                     match &pe {
