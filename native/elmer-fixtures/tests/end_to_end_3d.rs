@@ -16,16 +16,17 @@ fn extruded_mesh_matches_pristine() {
 }
 
 /// `ExtrudedMeshBaseline1` runs `PoissonSolver` on the baseline, boundary
-/// elements that `Body ID = 2` makes a body. `elmer-solver` has no such
-/// active elements, so the solver refuses instead of solving an empty
-/// system (the pristine norm is 3.35220719E+01).
+/// elements that `Body ID = 2` makes a body (#496 made them active
+/// elements), against the pristine norms of HeatSolver (solver 1) and
+/// PoissonSolver (solver 3).
 #[test]
-fn extruded_baseline_poisson_is_refused_by_name() {
+fn extruded_baseline_poisson_matches_pristine() {
     let dir = case::stage("ExtrudedMeshBaseline1", None);
-    let err = case::run("ExtrudedMeshBaseline1", &dir, "case_baseline.sif").err().expect("refused");
-    assert!(matches!(err, elmer_solver::SolverError::Unsupported(_)), "{err}");
-    assert!(err.to_string().contains("Boundary Condition 5 Body ID"), "{err}");
-    assert!(!dir.join("TEST.PASSED").exists(), "refused before any output");
+    let out = case::run("ExtrudedMeshBaseline1", &dir, "case_baseline.sif")
+        .unwrap_or_else(|e| panic!("ExtrudedMeshBaseline1: {e}"));
+    assert_eq!(out.passed, Some(true), "reference check\n{}", out.log);
+    case::assert_norm_prints("ExtrudedMeshBaseline1", out.norm(1), "1.76006621E+01");
+    case::assert_norm_prints("ExtrudedMeshBaseline1", out.norm(3), "3.35220719E+01");
 }
 
 /// `ElementUnitTest_h1`: twelve `RUN` blocks, one element per visit
