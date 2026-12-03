@@ -427,6 +427,8 @@ pub struct Simulation {
     element_gids: Option<Arc<[u64]>>,
     /// `GlobalDOFs` of every node ([`Simulation::set_node_gids`]).
     node_gids: Option<Arc<[u64]>>,
+    /// `NeighbourList` of every node ([`Simulation::set_node_parts`]).
+    node_parts: Option<Arc<[Vec<usize>]>>,
     /// ARPACK's saved state (`dgetv0`'s seed), kept across eigen solves as
     /// in one ElmerSolver process.
     pub(crate) arpack: elmer_eigen::arpack::saupd::Arpack,
@@ -581,6 +583,7 @@ impl Simulation {
             foreign: None,
             element_gids: None,
             node_gids: None,
+            node_parts: None,
             arpack: Default::default(),
             zarpack: Default::default(),
             extra_meshes: Vec::new(),
@@ -710,6 +713,17 @@ impl Simulation {
     /// [`Simulation::set_node_gids`]'s ids.
     pub fn node_gids(&self) -> Option<&[u64]> {
         self.node_gids.as_deref()
+    }
+
+    /// The partitions holding each node of a partitioned mesh, this one
+    /// included (`ParallelInfo % NeighbourList(j) % Neighbours`, 0-based).
+    pub fn set_node_parts(&mut self, parts: Arc<[Vec<usize>]>) {
+        self.node_parts = Some(parts);
+    }
+
+    /// [`Simulation::set_node_parts`]'s lists.
+    pub fn node_parts(&self) -> Option<&[Vec<usize>]> {
+        self.node_parts.as_deref()
     }
 
     /// [`Simulation::set_halo_elements`]'s flags, `None` without halo.
