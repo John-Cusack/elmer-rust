@@ -217,7 +217,8 @@ impl Parser {
             }
 
             let free = self.check_abort <= 0;
-            if text == "run control" {
+            // `SEQL`: `Simulation 1`, `Constants 1` name the same sections.
+            if text.starts_with("run control") {
                 if simulation_seen {
                     return Err(self.err(&tok, "\"Run Control\" should precede \"Simulation\""));
                 }
@@ -225,10 +226,10 @@ impl Parser {
                 // the section) adds to the list, as SectionContents does.
                 let s = model.control.get_or_insert_with(Section::default);
                 self.parse_entries("run control", s, free)?;
-            } else if text == "constants" {
+            } else if text.starts_with("constants") {
                 let s = model.constants.get_or_insert_with(Section::default);
                 self.parse_entries("constants", s, free)?;
-            } else if text == "simulation" {
+            } else if text.starts_with("simulation") {
                 simulation_seen = true;
                 let s = model.simulation.get_or_insert_with(Section::default);
                 self.parse_entries("simulation", s, free)?;
@@ -1177,12 +1178,15 @@ mod tests {
     }
 
     #[test]
-    fn numbered_header_is_a_header() {
+    fn numbered_header_simulation_and_constants() {
         // `SEQL(Name, 'header')`: the circuits tests open with `Header 1`.
-        let sif = "Header 1\nMesh DB \".\" \"m\"\nEnd\nHeader 2\nMesh DB \".\" \"n\"\nEnd\nSimulation\nMax Output Level = 3\nEnd\n";
+        let sif = "Header 1\nMesh DB \".\" \"m\"\nEnd\nHeader 2\nMesh DB \".\" \"n\"\nEnd\nSimulation 1\nMax Output Level = 3\nEnd\nConstants 1\nStefan Boltzmann = 1.0\nEnd\n";
         let r = parse_text(sif).unwrap().sif;
         assert_eq!(r.runs[0].header.mesh_db, Some((".".to_string(), "m".to_string())));
         assert_eq!(r.runs.len(), 1);
+        // And so are `Simulation 1` and `Constants 1`.
+        assert_eq!(r.runs[0].simulation.as_ref().map(|s| s.entries.len()), Some(1));
+        assert_eq!(r.runs[0].constants.as_ref().map(|s| s.entries.len()), Some(1));
     }
 
     #[test]
