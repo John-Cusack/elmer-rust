@@ -22,6 +22,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod ilu;
+mod ilu_par;
 pub mod ops;
 pub mod par;
 pub mod save;
