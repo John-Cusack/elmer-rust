@@ -7,7 +7,12 @@
 //! nodes). Elements built on those dofs then map isoparametrically.
 //!
 //! The circle is the one the mesh-load follow kept in the BC (`Cylinder
-//! Center`, `Cylinder Radius`). Refused: the other `Follow` modes.
+//! Center`, `Cylinder Radius`). A cylinder whose boundary elements have no
+//! p dofs (`Nd == n`: the Fortran skips each of them) needs nothing.
+//! Refused: a cylinder with p dofs on its boundary (the 3D fit; on
+//! CurvedBoundaryCylPH this port's fit was 2.6e-5 off Elmer's, with the
+//! fields equal to 4e-15 when the curvature is off), and the other
+//! `Follow` modes.
 
 use std::collections::BTreeMap;
 
@@ -98,6 +103,20 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let nb = ctx.mesh.n_bulk();
     for (b, bc) in model.boundary_conditions.iter().enumerate() {
         if bc.logical("follow circle boundary") != Some(true) {
+            if bc.logical("follow cylinder boundary") == Some(true) {
+                let mut extra = Vec::new();
+                let p_dofs = (nb..nb + ctx.mesh.n_boundary()).map(|t| ElemId(t as u32)).filter(|&e| ctx.bc_id(e) == Some(b + 1)).any(|e| {
+                    d.boundary_extra_slots(e, &mut extra);
+                    !extra.is_empty()
+                });
+                if !p_dofs {
+                    continue;
+                }
+                return Err(SolverError::Unsupported(format!(
+                    "Boundary Condition {}: Follow P Curvature on a cylinder with p dofs on its boundary",
+                    b + 1
+                )));
+            }
             if bc.0.keys().any(|k| k.starts_with("follow") && k.ends_with("boundary")) {
                 return Err(SolverError::Unsupported(format!("Boundary Condition {}: Follow P Curvature with a boundary other than a circle", b + 1)));
             }
