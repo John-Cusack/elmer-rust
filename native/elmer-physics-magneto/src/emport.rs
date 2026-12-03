@@ -19,8 +19,12 @@
 //!   non-homogeneous mode (`K - lambda M` solved and made orthogonal to the
 //!   eigenvector), the impedance, `EMPortPost`.
 //!
-//! Ported: 2D, `Use Potential`, first-order Piola triangles, no port
-//! indices. Refused otherwise.
+//! Without `Use Potential` the nodal DOF is the scaled `E_z` alone
+//! (`LocalMatrix`, element `n:1 e:1 ...`); its power uses `grad E_z / (i
+//! Beta)`.
+//!
+//! Ported: 2D, first-order Piola triangles, no port indices, `Calculate
+//! Nodal Field` with the potential only. Refused otherwise.
 
 // Index loops mirror the Fortran's.
 #![allow(clippy::needless_range_loop)]
@@ -236,6 +240,37 @@ fn local_mode(ctx: &SolverCtx<'_>, e: ElemId, mode: usize) -> Result<Vec<C>, Sol
     Ok(slots.iter().map(|&s| if s == NO_DOF { C::new(0.0, 0.0) } else { vec[s as usize] }).collect())
 }
 
+/// One Gauss point of `LocalMatrix` into the `nd x nd` (`nd = n + vdofs`)
+/// `stiff` and `mass`.
+#[allow(clippy::too_many_arguments)]
+fn plain_point(pt: &Pt, n: usize, weight: f64, nu: C, eps: C, om2: f64, stiff: &mut [C], mass: &mut [C]) {
+    let vdofs = pt.w.len();
+    let nd = n + vdofs;
+    let (b, db, w, cw) = (&pt.basis, &pt.db, &pt.w, &pt.curl);
+    let ix = |i: usize, j: usize| i * nd + j;
+    for p in 0..n {
+        for q in 0..n {
+            // `- weight * Eps * Basis(p) * Basis(q)`.
+            stiff[ix(p, q)] -= rmul(b[q], rmul(b[p], rmul(weight, eps)));
+        }
+        for q in 0..vdofs {
+            let j = n + q;
+            let s = dot3(&w[q], &db[p]);
+            stiff[ix(p, j)] += rmul(weight, rmul(s, eps));
+            stiff[ix(j, p)] += rmul(weight, rmul(s, nu));
+        }
+    }
+    for p in 0..vdofs {
+        let i = n + p;
+        for q in 0..vdofs {
+            let j = n + q;
+            let t = rmul(dot3(&cw[q], &cw[p]), nu) - rmul(dot3(&w[q], &w[p]), rmul(om2, eps));
+            stiff[ix(i, j)] += rmul(weight, t);
+            mass[ix(i, j)] += rmul(dot3(&w[q], &w[p]), rmul(weight, nu));
+        }
+    }
+}
+
 struct EmPort;
 
 impl EmPort {
@@ -325,13 +360,56 @@ impl EmPort {
         Ok((stiff, mass))
     }
 
-    /// `CalculatePortPower` with `UseV`: `P += Nu/Omega (Beta (EF, EF*) -
-    /// i (EF, gradEz*)) weight` and `E2 += (EF, EF*) weight`.
+    /// `LocalMatrix` (no potentials): `-eps` on the nodal `E_z`, its
+    /// coupling `eps (W, grad phi)` / `nu (W, grad phi)` with the edges, and
+    /// the vector wave operator and mass of `LocalMatrix_With_Potentials`.
     #[allow(clippy::too_many_arguments)]
-    fn port_power(ctx: &SolverCtx<'_>, e: ElemId, mode: usize, beta: C, mu0inv: f64, omega: f64, p: &mut C, e2: &mut C) -> Result<(), SolverError> {
+    fn local_plain(
+        ctx: &SolverCtx<'_>,
+        e: ElemId,
+        nd: usize,
+        mu0inv: f64,
+        eps0: f64,
+        omega: f64,
+        maxmu: &mut f64,
+        maxeps: &mut f64,
+    ) -> Result<(Vec<C>, Vec<C>), SolverError> {
+        let n = ctx.mesh.element(e).nodes.len();
+        let vdofs = nd - n;
+        let material = ctx.body_params(e).and_then(|b| b.material);
+        let mut stiff = vec![C::new(0.0, 0.0); nd * nd];
+        let mut mass = vec![C::new(0.0, 0.0); nd * nd];
+        let om2 = omega * omega;
+        for pt in points(ctx, e)? {
+            if pt.w.len() != vdofs {
+                return Err(SolverError::fatal(CALLER, "edge basis and element DOFs differ"));
+            }
+            let weight = pt.weight;
+            let nu = match complex_coeff(ctx, material, "relative reluctivity", e, &pt.basis)? {
+                Some(v) => rmul(mu0inv, v),
+                None => C::new(mu0inv, 0.0),
+            };
+            let eps = match complex_coeff(ctx, material, "relative permittivity", e, &pt.basis)? {
+                Some(v) => rmul(eps0, v),
+                None => C::new(eps0, 0.0),
+            };
+            *maxmu = maxmu.max(div(C::new(1.0, 0.0), nu).re);
+            *maxeps = maxeps.max(eps.re);
+            plain_point(&pt, n, weight, nu, eps, om2, &mut stiff, &mut mass);
+        }
+        Ok((stiff, mass))
+    }
+
+    /// `CalculatePortPower`: `P += Nu/Omega (Beta (EF, EF*) - i (EF,
+    /// gradEz*)) weight` and `E2 += (EF, EF*) weight`; with `UseV` the
+    /// field takes `-grad V` and `gradEz` is `i Beta grad E_z`, without it
+    /// `grad E_z / (i Beta)`.
+    #[allow(clippy::too_many_arguments)]
+    fn port_power(ctx: &SolverCtx<'_>, e: ElemId, mode: usize, beta: C, mu0inv: f64, omega: f64, use_v: bool, p: &mut C, e2: &mut C) -> Result<(), SolverError> {
         let el = ctx.mesh.element(e);
         let n = el.nodes.len();
-        let (ndofs, np) = (2, 2 * n);
+        let ndofs = if use_v { 2 } else { 1 };
+        let np = ndofs * n;
         let f = local_mode(ctx, e, mode)?;
         let vdofs = f.len() - np;
         let material = ctx.body_params(e).and_then(|b| b.material);
@@ -348,25 +426,39 @@ impl EmPort {
                     ef[c] += rmul(pt.w[i][c], f[np + i]);
                 }
             }
-            for c in 0..3 {
-                let (mut sr, mut si) = (0.0, 0.0);
-                for k in 0..n {
-                    sr += f[k * ndofs + 1].re * pt.db[k][c];
-                    si += f[k * ndofs + 1].im * pt.db[k][c];
-                }
-                ef[c] -= C::new(sr, si);
-            }
             let mut grad = [C::new(0.0, 0.0); 3];
-            for c in 0..3 {
-                let (mut sr, mut si) = (0.0, 0.0);
-                for k in 0..n {
-                    sr += f[k * ndofs].re * pt.db[k][c];
-                    si += f[k * ndofs].im * pt.db[k][c];
+            if use_v {
+                for c in 0..3 {
+                    let (mut sr, mut si) = (0.0, 0.0);
+                    for k in 0..n {
+                        sr += f[k * ndofs + 1].re * pt.db[k][c];
+                        si += f[k * ndofs + 1].im * pt.db[k][c];
+                    }
+                    ef[c] -= C::new(sr, si);
                 }
-                grad[c] += C::new(sr, si);
-            }
-            for c in 0..3 {
-                grad[c] = mul(mul(grad[c], im), beta);
+                for c in 0..3 {
+                    let (mut sr, mut si) = (0.0, 0.0);
+                    for k in 0..n {
+                        sr += f[k * ndofs].re * pt.db[k][c];
+                        si += f[k * ndofs].im * pt.db[k][c];
+                    }
+                    grad[c] += C::new(sr, si);
+                }
+                for c in 0..3 {
+                    grad[c] = mul(mul(grad[c], im), beta);
+                }
+            } else {
+                // `gradEz = gradEz + CMPLX(re, im) * dBasisdx(i,:)`, then
+                // `/ (im * Beta)`.
+                for k in 0..n {
+                    for c in 0..3 {
+                        grad[c] += rmul(pt.db[k][c], f[k]);
+                    }
+                }
+                let ib = mul(im, beta);
+                for c in 0..3 {
+                    grad[c] = div(grad[c], ib);
+                }
             }
             let mut ee = C::new(0.0, 0.0);
             let mut eg = C::new(0.0, 0.0);
@@ -395,8 +487,9 @@ impl Solver for EmPort {
         if ctx.primary().map(|v| v.dofs) != Some(2) {
             return Err(SolverError::fatal(CALLER, "Complex field, specify two DOFs"));
         }
-        if sp.logical("use potential") != Some(true) {
-            return Err(unsupported("the formulation without the potential (Use Potential = False)"));
+        let use_v = sp.logical("use potential") == Some(true);
+        if !use_v && sp.logical("calculate nodal field") == Some(true) {
+            return Err(unsupported("Calculate Nodal Field without the potential (Use Potential = False)"));
         }
         if ctx.mesh.dim() != 2 {
             return Err(unsupported("3D"));
@@ -438,7 +531,11 @@ impl Solver for EmPort {
             }
             ctx.element_slots(e, &mut slots);
             let nd = slots.len();
-            let (stiff, mass) = Self::local(ctx, e, nd, mu0inv, eps0, omega, &mut maxmu, &mut maxeps)?;
+            let (stiff, mass) = if use_v {
+                Self::local(ctx, e, nd, mu0inv, eps0, omega, &mut maxmu, &mut maxeps)?
+            } else {
+                Self::local_plain(ctx, e, nd, mu0inv, eps0, omega, &mut maxmu, &mut maxeps)?
+            };
             let to_real = |a: &[C]| {
                 let m = 2 * nd;
                 let mut r = vec![0.0; m * m];
@@ -459,7 +556,7 @@ impl Solver for EmPort {
         }
         ctx.default_finish_bulk_assembly()?;
         ctx.default_finish_boundary_assembly()?;
-        let fixed = self.dirichlet(ctx)?;
+        let fixed = self.dirichlet(ctx, use_v)?;
         ctx.default_dirichlet_after(&fixed)?;
         let ix = ctx.sim.slots.iter().position(|s| s.id == ctx.solver_id()).ok_or_else(|| SolverError::fatal(CALLER, "solver slot"))?;
         if sp.logical("eigen system shift automatic") == Some(true) {
@@ -476,7 +573,7 @@ impl Solver for EmPort {
         if sp.logical("eigenvector normalization by power") == Some(true) {
             let (mut power, mut e2) = (C::new(0.0, 0.0), C::new(0.0, 0.0));
             for &e in &active {
-                Self::port_power(ctx, e, mode, beta, mu0inv, omega, &mut power, &mut e2)?;
+                Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, &mut power, &mut e2)?;
             }
             let d = C::new((power.re / 2.0).sqrt(), 0.0);
             let v = &mut ctx.sim.vars.by_id_mut(id).eigen_vectors[mode];
@@ -527,7 +624,7 @@ impl Solver for EmPort {
         if sp.logical("calculate impedance") == Some(true) {
             let (mut power, mut e2) = (C::new(0.0, 0.0), C::new(0.0, 0.0));
             for &e in &active {
-                Self::port_power(ctx, e, mode, beta, mu0inv, omega, &mut power, &mut e2)?;
+                Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, &mut power, &mut e2)?;
             }
             let z = div(C::new(1.0, 0.0), power.conj());
             let s = &mut ctx.sim.model.simulation;
@@ -545,10 +642,12 @@ impl Solver for EmPort {
 }
 
 impl EmPort {
-    /// `DefaultDirichletBCs`: the `{n}` construct (`Eport re|im {n} m` at
-    /// nodal DOF `m` of the boundary nodes) and the `{e}` values (zero) of
+    /// `DefaultDirichletBCs`: with the potential the `{n}` construct
+    /// (`Eport re|im {n} m` at nodal DOF `m` of the boundary nodes), without
+    /// it `Eport re|im` at the boundary nodes, and the `{e}` values (zero) of
     /// the boundary edges, for both components.
-    fn dirichlet(&self, ctx: &SolverCtx<'_>) -> Result<Vec<(u32, f64)>, SolverError> {
+    fn dirichlet(&self, ctx: &SolverCtx<'_>, use_v: bool) -> Result<Vec<(u32, f64)>, SolverError> {
+        let ndofs = if use_v { 2 } else { 1 };
         let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
         let mut fixed = Vec::new();
         let mut bslots = Vec::new();
@@ -576,17 +675,17 @@ impl EmPort {
                 let emap = crate::topology::edge_map(pel.etype.0 / 100);
                 let Some(l) = emap.iter().position(|&[i, j]| el.nodes.contains(&pel.nodes[i]) && el.nodes.contains(&pel.nodes[j])) else { continue };
                 ctx.element_slots(parent, &mut pslots);
-                let np = 2 * pel.nodes.len();
+                let np = ndofs * pel.nodes.len();
                 let s = pslots[np + l];
                 if s != NO_DOF {
                     fixed.push((2 * s + dof as u32, 0.0));
                 }
             }
         }
-        // {n}.
+        // {n} (with the potential), or the plain nodal value.
         for (dof, comp) in ["eport re", "eport im"].iter().enumerate() {
-            for m in 0..2 {
-                let key = format!("{comp} {{n}} {}", m + 1);
+            for m in 0..ndofs {
+                let key = if use_v { format!("{comp} {{n}} {}", m + 1) } else { comp.to_string() };
                 for &b in &boundary {
                     let Some(bc) = ctx.bc_params(b) else { continue };
                     if bc.get(&key).is_none() {
@@ -597,7 +696,7 @@ impl EmPort {
                     let work = ctx.real_at_nodes(bc, &key, b)?.unwrap_or_else(|| vec![0.0; n]);
                     ctx.element_slots(b, &mut bslots);
                     for j in 0..n {
-                        let k = j * 2 + m;
+                        let k = j * ndofs + m;
                         let Some(&s) = bslots.get(k) else { continue };
                         if s == NO_DOF {
                             continue;
@@ -785,4 +884,26 @@ fn tri_normal(x: &[[f64; 3]]) -> [f64; 3] {
     let avv = xv * xv + yv * yv + zv * zv;
     let det = 1.0 / (auu * avv - auv * auv).sqrt();
     [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One node and one edge: the nodal block is `-w eps b^2`, the
+    /// couplings `w eps (W, grad b)` above and `w nu (W, grad b)` below the
+    /// diagonal, the edge block `w (nu |curl W|^2 - om2 eps |W|^2)` with the
+    /// mass `w nu |W|^2`; the nodal rows have no mass.
+    #[test]
+    fn the_plain_local_matrix_couples_the_field_and_the_edges() {
+        let pt = Pt { weight: 0.5, basis: vec![0.5], db: vec![[1.0, 2.0, 0.0]], w: vec![[3.0, 1.0, 0.0]], curl: vec![[0.0, 0.0, 2.0]] };
+        let (nu, eps, om2) = (C::new(2.0, 0.5), C::new(3.0, -1.0), 4.0);
+        let (mut k, mut m) = (vec![C::new(0.0, 0.0); 4], vec![C::new(0.0, 0.0); 4]);
+        plain_point(&pt, 1, 0.5, nu, eps, om2, &mut k, &mut m);
+        let close = |a: C, b: C| (a - b).norm() < 1e-14;
+        assert!(close(k[0], -eps * 0.5 * 0.25), "{:?}", k[0]);
+        assert!(close(k[1], eps * 5.0 * 0.5) && close(k[2], nu * 5.0 * 0.5));
+        assert!(close(k[3], (nu * 4.0 - eps * om2 * 10.0) * 0.5));
+        assert!(close(m[3], nu * 10.0 * 0.5) && m[0] == C::new(0.0, 0.0) && m[1] == C::new(0.0, 0.0));
+    }
 }
