@@ -707,7 +707,6 @@ fn incompressible_impl(
         return Err(StressError::Unsupported("\"Incompressible\" with an anisotropic material".into()));
     };
     let unsupported = inp.coord == CoordSystem::AxiSymmetric
-        || inp.want_mass
         || inp.gpa.is_some()
         || inp.geometric.is_some()
         || inp.ip.is_some()
@@ -716,15 +715,23 @@ fn incompressible_impl(
         || inp.temperature.is_some_and(|t| t.iter().any(|x| *x != 0.0));
     if unsupported {
         return Err(StressError::Unsupported(
-            "\"Incompressible\" with axial symmetry, mass, GPA, geometric stiffness, integration point data, prestress or thermal loads".into(),
+            "\"Incompressible\" with axial symmetry, GPA, geometric stiffness, integration point data, prestress or thermal loads".into(),
         ));
     }
-    if inp.xyz.len() != n || inp.load.len() != n || young.len() != n {
+    if inp.xyz.len() != n || inp.load.len() != n || young.len() != n || (inp.want_mass && inp.density.len() != n) {
         return Err(StressError::Input(format!("element {} needs {n} nodal values", inp.etype.0)));
     }
     let ndim = cdim + 1;
     let ndof = nd * ndim;
     *out = LocalSystem::zeros(ndof);
+    // `NeedMass`: the density and damping on the displacement components
+    // (Stress.F90:579-586), none on the pressure.
+    if inp.want_mass {
+        out.mass = Some(vec![0.0; ndof * ndof]);
+        if inp.damping.is_some() {
+            out.damp = Some(vec![0.0; ndof * ndof]);
+        }
+    }
     let maxwell = inp.maxwell;
     let nve = sym_tensor_components(cdim, false);
     if let Some(m) = maxwell {
@@ -753,6 +760,21 @@ fn incompressible_impl(
             *f = (0..n).map(|k| inp.load[k][i] * bas[k]).sum();
         }
         let pressure: f64 = inp.pressure_load.map_or(0.0, |p| (0..n).map(|k| p[k] * bas[k]).sum());
+        if let Some(mm) = out.mass.as_mut() {
+            let density: f64 = (0..n).map(|k| inp.density[k] * bas[k]).sum();
+            let damping: f64 = inp.damping.map_or(0.0, |d| (0..n).map(|k| d[k] * bas[k]).sum());
+            for p in 0..nd {
+                for q in 0..nd {
+                    for i in 0..cdim {
+                        let idx = (ndim * p + i) * ndof + ndim * q + i;
+                        mm[idx] += s * density * bas[p] * bas[q];
+                        if let Some(dm) = out.damp.as_mut() {
+                            dm[idx] += s * damping * bas[p] * bas[q];
+                        }
+                    }
+                }
+            }
+        }
         // Stress.F90:527-549 and `ViscoElasticLoad` (:747) with
         // `Incompressible`: the shear modulus `Young/3`, the lag stress less
         // the previous pressure relaxed by xPhi as the load, and the new lag

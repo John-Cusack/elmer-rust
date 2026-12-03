@@ -633,3 +633,45 @@ fn incompressible_maxwell_relaxes_shear_and_carries_the_lag_stress() {
         assert!((got[k] - want[k]).abs() < TOL, "new lag {k}: {} vs {}", got[k], want[k]);
     }
 }
+
+/// `Incompressible` in a transient run: the mass sums to density times area
+/// on each displacement component and has nothing on the pressure.
+#[test]
+fn incompressible_mass_is_on_the_displacements_only() {
+    let xyz = [[0.0, 0.0, 0.0], [2.0, 0.2, 0.0], [0.3, 1.5, 0.0]];
+    let law = iso(3.0, 0.0, 3);
+    let zeros3 = vec![[0.0; 3]; 3];
+    let rho = vec![2.5; 3];
+    let inp = StressBulkInput {
+        etype: ElementType(303),
+        xyz: &xyz,
+        cdim: 2,
+        coord: CoordSystem::Cartesian,
+        plane_stress: false,
+        law: &law,
+        density: &rho,
+        damping: None,
+        load: &zeros3,
+        pressure_load: None,
+        stress_load: None,
+        gpa: None,
+        strain_load: None,
+        temperature: None,
+        heat_expansion: None,
+        want_mass: true,
+        np: None,
+        ip: None,
+        geometric: None,
+        incompressible: true,
+        maxwell: None,
+    };
+    let mut out = LocalSystem::zeros(0);
+    stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
+    let m = out.mass.expect("a mass matrix");
+    let area = ((2.0 * 1.5) - (0.2 * 0.3)) / 2.0;
+    for comp in 0..3 {
+        let total: f64 = (0..9).filter(|r| r % 3 == comp).flat_map(|r| (0..9).map(move |c| (r, c))).map(|(r, c)| m[r * 9 + c]).sum();
+        let want = if comp < 2 { 2.5 * area } else { 0.0 };
+        assert!((total - want).abs() < TOL, "component {comp}: {total} vs {want}");
+    }
+}
