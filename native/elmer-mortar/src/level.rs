@@ -12,7 +12,8 @@
 //!
 //! Ported: the Galerkin (weak) projector for nodal dofs of a 2D mesh, with
 //! `Projector Node Multiplier`, `Projector Max Distance`, `Mortar BC
-//! Scaling` and `Level Projector Eliminate Redundant Nodes`. Refused: the
+//! Scaling` and `Level Projector Eliminate Redundant Nodes`, also on a
+//! rotational interface (repeating, anti-repeating or a full circle). Refused: the
 //! strong (node-to-segment) projector, edge dofs, p-elements, biorthogonal
 //! or dual bases, Nitsche, `Level Projector Condition` and the 3D surface
 //! integrator (`AddProjectorWeakGeneric`).
@@ -488,9 +489,6 @@ pub fn level_projector(
     if mesh_dim != 2 && mesh_dim != 3 {
         return Err(MortarError::Unsupported(format!("the level projector of a {mesh_dim}D mesh")));
     }
-    if mesh_dim == 2 && (o.repeating || o.full_circle || rotational || cylindrical) {
-        return Err(MortarError::Unsupported("a repeating or rotational level projector of a 2D mesh".into()));
-    }
     if mesh_dim == 3 {
         if bc.integer("axial projector periods").is_some_and(|n| n > 1) {
             return Err(MortarError::Unsupported("Axial Projector Periods".into()));
@@ -593,35 +591,35 @@ pub fn level_projector(
     let mut inv_perm = vec![elmer_core::NO_DOF; rows_total];
     let mut list: Vec<BTreeMap<u32, f64>> = vec![BTreeMap::new(); rows_total];
 
+    // XTol and YTol from the master's extent, before a rotational
+    // interface's XRange becomes the period.
+    let ext = |a: usize| {
+        let mx = b2.coords.iter().map(|c| c[a]).fold(f64::NEG_INFINITY, f64::max);
+        let mn = b2.coords.iter().map(|c| c[a]).fold(f64::INFINITY, f64::min);
+        mx - mn
+    };
+    let (mut xrange, yrange) = (ext(0), ext(1));
+    let rel_tol_y = 1.0e-4;
+    let rel_tol_x = if o.full_circle || o.repeating { 1.0e-6 } else { rel_tol_y };
+    let (ytol, xtol) = (rel_tol_y * yrange, rel_tol_x * xrange);
+    let arc_coeff = if rotational || cylindrical { (2.0 * std::f64::consts::PI * o.radius) / 360.0 } else { 1.0 };
+    if rotational {
+        xrange = if o.full_circle {
+            360.0
+        } else {
+            let p = o.periods.ok_or_else(|| {
+                MortarError::Fatal("LevelProjector: Rotational Projector requires > Rotational Projector Periods <".into())
+            })?;
+            360.0 / p.max(1) as f64
+        };
+    }
     if mesh_dim == 2 {
         if !o.do_nodes {
             return Err(MortarError::Unsupported("Projector Skip Nodes in a 2D level projector".into()));
         }
-        weak_1d(b1, b2, o, node_coeff, max_distance, &node_perm, &mut inv_perm, &mut list, log)?;
+        let period = Period { arc_coeff, xtol, xrange };
+        weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, log)?;
     } else {
-        // XTol and YTol from the master's extent, before a rotational
-        // interface's XRange becomes the period.
-        let ext = |a: usize| {
-            let mx = b2.coords.iter().map(|c| c[a]).fold(f64::NEG_INFINITY, f64::max);
-            let mn = b2.coords.iter().map(|c| c[a]).fold(f64::INFINITY, f64::min);
-            mx - mn
-        };
-        let (mut xrange, yrange) = (ext(0), ext(1));
-        let rel_tol_y = 1.0e-4;
-        let rel_tol_x = if o.full_circle || o.repeating { 1.0e-6 } else { rel_tol_y };
-        let (ytol, xtol) = (rel_tol_y * yrange, rel_tol_x * xrange);
-        let arc_coeff =
-            if rotational || cylindrical { (2.0 * std::f64::consts::PI * o.radius) / 360.0 } else { 1.0 };
-        if rotational {
-            xrange = if o.full_circle {
-                360.0
-            } else {
-                let p = o.periods.ok_or_else(|| {
-                    MortarError::Fatal("LevelProjector: Rotational Projector requires > Rotational Projector Periods <".into())
-                })?;
-                360.0 / p.max(1) as f64
-            };
-        }
         let setup = crate::generic::GenericSetup {
             node_coeff,
             node_scale: o.node_scale,
@@ -684,7 +682,20 @@ fn xs(m: &InterfaceMesh, e: usize) -> Vec<[f64; 3]> {
     m.element(ElemId(e as u32)).nodes.iter().map(|&n| [m.coords[n as usize][0], 0.0, 0.0]).collect()
 }
 
-/// `AddProjectorWeak1D` with `TemporalSegmentMortarAssembly`.
+/// `ArcCoeff`, `XTol` and `XRange` of the level projector: the weight of a
+/// degree of a rotational interface, and the period of a repeating one.
+struct Period {
+    arc_coeff: f64,
+    xtol: f64,
+    xrange: f64,
+}
+
+/// `AddProjectorWeak1D` with `TemporalSegmentMortarAssembly`. A repeating
+/// (rotational, not full-circle) interface shifts each master element by
+/// whole periods onto the slave element, and once more when it reaches past
+/// the slave's end; an anti-repeating one turns the sign of the master's
+/// entries for an odd shift. On a full circle, slave elements on the left
+/// (all nodes beyond 90 degrees) are taken to 0..360 with their masters.
 #[allow(clippy::too_many_arguments)]
 fn weak_1d(
     b1: &InterfaceMesh,
@@ -692,6 +703,7 @@ fn weak_1d(
     o: &LevelOptions<'_>,
     node_coeff: f64,
     max_distance: Option<f64>,
+    period: &Period,
     node_perm: &[usize],
     inv_perm: &mut [u32],
     list: &mut [BTreeMap<u32, f64>],
@@ -716,14 +728,20 @@ fn weak_1d(
         let def = element_type(el.etype.0).map_err(fe)?;
         let shape = Shape::get(el.etype.0)
             .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", el.etype.0)))?;
-        let nodes = xs(b1, ind);
+        let mut nodes = xs(b1, ind);
         let n = nodes.len();
+        let left_circle = o.full_circle && nodes.iter().all(|c| c[0].abs() > 90.0);
+        if left_circle {
+            for c in nodes.iter_mut().filter(|c| c[0] < 0.0) {
+                c[0] += 360.0;
+            }
+        }
         let xmin = nodes.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
         let xmax = nodes.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
         let dx = xmax - xmin;
         let (zmin, zmax) = z_of(b1, ind);
         element_info(def, &nodes, [0.0; 3], o.coord_dim, &mut st, &mut bs).map_err(fe)?;
-        let ref_area = bs.det_j * ip_sum;
+        let ref_area = bs.det_j * period.arc_coeff * ip_sum;
         let mut sum_area = 0.0f64;
         // List_AddMatrixIndex: the rows of the slave nodes exist.
         for &k in el.nodes {
@@ -734,56 +752,99 @@ fn weak_1d(
             }
         }
         let mut hits = 0usize;
+        let (xtol, xrange) = (period.xtol, period.xrange);
         for indm in 0..b2.n_bulk() {
             let elm = b2.element(ElemId(indm as u32));
-            let nodes_m = xs(b2, indm);
-            let xminm = nodes_m.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
-            let xmaxm = nodes_m.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
-            if xminm >= xmax || xmaxm <= xmin {
-                continue;
-            }
-            if let Some(md) = max_distance {
-                let (zminm, zmaxm) = z_of(b2, indm);
-                if zmaxm < zmin - md || zminm > zmax + md {
+            let mut nodes_m = xs(b2, indm);
+            if left_circle {
+                if nodes_m.iter().all(|c| c[0].abs() - 90.0 < xtol) {
                     continue;
                 }
+                for c in nodes_m.iter_mut().filter(|c| c[0] < 0.0) {
+                    c[0] += 360.0;
+                }
             }
-            let cut = [[xmin.max(xminm), 0.0, 0.0], [xmax.min(xmaxm), 0.0, 0.0]];
-            let dxcut = cut[1][0] - cut[0][0];
-            if dxcut < 1.0e-12 || dxcut < 1.0e-8 * dx {
-                continue;
-            }
-            hits += 1;
-            let def_m = element_type(elm.etype.0).map_err(fe)?;
-            let shape_m = Shape::get(elm.etype.0)
-                .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0)))?;
-            // TemporalSegmentMortarAssembly, sgn0 = 1.
-            for k in 0..ip.s.len() {
-                element_info(seg, &cut, [ip.u[k], ip.v[k], ip.w[k]], o.coord_dim, &mut st, &mut bt).map_err(fe)?;
-                let xt = bt.basis[0] * cut[0][0] + bt.basis[1] * cut[1][0];
-                let wtemp = bt.det_j * ip.s[k];
-                let uvw = global_to_local(shape, &nodes, [xt, 0.0, 0.0], o.coord_dim);
-                element_info(def, &nodes, uvw, o.coord_dim, &mut st, &mut bs).map_err(fe)?;
-                sum_area += wtemp;
-                let uvw_m = global_to_local(shape_m, &nodes_m, [xt, 0.0, 0.0], o.coord_dim);
-                element_info(def_m, &nodes_m, uvw_m, o.coord_dim, &mut st, &mut bm).map_err(fe)?;
-                for j in 0..n {
-                    let jj = b1.inv_perm[el.nodes[j] as usize];
-                    let nrow = node_perm[jj as usize];
-                    if nrow == 0 {
-                        continue;
-                    }
-                    inv_perm[nrow - 1] = jj;
-                    let val = node_coeff * bs.basis[j] * wtemp;
-                    let row = &mut list[nrow - 1];
-                    for i in 0..n {
-                        *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) += bs.basis[i] * val;
-                    }
-                    for i in 0..elm.nodes.len() {
-                        *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
-                            -o.node_scale * bm.basis[i] * val;
+            let mut xminm = nodes_m.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+            let mut xmaxm = nodes_m.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+            let (mut nrange, mut nrange2) = (0i64, 0i64);
+            let shift = |nodes_m: &mut Vec<[f64; 3]>, xminm: &mut f64, xmaxm: &mut f64, d: f64| {
+                *xminm += d;
+                *xmaxm += d;
+                for c in nodes_m.iter_mut() {
+                    c[0] += d;
+                }
+            };
+            if o.repeating {
+                nrange = ((xmaxm - xmin + xtol) / xrange).floor() as i64;
+                if nrange != 0 {
+                    // `x - Nrange * XRange`.
+                    let d = nrange as f64 * xrange;
+                    xminm -= d;
+                    xmaxm -= d;
+                    for c in nodes_m.iter_mut() {
+                        c[0] -= d;
                     }
                 }
+                nrange2 = i64::from(xminm + xrange < xmax + xtol);
+            }
+            if o.full_circle && !left_circle && xmaxm - xminm > 180.0 {
+                continue;
+            }
+            loop {
+                let mut overlap = xminm < xmax && xmaxm > xmin;
+                if overlap {
+                    if let Some(md) = max_distance {
+                        let (zminm, zmaxm) = z_of(b2, indm);
+                        overlap = !(zmaxm < zmin - md || zminm > zmax + md);
+                    }
+                }
+                let cut = [[xmin.max(xminm), 0.0, 0.0], [xmax.min(xmaxm), 0.0, 0.0]];
+                let dxcut = cut[1][0] - cut[0][0];
+                if overlap && !(dxcut < 1.0e-12 || dxcut < 1.0e-8 * dx) {
+                    let sgn0 = if o.anti_repeating && nrange.rem_euclid(2) != 0 { -1.0 } else { 1.0 };
+                    hits += 1;
+                    let def_m = element_type(elm.etype.0).map_err(fe)?;
+                    let shape_m = Shape::get(elm.etype.0).ok_or_else(|| {
+                        MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0))
+                    })?;
+                    // TemporalSegmentMortarAssembly.
+                    for k in 0..ip.s.len() {
+                        element_info(seg, &cut, [ip.u[k], ip.v[k], ip.w[k]], o.coord_dim, &mut st, &mut bt)
+                            .map_err(fe)?;
+                        let xt = bt.basis[0] * cut[0][0] + bt.basis[1] * cut[1][0];
+                        let wtemp = period.arc_coeff * bt.det_j * ip.s[k];
+                        let uvw = global_to_local(shape, &nodes, [xt, 0.0, 0.0], o.coord_dim);
+                        element_info(def, &nodes, uvw, o.coord_dim, &mut st, &mut bs).map_err(fe)?;
+                        sum_area += wtemp;
+                        let uvw_m = global_to_local(shape_m, &nodes_m, [xt, 0.0, 0.0], o.coord_dim);
+                        element_info(def_m, &nodes_m, uvw_m, o.coord_dim, &mut st, &mut bm).map_err(fe)?;
+                        for j in 0..n {
+                            let jj = b1.inv_perm[el.nodes[j] as usize];
+                            let nrow = node_perm[jj as usize];
+                            if nrow == 0 {
+                                continue;
+                            }
+                            inv_perm[nrow - 1] = jj;
+                            let val = node_coeff * bs.basis[j] * wtemp;
+                            let row = &mut list[nrow - 1];
+                            for i in 0..n {
+                                *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) += bs.basis[i] * val;
+                            }
+                            for i in 0..elm.nodes.len() {
+                                *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
+                                    -sgn0 * o.node_scale * bm.basis[i] * val;
+                            }
+                        }
+                    }
+                }
+                // Label 100: once more, a period on.
+                if o.repeating && nrange2 != 0 {
+                    shift(&mut nodes_m, &mut xminm, &mut xmaxm, nrange2 as f64 * xrange);
+                    nrange += nrange2;
+                    nrange2 = 0;
+                    continue;
+                }
+                break;
             }
         }
         tot_hits += hits;
