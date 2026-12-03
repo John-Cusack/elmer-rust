@@ -27,6 +27,7 @@ use crate::adv_react_dg_p;
 use crate::blowers;
 use crate::catenary;
 use crate::sphere_bottom;
+use crate::time_integrate;
 use crate::travelling_heater as heater;
 use crate::benchmark_shell;
 use crate::block_lin_elast;
@@ -77,6 +78,8 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircX", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_x))),
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircY", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_y))),
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
+    ("1sttime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::First).into_fn())),
+    ("2ndtime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::Second).into_fn())),
     ("AdvDiffFCT", "InitDist", "InitDist", |m| Udf::Node(init_dist_fn(m))),
     // `Source.F90` of the 2D mixed Poisson tests: zero, and the source of
     // the manufactured `u = 16 (x - x^2)(y - y^2)`.
@@ -313,6 +316,8 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // The same `Poisson.f90` as SD_PoissonPFEM's, on solver-specific meshes.
     ("SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("SD_SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    ("1sttime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::first_factory)),
+    ("2ndtime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::second_factory)),
 ];
 
 /// Edits a solver section.
@@ -323,6 +328,7 @@ type SectionInit = fn(&mut ParamMap);
 const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
     ("ElementUnitTest_h1", "SingleElements", "SingleElements", single_elements::init_section),
     ("SunAngle", "SunAngle", "SunAngleSolver", sun_angle::init_section),
+    ("2ndtime", "TimeIntegrate", "TimeIntTest", time_integrate::init_second),
     ("MeshColour", "MeshColour", "MeshColour", mesh_colour::init_section),
     ("ElementUnitTest_p1", "SingleElements", "SingleElements", single_elements::init_section),
     ("SD_ElementUnitTest_p1", "SingleElements", "SingleElements", single_elements::init_section),

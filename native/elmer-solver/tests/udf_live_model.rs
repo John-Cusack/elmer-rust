@@ -44,6 +44,9 @@ impl ModelView for View {
     fn n_nodes(&self) -> usize {
         self.0.n_nodes()
     }
+    fn assign(&self, var: &str, value: f64) {
+        self.0.assign(var, value);
+    }
 }
 
 fn model() -> Model {

@@ -69,6 +69,7 @@ pub mod q1q0;
 pub mod stokes_pfem;
 pub mod stokes_proj;
 pub mod tangent_force;
+pub mod time_integrate;
 pub mod travelling_heater;
 pub mod tresca;
 pub mod udf;
@@ -86,12 +87,21 @@ use elmer_solver::LiveModel;
 pub trait ModelView: FieldLookup + Send + Sync {
     /// `Model % NumberOfNodes`.
     fn n_nodes(&self) -> usize;
+
+    /// `P => VariableGet(Model % Variables, var); P % Values = value;
+    /// P % PrevValues(:,:) = value`: queued for the solver that evaluated
+    /// the fixture to apply ([`elmer_solver::SolverCtx::apply_assignments`]).
+    fn assign(&self, var: &str, value: f64);
 }
 
 /// The simulation's own view, kept current by `elmer-solver`.
 impl ModelView for LiveModel {
     fn n_nodes(&self) -> usize {
         LiveModel::n_nodes(self)
+    }
+
+    fn assign(&self, var: &str, value: f64) {
+        LiveModel::assign(self, var, value);
     }
 }
 
