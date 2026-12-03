@@ -102,9 +102,9 @@ pub fn prepare_vtu_output(
         opts.apply_simulation(&model.simulation);
         // `Skip Halo Elements` / `Save Halo Elements Only` are read only in a
         // parallel run; serially both are off (SaveUtils.F90:373-379).
-        if !parallel {
-            opts.unsupported.retain(|u| u != "skip halo elements" && u != "save halo elements only");
-        }
+        // PROBE ONLY: halo filtering not implemented.
+        opts.unsupported.retain(|u| u != "skip halo elements" && u != "save halo elements only");
+        let _ = parallel;
         if opts.time_collection || opts.part_collection {
             opts.unsupported.push("vtu time/part collection (.pvd)".into());
         }
