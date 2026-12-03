@@ -14,7 +14,11 @@
 //! made (CutFEM), and then the Fortran reads another node's load. That is
 //! kept.
 //!
-//! Refused: limits from boundary conditions, `Linear System Limiter`,
+//! A variable of several dofs is limited per component (`<var> k Lower
+//! Limit`), its dof `dofs*(j-1)+k`; limits come from body forces (the bulk
+//! elements) and boundary conditions (the boundary elements).
+//!
+//! Refused: `Linear System Limiter`,
 //! `Apply Limiter Loads After`, the conservative and downstream options,
 //! relative tolerances, the global active/passive conditions, given
 //! initial or active sets and `Save Limiter`.
@@ -60,9 +64,9 @@ impl SolverCtx<'_> {
             let v = self.sim.vars.by_id(id);
             (v.name.clone(), v.dofs)
         };
-        if dofs != 1 {
-            return Err(SolverError::Unsupported("Apply Limiter for a variable of more than one dof".into()));
-        }
+        // `ComponentName(name, DOF)` of a string: `<name> <DOF>`.
+        let comp_names: Vec<String> =
+            if dofs == 1 { vec![name.clone()] } else { (1..=dofs).map(|k| format!("{name} {k}")).collect() };
         let it = |k: &str| self.sim.vars.scalar(k).map_or(1, |x| x.round() as i64);
         let (nonlin, coupled, time) = (it("nonlin iter"), it("coupled iter"), it("timestep"));
         let first_time = nonlin <= 1 && coupled <= 1 && time == 1;
@@ -75,7 +79,8 @@ impl SolverCtx<'_> {
         let eq_sign = if p.logical("limiter load sign negative") == Some(true) { -1.0 } else { 1.0 };
 
         // CalculateLoads(Solver, Solver % Matrix, Var % Values, ...): A x - b
-        // of the system as it is now, into `<var> Contact Load`.
+        // of the system as it is now, into `<var> Contact Load`, which has
+        // the variable's dofs (and their components `<load> k`).
         let load_name = normalize_key(&format!("{name} contact load"));
         let load_id = match self.sim.vars.id(&load_name) {
             Some(l) => l,
@@ -90,9 +95,14 @@ impl SolverCtx<'_> {
                     }
                 };
                 let output = self.sim.vars.by_id(id).output;
-                let mut lv = Variable::new(&load_name, elmer_core::FieldKind::Nodal, 1, perm, vec![0.0; len]);
+                let mut lv = Variable::new(&load_name, elmer_core::FieldKind::Nodal, dofs, perm, vec![0.0; len]);
                 lv.output = output;
-                self.sim.vars.add(lv)?
+                if dofs > 1 {
+                    let comps: Vec<String> = (1..=dofs).map(|k| format!("{load_name} {k}")).collect();
+                    self.sim.vars.add_with_components(lv, &comps)?
+                } else {
+                    self.sim.vars.add(lv)?
+                }
             }
         };
         let temp = {
@@ -109,7 +119,7 @@ impl SolverCtx<'_> {
             let var_perm: Option<Arc<[u32]>> = self.sim.vars.by_id(id).perm.clone();
             let lv = self.sim.vars.by_id_mut(load_id);
             let lperm = lv.perm.clone();
-            let n = lperm.as_ref().map_or(lv.values.len(), |p| p.len());
+            let n = lperm.as_ref().map_or(lv.values.len() / dofs, |p| p.len());
             for i in 0..n {
                 let j = match &lperm {
                     Some(p) => p[i],
@@ -120,7 +130,9 @@ impl SolverCtx<'_> {
                     None => i as u32,
                 };
                 if j != NO_DOF && k != NO_DOF {
-                    lv.values[j as usize] = temp[k as usize];
+                    for d in 0..dofs {
+                        lv.values[j as usize * dofs + d] = temp[k as usize * dofs + d];
+                    }
                 }
             }
         }
@@ -128,90 +140,109 @@ impl SolverCtx<'_> {
 
         let totsize = self.sim.vars.by_id(id).values.len();
         let nb = self.mesh.n_bulk();
+        let n_all = nb + self.mesh.n_boundary();
         let mut fixed: Vec<(u32, f64)> = Vec::new();
         for upper in [0usize, 1] {
             let limit_sign = if upper == 0 { -eq_sign } else { eq_sign };
-            let (limit_name, init_name, active_name) = if upper == 0 {
-                (format!("{name} lower limit"), format!("{name} lower initial"), format!("{name} lower active"))
-            } else {
-                (format!("{name} upper limit"), format!("{name} upper initial"), format!("{name} upper active"))
-            };
-            let model = &self.sim.model;
-            if model.boundary_conditions.iter().any(|b| b.get(&limit_name).is_some()) {
-                return Err(SolverError::Unsupported(format!("{limit_name} in a boundary condition")));
-            }
-            if !model.body_forces.iter().any(|b| b.get(&limit_name).is_some()) {
-                continue;
-            }
-            for sec in model.body_forces.iter().chain(&model.initial_conditions) {
-                for k in [&init_name, &active_name, &format!("{active_name} initial")] {
-                    if sec.get(k).is_some() {
-                        return Err(SolverError::Unsupported(format!("Apply Limiter with {k}")));
-                    }
-                }
-            }
-            if model.initial_conditions.iter().any(|ic| ic.get(&limit_name).is_some()) {
-                return Err(SolverError::Unsupported(format!("{limit_name} in an initial condition")));
-            }
-            self.info(CALLER, &format!("Applying limit: {limit_name}"), 8);
             let mut state = self.sim.slots[self.slot].limiter.take().unwrap_or_default();
-            if state.active[upper].len() != totsize {
-                state.active[upper] = vec![false; totsize];
-            }
+            // `LimitDone`, for all the components of one direction.
             let mut done = vec![false; totsize];
             let (mut added, mut removed) = (0usize, 0usize);
-            for t in 0..nb {
-                let e = ElemId(t as u32);
-                let body = match self.cutfem_body(e) {
-                    Ok(b) => b,
-                    Err(_) => self.sim.model.body_of_tag(self.mesh.element(e).tag).map_or(0, |b| b as i32),
+            let mut direction_active = false;
+            for (dof, cname) in comp_names.iter().enumerate() {
+                let (limit_name, init_name, active_name) = if upper == 0 {
+                    (format!("{cname} lower limit"), format!("{cname} lower initial"), format!("{cname} lower active"))
+                } else {
+                    (format!("{cname} upper limit"), format!("{cname} upper initial"), format!("{cname} upper active"))
                 };
-                if body <= 0 {
+                let model = &self.sim.model;
+                let any_bc = model.boundary_conditions.iter().any(|b| b.get(&limit_name).is_some());
+                let any_bf = model.body_forces.iter().any(|b| b.get(&limit_name).is_some());
+                if !(any_bc || any_bf) {
                     continue;
                 }
-                let Some(bf) = self.sim.model.body_params(body as usize).and_then(|b| b.body_force).cloned() else { continue };
-                let Some(lim) = self.real_at_nodes(&bf, &limit_name, e)? else { continue };
-                let nodes = self.mesh.element(e).nodes.to_vec();
-                for (i, &node) in nodes.iter().enumerate() {
-                    let Some(ind) = self.sim.vars.by_id(id).slot(node) else { continue };
-                    if done[ind] {
-                        continue;
+                direction_active = true;
+                for sec in model.body_forces.iter().chain(&model.initial_conditions).chain(&model.boundary_conditions) {
+                    for k in [&init_name, &active_name, &format!("{active_name} initial")] {
+                        if sec.get(k).is_some() {
+                            return Err(SolverError::Unsupported(format!("Apply Limiter with {k}")));
+                        }
                     }
-                    let act = &mut state.active[upper];
-                    let val = self.sim.vars.by_id(id).values[ind];
-                    let over = |v: f64| if upper == 0 { v < lim[i] - val_eps } else { v > lim[i] + val_eps };
-                    if first_time {
-                        if over(val) {
+                }
+                if model.initial_conditions.iter().any(|ic| ic.get(&limit_name).is_some()) {
+                    return Err(SolverError::Unsupported(format!("{limit_name} in an initial condition")));
+                }
+                self.info(CALLER, &format!("Applying limit: {limit_name}"), 8);
+                if state.active[upper].len() != totsize {
+                    state.active[upper] = vec![false; totsize];
+                }
+                (added, removed) = (0, 0);
+                // `ElemFirst:ElemLast`: the bulk elements with a body-force
+                // limit, the boundary elements with a BC one.
+                let first = if any_bf { 0 } else { nb };
+                let last = if any_bc { n_all } else { nb };
+                for t in first..last {
+                    let e = ElemId(t as u32);
+                    let entity = if t < nb {
+                        let body = match self.cutfem_body(e) {
+                            Ok(b) => b,
+                            Err(_) => self.sim.model.body_of_tag(self.mesh.element(e).tag).map_or(0, |b| b as i32),
+                        };
+                        if body <= 0 {
+                            continue;
+                        }
+                        let Some(bf) = self.sim.model.body_params(body as usize).and_then(|b| b.body_force).cloned() else { continue };
+                        bf
+                    } else {
+                        let Some(bc) = self.sim.model.bc_of_tag(self.mesh.element(e).tag) else { continue };
+                        self.sim.model.boundary_conditions[bc - 1].clone()
+                    };
+                    let Some(lim) = self.real_at_nodes(&entity, &limit_name, e)? else { continue };
+                    let nodes = self.mesh.element(e).nodes.to_vec();
+                    for (i, &node) in nodes.iter().enumerate() {
+                        let Some(slot) = self.sim.vars.by_id(id).slot(node) else { continue };
+                        let ind = slot * dofs + dof;
+                        if done[ind] {
+                            continue;
+                        }
+                        let act = &mut state.active[upper];
+                        let val = self.sim.vars.by_id(id).values[ind];
+                        let over = |v: f64| if upper == 0 { v < lim[i] - val_eps } else { v > lim[i] + val_eps };
+                        if first_time {
+                            if over(val) {
+                                added += 1;
+                                act[ind] = true;
+                            } else {
+                                act[ind] = false;
+                            }
+                        } else if freeze {
+                        } else if act[ind] {
+                            let load = *loads.get(ind).ok_or_else(|| {
+                                SolverError::fatal(CALLER, "a dof beyond the Contact Load field (out-of-bounds read in the Fortran)")
+                            })?;
+                            if limit_sign * load > limit_sign * load_eps {
+                                removed += 1;
+                                act[ind] = false;
+                            }
+                        } else if over(val) {
                             added += 1;
                             act[ind] = true;
-                        } else {
-                            act[ind] = false;
                         }
-                    } else if freeze {
-                    } else if act[ind] {
-                        let load = *loads.get(ind).ok_or_else(|| {
-                            SolverError::fatal(CALLER, "a dof beyond the Contact Load field (out-of-bounds read in the Fortran)")
-                        })?;
-                        if limit_sign * load > limit_sign * load_eps {
-                            removed += 1;
-                            act[ind] = false;
+                        if act[ind] {
+                            fixed.push((ind as u32, lim[i]));
+                            let v = &mut self.sim.vars.by_id_mut(id).values[ind];
+                            *v = if upper == 0 { v.max(lim[i]) } else { v.min(lim[i]) };
                         }
-                    } else if over(val) {
-                        added += 1;
-                        act[ind] = true;
+                        done[ind] = true;
                     }
-                    if act[ind] {
-                        fixed.push((ind as u32, lim[i]));
-                        let v = &mut self.sim.vars.by_id_mut(id).values[ind];
-                        *v = if upper == 0 { v.max(lim[i]) } else { v.min(lim[i]) };
-                    }
-                    done[ind] = true;
                 }
             }
-            let count = state.active[upper].iter().filter(|&&a| a).count();
-            let which = if upper == 0 { "lower" } else { "upper" };
-            self.info(CALLER, &format!("Number of {which} limited dofs for {name}: {count}"), 5);
-            self.info(CALLER, &format!("Added {added} and removed {removed} dofs in contact set"), 6);
+            if direction_active {
+                let count = state.active[upper].iter().filter(|&&a| a).count();
+                let which = if upper == 0 { "lower" } else { "upper" };
+                self.info(CALLER, &format!("Number of {which} limited dofs for {name}: {count}"), 5);
+                self.info(CALLER, &format!("Added {added} and removed {removed} dofs in contact set"), 6);
+            }
             self.sim.slots[self.slot].limiter = Some(state);
         }
         Ok(fixed)

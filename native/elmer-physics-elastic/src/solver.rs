@@ -922,7 +922,6 @@ impl Solver for StressSolver {
         // least two nonlinear iterates, BDF1 and the `ve_stress` variable).
         let any_maxwell = ctx.sim.model.materials.iter().any(|m| maxwell_here(ctx, m));
         let nve = crate::bulk::sym_tensor_components(cdim, axi);
-        let mut min_iter = 0;
         if any_maxwell {
             if flag(Some(ctx.params()), "incompressible") {
                 return Err(unsupported("a Maxwell material with \"Incompressible\""));
@@ -943,10 +942,23 @@ impl Solver for StressSolver {
             }
             let len = v.values.len();
             self.ve_prev.get_or_insert_with(|| vec![0.0; len]);
-            min_iter = ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize;
         }
+        // ElasticSolve.F90:1104-1212 (StressSolve delegates to it):
+        // `Nonlinear System Max | Min Iterations`, 6 and 6 with Model
+        // Lumping, 2 and 2 with geometric stiffness; it leaves once
+        // converged and at least at the minimum (:1838). A linear case
+        // iterates too: its system can change between iterates (an
+        // iterative solve started from the last solution, the soft
+        // limiter's contact set), and the result is the last iterate's.
+        // A Maxwell material keeps Stress.F90's `iter > MinIter`.
         let max_iter = ctx.params().integer("nonlinear system max iterations").unwrap_or(1).max(1) as usize;
-        let iters = if lumping { 6 } else if geometric { 2 } else if any_maxwell { max_iter } else { 1 };
+        let (iters, min_iter) = if lumping {
+            (6, 6)
+        } else if geometric {
+            (2, 2)
+        } else {
+            (max_iter, ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize)
+        };
         for iter in 1..=iters {
             // `ve_stress % PrevValues = ve_stress % Values` at the first
             // nonlinear and coupled iterate (Stress.F90:320).
@@ -1146,13 +1158,11 @@ impl Solver for StressSolver {
                         return Err(unsupported("FSI boundary condition"));
                     }
                 }
-                for (prefix, what) in [
-                    ("stress load", "boundary 'Stress Load'"),
-                    ("normal-tangential", "normal-tangential displacement"),
-                ] {
-                    if present_prefix(&bc, prefix) {
-                        return Err(unsupported(what));
-                    }
+                // `Normal-Tangential Displacement`: the n-t system of
+                // DefaultInitialize / DefaultUpdateEquations / DefaultSolve
+                // (elmer_solver::nt), as StressSolve leaves it to them.
+                if present_prefix(&bc, "stress load") {
+                    return Err(unsupported("boundary 'Stress Load'"));
                 }
                 let nodal = |key: &str| -> Result<Option<Vec<f64>>, SolverError> {
                     let v = props::scalar_nodes(ctx, &bc, key, e)?;
@@ -1280,8 +1290,8 @@ impl Solver for StressSolver {
                 let fe = self.fe();
                 l.springs(ctx, &*fe.basis, &*fe.quad, iter)?;
             }
-            // StressSolve.F90:1000.
-            if any_maxwell && iter > min_iter && ctx.default_converged() {
+            let past_min = if any_maxwell { iter > min_iter } else { iter >= min_iter };
+            if past_min && ctx.default_converged() {
                 break;
             }
         }
