@@ -44,6 +44,13 @@ const SOLVER: &[Rule] = &[
         "Linear System Block Mode",
         "a block system of other solvers' matrices (BlockSolveExt) is not implemented",
     ),
+    // Global mass matrix time integration with the previous step's bulk
+    // residual (InitializeTimestep, SolverBasics.F90:2796). The non-quick
+    // NaturalConvection2 ran without it and missed its norm.
+    flag(
+        "Nonlinear Timestepping",
+        "time integration of the global matrices with the previous step's bulk residual is not implemented",
+    ),
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
@@ -228,6 +235,12 @@ mod tests {
         assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("BlockSolveExt")));
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(false))])], ..Model::default() };
         assert!(check(&model).is_ok());
+    }
+
+    #[test]
+    fn nonlinear_timestepping_is_refused() {
+        let model = Model { solvers: vec![heat(&[("nonlinear timestepping", Value::Logical(true))])], ..Model::default() };
+        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("Nonlinear Timestepping")));
     }
 
     #[test]
