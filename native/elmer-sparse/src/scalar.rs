@@ -47,12 +47,22 @@ pub trait ElmerScalar: Scalar {
     fn diagonal_scaling(a: &CsrMatrix<Self>) -> Vec<f64>;
     /// The terms `CRS`-style diagonal sums add for one diagonal entry.
     fn diag_abs_terms(self, f: &mut dyn FnMut(f64));
+    /// The LU solve on `nt` threads where this scalar has one
+    /// ([`crate::Ilu::solve_in_place_threads`]); `false` leaves `b` to the
+    /// serial solve.
+    fn lu_solve_threaded(_f: &crate::Ilu<Self>, _b: &mut [Self], _nt: usize) -> bool {
+        false
+    }
 }
 
 impl ElmerScalar for f64 {
     const COMPONENTS: usize = 1;
     const DROP_INCLUSIVE: bool = true;
     const JACOBI_GUARD: bool = true;
+
+    fn lu_solve_threaded(f: &crate::Ilu<f64>, b: &mut [f64], nt: usize) -> bool {
+        f.solve_in_place_threads(b, nt)
+    }
 
     fn elmer_div(self, d: f64) -> f64 {
         self / d
