@@ -119,3 +119,44 @@ fn save_files_round_trip_byte_for_byte() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `CRS_LUSolve`'s loop as the factor's arrays give it: four accumulators
+/// per row, the tail into the first.
+fn lu_solve_reference(f: &Ilu<f64>, b: &mut [f64]) {
+    let (rows, cols, diag, vals) = (f.row_ptr(), f.col_idx(), f.diag_idx(), f.values());
+    let row = |b: &[f64], lo: usize, hi: usize, start: f64| {
+        let mut s = [start, 0.0, 0.0, 0.0];
+        let end4 = lo + 4 * ((hi - lo) / 4);
+        let mut j = lo;
+        while j < end4 {
+            for (q, sq) in s.iter_mut().enumerate() {
+                *sq -= vals[j + q] * b[cols[j + q] as usize];
+            }
+            j += 4;
+        }
+        for j in end4..hi {
+            s[0] -= vals[j] * b[cols[j] as usize];
+        }
+        s[0] + s[1] + s[2] + s[3]
+    };
+    for i in 0..f.n() {
+        b[i] = row(b, rows[i], diag[i], b[i]);
+    }
+    for i in (0..f.n()).rev() {
+        b[i] = vals[diag[i]] * row(b, diag[i] + 1, rows[i + 1], b[i]);
+    }
+}
+
+#[test]
+fn ilu_solve_bitwise_against_the_reference_loop() {
+    let (a, b, _) = load();
+    for level in 0..3 {
+        let ilu = Ilu::ilu_n(&a, level).unwrap();
+        let (mut got, mut want) = (b.clone(), b.clone());
+        ilu.solve_in_place(&mut got);
+        lu_solve_reference(&ilu, &mut want);
+        for i in 0..b.len() {
+            assert_eq!(got[i].to_bits(), want[i].to_bits(), "ILU({level}) row {i}");
+        }
+    }
+}
