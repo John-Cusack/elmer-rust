@@ -509,7 +509,7 @@ fn complex_system_eigen(
     log: &dyn elmer_core::Logger,
 ) -> Result<elmer_eigen::EigenResult, SolverError> {
     let n = k.nrows;
-    if n % 2 != 0 || mass.values.len() != k.values.len() {
+    if !n.is_multiple_of(2) || mass.values.len() != k.values.len() {
         return Err(SolverError::fatal(CALLER, "a complex eigen system needs an interleaved matrix and mass on its pattern"));
     }
     let sigma = Complex64::new(cfg.shift, p.real("eigen system shift im").unwrap_or(0.0));

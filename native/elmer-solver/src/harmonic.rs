@@ -47,8 +47,9 @@ fn doubled(g: &CsrMatrix<f64>, kmw: impl Fn(usize) -> f64) -> CsrMatrix<f64> {
     row_ptr.push(0);
     for k in 0..n {
         for part in 0..2 {
-            for j in g.row_ptr[k]..g.row_ptr[k + 1] {
-                let c = g.col_idx[j] as usize;
+            let (start, end) = (g.row_ptr[k], g.row_ptr[k + 1]);
+            for (j, &cj) in (start..end).zip(&g.col_idx[start..end]) {
+                let c = cj as usize;
                 let v = kmw(j);
                 // (re, re) / (re, im) on the first row, (im, re) / (im, im)
                 // on the second; no damping, so the off blocks are zero.

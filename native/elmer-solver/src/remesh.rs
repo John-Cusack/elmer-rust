@@ -401,7 +401,7 @@ impl Simulation {
             // one of node `j`.
             if self.adaptive.pending_var.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&ov.name)) {
                 if let Some(p) = new_perm.as_deref().filter(|p| p.iter().enumerate().any(|(i, &k)| k as usize != i)) {
-                    if p.iter().any(|&k| k == NO_DOF) || p.len() != n_new {
+                    if p.contains(&NO_DOF) || p.len() != n_new {
                         return Err(unsupported(&format!(
                             "{}: the refining solver on part of the new mesh with a reordered permutation",
                             ov.name

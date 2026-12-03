@@ -112,7 +112,7 @@ impl DistCsr {
             .collect();
         let mut bad = None;
         for (src, buf) in got.iter().enumerate() {
-            for e in buf.chunks_exact(4) {
+            for e in buf.as_chunks::<4>().0 {
                 let (gi, ro, gj, v) = (e[0], e[1] as usize, e[2], f64::from_bits(e[3]));
                 let Some(&pj) = owned_by_gid.get(&gj) else {
                     bad.get_or_insert(format!("rank {src} sent column {gj}, not owned here"));
