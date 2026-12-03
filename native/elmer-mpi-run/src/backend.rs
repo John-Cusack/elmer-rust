@@ -14,7 +14,7 @@ use elmer_core::{
     normalize_key, CsrMatrix, ElemId, IterativeSolver, LinalgError, LinearOperator, LocalSystem, MeshView, ParamMap,
     Params, Preconditioner, SolveStats, SolveStatus, Value,
 };
-use elmer_dist::{dist_solve_kept, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange};
+use elmer_dist::{dist_solve_kept, rhs_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange};
 use elmer_itermethods::IterMethodsConfig;
 use elmer_sparse::Ilu;
 use elmer_solver::{AssemblyBackend, ElmerAssembly, LinearSolverRegistry, Perm, SolverError};
@@ -289,8 +289,9 @@ struct DistIterative {
     a: CsrMatrix<f64>,
     /// Solve with the preconditioner kept from the matrix's earlier solve.
     reuse: bool,
-    /// The diagonal scaling the HUTI solve applied, for [`after_solve`](IterativeSolver::after_solve).
-    diag: Option<Vec<f64>>,
+    /// The diagonal and rhs scaling the HUTI solve applied, for
+    /// [`after_solve`](IterativeSolver::after_solve).
+    diag: Option<(Vec<f64>, f64)>,
 }
 
 fn to_linalg(e: DistError) -> LinalgError {
@@ -337,13 +338,17 @@ impl IterativeSolver<f64> for DistIterative {
         Ok(stats)
     }
 
-    /// SParIterSolver scales the matrix itself and `BackScaleLinearSystem`
-    /// restores it by division: the system's own matrix takes that round
-    /// trip (its later solves, the constraint modes say, see it).
-    fn after_solve(&mut self, a: &mut CsrMatrix<f64>) {
-        if let Some(d) = self.diag.take() {
+    /// `ScaleLinearSystem` scales the system in place and
+    /// `BackScaleLinearSystem` restores it by division: the system's own
+    /// matrix and rhs take that round trip (its later solves, the constraint
+    /// modes say, and `CalculateLoads` see them).
+    fn after_solve(&mut self, a: &mut CsrMatrix<f64>, b: &mut [f64]) {
+        if let Some((d, rhs_scaling)) = self.diag.take() {
             if d.len() == a.nrows {
                 scaling_round_trip(a, &d);
+            }
+            if d.len() == b.len() {
+                rhs_round_trip(b, &d, rhs_scaling);
             }
         }
     }

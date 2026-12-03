@@ -147,8 +147,9 @@ pub type KeptPrecond = Option<Box<dyn Preconditioner<f64>>>;
 /// [`dist_solve`] that keeps its preconditioner in `kept`, and with `reuse`
 /// solves with the one already there (IterSolve.F90:1108, `No Precondition
 /// Recompute`) instead of computing it from this matrix. Also returns the
-/// diagonal scaling it applied, `None` when it did not scale (no scaling,
-/// or a zero rhs): what [`scaling_round_trip`] takes. Collective.
+/// diagonal scaling it applied and the rhs scaling, `None` when it did not
+/// scale (no scaling, or a zero rhs): what [`scaling_round_trip`] and
+/// [`rhs_round_trip`] take. Collective.
 #[allow(clippy::too_many_arguments)]
 pub fn dist_solve_kept(
     comm: &dyn Exchange,
@@ -160,7 +161,7 @@ pub fn dist_solve_kept(
     sink: Option<OutputSink>,
     kept: &mut KeptPrecond,
     reuse: bool,
-) -> Result<(SolveStats, Option<Vec<f64>>), DistError> {
+) -> Result<(SolveStats, Option<(Vec<f64>, f64)>), DistError> {
     let n = layout.n_local();
     agree(
         comm,
@@ -231,7 +232,17 @@ pub fn dist_solve_kept(
         // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
         *xi = *xi * d * rhs_scaling;
     }
-    Ok((stats, opts.scaling.then_some(diag)))
+    Ok((stats, opts.scaling.then_some((diag, rhs_scaling))))
+}
+
+/// What scaling the rhs (`b <- D b / RhsScaling`, [`dist_solve`]) and
+/// back (`BackScaleLinearSystem`: `b <- b / D * RhsScaling`) leaves on it,
+/// in place, as on Elmer's own rhs after a partitioned solve. Without rhs
+/// scaling `rhs_scaling` is 1 and the division by it is exact.
+pub fn rhs_round_trip(b: &mut [f64], d: &[f64], rhs_scaling: f64) {
+    for (bi, di) in b.iter_mut().zip(d) {
+        *bi = ((*bi * di) / rhs_scaling) / di * rhs_scaling;
+    }
 }
 
 /// What scaling a matrix by `d` (`A <- D A D`, [`dist_solve`]) and back
