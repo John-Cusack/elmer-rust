@@ -30,7 +30,13 @@ pub struct Ilu<T: Scalar = f64> {
     cols: Vec<u32>,
     diag: Vec<usize>,
     vals: Vec<T>,
+    /// Level schedule of the triangular solves, built on the first
+    /// threaded solve (`ilu_par`).
+    sched: std::sync::OnceLock<crate::ilu_par::Schedule>,
 }
+
+/// Rows below which the triangular solves stay on one thread.
+pub const PAR_MIN_ROWS: usize = 20_000;
 
 /// Structure of the matrix in a form the factorization loops use.
 struct Pattern<'a> {
@@ -207,6 +213,7 @@ impl<T: ElmerScalar> Ilu<T> {
             cols: lc,
             diag: ld,
             vals: lv,
+            sched: Default::default(),
         })
     }
 
@@ -297,6 +304,7 @@ impl<T: ElmerScalar> Ilu<T> {
             cols: lc,
             diag: ld,
             vals: lv,
+            sched: Default::default(),
         })
     }
 
@@ -313,6 +321,7 @@ impl<T: ElmerScalar> Ilu<T> {
             cols: Vec::new(),
             diag: Vec::new(),
             vals,
+            sched: Default::default(),
         }
     }
 
@@ -395,6 +404,13 @@ fn invert_pivots<T: ElmerScalar>(ld: &[usize], lv: &mut [T]) {
 }
 
 fn lu_solve<T: ElmerScalar>(f: &Ilu<T>, b: &mut [T]) {
+    if f.n >= PAR_MIN_ROWS && T::lu_solve_threaded(f, b, crate::par::threads()) {
+        return;
+    }
+    lu_solve_serial(f, b);
+}
+
+fn lu_solve_serial<T: ElmerScalar>(f: &Ilu<T>, b: &mut [T]) {
     let (rows, cols, diag, vals) = (&f.rows, &f.cols, &f.diag, &f.vals);
     for i in 0..f.n {
         b[i] = row_minus(b[i], &cols[rows[i]..diag[i]], &vals[rows[i]..diag[i]], b);
@@ -526,7 +542,30 @@ impl Ilu<f64> {
             cols: lc,
             diag: ld,
             vals: lv,
+            sched: Default::default(),
         })
+    }
+}
+
+impl Ilu<f64> {
+    /// [`Ilu::solve_in_place`] of an LU factor on `nt` threads by level
+    /// schedule (`ilu_par`): bit for bit the serial solve. `false` (and
+    /// `b` untouched) for one thread, a factor of another kind, or no pool.
+    pub fn solve_in_place_threads(&self, b: &mut [f64], nt: usize) -> bool {
+        if nt <= 1 || self.kind != Kind::Lu {
+            return false;
+        }
+        assert!(b.len() >= self.n, "rhs shorter than the system");
+        let sched = self
+            .sched
+            .get_or_init(|| crate::ilu_par::Schedule::new(&self.rows, &self.cols, &self.diag));
+        let f = crate::ilu_par::Factor {
+            rows: &self.rows,
+            cols: &self.cols,
+            diag: &self.diag,
+            vals: &self.vals,
+        };
+        crate::ilu_par::lu_solve(&f, sched, b, nt)
     }
 }
 
@@ -639,5 +678,76 @@ mod tests {
                 assert_eq!(p, q, "n {n} per_row {per_row} band {band} level {level}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod par_tests {
+    use super::*;
+    use crate::ops::from_triplets;
+
+    /// A nonsymmetric 7-point operator on an `m`^3 grid, rows in natural order.
+    fn grid(m: usize) -> CsrMatrix<f64> {
+        let id = |x: usize, y: usize, z: usize| x + m * (y + m * z);
+        let mut t = Vec::new();
+        for z in 0..m {
+            for y in 0..m {
+                for x in 0..m {
+                    let i = id(x, y, z);
+                    t.push((i, i as u32, 6.5 + (i % 7) as f64 * 0.1));
+                    let nb = [
+                        (x > 0).then(|| id(x - 1, y, z)),
+                        (x + 1 < m).then(|| id(x + 1, y, z)),
+                        (y > 0).then(|| id(x, y - 1, z)),
+                        (y + 1 < m).then(|| id(x, y + 1, z)),
+                        (z > 0).then(|| id(x, y, z - 1)),
+                        (z + 1 < m).then(|| id(x, y, z + 1)),
+                    ];
+                    for (k, j) in nb.into_iter().flatten().enumerate() {
+                        t.push((i, j as u32, -1.0 - 0.03 * k as f64 + 0.01 * (i % 5) as f64));
+                    }
+                }
+            }
+        }
+        from_triplets(m * m * m, m * m * m, t)
+    }
+
+    #[test]
+    fn threaded_lu_solve_is_bitwise_serial() {
+        let a = grid(18);
+        let n = a.nrows;
+        let b: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.618).sin() * 1e3 / (1 + i % 11) as f64)
+            .collect();
+        for level in 0..3 {
+            let ilu = Ilu::ilu_n(&a, level).unwrap();
+            let sched = crate::ilu_par::Schedule::new(&ilu.rows, &ilu.cols, &ilu.diag);
+            // ILU(2)'s fill chains this grid's rows into small levels only:
+            // one serial step per sweep, which the solve must handle too.
+            if level < 2 {
+                assert!(sched.lower.steps() > 1 && sched.upper.steps() > 1);
+                assert!(
+                    sched.lower.shared.iter().any(|&s| s) && sched.lower.shared.iter().any(|&s| !s)
+                );
+            }
+            let mut want = b.clone();
+            lu_solve_serial(&ilu, &mut want);
+            for nt in 2..9 {
+                let mut got = b.clone();
+                assert!(ilu.solve_in_place_threads(&mut got, nt));
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "ILU({level}), {nt} threads, row {i}"
+                    );
+                }
+            }
+        }
+        // One thread, or another kind of factor: left to the serial path.
+        assert!(!Ilu::ilu_n(&a, 0)
+            .unwrap()
+            .solve_in_place_threads(&mut b.clone(), 1));
+        assert!(!Ilu::<f64>::diagonal(&a).solve_in_place_threads(&mut b.clone(), 4));
     }
 }
