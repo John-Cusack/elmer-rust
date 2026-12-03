@@ -260,8 +260,8 @@ fn add_piezo_force(cfg: &StatElecConfig, n: usize, nphi: &[f64], dphi: &[[f64; 3
         s
     };
     let mut strain = [0.0f64; 6];
-    for i in 0..dim {
-        strain[i] = sum(i, i);
+    for (i, s) in strain.iter_mut().enumerate().take(dim) {
+        *s = sum(i, i);
     }
     strain[3] = 0.5 * (sum(0, 1) + sum(1, 0));
     if dim == 3 {
@@ -272,8 +272,8 @@ fn add_piezo_force(cfg: &StatElecConfig, n: usize, nphi: &[f64], dphi: &[[f64; 3
     for i in 0..dim {
         for j in 0..2 * dim {
             let mut c = 0.0;
-            for k in 0..n {
-                c += nphi[k] * pz.coeff[i * 2 * dim + j];
+            for &w in &nphi[..n] {
+                c += w * pz.coeff[i * 2 * dim + j];
             }
             load[i] += c * strain[j];
         }
