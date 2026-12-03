@@ -117,8 +117,9 @@ impl Parser {
                     // Raw parts (Elmer keeps MeshDir/MeshName separate).
                     header.mesh_db = Some((dir.clone(), name.to_string()));
                 }
-            } else if text == "header" {
-                // explicit `Header` opener; fields follow until `end`.
+            } else if text.starts_with("header") {
+                // explicit `Header` opener (`SEQL`, so `Header 1` too);
+                // fields follow until `end`.
             } else if text.starts_with("include path") {
                 header.include_path = Some(text.strip_prefix("include path").unwrap_or("").trim().to_string());
             } else if text.starts_with("results directory") {
@@ -192,7 +193,8 @@ impl Parser {
                 parse_sections_file(&resolved, model, self)?;
                 continue;
             }
-            if text == "header" {
+            // `SEQL(Section, 'header')`: `Header 1` is a header too.
+            if text.starts_with("header") {
                 self.skip_to_end()?;
                 continue;
             }
@@ -1172,6 +1174,15 @@ mod tests {
 
     fn header() -> &'static str {
         "Header\nCheck Keywords Abort\nMesh DB \".\" \"m\"\nEnd\n"
+    }
+
+    #[test]
+    fn numbered_header_is_a_header() {
+        // `SEQL(Name, 'header')`: the circuits tests open with `Header 1`.
+        let sif = "Header 1\nMesh DB \".\" \"m\"\nEnd\nHeader 2\nMesh DB \".\" \"n\"\nEnd\nSimulation\nMax Output Level = 3\nEnd\n";
+        let r = parse_text(sif).unwrap().sif;
+        assert_eq!(r.runs[0].header.mesh_db, Some((".".to_string(), "m".to_string())));
+        assert_eq!(r.runs.len(), 1);
     }
 
     #[test]
