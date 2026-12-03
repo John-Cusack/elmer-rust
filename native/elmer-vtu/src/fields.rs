@@ -32,6 +32,23 @@ pub(crate) struct Selected<'a> {
     /// A DG field written as cell data (DG saving off): the mesh's DG
     /// indexes and whether only the corners count (`SaveLinear`).
     pub dg: Option<(std::sync::Arc<crate::DgLayout>, bool)>,
+    /// The point-data complement (`<rank> Field n Complement`).
+    pub complement: Option<Complement<'a>>,
+}
+
+/// A complement variable: one variable, else `name 1..3` (`ComponentVectorB`).
+pub(crate) struct Complement<'a> {
+    pub first: FieldRef<'a>,
+    pub packed: bool,
+}
+
+/// The complement `name` as `WriteVtuFile` looks it up: the variable, else
+/// its `name 1`.
+fn complement<'a>(fields: &[FieldRef<'a>], name: &str) -> Option<Complement<'a>> {
+    match find(fields, name) {
+        Some(f) => Some(Complement { first: *f, packed: true }),
+        None => find(fields, &format!("{name} 1")).map(|f| Complement { first: *f, packed: false }),
+    }
 }
 
 pub(crate) struct Plan<'a> {
@@ -77,7 +94,7 @@ fn resolve<'a>(
         }
     };
     let sdofs = if dofs > 1 { dofs.max(3) } else { 1 };
-    Some(Selected { name: name.to_string(), comps, packed, dofs, sdofs, dg: None })
+    Some(Selected { name: name.to_string(), comps, packed, dofs, sdofs, dg: None, complement: None })
 }
 
 /// `CheckAnyDGField`: whether a `Scalar Field` / `Vector Field` name (or
@@ -107,10 +124,23 @@ pub(crate) fn plan<'a>(fields: &[FieldRef<'a>], opts: &VtuOptions, discont: bool
         .iter()
         .map(|n| (n, false))
         .chain(opts.vector_fields.iter().map(|n| (n, true)));
+    let complements = || {
+        let scalars = (0..opts.scalar_fields.len()).map(|i| opts.scalar_complements.get(i).cloned().flatten());
+        scalars.chain((0..opts.vector_fields.len()).map(|i| opts.vector_complements.get(i).cloned().flatten()))
+    };
 
-    for (name, vector_rank) in order.clone() {
+    for ((name, vector_rank), comp) in order.clone().zip(complements()) {
         if opts.save_nodal {
-            match resolve(fields, name, vector_rank, false) {
+            let selected = resolve(fields, name, vector_rank, false).map(|mut s| {
+                if let Some(c) = comp {
+                    s.complement = complement(fields, &c);
+                    if s.complement.is_none() {
+                        p.warnings.push(format!("Complement does not exist:{c}"));
+                    }
+                }
+                s
+            });
+            match selected {
                 None => p.warnings.push(format!("Nonexistent variable: {name}")),
                 Some(s) => match s.comps[0].kind {
                     FieldKind::Nodal => p.point.push(s),
@@ -200,12 +230,24 @@ impl Selected<'_> {
     }
 
     /// The `sdofs` values of this field at `node`, zero where the variable is
-    /// absent or the component does not exist.
+    /// absent or the component does not exist. Where the field is absent
+    /// and it has a complement, the complement's slot there gives
+    /// `ValuesB(dofs*(j-1)+k)` with this field's `dofs`; a complement of
+    /// component variables gives zeros (`WriteVtuFile` assigns those to a
+    /// scratch `val`, not to the output, VtuOutputSolver.F90:1270-1275).
     pub(crate) fn nodal(&self, node: usize, out: &mut [f64]) -> io::Result<()> {
         out.fill(0.0);
         if let Some(slot) = node_slot(&self.comps[0], node)? {
             for (k, o) in out.iter_mut().enumerate().take(self.dofs) {
                 *o = self.at(slot, k)?;
+            }
+        } else if let Some(c) = &self.complement {
+            if let Some(j) = node_slot(&c.first, node)? {
+                if c.packed {
+                    for (k, o) in out.iter_mut().enumerate().take(self.dofs) {
+                        *o = get(c.first.values, self.dofs * j + k, c.first.name)?;
+                    }
+                }
             }
         }
         Ok(())
