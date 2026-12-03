@@ -39,7 +39,9 @@ bench/run.sh --arm $A --out OUT --scale full --runs 5 --mode mpi --np 8 --cpus 0
 
 **Pinning:**
 - **OpenMP:** `taskset -c CPUS`, with `OMP_PROC_BIND=true` and `OMP_PLACES=cores`.
-- **MPI:** `mpirun --cpu-set CPUS --bind-to core`, on an `ElmerGrid -partition 2 np/2 1` mesh.
+- **MPI:** `mpirun --cpu-list CPUS --bind-to cpu-list:ordered`, rank k on the k-th cpu of the list, with `OMP_NUM_THREADS=1` and `OMP_PROC_BIND=false`, on an `ElmerGrid -partition 2 np/2 1` mesh.
+  - Until 2026-12-03 this was `mpirun --cpu-set CPUS --bind-to core`, which binds no rank: `--report-bindings` prints "not bound".
+  - Each rank then had one OpenMP thread under `OMP_PROC_BIND=true` and `OMP_PLACES=cores`, and libgomp pinned it to the first core of its mask. Every rank ran on one core.
 - `HWLOC_COMPONENTS=-gl` is set, because hwloc's GL probe hangs without an X server.
 
 **Output:**
@@ -133,6 +135,11 @@ thread count reaches only the Fortran arm.
 
 ## Results: S0 baseline, 2026-11-21
 
+**The MPI half of this baseline is invalid.** All 8 ranks ran on one core
+(see Pinning above), so its MPI columns measure one core, not 8 ranks. It
+will be re-taken with the fixed pinning in the quiet window, together with
+the Rust arm. The OpenMP half is unaffected.
+
 Raw data: `results/2026-11-21/{omp,mpi}/{runs,summary}.tsv`.
 
 - **Host:** the super server, 16 cores / 32 threads, 62 GB RAM.
@@ -142,7 +149,7 @@ Raw data: `results/2026-11-21/{omp,mpi}/{runs,summary}.tsv`.
 - **Order:** the OpenMP set ran first, then the MPI set.
 - **Load:** 1-minute load average 4-6 at the start and 14.06 at the end (5- and 15-minute averages 11.59 and 11.18). Other users' jobs were running, so some timings, mostly the later MPI ones, may be inflated. These are a first baseline, not a quiesced measurement.
 
-| Case | DOF | OpenMP wall (s) | OpenMP max RSS (MB) | MPI wall (s) | MPI RSS, summed over ranks (MB) |
+| Case | DOF | OpenMP wall (s) | OpenMP max RSS (MB) | MPI wall (s), invalid | MPI RSS, summed over ranks (MB) |
 |---|---:|---:|---:|---:|---:|
 | heat3d | 1,030,301 | 14.6 | 1,293 | 30.3 | 2,166 |
 | elast3d | 680,943 | 64.3 | 1,289 | 99.0 | 2,617 |
@@ -152,4 +159,4 @@ Raw data: `results/2026-11-21/{omp,mpi}/{runs,summary}.tsv`.
 
 Elmer's own reported real time agrees with wall time to within 0.3 s in every row.
 
-At 8 workers, MPI is slower than OpenMP on every case: 1.5x for elast3d, 2.1x for heat3d and poisson2d, 4.8x for ns2d and 6.0x for eigen3d. I have not looked into why. Rising host load accounts for some of it. Other likely causes are more linear iterations with rank-local ILU, and the eigen and Navier-Stokes cases depending more on communication. A per-case iteration count would settle it in a later pass.
+At 8 workers, MPI looked slower than OpenMP on every case, 1.5x to 6.0x. The cause was the pinning: all 8 ranks shared one core. The MPI wall column (labelled "invalid" above) is not a measurement of 8 ranks.

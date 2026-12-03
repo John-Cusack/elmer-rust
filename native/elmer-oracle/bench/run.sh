@@ -10,7 +10,8 @@
 # --arm     a Fortran build, used read-only: the oracle's Release build
 #           (oracle-builds.json `release`) for timings. Its ElmerGrid makes
 #           the meshes of both kinds, so both solve the same mesh.
-# --cpus    the cores to pin to (taskset / mpirun --cpu-set), e.g. 0-7
+# --cpus    the cpus to pin to, e.g. 0-7: OpenMP threads by taskset, MPI
+#           ranks one per cpu (mpirun --cpu-list, ordered)
 # --kind    fortran (default) times the arm's ElmerSolver(_mpi); rust times
 #           <rust>/elmer-run or <rust>/elmer-mpi-run (ELMER_NATIVE=1, no
 #           Fortran fallback) and grades every run against the reference
@@ -72,7 +73,14 @@ parts() { case $1 in poisson2d|ns2d) echo "2 $(( np / 2 )) 1" ;; *) echo "2 $(( 
 export HWLOC_COMPONENTS=-gl
 export ELMER_HOME=$arm/fem/src ELMER_LIB=$arm/fem/src/modules
 export LD_LIBRARY_PATH=$arm/fem/src:$arm/matc/src:$arm/fhutiter/src:$arm/mathlibs/src/arpack:$arm/mathlibs/src/parpack${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export OMP_NUM_THREADS=$([ "$mode" = omp ] && echo "$threads" || echo 1) OMP_PROC_BIND=true OMP_PLACES=cores
+if [ "$mode" = omp ]; then
+  export OMP_NUM_THREADS=$threads OMP_PROC_BIND=true OMP_PLACES=cores
+else
+  # One thread per rank, left where mpirun bound it: OMP_PROC_BIND=true
+  # would pin every unbound rank to the first core of its mask.
+  export OMP_NUM_THREADS=1 OMP_PROC_BIND=false
+  unset OMP_PLACES
+fi
 # The Rust arm: the native engine only, never the Fortran fallback.
 [ "$kind" = rust ] && { export ELMER_NATIVE=1; unset ELMER_FORTRAN_SOLVER; }
 mkdir -p "$out"
@@ -105,7 +113,7 @@ for c in ${cases//,/ }; do
       wall=$(awk -F': ' '/Elapsed \(wall clock\)/{print $2}' "$w/time.0")
     else
       t0=$(date +%s.%N)
-      (cd "$w" && mpirun --cpu-set "$cpus" --bind-to core -np "$np" \
+      (cd "$w" && mpirun --cpu-list "$cpus" --bind-to cpu-list:ordered -np "$np" \
         sh -c '/usr/bin/time -v -o time.$OMPI_COMM_WORLD_RANK "$0" case.sif' "$solver" > run-$r.log 2>&1) && st=0 || st=$?
       t1=$(date +%s.%N)
       # Ranks' RSS summed; wall from the launcher.
