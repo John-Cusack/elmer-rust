@@ -1315,7 +1315,11 @@ fn run_case_meshes(
     if let Some(writer) = crate::result_file::writer(&sim.model, &result_dir, rank, size, log) {
         sim.set_save_current(Box::new(writer));
     }
-    if sim.model.solvers.iter().any(|p| p.logical("adaptive mesh refinement") == Some(true)) {
+    // Adaptive mesh refinement, and the Simulation's `Mesh Name Index`
+    // (SwapMesh to `Mesh Name <i>`).
+    if sim.model.solvers.iter().any(|p| p.logical("adaptive mesh refinement") == Some(true))
+        || sim.model.simulation.get("mesh name index").is_some()
+    {
         // Adaptive mesh refinement: each refined mesh saves to its own
         // directory (`Mesh % Name // '/' // Output File`).
         // VTU outputs pick their fields and the mesh at each visit, so they
@@ -1336,8 +1340,11 @@ fn run_case_meshes(
         }));
         // `LoadMesh2` of an external mesher's output (`Adaptive Remesh`).
         let simulation = sim.model.simulation.clone();
+        let case_dir3 = case_dir.clone();
         sim.set_mesh_loader(Box::new(move |dir: &Path| {
-            crate::mesh_db::load(dir, &simulation)
+            // A relative mesh directory is the case's.
+            let dir = case_dir3.join(dir);
+            crate::mesh_db::load_shared(&dir, &simulation)
                 .map_err(|e| SolverError::fatal("LoadMesh", format!("{}: {e}", dir.display())))
         }));
         sim.set_mesh_writer_factory(Box::new(move |name: &str, sim: &elmer_solver::Simulation| {

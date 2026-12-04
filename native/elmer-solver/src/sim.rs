@@ -2582,6 +2582,8 @@ impl Simulation {
         let mut dt = 1.0;
         let mut adapt = AdaptiveState::default();
         let mut last_saved = false;
+        // `PrevMeshI` of `Mesh Name Index`.
+        let mut prev_mesh_i = 0i64;
         'outer: for (interval, &nsteps) in intervals.iter().enumerate() {
             let mut real_timestep = 1usize;
             // ElmerSolver.F90:2900: read at each interval, HUGE without it.
@@ -2630,6 +2632,34 @@ impl Simulation {
                     let c = self.vars.scalar("coupled iter").unwrap_or(0.0);
                     self.vars.set_scalar("coupled iter", c + 1.0);
                 }
+                // ElmerSolver.F90:3097-3117: `Mesh Name Index`, rounded,
+                // moves the run to the mesh `Mesh Name <i>` when it turns
+                // positive and changes. SwapMesh interpolates the fields
+                // only in a transient run.
+                if simp.get("mesh name index").is_some() {
+                    let i = self.creal(&simp, "mesh name index", mesh)?.unwrap_or(0.0).round() as i64;
+                    if i > 0 && i != prev_mesh_i {
+                        let Some(name) = simp.string(&format!("mesh name {i}")).map(str::to_string) else {
+                            return Err(SolverError::fatal("ExecSimulation", format!("Could not find >Mesh Name {i}<")));
+                        };
+                        log.info("ExecSimulation", &format!("Swapping mesh to: {name}"), 5);
+                        let loaded = match self.adaptive.loader.as_mut() {
+                            Some(l) => l(std::path::Path::new(&name))?,
+                            None => return Err(SolverError::NotWired("a mesh reader (Simulation::set_mesh_loader)".into())),
+                        };
+                        let new_mesh = self.wrap_mesh(Arc::from(loaded));
+                        self.swap_mesh(mesh, &*new_mesh, transient, log, comm)?;
+                        self.adaptive.name = name.clone();
+                        self.mesh_writer(&name)?;
+                        current = Some(new_mesh);
+                        prev_mesh_i = i;
+                    }
+                }
+                let held = current.clone();
+                let mesh: &dyn MeshView = match &held {
+                    Some(m) => &**m,
+                    None => first_mesh,
+                };
                 if comm.rank() == 0 {
                     log.info("MAIN", " ", 3);
                     log.info("MAIN", "-------------------------------------", 3);
@@ -2684,9 +2714,9 @@ impl Simulation {
                     match self.adaptive.pending_coords.take() {
                         Some(c) => {
                             let old = crate::remesh::WithCoords { mesh, coords: &c };
-                            self.swap_mesh(&old, &*new_mesh, log, comm)?;
+                            self.swap_mesh(&old, &*new_mesh, true, log, comm)?;
                         }
-                        None => self.swap_mesh(mesh, &*new_mesh, log, comm)?,
+                        None => self.swap_mesh(mesh, &*new_mesh, true, log, comm)?,
                     }
                     // Elmer's RefineMesh hands the solver its new variable
                     // before the steady-state ComputeChange, whose norm of the
