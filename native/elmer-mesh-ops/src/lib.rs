@@ -22,7 +22,7 @@ pub mod mesh2d;
 pub mod names;
 pub mod order;
 
-pub use discont::{create_discont_mesh, DiscontMesh};
+pub use discont::{create_discont_mesh, create_discont_mesh_halo, DiscontMesh};
 pub use elmer_mesh_levels::Mesh;
 pub use error::MeshOpsError;
 pub use mesh2d::{mesh2d, Mesh2dFiles};

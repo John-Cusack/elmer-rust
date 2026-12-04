@@ -113,6 +113,10 @@ pub struct ProjectorEnv<'a> {
     /// The edges and faces of the mesh (`Mesh % Edges`, `Mesh % Faces`)
     /// when the solver has edge dofs; `None` for a nodal mesh.
     pub edges: Option<EdgeEnv<'a>>,
+    /// In a parallel run, which elements (bulk, then boundary) belong to
+    /// another partition (`PartIndex /= myPE`); `None` serially or without
+    /// halo elements.
+    pub halo: Option<&'a [bool]>,
 }
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
@@ -233,6 +237,7 @@ pub fn periodic_projector(
                     env.solver,
                     env.simulation,
                     env.coord_dim,
+                    env.halo,
                     env.log,
                 )?
             } else {
@@ -256,6 +261,22 @@ pub fn periodic_projector(
         .simulation
         .logical("mortar bcs split quadratic")
         .unwrap_or(false);
+    // CreateInterfaceMeshes in parallel: `Projector Narrow Halo`, else
+    // `Projector No Halo`, else narrow with `Partition Local Constraints`
+    // and no-halo otherwise.
+    let solver_logical = |k: &str| env.solver.and_then(|s| s.logical(k));
+    let (narrow, no_halo) = match solver_logical("projector narrow halo") {
+        Some(v) => (v, false),
+        None => match solver_logical("projector no halo") {
+            Some(v) => (false, v),
+            None if solver_logical("partition local constraints") == Some(true) => (true, false),
+            None => (false, true),
+        },
+    };
+    let rule = env
+        .halo
+        .filter(|_| narrow || no_halo)
+        .map(|halo| crate::interface::HaloRule { halo, narrow });
     let Some((mut b1, mut b2)) = crate::interface::create_interface_meshes_faces(
         env.mesh,
         env.bc_of,
@@ -264,6 +285,7 @@ pub fn periodic_projector(
         target,
         split,
         env.edges.as_ref().map(|e| e.face_of),
+        rule,
     )?
     else {
         return Ok(None);
@@ -367,6 +389,7 @@ pub fn periodic_projector(
             periods,
             do_nodes,
             edges: if do_edges { env.edges } else { None },
+            halo: env.halo,
         };
         crate::level::level_projector(&b1, &b2, &o, env.log)?
     } else if weak {

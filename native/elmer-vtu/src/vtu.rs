@@ -235,6 +235,19 @@ pub(crate) fn select(
                 continue;
             }
         }
+        // SaveUtils.F90:465-497: a boundary element is halo when neither
+        // parent is this partition's own (or it has none).
+        if let Some(halo) = opts.partition_halo.as_deref().filter(|_| opts.skip_halo || opts.save_halo_only) {
+            let own = |p: Option<ElemId>| p.is_some_and(|p| !halo.get(p.0 as usize).copied().unwrap_or(false));
+            let is_halo = if boundary {
+                !own(el.parents[0]) && !own(el.parents[1])
+            } else {
+                halo.get(e).copied().unwrap_or(false)
+            };
+            if if is_halo { opts.skip_halo } else { opts.save_halo_only } {
+                continue;
+            }
+        }
         let m = if opts.save_linear {
             written_node_count(el.etype, true)
         } else {
@@ -364,7 +377,7 @@ pub fn render_vtu(
             })?;
             conn.push(match (&dpoints, &sel.node_map) {
                 // `DgPerm(TmpIndexes(j))` of Elmer2VtkIndexes' DG indexes.
-                (Some(d), _) => d.point_of(mesh, opts, e, local)? as i32,
+                (Some(d), _) => d.point_of(mesh, opts, e, local)?,
                 (None, None) => node as i32,
                 (None, Some(m)) => m[node as usize] as i32,
             });
@@ -444,7 +457,7 @@ struct DiscontinuousPoints {
 }
 
 impl DiscontinuousPoints {
-    fn point_of(&self, mesh: &dyn MeshView, opts: &VtuOptions, e: ElemId, local: usize) -> io::Result<u32> {
+    fn point_of(&self, mesh: &dyn MeshView, opts: &VtuOptions, e: ElemId, local: usize) -> io::Result<i32> {
         let layout = opts.dg_layout.as_ref().expect("checked when the points were made");
         let own = |t: usize, k: usize| layout.index.get(t).and_then(|ix| ix.get(k)).copied().filter(|&d| d != elmer_core::NO_DOF);
         let d = match own(e.0 as usize, local) {
@@ -470,9 +483,13 @@ impl DiscontinuousPoints {
                 found.ok_or_else(|| invalid(format!("element {} has no DG index for local node {}", e.0 + 1, local + 1)))?
             }
         };
+        // `DgPerm(...) - 1`: a DG index no saved bulk element numbered (a
+        // boundary element whose Left parent is another partition's halo
+        // element) is written as -1, as Fortran does.
         match self.perm.get(d as usize) {
-            Some(&p) if p != u32::MAX => Ok(p),
-            _ => Err(invalid(format!("DG index {} of element {} is not saved", d + 1, e.0 + 1))),
+            Some(&p) if p != u32::MAX => Ok(p as i32),
+            Some(_) => Ok(-1),
+            None => Err(invalid(format!("DG index {} of element {} is past the mesh's", d + 1, e.0 + 1))),
         }
     }
 }

@@ -210,6 +210,7 @@ fn check(case: &str, pristine: f64, tol_t: f64, tol_l: f64) {
         log: &NullLogger,
         discont_perm: None,
         edges: None,
+        halo: None,
     };
     let (projectors, _) = generate_mortar_projectors(&env, &[], false, &dir, 0)
         .unwrap()

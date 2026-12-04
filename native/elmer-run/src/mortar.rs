@@ -119,6 +119,7 @@ impl MortarSolver {
             log: &NullLogger,
             discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),
             edges,
+            halo: ctx.sim.halo_elements(),
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {
@@ -212,6 +213,12 @@ impl MortarSolver {
                 }
                 let [left, right] = el.parents;
                 if if target_bc > 0 { left.is_none() } else { left.is_none() || right.is_none() } {
+                    continue;
+                }
+                // In parallel, with a target boundary, the elements whose
+                // Left parent is another partition's are skipped.
+                let halo = ctx.sim.halo_elements();
+                if target_bc > 0 && left.is_some_and(|l| halo.is_some_and(|h| h[l.0 as usize])) {
                     continue;
                 }
                 let coeff = if add_coeff { ctx.real_at_nodes(bc, &key_coeff, e)? } else { None };

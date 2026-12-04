@@ -175,6 +175,7 @@ pub fn weighted_projector_discont(
     solver: Option<&dyn elmer_core::Params>,
     simulation: &dyn elmer_core::Params,
     coord_dim: usize,
+    halo: Option<&[bool]>,
     log: &dyn Logger,
 ) -> Result<Option<Projector>, MortarError> {
     const CALLER: &str = "WeightedProjectorDiscont";
@@ -210,6 +211,11 @@ pub fn weighted_projector_discont(
         .or_else(|| bc.logical("use biorthogonal basis"))
         .unwrap_or_else(|| sflag("eliminate linear constraints"));
 
+    let local = solver.and_then(|s| s.logical("partition local projector").or_else(|| s.logical("partition local constraints"))) == Some(true);
+    let no_halo = sflag("projector no halo");
+    if halo.is_some() && sflag("projector no halo nodes") {
+        return Err(MortarError::Unsupported("Projector No Halo Nodes (MarkHaloNodes) in WeightedProjectorDiscont".into()));
+    }
     let n_orig = discont_perm.len();
     let m = discont_perm.iter().filter(|&&j| j > 0).count();
     if m == 0 {
@@ -224,10 +230,20 @@ pub fn weighted_projector_discont(
         if bc_of(el.tag) != Some(this) {
             continue;
         }
-        // Serial: every parent is active, so the weight is 1 (0/0 without
-        // parents, as in the Fortran).
+        // The share of the element's parents this partition owns
+        // (ActSides / PosSides), so that the partitions' parts of a shared
+        // row add up to one; 1 with `Partition Local Projector` (or
+        // `Constraints`). Serially every parent is active, so the weight is
+        // 1 (0/0 without parents, as in the Fortran).
         let pos = el.parents.iter().flatten().count();
-        let coeff = if pos == 0 { f64::NAN } else { 1.0 };
+        let act = el.parents.iter().flatten().filter(|p| !halo.is_some_and(|h| h[p.0 as usize])).count();
+        if no_halo && act == 0 {
+            continue;
+        }
+        let coeff = if local { 1.0 } else if pos == 0 { f64::NAN } else { act as f64 / pos as f64 };
+        if coeff.abs() < f64::MIN_POSITIVE {
+            continue;
+        }
         let nodes = el.nodes;
         if nodes.iter().all(|&i| discont_perm[i as usize] == 0) {
             continue;

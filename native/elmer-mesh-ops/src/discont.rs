@@ -73,6 +73,20 @@ pub fn create_discont_mesh(
     simulation: &ParamMap,
     bcs: &[ParamMap],
 ) -> Result<Option<DiscontMesh>, MeshOpsError> {
+    create_discont_mesh_halo(mesh, simulation, bcs, None)
+}
+
+/// [`create_discont_mesh`] for one partition of a parallel mesh. `halo`
+/// marks the nodes no bulk element of the partition's own touches
+/// (`MarkHaloNodes`, MortarUtils.F90): they are not duplicated, unless the
+/// simulation says `No Discontinuous Halo = False`.
+pub fn create_discont_mesh_halo(
+    mesh: &dyn MeshView,
+    simulation: &ParamMap,
+    bcs: &[ParamMap],
+    halo: Option<&[bool]>,
+) -> Result<Option<DiscontMesh>, MeshOpsError> {
+    let halo = halo.filter(|_| simulation.logical("no discontinuous halo") != Some(false));
     let mut double_bc = false;
     let mut active_bcs = 0;
     let mut bc_list = None;
@@ -106,7 +120,9 @@ pub fn create_discont_mesh(
             continue;
         }
         for &j in &el.nodes {
-            node[j as usize] = true;
+            if !halo.is_some_and(|h| h[j as usize]) {
+                node[j as usize] = true;
+            }
         }
         elem[t] = true;
         for p in el.parents.into_iter().flatten() {

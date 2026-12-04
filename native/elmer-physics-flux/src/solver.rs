@@ -603,7 +603,7 @@ impl Solver for FluxSolver {
 }
 
 /// The permutation of the solver's own variable, as `Simulation::setup` builds
-/// it for a `Variable` keyword.
+/// it for a `Variable` keyword (with the halo elements' nodes).
 fn solver_perm(ctx: &mut SolverCtx<'_>) -> Result<Perm, SolverError> {
     let mesh = ctx.mesh;
     let id = ctx.solver_id();
@@ -613,9 +613,11 @@ fn solver_perm(ctx: &mut SolverCtx<'_>) -> Result<Perm, SolverError> {
         .iter()
         .find(|s| s.id == id)
         .expect("the running solver has a slot");
+    // InitialPermutation numbers the halo elements' nodes too.
+    let active = ctx.sim.active_with_halo(slot, mesh);
     match &ctx.sim.backends.assembly {
-        Some(b) => b.build_perm_for(mesh, &slot.active, &slot.params),
-        None => Ok(node_order_perm(mesh, &slot.active)),
+        Some(b) => b.build_perm_for(mesh, &active, &slot.params),
+        None => Ok(node_order_perm(mesh, &active)),
     }
 }
 

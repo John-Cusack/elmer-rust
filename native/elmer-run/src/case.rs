@@ -20,7 +20,7 @@ use crate::motion::MovableMesh;
 use crate::output::{is_result_output, prepare_vtu_output, MappedTags};
 use elmer_mortar::{generate_conforming_map, generate_periodic_projectors, PeriodicAssembly, ProjectorEnv};
 use elmer_mesh_levels::{extrude, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
-use elmer_mesh_ops::{create_discont_mesh, increase_element_order, read_target_names, MeshOpsError};
+use elmer_mesh_ops::{create_discont_mesh_halo, increase_element_order, read_target_names, MeshOpsError};
 
 /// A parsed case and its mesh.
 pub struct Case<'a> {
@@ -785,11 +785,11 @@ fn mesh_density(sim: &ParamMap, t: f64) -> Result<f64, String> {
 /// the body and BC indices and the model's `Target Bodies` / `Target
 /// Boundaries` become the identity; `None` (model untouched) when no BC is
 /// discontinuous or no node needs duplicating.
-pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView) -> Result<Option<elmer_mesh_ops::DiscontMesh>, SolverError> {
+pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView, halo: Option<&[bool]>) -> Result<Option<elmer_mesh_ops::DiscontMesh>, SolverError> {
     if !model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true)) {
         return Ok(None);
     }
-    let d = create_discont_mesh(&MappedTags::new(mesh, model), &model.simulation, &model.boundary_conditions).map_err(|e| match e {
+    let d = create_discont_mesh_halo(&MappedTags::new(mesh, model), &model.simulation, &model.boundary_conditions, halo).map_err(|e| match e {
         MeshOpsError::Unsupported(m) => SolverError::Unsupported(m),
         MeshOpsError::Invalid(m) => SolverError::fatal("MeshOps", m),
     })?;
@@ -831,7 +831,7 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     };
     // `CreateDiscontMesh` (LoadMesh2) comes first, on the mapped mesh.
     let mut base: Option<LevelsMesh> = None;
-    if let Some(d) = discont_mesh(model, mesh)? {
+    if let Some(d) = discont_mesh(model, mesh, None)? {
         if d.discont_mesh {
             *discont_perm = Some(d.perm);
         }
@@ -939,6 +939,7 @@ fn periodic_assembly(
         log,
         discont_perm,
         edges: None,
+        halo: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -968,6 +969,7 @@ pub fn conforming_map(
         log,
         discont_perm: None,
         edges: None,
+        halo: None,
     };
     Ok(generate_conforming_map(&env)?)
 }

@@ -315,6 +315,7 @@ impl MortarContact {
             log: ctx.log,
             discont_perm: None,
             edges: None,
+            halo: None,
         };
         let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
         let projectors = match generate_mortar_projectors(&env, &[], nonlinear, &self.case_dir, timestep).map_err(mortar_err)? {

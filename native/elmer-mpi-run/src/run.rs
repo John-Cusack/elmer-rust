@@ -700,15 +700,6 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // makes them.
     sim.backends.conforming = elmer_run::conforming_map(&sim.model, &mesh, coords.dim, log)?.map(Arc::new);
     sim.setup(&moving, &registry, log, comm)?;
-    // `InitialPermutation` numbers the nodes of halo elements as well; only
-    // the DG numbering follows it here, so a solver numbered by nodes is
-    // refused.
-    if mesh.halo_elements().is_some() {
-        if let Some(s) = sim.slots.iter().find(|s| s.perm.is_some() && s.params.logical("discontinuous galerkin") != Some(true)) {
-            let name = procedure_of(&s.params).map_or_else(|| format!("solver {}", s.id), |(_, entry)| entry);
-            return Err(unsupported(format!("{name} without Discontinuous Galerkin on a halo partitioning")));
-        }
-    }
     register_dg_matrices(&mut sim, &mesh, &ctx)?;
     if np > 1 {
         register_p_matrices(&mut sim, &mesh, &ctx, &p_edges)?;
@@ -723,8 +714,15 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         }
     }
     sim.set_node_owned(mesh.owned_nodes().into());
+    let halo: Option<Arc<[bool]>> = (np > 1).then(|| match mesh.halo_elements() {
+        Some(h) => h.into(),
+        None => vec![false; mesh.n_bulk() + mesh.n_boundary()].into(),
+    });
     for out in &mut outputs {
         out.select_fields(&sim, mesh.dim())?;
+        if let Some(h) = &halo {
+            out.set_partition_halo(h.clone());
+        }
     }
     let written = Arc::new(Mutex::new(Vec::new()));
     for out in outputs {
