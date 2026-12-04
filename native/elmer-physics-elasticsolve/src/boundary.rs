@@ -126,7 +126,10 @@ pub fn elastic_boundary_local(
 /// boundary element on the given rule (`LocalBoundaryMatrix` with `ntot`):
 /// the loads are interpolated with the nodal functions and act on every
 /// basis function. The parent's deformation (`Large Deflection`) is not
-/// available on p elements.
+/// available on p elements; it is needed only for a normal traction or a
+/// traction that is not a `Pseudo-Traction` (the deformed normal and its
+/// metric), so the other loads are assembled as Fortran's (`beta = 0` adds
+/// exact zeros).
 pub fn elastic_boundary_local_p(
     basis: &dyn ElementBasis,
     points: &[elmer_core::QuadPoint],
@@ -135,8 +138,12 @@ pub fn elastic_boundary_local_p(
     out: &mut LocalSystem,
 ) -> Result<(), ElasticError> {
     let n = inp.etype.n_nodes();
-    if ntot > n && inp.large_deflection {
-        return Err(ElasticError::Unsupported("Large Deflection boundary loads on p elements".into()));
+    let deformed_normal = !inp.pseudo_traction || inp.normal_traction.iter().any(|&b| b != 0.0);
+    let use_parent = inp.large_deflection && (ntot == n || deformed_normal);
+    if ntot > n && inp.large_deflection && deformed_normal {
+        return Err(ElasticError::Unsupported(
+            "Large Deflection normal or non-pseudo traction loads on p elements".into(),
+        ));
     }
     let cdim = inp.cdim;
     let axi = inp.coord == CoordSystem::AxiSymmetric;
@@ -182,7 +189,7 @@ pub fn elastic_boundary_local_p(
         }
 
         // Cofactor of the deformation gradient at the point, from the parent.
-        let cof: T3 = if inp.large_deflection {
+        let cof: T3 = if use_parent {
             let puvw: [f64; 3] =
                 std::array::from_fn(|a| (0..n).map(|k| bas[k] * inp.parent.node_uvw[k][a]).sum());
             basis.eval(inp.parent.etype, inp.parent.xyz, puvw, &mut pbe).map_err(ElasticError::Basis)?;
