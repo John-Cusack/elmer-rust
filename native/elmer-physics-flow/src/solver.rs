@@ -522,8 +522,8 @@ impl Solver for FlowSolver {
                 "a flow variable with {dofs:?} dofs in {dim}D (expected velocity components and pressure)"
             )));
         }
-        if ctx.variable("mesh velocity").is_some() {
-            return Err(unsupported("Mesh Velocity"));
+        if ctx.variable("mesh velocity").is_some() && (cyl || ctx.solver_dofs().is_some()) {
+            return Err(unsupported("Mesh Velocity in Cylindric Symmetric coordinates or on p elements"));
         }
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut bodies = Vec::new();
@@ -685,6 +685,24 @@ impl Solver for FlowSolver {
                     .map(|k| std::array::from_fn(|i| if i < vdim { values[dofs[k * nsdofs + i] as usize] } else { 0.0 }))
                     .collect();
 
+                // FlowSolve.F90:789-806: MU, MV, MW from `Mesh Velocity` of 2
+                // or 3 components when it covers the element's nodes, else 0.
+                let mesh_velocity: Option<Vec<[f64; 3]>> = ctx.variable("mesh velocity").map(|mv| {
+                    let mut m = vec![[0.0f64; 3]; n];
+                    let slot = |k: u32| match mv.perm {
+                        Some(p) => p.get(k as usize).copied().filter(|&s| s != NO_DOF).map(|s| s as usize),
+                        None => Some(k as usize),
+                    };
+                    let slots: Option<Vec<usize>> = el.nodes.iter().map(|&k| slot(k)).collect();
+                    if let (2 | 3, Some(slots)) = (mv.dofs, slots) {
+                        for (mk, &s) in m.iter_mut().zip(&slots) {
+                            for (i, x) in mk.iter_mut().enumerate().take(mv.dofs) {
+                                *x = mv.values[mv.dofs * s + i];
+                            }
+                        }
+                    }
+                    m
+                });
                 let thermal = mat
                     .and_then(|m| m.string("compressibility model"))
                     .is_some_and(|c| elmer_core::normalize_key(c) == "thermal");
@@ -805,7 +823,7 @@ impl Solver for FlowSolver {
                     density: &density,
                     viscosity: &viscosity,
                     velocity: &velocity,
-                    mesh_velocity: None,
+                    mesh_velocity: mesh_velocity.as_deref(),
                     load: &load,
                     convect,
                     newton: self.newton,
