@@ -880,35 +880,35 @@ impl Solver for CalcFields {
                         k += 1;
                     };
                     if fields[0].nodal.is_some() || fields[0].elem.is_some() {
-                        for c in 0..3 {
-                            put(s * b[c].re, &mut force);
+                        for z in &b {
+                            put(s * z.re, &mut force);
                         }
-                        for c in 0..3 {
-                            put(s * b[c].im, &mut force);
+                        for z in &b {
+                            put(s * z.im, &mut force);
                         }
                     }
                     if fields[1].nodal.is_some() || fields[1].elem.is_some() {
-                        for c in 0..3 {
-                            put(s * h[c].re, &mut force);
+                        for z in &h {
+                            put(s * z.re, &mut force);
                         }
-                        for c in 0..3 {
-                            put(s * h[c].im, &mut force);
+                        for z in &h {
+                            put(s * z.im, &mut force);
                         }
                     }
                     if fields[2].nodal.is_some() || fields[2].elem.is_some() {
-                        for c in 0..3 {
-                            put(s * ef[c].re, &mut force);
+                        for z in &ef {
+                            put(s * z.re, &mut force);
                         }
-                        for c in 0..3 {
-                            put(s * ef[c].im, &mut force);
+                        for z in &ef {
+                            put(s * z.im, &mut force);
                         }
                     }
                     if fields[3].nodal.is_some() || fields[3].elem.is_some() {
-                        for c in 0..3 {
-                            put(0.5 * s * exhc[c].re, &mut force);
+                        for z in &exhc {
+                            put(0.5 * s * z.re, &mut force);
                         }
-                        for c in 0..3 {
-                            put(0.5 * s * exhc[c].im, &mut force);
+                        for z in &exhc {
+                            put(0.5 * s * z.im, &mut force);
                         }
                     }
                     if fields[4].nodal.is_some() || fields[4].elem.is_some() {
