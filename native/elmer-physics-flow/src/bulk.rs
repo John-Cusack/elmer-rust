@@ -79,6 +79,9 @@ pub struct FlowBulkInput<'a> {
     /// `Porous Media`: `Porous Resistivity` at the nodes, the drag `mu *
     /// Drag(i) * u_i` in momentum equation `i`.
     pub porous: Option<&'a [[f64; 3]]>,
+    /// `Potential Force` (electrokinetic flow): the nodal `Potential Field`
+    /// and `Potential Coefficient`; the force `-coefficient * grad(field)`.
+    pub potential: Option<(&'a [f64], &'a [f64])>,
     /// `Compressibility Model = Thermal` (`Compressible`, `Cmodel ==
     /// Thermal`): `density` is the thermal density at the nodes; the
     /// viscous term gets `-2/3 mu div`, continuity is weighted by `rho` and
@@ -135,6 +138,10 @@ pub fn flow_bulk_local(
     }
     if let Some(d) = inp.porous {
         check_len("porous resistivity", n, d.len())?;
+    }
+    if let Some((f, k)) = inp.potential {
+        check_len("potential field", n, f.len())?;
+        check_len("potential coefficient", n, k.len())?;
     }
     // NBasis.
     let nbs = if inp.bubbles { 2 * n } else { n };
@@ -249,6 +256,15 @@ pub fn flow_bulk_local(
                 force[i] += coord[i] * oo;
             }
         }
+        // Force(i) = Force(i) - SUM(PotentialCoefficient(1:n) * Basis(1:n)) *
+        //     SUM(PotentialField(1:n) * dBasisdx(1:n,i)).
+        if let Some((pf, pc)) = inp.potential {
+            for i in 0..dim {
+                let coeff = (0..n).fold(0.0, |acc, k| acc + pc[k] * phi[k]);
+                let dfield = (0..n).fold(0.0, |acc, k| acc + pf[k] * dphi[k][i]);
+                force[i] -= coeff * dfield;
+            }
+        }
         if inp.convect && inp.newton {
             for i in 0..dim {
                 for j in 0..dim {
@@ -289,14 +305,16 @@ pub fn flow_bulk_local(
             let (u, w) = (&mut su[p], &mut sw[p]);
             *u = [[0.0; 4]; 4];
             *w = [[0.0; 4]; 4];
-            let conv: f64 = (0..dim).map(|j| dphi[p][j] * velo[j]).sum();
             for i in 0..dim {
                 u[i][dim] += dphi[p][i];
                 if inp.porous.is_some() {
                     u[i][i] += mu * drag[i] * phi[p];
                 }
+                // `SU(p,i,i) + rho * dBasisdx(p,j) * Velo(j)`, one j at a time.
                 if inp.convect {
-                    u[i][i] += rho * conv;
+                    for j in 0..dim {
+                        u[i][i] += rho * dphi[p][j] * velo[j];
+                    }
                 }
                 for j in 0..dim {
                     u[i][i] -= dmudx[j] * dphi[p][j];
@@ -312,7 +330,9 @@ pub fn flow_bulk_local(
 
                 if inp.convect {
                     w[dim][i] += rho * dphi[p][i];
-                    w[i][i] += rho * conv;
+                    for j in 0..dim {
+                        w[i][i] += rho * dphi[p][j] * velo[j];
+                    }
                 } else {
                     w[dim][i] += dphi[p][i];
                 }

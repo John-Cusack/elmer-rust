@@ -91,6 +91,10 @@ pub struct FlowSolver {
     /// FlowSolve's SAVEd `ComputeFree`: free surfaces move from the first
     /// iteration past `Free Surface After Iterations` / `Tolerance` on.
     compute_free: bool,
+    /// FlowSolve's SAVEd `PotentialForce`, `PotentialField` and
+    /// `PotentialCoefficient`: set from each element's Body Force, kept from
+    /// the previous element when its body has none.
+    potential: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 impl Default for FlowSolver {
@@ -103,6 +107,7 @@ impl Default for FlowSolver {
             newton: false,
             recheck_newton: false,
             compute_free: false,
+            potential: None,
         }
     }
 }
@@ -192,13 +197,8 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
         }
     }
     if let Some(b) = bf {
-        for (key, what) in [
-            ("lorentz force", "Lorentz force"),
-            ("potential force", "potential force"),
-        ] {
-            if flag(Some(b), key) {
-                return Err(unsupported(what));
-            }
+        if flag(Some(b), "lorentz force") {
+            return Err(unsupported("Lorentz force"));
         }
     }
     let _ = eq;
@@ -770,9 +770,24 @@ impl Solver for FlowSolver {
                             }
                         }
                     }
+                    // FlowSolve.F90:1027-1033.
+                    self.potential = if b.logical("potential force") == Some(true) {
+                        let at = |key: &str| -> Result<Vec<f64>, SolverError> {
+                            Ok(ctx.real_at_nodes(b, key, e)?.unwrap_or_else(|| vec![0.0; n]))
+                        };
+                        Some((at("potential field")?, at("potential coefficient")?))
+                    } else {
+                        None
+                    };
+                }
+                if self.potential.as_ref().is_some_and(|(f, _)| f.len() != n) {
+                    return Err(unsupported("Potential Force kept from an element with another node count"));
                 }
 
                 if cyl {
+                    if self.potential.is_some() {
+                        return Err(unsupported("Potential Force in Cylindric Symmetric coordinates"));
+                    }
                     if angular_velocity(bf)?.is_some() {
                         return Err(SolverError::fatal(
                             "FlowSolve",
@@ -835,6 +850,7 @@ impl Solver for FlowSolver {
                     omega: angular_velocity(bf)?,
                     bubbles,
                     porous: porous.as_deref(),
+                    potential: self.potential.as_ref().map(|(f, k)| (f.as_slice(), k.as_slice())),
                     thermal,
                     power_law: power_law.then_some(PowerLaw {
                         exponent: &exponent,
