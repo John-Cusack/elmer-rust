@@ -57,7 +57,7 @@ fn bubble_element_with_stabilization_is_refused() {
 fn viscosity_model_is_refused() {
     refused(
         &[("Pressure Stabilization", logical(true))],
-        &[("Viscosity Model", st("k-epsilon"))],
+        &[("Viscosity Model", st("spalart-allmaras"))],
         walls(),
         "Viscosity Model",
     );
@@ -134,4 +134,18 @@ fn nominal_shear_rate_scales_the_power_law() {
     assert_eq!(m(Some(3.0)).viscosity(2.0, 0.5), m(None).viscosity(2.0, 0.5) / s);
     assert_eq!(m(Some(3.0)).derivative(2.0, 0.5), m(None).derivative(2.0, 0.5) / s);
     assert_ne!(m(Some(3.0)).viscosity(2.0, 0.5), m(None).viscosity(2.0, 0.5));
+}
+
+/// `TurbulentViscosityVec` for `ke`: the standard and the v2-f turbulent
+/// viscosity, epsilon floored at 1e-10.
+#[test]
+fn ke_viscosity_standard_and_v2f() {
+    use elmer_physics_incompressible::KeParams;
+    let std = KeParams { cmu: 0.09, v2f_ct: None };
+    assert_eq!(std.at(0.01, 2.0, 3.0, 0.5, 0.0), 0.01 + 0.09 * 2.0 * 9.0 / 0.5);
+    assert_eq!(std.at(0.0, 1.0, 1.0, -1.0, 0.0), 0.09 / 1.0e-10);
+    let v2f = KeParams { cmu: 0.22, v2f_ct: Some(6.0) };
+    // T = max(K/eps, CT sqrt(mu/rho/eps)) = max(2, 6 sqrt(0.5)).
+    let t = 6.0 * (1.0f64 / 2.0 / 1.0).sqrt();
+    assert_eq!(v2f.at(1.0, 2.0, 2.0, 1.0, 0.4), 1.0 + 0.22 * 2.0 * 0.4 * t);
 }

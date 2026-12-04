@@ -295,6 +295,14 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_coil::PROCEDURE) {
             elmer_physics_coil::solver_defaults(params, cdim);
         }
+        // `KESolver_Init0` / `_Init` and `V2F_LDM_Init0` / `_Init`: the
+        // condensed bubble element and the K-epsilon variable.
+        if is(params, elmer_physics_heat::KE_PROCEDURE) {
+            elmer_physics_heat::ke_solver_defaults(params, serendipity, transient);
+        }
+        if is(params, elmer_physics_heat::V2F_PROCEDURE) {
+            elmer_physics_heat::v2f_solver_defaults(params, serendipity, transient);
+        }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
         }
@@ -725,8 +733,11 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 32] = [
+    const P_DOFS: [(&str, &str); 34] = [
         ("advreactdg_p", "advectionreactionsolver"),
+        // The condensed bubbles of `_Init0` (p:1 elements only).
+        ("kesolver", "kesolver"),
+        ("v2fsolver", "v2f_ldm"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
         ("p2ndderivativestest", "testsolver"),

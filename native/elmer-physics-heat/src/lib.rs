@@ -35,6 +35,11 @@
 //! [`check_supported`] instead of being approximated; the legacy path's
 //! `Convection = Computed` and `Compressibility Model` wait for the solve, so
 //! a solver with `Exec Solver = Never` passes setup as it does in Elmer.
+//!
+//! The k-epsilon and V2-F turbulence solvers (`KESolver`, `V2F_LDM`,
+//! fem/src/modules/TurbulenceModels) live here too, in [`KeSolver`] and
+//! [`V2fSolver`]: their vectorised assembly shares `LinearForms` and
+//! `CondensateP` with HeatSolveVec.
 #![forbid(unsafe_code)]
 
 mod adaptive;
@@ -52,6 +57,9 @@ mod preflight;
 mod radiation;
 mod radiators;
 mod solver;
+mod turbulence;
+mod turbulence_solver;
+mod walls;
 
 pub use boundary::heat_boundary_local;
 pub use bulk::heat_bulk_local;
@@ -64,3 +72,7 @@ pub use material::{
 };
 pub use preflight::{check_supported, HeatSections, PROCEDURE};
 pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, HeatSolver};
+pub use turbulence::{ke_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, V2fBulkInput};
+pub use turbulence_solver::{
+    ke_solver_defaults, v2f_solver_defaults, KeSolver, V2fSolver, KE_PROCEDURE, V2F_PROCEDURE,
+};

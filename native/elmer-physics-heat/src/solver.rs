@@ -38,9 +38,14 @@ pub fn install_fe(provider: FeProvider) -> bool {
     FE.set(provider).is_ok()
 }
 
-/// Registers `("HeatSolve", "HeatSolver")`.
+/// Registers `("HeatSolve", "HeatSolver")`, `("KESolver", "KESolver")` and
+/// `("V2FSolver", "V2F_LDM")`.
 pub fn register(registry: &mut SolverRegistry) {
     registry.register(PROCEDURE.0, PROCEDURE.1, factory);
+    let (lib, entry) = crate::KE_PROCEDURE;
+    registry.register(lib, entry, crate::turbulence_solver::ke_factory);
+    let (lib, entry) = crate::V2F_PROCEDURE;
+    registry.register(lib, entry, crate::turbulence_solver::v2f_factory);
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`HeatSolver`]. Fails

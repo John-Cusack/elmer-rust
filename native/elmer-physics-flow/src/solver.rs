@@ -10,7 +10,8 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
-use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, PowerLaw};
+use crate::walls::{navier_stokes_wall_law, WallLawInput};
+use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
 use crate::cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
@@ -190,10 +191,20 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
                 return Err(unsupported(format!("Compressibility Model = {c}")));
             }
         }
-        if m.get("viscosity model").is_some()
-            && m.string("viscosity model").map(elmer_core::normalize_key).as_deref() != Some("power law")
-        {
-            return Err(unsupported("Viscosity Model other than power law (non-newtonian or anisotropic viscosity)"));
+        if m.get("viscosity model").is_some() {
+            match m.string("viscosity model").map(elmer_core::normalize_key).as_deref() {
+                Some("power law") => {}
+                Some("ke") | Some("k-epsilon") => {
+                    if m.get("viscosity temp exp").is_some() {
+                        return Err(unsupported("Viscosity Temp Exp with a k-epsilon viscosity"));
+                    }
+                }
+                _ => {
+                    return Err(unsupported(
+                        "Viscosity Model other than power law and ke (non-newtonian, other turbulence models or anisotropic viscosity)",
+                    ))
+                }
+            }
         }
     }
     if let Some(b) = bf {
@@ -338,13 +349,9 @@ fn porous_resistivity(
 
 /// Boundary-condition options this crate does not port.
 fn check_bc(bc: &ParamMap, _var_name: &str) -> Result<(), SolverError> {
-    for (key, what) in [
-        ("wall law", "wall law"),
-        ("vms wall", "VMS wall"),
-    ] {
-        if flag(Some(bc), key) {
-            return Err(unsupported(what));
-        }
+    // `Wall Law` comes first in FlowSolve: `VMS Wall` is its ELSE branch.
+    if flag(Some(bc), "vms wall") && !flag(Some(bc), "wall law") {
+        return Err(unsupported("VMS wall"));
     }
     Ok(())
 }
@@ -494,11 +501,72 @@ fn navier_stokes_init_value(ctx: &mut SolverCtx<'_>, comps: &[String]) -> Result
 }
 
 
+/// `GetParentMatProp(Name)` at the boundary element `e`'s nodes: from the
+/// material of the left parent, else the right one, that has the keyword;
+/// zeros when neither has.
+fn parent_mat_prop(ctx: &SolverCtx<'_>, e: ElemId, key: &str) -> Result<Vec<f64>, SolverError> {
+    let el = ctx.mesh.element(e);
+    for parent in el.parents.into_iter().flatten() {
+        if let Some(m) = ctx.body_params(parent).and_then(|b| b.material) {
+            if m.get(key).is_some() {
+                return nodal(ctx, Some(m), key, e, el.nodes.len());
+            }
+        }
+    }
+    Ok(vec![0.0; el.nodes.len()])
+}
+
 fn nodal(ctx: &SolverCtx<'_>, p: Option<&ParamMap>, key: &str, e: ElemId, n: usize) -> Result<Vec<f64>, SolverError> {
     Ok(match p {
         Some(p) => ctx.real_at_nodes(p, key, e)?.unwrap_or_else(|| vec![0.0; n]),
         None => vec![0.0; n],
     })
+}
+
+/// What `TurbulentViscosityVec` (MaterialModels.F90) reads for `ke`:
+/// `Kinetic Energy`, `Kinetic Dissipation` and, with `KE Model = v2-f`,
+/// `V2` at the element nodes (`Values(Perm(NodeIndexes))`), `KE Cmu` and
+/// `V2-F CT`.
+struct KeFields {
+    k: Vec<f64>,
+    e: Vec<f64>,
+    v2f: Option<(Vec<f64>, f64)>,
+    cmu: f64,
+}
+
+fn ke_fields(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<KeFields, SolverError> {
+    const CALLER: &str = "TurbulentViscosityVec";
+    let nodes = ctx.mesh.element(e).nodes;
+    let at = |name: &str| -> Result<Vec<f64>, SolverError> {
+        let v = ctx
+            .component(name)
+            .ok_or_else(|| SolverError::fatal(CALLER, format!("Variable not defined: {name}")))?;
+        nodes
+            .iter()
+            .map(|&k| {
+                let slot = match v.perm {
+                    Some(p) => p.get(k as usize).copied().unwrap_or(NO_DOF),
+                    None => k,
+                };
+                if slot == NO_DOF {
+                    Err(SolverError::fatal(CALLER, format!("element {} has a node outside {name}", e.0)))
+                } else {
+                    Ok(v.get(slot as usize))
+                }
+            })
+            .collect()
+    };
+    let k = at("kinetic energy")?;
+    let dissipation = at("kinetic dissipation")?;
+    if m.string("ke model").is_some_and(|s| elmer_core::normalize_key(s) == "v2-f") {
+        let v2 = at("v2")?;
+        let ct = ctx.creal(m, "v2-f ct")?.unwrap_or(6.0);
+        let cmu = ctx.creal(m, "ke cmu")?.unwrap_or(0.22);
+        Ok(KeFields { k, e: dissipation, v2f: Some((v2, ct)), cmu })
+    } else {
+        let cmu = ctx.creal(m, "ke cmu")?.unwrap_or(0.09);
+        Ok(KeFields { k, e: dissipation, v2f: None, cmu })
+    }
 }
 
 /// `Gravity` from the Constants section as direction times magnitude, or
@@ -734,7 +802,26 @@ impl Solver for FlowSolver {
                         return Err(unsupported("transient legacy bubbles (NSCondensateTransientH)"));
                     }
                 }
-                let power_law = mat.is_some_and(|m| m.get("viscosity model").is_some()) && !newtonian;
+                // ViscNonnewtonian: a `Viscosity Model`, unless the `Newtonian
+                // Viscosity Condition` holds.
+                let nonnewtonian = mat.is_some_and(|m| m.get("viscosity model").is_some()) && !newtonian;
+                let turbulent = nonnewtonian
+                    && matches!(
+                        mat.and_then(|m| m.string("viscosity model")).map(elmer_core::normalize_key).as_deref(),
+                        Some("ke") | Some("k-epsilon")
+                    );
+                let power_law = nonnewtonian && !turbulent;
+                let ke = if turbulent {
+                    if cyl {
+                        return Err(unsupported("Viscosity Model = ke in Cylindric Symmetric coordinates"));
+                    }
+                    if pe.is_some() {
+                        return Err(unsupported("Viscosity Model = ke on p elements"));
+                    }
+                    Some(ke_fields(ctx, mat.expect("checked above"), e)?)
+                } else {
+                    None
+                };
                 let (exponent, critical, nominal) = if power_law {
                     if cyl {
                         return Err(unsupported("Viscosity Model = power law in Cylindric Symmetric coordinates"));
@@ -857,6 +944,12 @@ impl Solver for FlowSolver {
                         critical: critical.as_deref(),
                         nominal: nominal.as_deref(),
                     }),
+                    ke: ke.as_ref().map(|f| KeViscosity {
+                        kinetic_energy: &f.k,
+                        dissipation: &f.e,
+                        v2f: f.v2f.as_ref().map(|(v, ct)| (v.as_slice(), *ct)),
+                        cmu: f.cmu,
+                    }),
                 };
                 match &pe {
                     None if bubbles => {
@@ -911,7 +1004,9 @@ impl Solver for FlowSolver {
                 let mass_flux = nodal(ctx, bc, "mass flux", e, n)?;
                 let (alpha, beta) = surface_tension(ctx, bc_nt, e, n)?;
                 let any = |v: &[f64]| v.iter().any(|&x| x != 0.0);
-                if !any(&ext)
+                let wall_law = flag(bc, "wall law");
+                if !wall_law
+                    && !any(&ext)
                     && !any(&mass_flux)
                     && !any(&alpha)
                     && !any(&beta)
@@ -922,8 +1017,11 @@ impl Solver for FlowSolver {
                 }
                 if cyl {
                     return Err(unsupported(
-                        "boundary forces or slip in Cylindric Symmetric coordinates (NavierStokesCylindricalBoundary)",
+                        "boundary forces, slip or Wall Law in Cylindric Symmetric coordinates (NavierStokesCylindricalBoundary)",
                     ));
+                }
+                if wall_law && ctx.solver_dofs().is_some() {
+                    return Err(unsupported("Wall Law on p elements"));
                 }
                 let parent_center = normal_parent(ctx, e).map(|pe| element_center(&node_xyz(ctx.mesh, ctx.mesh.element(pe).nodes)));
                 let xyz = node_xyz(ctx.mesh, el.nodes);
@@ -949,6 +1047,27 @@ impl Solver for FlowSolver {
                         flow_boundary_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
                         widen(&mut self.local, p.nd * nsdofs);
                     }
+                }
+                // FlowSolve.F90:1351: the wall law adds to the same STIFF and
+                // FORCE, with the parent's material at the boundary nodes.
+                if wall_law {
+                    let density = parent_mat_prop(ctx, e, "density")?;
+                    let viscosity = parent_mat_prop(ctx, e, "viscosity")?;
+                    let thickness = nodal(ctx, bc, "boundary layer thickness", e, n)?;
+                    let values = ctx.primary().expect("checked in init").values;
+                    let velocity: Vec<[f64; 3]> = (0..n)
+                        .map(|k| std::array::from_fn(|i| if i < vdim { values[dofs[k * nsdofs + i] as usize] } else { 0.0 }))
+                        .collect();
+                    let inp = WallLawInput {
+                        etype: el.etype,
+                        xyz: &xyz,
+                        dim,
+                        density: &density,
+                        viscosity: &viscosity,
+                        thickness: &thickness,
+                        velocity: &velocity,
+                    };
+                    navier_stokes_wall_law(basis, quad, &inp, &mut self.local)?;
                 }
                 ctx.default_update(&self.local, e)?;
             }
