@@ -706,7 +706,7 @@ fn check_mesh_and_elements(model: &Model) -> Result<(), SolverError> {
 /// (its residual-free bubble; nothing beyond `p:1`), ModelPDE's
 /// AdvDiffSolver and the test-local `Poisson` / `PoissonML`
 /// `PoissonSolver`, `ModelPDEsplitted`, `SingleElements`, `BenchmarkShell`,
-/// `Stokes1` and `AdvReactDG_P` (DG on p elements) ports.
+/// `Stokes1`, `AdvReactDG_P` (DG on p elements) and `ShallowWaterNS` ports.
 pub fn native_element(params: &ParamMap) -> bool {
     let Some(e) = params.string("element") else { return true };
     if normalize_key(e) == "n:1" {
@@ -720,7 +720,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 31] = [
+    const P_DOFS: [(&str, &str); 32] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
@@ -745,6 +745,7 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("modelpdethreaded", "advdiffsolver"),
         ("modelpdeevol", "advdiffsolver"),
         ("singleelements", "singleelements"),
+        ("shallowwaterns", "shallowwaternssolver"),
         ("modelmixedpoisson", "mixedpoisson"),
         ("facefeinterpolationtest", "bestapproximationsolver"),
         ("edgeelementtest", "edgeelementsolver"),

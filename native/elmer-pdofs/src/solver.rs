@@ -17,6 +17,7 @@ use elmer_core::{
     BasisEval, CsrMatrix, ElemId, ElementBasis, LocalSystem, MeshView, ParamMap, Params, QuadPoint,
     NO_DOF,
 };
+use elmer_solver::backend::Topology;
 use elmer_solver::{
     DofsBackend, Model, Perm, Solver, SolverCtx, SolverDofs, SolverError, SolverRegistry,
 };
@@ -297,7 +298,7 @@ impl DofsBackend for PDofsBackend {
                 // numbering is DgDofs' (an explicit `d:` sets DGDOFs).
                 let mut nodal = solver.clone();
                 nodal.insert("Discontinuous Galerkin", elmer_core::Value::Logical(false));
-                return Some(self.setup(mesh, &other, &nodal, active, dofs).and_then(|p| {
+                return Some(self.setup(mesh, &other, &nodal, active, dofs, None).and_then(|p| {
                     crate::dg::DgPDofs::build(mesh, model, solver, active, p).map(|d| Box::new(d) as Box<dyn SolverDofs>)
                 }));
             }
@@ -308,7 +309,26 @@ impl DofsBackend for PDofsBackend {
         if !other.has_p_definitions(solver) {
             return None;
         }
-        Some(self.build(mesh, &other, solver, active, dofs))
+        Some(self.build(mesh, &other, solver, active, dofs, None))
+    }
+
+    /// The periodic projectors' couplings (`topology`) go into the graph of
+    /// a continuous p solver; a DG one takes [`Self::for_solver_id`].
+    fn for_solver_id_with_topology(
+        &self,
+        mesh: &dyn MeshView,
+        model: &Model,
+        solver_id: usize,
+        solver: &ParamMap,
+        active: &[ElemId],
+        dofs: usize,
+        topology: Topology<'_>,
+    ) -> Option<Result<Box<dyn SolverDofs>, SolverError>> {
+        let other = OtherDefs { model, id: solver_id };
+        if solver.logical("discontinuous galerkin") == Some(true) || !other.has_p_definitions(solver) {
+            return self.for_solver_id(mesh, model, solver_id, solver, active, dofs);
+        }
+        Some(self.build(mesh, &other, solver, active, dofs, Some(topology)))
     }
 }
 
@@ -320,8 +340,9 @@ impl PDofsBackend {
         solver: &ParamMap,
         active: &[ElemId],
         dofs: usize,
+        topology: Option<Topology<'_>>,
     ) -> Result<Box<dyn SolverDofs>, SolverError> {
-        Ok(Box::new(self.setup(mesh, other, solver, active, dofs)?))
+        Ok(Box::new(self.setup(mesh, other, solver, active, dofs, topology)?))
     }
 
     fn setup(
@@ -331,6 +352,7 @@ impl PDofsBackend {
         solver: &ParamMap,
         active: &[ElemId],
         dofs: usize,
+        topology: Option<Topology<'_>>,
     ) -> Result<PSetup, SolverError> {
         let model = other.model;
         if model
@@ -388,7 +410,7 @@ impl PDofsBackend {
                 body_element: &**body,
             })
             .collect();
-        let setup = PSetup::new(
+        let setup = PSetup::new_with(
             mesh,
             solver,
             &model.simulation,
@@ -408,6 +430,7 @@ impl PDofsBackend {
                 other_solvers: &other_solvers,
             },
             dofs,
+            topology,
         )
         .map_err(unsupported)?;
         Ok(setup)

@@ -267,6 +267,16 @@ impl AssemblyBackend for PeriodicAssembly {
         self.inner.try_apply_dirichlet(a, rhs, fixed, params)
     }
 
+    /// `MakeListMatrix`'s projector couplings in a p solver's graph.
+    fn add_topology(&self, list: &mut ListMatrix, reorder: &[u32]) {
+        add_projector_topology(list, reorder, &self.bc_views(), &self.projectors);
+    }
+
+    /// A p solver's Perm, for its periodic rows.
+    fn record_perm(&self, variable: &str, perm: &[u32]) {
+        self.perms.lock().unwrap().insert(variable.to_string(), perm.to_vec());
+    }
+
     fn set_periodic_jump_weights(&self, name: &str, weights: &[f64]) {
         self.jump_weights
             .lock()

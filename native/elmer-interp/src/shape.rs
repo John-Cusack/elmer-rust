@@ -40,7 +40,15 @@ impl Shape {
     /// Shape table for an Elmer element code, if supported.
     pub fn get(code: u16) -> Option<&'static Shape> {
         static TABLE: OnceLock<Vec<Shape>> = OnceLock::new();
-        let table = TABLE.get_or_init(|| DEFS.iter().map(Shape::build).collect());
+        let table = TABLE.get_or_init(|| {
+            let mut t: Vec<Shape> = DEFS.iter().map(Shape::build).collect();
+            // The point element 101 (a boundary of a 1D mesh, e.g. a
+            // periodic end): one node at the origin, basis 1.
+            if !t.iter().any(|s| s.code == 101) {
+                t.push(Shape { code: 101, dim: 0, nodes: vec![[0.0; 3]], terms: vec![vec![(0, 0, 0, 1.0)]] });
+            }
+            t
+        });
         table.iter().find(|s| s.code == code)
     }
 
