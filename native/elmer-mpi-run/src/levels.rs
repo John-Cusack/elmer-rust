@@ -32,7 +32,7 @@ fn levels_err(e: MeshLevelsError) -> SolverError {
 
 /// The `Mesh Levels` keywords `elmer_mesh_levels::mesh_levels` refuses,
 /// checked before any rank splits. Returns the number of splits.
-pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverError> {
+pub fn splits(simulation: &ParamMap) -> Result<usize, SolverError> {
     let levels = simulation.integer("mesh levels").unwrap_or(1);
     if levels <= 1 {
         return Ok(0);
@@ -45,10 +45,34 @@ pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverEr
     if simulation.logical("mesh keep grading") == Some(true) {
         return Err(SolverError::Unsupported("Mesh Keep Grading".into()));
     }
-    if bcs.iter().any(|bc| bc.0.keys().any(|k| k.starts_with("follow"))) {
-        return Err(SolverError::Unsupported("Follow * Boundary with Mesh Levels".into()));
-    }
     Ok(levels as usize - 1)
+}
+
+/// `CylinderFit`'s reductions over the ranks.
+struct RankReduce<'a>(&'a dyn Exchange);
+
+impl elmer_run::follow::FitReduce for RankReduce<'_> {
+    fn max(&self, v: &mut [f64]) {
+        self.0.max_f64(v);
+    }
+
+    fn parallel(&self) -> bool {
+        self.0.size() > 1
+    }
+}
+
+/// `FollowCurvedBoundary` of this rank's partition: LoadMesh2 calls it on
+/// the loaded piece and SplitMeshEqual after each split, the circle fits
+/// reduced over the ranks so that every rank fits the boundary's circle.
+/// Collective when a BC has a `Follow` keyword.
+pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<(), SolverError> {
+    if !elmer_run::follow::any_follow(&model.boundary_conditions) {
+        return Ok(());
+    }
+    let mut m = Mesh::from_view(&*mesh);
+    elmer_run::follow::follow_curved_boundary_with(&mut m, model, &RankReduce(ex))?;
+    mesh.coords_mut().copy_from_slice(&m.coords);
+    Ok(())
 }
 
 /// The old nodes each new node of `split_mesh_equal(old)` averages, in the

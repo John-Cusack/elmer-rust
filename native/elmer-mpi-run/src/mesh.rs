@@ -151,6 +151,11 @@ impl ParMesh {
     }
 
     /// Global (1-based, as in the mesh files) id of every local node.
+    /// The node coordinates, to move (FollowCurvedBoundary).
+    pub(crate) fn coords_mut(&mut self) -> &mut [[f64; 3]] {
+        &mut self.coords
+    }
+
     pub fn node_gids(&self) -> &[u64] {
         &self.node_gid
     }

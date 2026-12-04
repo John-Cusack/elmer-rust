@@ -25,9 +25,14 @@
 //! normal to the given `Cylinder Normal`, and scales each node radially
 //! from the axis.
 //!
+//! In a partitioned run each rank follows its own piece, and the circle
+//! fit takes CylinderFit's collective reductions ([`FitReduce`]): the
+//! extremes and the third node are those of the whole boundary, so every
+//! rank fits the same circle.
+//!
 //! Refused: the sphere, torus and function boundaries, circles on 3D
-//! boundaries, cylinders on 2D boundaries and cylinders without `Cylinder
-//! Normal` (the axis fit).
+//! boundaries, cylinders on 2D boundaries, cylinders without `Cylinder
+//! Normal` (the axis fit) and, in parallel, the polynomial patch fit.
 
 use elmer_core::{ElementBasis, MeshView, ParamMap, Params, Value};
 use elmer_mesh_levels::Mesh as LevelsMesh;
@@ -35,9 +40,49 @@ use elmer_solver::{Model, SolverError};
 
 const CALLER: &str = "FollowCurvedBoundary";
 
+/// The reductions `CylinderFit` makes over the partitions (`BCMode` with
+/// `ParEnv % PEs > 1`): `MPI_MAX` of each entry. [`Serial`] for one
+/// partition.
+pub trait FitReduce {
+    /// `MPI_ALLREDUCE(..., MPI_MAX)` of `v`, in place.
+    fn max(&self, v: &mut [f64]);
+    /// More than one partition (`ParEnv % PEs > 1`).
+    fn parallel(&self) -> bool;
+}
+
+/// One partition: no reductions.
+pub struct Serial;
+
+impl FitReduce for Serial {
+    fn max(&self, _v: &mut [f64]) {}
+
+    fn parallel(&self) -> bool {
+        false
+    }
+}
+
+fn reduce_max(r: &dyn FitReduce, x: f64) -> f64 {
+    let mut v = [x];
+    r.max(&mut v);
+    v[0]
+}
+
+/// `ParallelReduction(x, 1)`: the minimum, as the negated maximum.
+fn reduce_min(r: &dyn FitReduce, x: f64) -> f64 {
+    -reduce_max(r, -x)
+}
+
+/// `cdim` of `CylinderFit`: 2 when the first element of the BC is below
+/// the 300 family, 3 otherwise, 0 without one; the maximum over the
+/// partitions.
+fn fit_dim(mesh: &LevelsMesh, model: &Model, bc: usize, r: &dyn FitReduce) -> usize {
+    let local = bc_elements(mesh, model, bc).next().map_or(0, |e| if e.etype.0 < 300 { 2 } else { 3 });
+    reduce_max(r, local as f64) as usize
+}
+
 /// Whether any boundary condition has a `Follow ...` keyword
 /// (`ListCheckPrefixAnyBC(Model, 'Follow')`).
-pub(crate) fn any_follow(bcs: &[ParamMap]) -> bool {
+pub fn any_follow(bcs: &[ParamMap]) -> bool {
     bcs.iter().any(|bc| bc.0.keys().any(|k| k.starts_with("follow")))
 }
 
@@ -250,17 +295,23 @@ fn column(v: &[f64]) -> Value {
 /// with `Follow Polynom Boundary` moves its nodes onto its patch, fitted on
 /// the first call and kept in the BC.
 pub(crate) fn follow_curved_boundary(mesh: &mut LevelsMesh, model: &mut Model) -> Result<(), SolverError> {
+    follow_curved_boundary_with(mesh, model, &Serial)
+}
+
+/// [`follow_curved_boundary`] of one partition of a parallel run, the
+/// circle fits reduced over the partitions by `r`. Collective.
+pub fn follow_curved_boundary_with(mesh: &mut LevelsMesh, model: &mut Model, r: &dyn FitReduce) -> Result<(), SolverError> {
     if !any_follow(&model.boundary_conditions) {
         return Ok(());
     }
     for b in 0..model.boundary_conditions.len() {
         let bc = &model.boundary_conditions[b];
         if bc.logical("follow circle boundary") == Some(true) {
-            follow_circle(mesh, model, b + 1)?;
+            follow_circle(mesh, model, b + 1, r)?;
             continue;
         }
         if bc.logical("follow cylinder boundary") == Some(true) {
-            follow_cylinder(mesh, model, b + 1)?;
+            follow_cylinder(mesh, model, b + 1, r)?;
             continue;
         }
         for mode in ["follow sphere boundary", "follow function boundary", "follow toroid boundary"] {
@@ -272,6 +323,12 @@ pub(crate) fn follow_curved_boundary(mesh: &mut LevelsMesh, model: &mut Model) -
             continue;
         }
         let ndeg = bc.integer("follow polynom boundary").unwrap_or(0).max(0) as usize;
+        if reals(bc, "patch height basis").is_none() && r.parallel() {
+            return Err(SolverError::Unsupported(format!(
+                "Boundary Condition {}: Follow Polynom Boundary in parallel (PolynomBoundaryFit's reductions)",
+                b + 1
+            )));
+        }
         if reals(bc, "patch height basis").is_none() {
             let patch = fit(mesh, model, b + 1, ndeg)?;
             let bc = &mut model.boundary_conditions[b];
@@ -323,7 +380,12 @@ fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// the extremes along `Tangent1` and the node farthest from both, and the
 /// circle through the three. Returns the centre `x0 Tangent1 + y0 Tangent2`
 /// and the radius.
-fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3]) -> Result<([f64; 3], f64), SolverError> {
+///
+/// In parallel the extremes and the farthest node are those of every
+/// partition: a partition whose own value is within 1e-8 of the reduced one
+/// gives its node's coordinates, the others `-HUGE`, and the coordinates
+/// are reduced by their maximum.
+fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3], r: &dyn FitReduce) -> Result<([f64; 3], f64), SolverError> {
     let (t1, t2) = tangent_directions(axis);
     let (mut min_d, mut max_d) = (f64::MAX, -f64::MAX);
     let mut ind = [0usize; 3];
@@ -341,10 +403,22 @@ fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3]) -> Result<([f64; 
             ind[1] = i;
         }
     }
-    let mut cc = [[0.0f64; 3]; 3];
+    let mut cc = [[-f64::MAX; 3]; 3];
     for j in 0..2 {
+        if r.parallel() {
+            let (mine, all) = if j == 0 { (min_d, reduce_min(r, min_d)) } else { (max_d, reduce_max(r, max_d)) };
+            if (mine - all).abs() > 1.0e-8 {
+                continue;
+            }
+        }
         let p = x[ind[j]];
         cc[j] = [dot(t1, p), dot(t2, p), dot(axis, p)];
+    }
+    if r.parallel() {
+        let mut v = [cc[0][0], cc[0][1], cc[0][2], cc[1][0], cc[1][1], cc[1][2]];
+        r.max(&mut v);
+        cc[0] = [v[0], v[1], v[2]];
+        cc[1] = [v[3], v[4], v[5]];
     }
     let mut maxdist = 0.0;
     for (i, p) in x.iter().enumerate() {
@@ -361,8 +435,16 @@ fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3]) -> Result<([f64; 
             ind[2] = i;
         }
     }
-    let p = x[ind[2]];
-    cc[2] = [dot(t1, p), dot(t2, p), dot(axis, p)];
+    let doit = !r.parallel() || (maxdist - reduce_max(r, maxdist)).abs() < 1.0e-8;
+    if doit {
+        let p = x[ind[2]];
+        cc[2] = [dot(t1, p), dot(t2, p), dot(axis, p)];
+    }
+    if r.parallel() {
+        let mut v: Vec<f64> = cc.iter().flatten().copied().collect();
+        r.max(&mut v);
+        cc = std::array::from_fn(|k| [v[3 * k], v[3 * k + 1], v[3 * k + 2]]);
+    }
     let sq = |k: usize| cc[k][0] * cc[k][0] + cc[k][1] * cc[k][1];
     let m11 = det3x3(std::array::from_fn(|k| [cc[k][0], cc[k][1], 1.0]));
     let m12 = det3x3(std::array::from_fn(|k| [sq(k), cc[k][1], 1.0]));
@@ -380,11 +462,14 @@ fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3]) -> Result<([f64; 
 
 /// `CylinderFit(Mesh, BC, bc, 2, FitParams)` then `SetCurvedBoundary` in
 /// mode 1 (circle).
-fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<(), SolverError> {
+fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn FitReduce) -> Result<(), SolverError> {
     let x = &mesh.coords;
-    // cdim from the first element of the BC.
-    let Some(first) = bc_elements(mesh, model, bc).next() else { return Ok(()) };
-    if first.etype.0 >= 300 {
+    // cdim from the first element of the BC, over the partitions.
+    let cdim = fit_dim(mesh, model, bc, r);
+    if cdim == 0 {
+        return Ok(());
+    }
+    if cdim == 3 {
         return Err(SolverError::Unsupported(format!("Boundary Condition {bc}: Follow Circle Boundary on a 3D boundary")));
     }
     let mut active = vec![false; x.len()];
@@ -399,7 +484,7 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<
     let (orig, rad) = match (center, radius) {
         (Some(c), Some(r)) if c.len() >= 2 => ([c[0], c[1]], r),
         _ => {
-            let (c, rad) = fit_circle(x, &active, [0.0, 0.0, 1.0])?;
+            let (c, rad) = fit_circle(x, &active, [0.0, 0.0, 1.0], r)?;
             let bcp = &mut model.boundary_conditions[bc - 1];
             bcp.insert("Cylinder Center", column(&c));
             bcp.insert("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![rad] });
@@ -428,11 +513,14 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<
 /// its list, so later calls (each `Mesh Levels` split) reuse them. Without
 /// `Cylinder Normal` the Fortran first fits the axis from the boundary
 /// normals (`NormalVector`, `InvertMatrix`); that fit is refused.
-fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Result<(), SolverError> {
-    let Some(first) = bc_elements(mesh, model, bc).next() else { return Ok(()) };
+fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn FitReduce) -> Result<(), SolverError> {
+    let cdim = fit_dim(mesh, model, bc, r);
+    if cdim == 0 {
+        return Ok(());
+    }
     // cdim 2 (line elements): CylinderFit returns a circle's three
     // parameters where the cylinder mode reads seven.
-    if first.etype.0 < 300 {
+    if cdim == 2 {
         return Err(SolverError::Unsupported(format!("Boundary Condition {bc}: Follow Cylinder Boundary on a 2D boundary")));
     }
     let mut active = vec![false; mesh.coords.len()];
@@ -452,7 +540,7 @@ fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize) -> Resul
     let (orig, rad) = match (center, radius) {
         (Some(c), Some(r)) => (c, r),
         _ => {
-            let (c, rad) = fit_circle(&mesh.coords, &active, nrm)?;
+            let (c, rad) = fit_circle(&mesh.coords, &active, nrm, r)?;
             let bcp = &mut model.boundary_conditions[bc - 1];
             bcp.insert("Cylinder Center", column(&c));
             bcp.insert("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![rad] });

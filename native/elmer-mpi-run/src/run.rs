@@ -70,7 +70,7 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
     let sim = &model.simulation;
     // The solver sections go to the Simulation as given; the parallel
     // switches are applied once the variables exist (`prepare_slot`).
-    crate::levels::splits(sim, &model.boundary_conditions)?;
+    crate::levels::splits(sim)?;
     if !model.distributed.is_empty() {
         return Err(unsupported("-distribute keywords in parallel (the entity weights' reduction)"));
     }
@@ -519,8 +519,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
         solver_meshes.push((name.to_string(), m));
     }
-    for _ in 0..crate::levels::splits(&model.simulation, &model.boundary_conditions)? {
+    // LoadMesh2 and each SplitMeshEqual follow the curved boundaries.
+    crate::levels::follow(&mut mesh, &mut model, &*ex)?;
+    for _ in 0..crate::levels::splits(&model.simulation)? {
         mesh = crate::levels::split(&mesh, &*ex)?;
+        crate::levels::follow(&mut mesh, &mut model, &*ex)?;
     }
     // LoadMesh (MeshLoad.F90:221): RadiationParallelMeshDistribute.
     let radiating = |tag: i32| {
