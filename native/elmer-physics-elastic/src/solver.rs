@@ -929,12 +929,15 @@ impl Solver for StressSolver {
         let any_maxwell = ctx.sim.model.materials.iter().any(|m| maxwell_here(ctx, m));
         let nve = crate::bulk::sym_tensor_components(cdim, axi);
         if any_maxwell {
-            if flag(Some(ctx.params()), "incompressible") {
-                return Err(unsupported("a Maxwell material with \"Incompressible\""));
+            if axi && flag(Some(ctx.params()), "incompressible") {
+                return Err(SolverError::fatal(
+                    "StressSolve_init",
+                    "Maxwell material with \"Incompressible\" is not supported in axisymmetric coordinates",
+                ));
             }
-            if lumping || cs || cbs || cbm || geometric || ctx.solver_dofs().is_some() || !transient {
+            if lumping || cs || cbs || cbm || geometric || !transient {
                 return Err(unsupported(
-                    "a Maxwell material in a steady run or with Model Lumping, the Constant keywords, geometric stiffness or p elements",
+                    "a Maxwell material in a steady run or with Model Lumping, the Constant keywords or geometric stiffness",
                 ));
             }
             let v = ctx.sim.vars.get("ve_stress").ok_or_else(|| {
@@ -1041,25 +1044,51 @@ impl Solver for StressSolver {
                     None => None,
                 };
                 let new_lag = std::cell::RefCell::new(Vec::new());
-                let cur_u: Vec<[f64; 3]> = if maxwell_lag.is_some() {
-                    let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
-                    nodes
-                        .iter()
-                        .map(|&nn| {
-                            let mut u = [0.0; 3];
-                            let slot = f.perm.map_or(Some(nn as usize), |p| {
-                                p.get(nn as usize).copied().filter(|&s| s != elmer_core::NO_DOF).map(|s| s as usize)
-                            });
-                            if let Some(s) = slot {
-                                for (i, ui) in u.iter_mut().enumerate().take(cdim) {
-                                    *ui = f.values[f.dofs * s + i];
-                                }
+                // `SOL` and `PSOL` (`GetVectorLocalSolution(PSOL, tStep=-1)`) over
+                // the element's dofs (`ntot`, p and bubble dofs included): the
+                // displacement now, and with `Incompressible` the pressure now
+                // and at the previous timestep.
+                let incompressible = flag(Some(ctx.params()), "incompressible");
+                let (cur_u, cur_p, prev_p) = if maxwell_lag.is_some() {
+                    let name = ctx.variable_name().ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+                    let v = ctx.sim.vars.get(name).ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+                    let slots: Vec<Option<usize>> = match ctx.solver_dofs() {
+                        Some(dd) => {
+                            let mut sl = Vec::new();
+                            dd.element_slots(e, &mut sl);
+                            sl.into_iter().map(|s| (s != elmer_core::NO_DOF).then_some(s as usize)).collect()
+                        }
+                        None => nodes
+                            .iter()
+                            .map(|&nn| {
+                                v.perm.as_deref().map_or(Some(nn as usize), |p| {
+                                    p.get(nn as usize).copied().filter(|&s| s != elmer_core::NO_DOF).map(|s| s as usize)
+                                })
+                            })
+                            .collect(),
+                    };
+                    let prev = v.prev_values.first();
+                    let mut u = Vec::with_capacity(slots.len());
+                    let (mut pn, mut p0) = (Vec::new(), Vec::new());
+                    for s in &slots {
+                        let mut ui = [0.0; 3];
+                        let (mut pi, mut p0i) = (0.0, 0.0);
+                        if let Some(s) = *s {
+                            for (i, x) in ui.iter_mut().enumerate().take(cdim) {
+                                *x = v.values[v.dofs * s + i];
                             }
-                            u
-                        })
-                        .collect()
+                            if incompressible {
+                                pi = v.values[v.dofs * s + cdim];
+                                p0i = prev.map_or(0.0, |pv| pv[v.dofs * s + cdim]);
+                            }
+                        }
+                        u.push(ui);
+                        pn.push(pi);
+                        p0.push(p0i);
+                    }
+                    (u, pn, p0)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new(), Vec::new())
                 };
                 let inp = StressBulkInput {
                     etype: el.etype,
@@ -1088,6 +1117,7 @@ impl Solver for StressSolver {
                         lag: &self.ve_prev.as_deref().expect("allocated")[nve * lo..nve * hi],
                         new_lag: &new_lag,
                         disp: &cur_u,
+                        pressure: incompressible.then_some((&cur_p[..], &prev_p[..])),
                     }),
                 };
                 let mut local = LocalSystem::zeros(0);

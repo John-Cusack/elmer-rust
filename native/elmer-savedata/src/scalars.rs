@@ -794,13 +794,26 @@ impl SaveScalars {
                 if !v.output || v.kind == FieldKind::Global {
                     continue;
                 }
-                if v.kind != FieldKind::Nodal {
-                    return Err(SolverError::Unsupported(format!(
-                        "SaveScalars: point values of {:?} variable '{}'",
-                        v.kind, v.name
-                    )));
-                }
-                let slot = v.slot(l as u32 - 1);
+                let slot = match v.kind {
+                    FieldKind::Nodal => v.slot(l as u32 - 1),
+                    // SaveScalars.F90:1069 reads `Var % Perm(l)` whatever
+                    // the variable's kind, so for a Gauss-point field the
+                    // node number indexes its element offsets: `Perm(l)` is
+                    // the 1-based point count before element `l`, read only
+                    // when positive.
+                    FieldKind::Ip => v
+                        .perm
+                        .as_deref()
+                        .and_then(|p| p.get(l - 1))
+                        .filter(|&&o| o > 0)
+                        .map(|&o| o as usize - 1),
+                    _ => {
+                        return Err(SolverError::Unsupported(format!(
+                            "SaveScalars: point values of {:?} variable '{}'",
+                            v.kind, v.name
+                        )))
+                    }
+                };
                 for k in 0..v.dofs {
                     let name = if v.dofs == 1 { v.name.clone() } else { component_name(&v.name, k + 1) };
                     entries.push((name, slot.map(|s| v.values[s * v.dofs + k])));

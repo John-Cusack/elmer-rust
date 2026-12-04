@@ -118,6 +118,9 @@ pub struct Maxwell<'a> {
     /// StressSolve's `SOL`: the current displacement at the nodes, whose
     /// elastic stress advances the lag stress (ElasticSolve uses its own).
     pub disp: &'a [[f64; 3]],
+    /// With `Incompressible`: the pressure at the nodes, `SOL(ndim,:)` now
+    /// and `PSOL(ndim,:)` of the previous timestep.
+    pub pressure: Option<(&'a [f64], &'a [f64])>,
 }
 
 /// `SymTensorComponents(dim, AxialSymmetry)`.
@@ -358,7 +361,7 @@ fn bulk_impl(
                 m.lag.len() / nve
             )));
         }
-        if !matches!(inp.law, ElasticLaw::Isotropic { .. }) || has_heat || m.disp.len() < n {
+        if !matches!(inp.law, ElasticLaw::Isotropic { .. }) || has_heat || m.disp.len() != nd {
             return Err(StressError::Input("a Maxwell material needs an isotropic law without heat expansion".into()));
         }
         m.new_lag.borrow_mut().resize(nve * points.len(), 0.0);
@@ -488,14 +491,15 @@ fn bulk_impl(
             let visc: f64 = (0..n).map(|k| m.viscosity[k] * bas[k]).sum();
             x_phi = 1.0 / (1.0 + *lame2 / visc * m.dt);
             lag = packed_to_tensor(&m.lag[nve * ipt..nve * (ipt + 1)], cdim, axi);
+            // `LocalStress(..., n, ntot)`: the strain of all the element's dofs.
             let mut grad = ZERO3;
             for a in 0..cdim {
                 for b in 0..cdim {
-                    grad[a][b] = (0..n).map(|k| m.disp[k][a] * db[k][b]).sum();
+                    grad[a][b] = (0..nd).map(|k| m.disp[k][a] * db[k][b]).sum();
                 }
             }
             if axi {
-                grad[2][2] = (0..n).map(|k| m.disp[k][0] * bas[k]).sum::<f64>() / r;
+                grad[2][2] = (0..nd).map(|k| m.disp[k][0] * bas[k]).sum::<f64>() / r;
             }
             let elastic = law.stress(dim, false, &symmetrize(&grad));
             let mut new = ZERO3;
@@ -703,7 +707,6 @@ fn incompressible_impl(
         return Err(StressError::Unsupported("\"Incompressible\" with an anisotropic material".into()));
     };
     let unsupported = inp.coord == CoordSystem::AxiSymmetric
-        || inp.want_mass
         || inp.gpa.is_some()
         || inp.geometric.is_some()
         || inp.ip.is_some()
@@ -712,17 +715,41 @@ fn incompressible_impl(
         || inp.temperature.is_some_and(|t| t.iter().any(|x| *x != 0.0));
     if unsupported {
         return Err(StressError::Unsupported(
-            "\"Incompressible\" with axial symmetry, mass, GPA, geometric stiffness, integration point data, prestress or thermal loads".into(),
+            "\"Incompressible\" with axial symmetry, GPA, geometric stiffness, integration point data, prestress or thermal loads".into(),
         ));
     }
-    if inp.xyz.len() != n || inp.load.len() != n || young.len() != n {
+    if inp.xyz.len() != n || inp.load.len() != n || young.len() != n || (inp.want_mass && inp.density.len() != n) {
         return Err(StressError::Input(format!("element {} needs {n} nodal values", inp.etype.0)));
     }
     let ndim = cdim + 1;
     let ndof = nd * ndim;
     *out = LocalSystem::zeros(ndof);
+    // `NeedMass`: the density and damping on the displacement components
+    // (Stress.F90:579-586), none on the pressure.
+    if inp.want_mass {
+        out.mass = Some(vec![0.0; ndof * ndof]);
+        if inp.damping.is_some() {
+            out.damp = Some(vec![0.0; ndof * ndof]);
+        }
+    }
+    let maxwell = inp.maxwell;
+    let nve = sym_tensor_components(cdim, false);
+    if let Some(m) = maxwell {
+        if m.lag.len() != nve * points.len() {
+            return Err(StressError::Input(format!(
+                "Inconsistent number of gauss points: {} and \"ve_stress\" {}",
+                points.len(),
+                m.lag.len() / nve
+            )));
+        }
+        let pressure_ok = m.pressure.is_some_and(|(p, p0)| p.len() >= n && p0.len() >= n);
+        if m.disp.len() != nd || m.viscosity.len() < n || !pressure_ok {
+            return Err(StressError::Input("a Maxwell material needs the nodal displacement, pressure and viscosity".into()));
+        }
+        m.new_lag.borrow_mut().resize(nve * points.len(), 0.0);
+    }
     let mut be = BasisEval::default();
-    for qp in points {
+    for (ipt, qp) in points.iter().enumerate() {
         basis.eval(inp.etype, inp.xyz, qp.uvw, &mut be).map_err(StressError::Basis)?;
         let bas = &be.basis;
         let db = &be.dbasis_dx;
@@ -733,13 +760,99 @@ fn incompressible_impl(
             *f = (0..n).map(|k| inp.load[k][i] * bas[k]).sum();
         }
         let pressure: f64 = inp.pressure_load.map_or(0.0, |p| (0..n).map(|k| p[k] * bas[k]).sum());
+        if let Some(mm) = out.mass.as_mut() {
+            let density: f64 = (0..n).map(|k| inp.density[k] * bas[k]).sum();
+            let damping: f64 = inp.damping.map_or(0.0, |d| (0..n).map(|k| d[k] * bas[k]).sum());
+            for p in 0..nd {
+                for q in 0..nd {
+                    for i in 0..cdim {
+                        let idx = (ndim * p + i) * ndof + ndim * q + i;
+                        mm[idx] += s * density * bas[p] * bas[q];
+                        if let Some(dm) = out.damp.as_mut() {
+                            dm[idx] += s * damping * bas[p] * bas[q];
+                        }
+                    }
+                }
+            }
+        }
+        // Stress.F90:527-549 and `ViscoElasticLoad` (:747) with
+        // `Incompressible`: the shear modulus `Young/3`, the lag stress less
+        // the previous pressure relaxed by xPhi as the load, and the new lag
+        // stress `(1-xPhi) C:u + xPhi (d_prev - p0 I) + p I`.
+        let mut x_phi = 1.0;
+        let mut ve_load = [0.0; 6];
+        if let Some(m) = maxwell {
+            let visc: f64 = (0..n).map(|k| m.viscosity[k] * bas[k]).sum();
+            let (pn, p0n) = m.pressure.expect("checked above");
+            let pres: f64 = (0..n).map(|k| bas[k] * pn[k]).sum();
+            let pres0: f64 = (0..n).map(|k| bas[k] * p0n[k]).sum();
+            x_phi = 1.0 / (1.0 + y / 3.0 / visc * m.dt);
+            let prev = packed_to_tensor(&m.lag[nve * ipt..nve * (ipt + 1)], cdim, false);
+            let mut relaxed = ZERO3;
+            for i in 0..3 {
+                for j in 0..3 {
+                    let id = if i == j && i < cdim { 1.0 } else { 0.0 };
+                    relaxed[i][j] = x_phi * (prev[i][j] - pres0 * id);
+                }
+            }
+            tensor_to_packed(&relaxed, cdim, false, &mut ve_load[..nve]);
+            let mut grad = ZERO3;
+            for a in 0..cdim {
+                for b in 0..cdim {
+                    grad[a][b] = (0..nd).map(|k| m.disp[k][a] * db[k][b]).sum();
+                }
+            }
+            // `LocalStress(..., ApplyPressure = .FALSE.)` under `Incompressible`
+            // (Stress.F90): `Stress = 2 Young Strain / 3`, the strain of all
+            // the element's dofs, no pressure.
+            let eps = symmetrize(&grad);
+            let elastic = eps.map(|row| row.map(|v| 2.0 * y * v / 3.0));
+            let mut new = ZERO3;
+            for i in 0..3 {
+                for j in 0..3 {
+                    let id = if i == j && i < cdim { 1.0 } else { 0.0 };
+                    new[i][j] = (1.0 - x_phi) * elastic[i][j] + x_phi * (prev[i][j] - pres0 * id) + pres * id;
+                }
+            }
+            tensor_to_packed(&new, cdim, false, &mut m.new_lag.borrow_mut()[nve * ipt..nve * (ipt + 1)]);
+        }
         for p in 0..nd {
+            // `BuildGMatrix`: the trial function's strain operator, which
+            // carries the lag load (`LoadAtIp(i) += VeLoad(j) G(i,j)`).
+            let mut lat = [0.0; 3];
+            if maxwell.is_some() {
+                let mut g = [[0.0; 6]; 3];
+                if cdim == 2 {
+                    g[0][0] = db[p][0];
+                    g[0][2] = db[p][1];
+                    g[1][1] = db[p][1];
+                    g[1][2] = db[p][0];
+                } else {
+                    g[0][0] = db[p][0];
+                    g[1][1] = db[p][1];
+                    g[2][2] = db[p][2];
+                    g[0][3] = db[p][1];
+                    g[1][3] = db[p][0];
+                    g[1][4] = db[p][2];
+                    g[2][4] = db[p][1];
+                    g[0][5] = db[p][2];
+                    g[2][5] = db[p][0];
+                }
+                for i in 0..cdim {
+                    for j in 0..6 {
+                        lat[i] += ve_load[j] * g[i][j];
+                    }
+                }
+            }
             for q in 0..nd {
                 let mut a = [[0.0; 4]; 4];
                 for i in 0..cdim {
                     for j in 0..cdim {
                         a[i][i] += y / 3.0 * db[q][j] * db[p][j];
                         a[i][j] += y / 3.0 * db[q][i] * db[p][j];
+                    }
+                    for v in a[i].iter_mut() {
+                        *v *= x_phi;
                     }
                     a[i][cdim] -= bas[q] * db[p][i];
                     a[cdim][i] -= db[q][i] * bas[p];
@@ -751,7 +864,8 @@ fn incompressible_impl(
                 }
             }
             for i in 0..cdim {
-                out.force[ndim * p + i] += s * (force[i] * bas[p] + pressure * db[p][i]);
+                let l = lat[i] + force[i] * bas[p] + pressure * db[p][i];
+                out.force[ndim * p + i] += s * l;
             }
         }
     }

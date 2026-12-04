@@ -891,7 +891,15 @@ pub fn ip_to_dg_in_element(
     let n = xyz.len();
     let points = fe.quadrature.gauss_points(etype, Some(m));
     if points.len() != m {
-        return Err(SolverError::fatal("Ip2DgFieldInElement", "no rule with the field's number of points"));
+        // `GaussPoints(Element, nip)` outside the field's own (p) solver
+        // takes the plain rule: an 8-point economic field on a serendipity
+        // quadrilateral meets the 9-point tensor rule, and the projection
+        // reads a ninth value past the element's points.
+        return Err(SolverError::Unsupported(format!(
+            "Ip2DgFieldInElement: a {m}-point field on a {}-point rule of element {}",
+            points.len(),
+            etype.0
+        )));
     }
     // MASS and the basis at the points, the same for each component.
     let mut be = elmer_core::BasisEval::default();
