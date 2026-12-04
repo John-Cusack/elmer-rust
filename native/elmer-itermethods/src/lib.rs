@@ -1,5 +1,6 @@
 //! Elmer's `IterativeMethods.F90` family: BiCGStab(l), GCR and IDR(s) for real
-//! and complex systems, plus Jacobi, Richardson and symmetric Gauss-Seidel.
+//! and complex systems, plus Jacobi, Richardson, symmetric Gauss-Seidel and
+//! the bound-constrained MPRGP.
 //!
 //! Reference: `fem/src/IterativeMethods.F90` (Jacobi `:296`, Richardson `:404`,
 //! BiCGStabl `:577/693`, GCR `:1188/1271`, IDRS `:1481/1590`, complex GCR,
@@ -13,8 +14,8 @@
 //! IDR(s), `min(MaxRounds, Round)` for BiCGStab(l)).
 //!
 //! Not covered: the constraint-matrix extension of the real methods (the caller
-//! passes a block operator and preconditioner over the extended unknowns), MPRGP,
-//! and the HUTI methods (`elmer-krylov`).
+//! passes a block operator and preconditioner over the extended unknowns) and
+//! the HUTI methods (`elmer-krylov`).
 #![forbid(unsafe_code)]
 // Index loops mirror the Fortran, and `!(x > 0.0)` is the NaN-catching test it
 // uses on purpose.
@@ -24,6 +25,7 @@ mod bicgstabl;
 mod config;
 mod gcr;
 mod idrs;
+mod mprgp;
 mod ops;
 mod rng;
 mod scalar;
@@ -34,6 +36,7 @@ pub use bicgstabl::BiCgStabL;
 pub use config::{IterMethod, IterMethodsConfig, PseudoComplex, RobustConfig};
 pub use gcr::Gcr;
 pub use idrs::Idrs;
+pub use mprgp::Mprgp;
 pub use rng::{even_random, even_random_r4, initialize_random_seed};
 pub use scalar::IterScalar;
 pub use stationary::{Jacobi, Richardson, Sgs};

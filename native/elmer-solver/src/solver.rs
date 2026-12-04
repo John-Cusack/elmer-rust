@@ -2531,6 +2531,8 @@ impl<'a> SolverCtx<'a> {
         let id = slot
             .variable
             .ok_or_else(|| SolverError::fatal("DefaultSolve", "solver has no variable"))?;
+        // The bound of an MPRGP solve (`Var % LowerLimit` / `UpperLimit`).
+        let lim = slot.limiter.as_ref().and_then(|l| l.mprgp_bound());
         let p = &slot.params;
         // The preconditioner of a matrix's first solve is computed whatever
         // `Linear System Precondition Recompute` and friends say; a later
@@ -2756,6 +2758,7 @@ impl<'a> SolverCtx<'a> {
                 alias: None,
                 precond: None,
                 prec_values: None,
+                limits: None,
             };
             // The collection matrix's `ExtraDOFs` for the `Edge Basis` ILU.
             let pe;
@@ -2832,6 +2835,7 @@ impl<'a> SolverCtx<'a> {
                 alias: if eliminate { None } else { block_plan.as_ref().and_then(|b| b.alias()) },
                 precond: None,
                 prec_values: prec_values.as_deref(),
+                limits: lim.as_ref().map(|(c, u)| (&c[..], *u)),
             };
             if eliminate {
                 // SolveCore.F90:3188-3192: the procedure solves and computes
@@ -3039,6 +3043,9 @@ pub(crate) struct BlockEnv<'a> {
     /// `A % PrecValues` on the matrix's pattern: the preconditioner of a
     /// complex system is built from it ([`crate::loads::AssemblyState::prec`]).
     pub prec_values: Option<&'a [f64]>,
+    /// The bound MPRGP takes (`Linear System Limiter`): the variable's
+    /// lower limits, else its upper ones (`true`).
+    pub limits: Option<(&'a [f64], bool)>,
 }
 
 /// The kept preconditioner of [`BlockEnv::precond`].
@@ -3209,7 +3216,7 @@ pub fn solve_other_matrix(
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
         return Ok(true);
     }
-    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None };
+    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None, limits: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
@@ -3349,6 +3356,11 @@ pub(crate) fn solve_linear(
             }
             r
         } else {
+            if p.string("linear system solver").is_none_or(|s| elmer_core::normalize_key(s) == "iterative")
+                && p.string("linear system iterative method").is_some_and(|m| elmer_core::normalize_key(m) == "mprgp")
+            {
+                return mprgp(block, p, matrix, b, x, scaling, log, comm);
+            }
             // `Linear System Preconditioning = multigrid` with `MG Method =
             // algebraic`: the Krylov method with the AMG cycle as its
             // preconditioner (`MultigridPrec`), built here as the registry's
@@ -3434,6 +3446,55 @@ pub(crate) fn solve_linear(
         }
         solved
     }
+}
+
+/// `itermethod_mprgp` (IterativeMethods.F90:1946) through IterSolve, on
+/// the scaled system: the variable's bound scaled as its values are
+/// (`cser / (DiagScaling * RhsScaling)`), no preconditioner; then
+/// BackScaleLinearSystem.
+#[allow(clippy::too_many_arguments)]
+fn mprgp(
+    block: &BlockEnv<'_>,
+    p: &ParamMap,
+    matrix: &mut elmer_core::CsrMatrix<f64>,
+    b: &mut [f64],
+    x: &mut [f64],
+    scaling: Option<elmer_sparse::RowScaling>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
+    let r = (|| {
+        if comm.size() > 1 {
+            return Err(SolverError::Unsupported("MPRGP in parallel".into()));
+        }
+        if p.string("linear system preconditioning").is_some_and(|m| elmer_core::normalize_key(m) != "none") {
+            return Err(SolverError::Unsupported("MPRGP with a preconditioner".into()));
+        }
+        let (c, upper) = block.limits.ok_or_else(|| SolverError::fatal("itermethod_mprgp", "No limits found"))?;
+        let mut c = c.to_vec();
+        if let Some(rs) = &scaling {
+            if rs.method() != elmer_sparse::ScalingMethod::Diagonal {
+                return Err(SolverError::Unsupported("MPRGP with a scaling other than the diagonal one".into()));
+            }
+            for (ci, d) in c.iter_mut().zip(rs.diag()) {
+                *ci /= d * rs.rhs_scaling();
+            }
+        }
+        let cfg = elmer_itermethods::IterMethodsConfig::from_params(p)?;
+        let a = crate::matvec::ElmerMatvec::new(matrix, block.ndeg);
+        let mut solver = elmer_itermethods::Mprgp::new(&cfg, c, upper);
+        let stats = elmer_core::IterativeSolver::solve(&mut solver, &a, &elmer_core::IdentityPrecond, b, x, comm)?;
+        log.info(
+            "MPRGPSolver",
+            &format!("MPRGP finished: iters={}", crate::fortran_fmt::i2s(stats.iterations as i64)),
+            10,
+        );
+        Ok(matches!(stats.status, elmer_core::SolveStatus::Converged))
+    })();
+    if let Some(rs) = scaling {
+        rs.unscale(matrix, Some(b), Some(x));
+    }
+    r
 }
 
 /// The nodes of a condition's `Target Nodes` (1-based in the input), or of
@@ -3530,7 +3591,7 @@ mod eliminate_tests {
         p.insert("Linear System Complex", Value::Logical(true));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None };
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None, limits: None };
         let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
         let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
         assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
@@ -3561,7 +3622,7 @@ mod eliminate_tests {
         p.insert("Linear System Direct Method", Value::Str("umfpack".into()));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None};
+        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None, limits: None };
         let mut x = vec![0.0; n];
         eliminate_dirichlet(&linear, &env, &p, &a, &b, &mut x, false, &NullLogger, &SerialComm).unwrap();
         assert_eq!((x[0], x[n - 1]), (0.5, -0.25));

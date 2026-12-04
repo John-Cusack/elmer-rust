@@ -18,8 +18,10 @@
 //! Limit`), its dof `dofs*(j-1)+k`; limits come from body forces (the bulk
 //! elements) and boundary conditions (the boundary elements).
 //!
-//! Refused: `Linear System Limiter`,
-//! `Apply Limiter Loads After`, the conservative and downstream options,
+//! With `Linear System Limiter` the limits are only gathered for the linear
+//! solver (`PopulateLimiterValues`), and no dof is fixed.
+//!
+//! Refused: `Apply Limiter Loads After`, the conservative and downstream options,
 //! relative tolerances, the global active/passive conditions, given
 //! initial or active sets and `Save Limiter`.
 
@@ -38,14 +40,33 @@ const CALLER: &str = "DetermineSoftLimiter";
 #[derive(Clone, Debug, Default)]
 pub struct LimiterState {
     active: [Vec<bool>; 2],
+    /// `Var % LowerLimit` and `Var % UpperLimit` of `PopulateLimiterValues`.
+    bounds: [Option<Vec<f64>>; 2],
+}
+
+impl LimiterState {
+    /// The bound MPRGP takes (`itermethod_mprgp`): the lower limits if
+    /// there are any, else the upper ones (`true` for upper).
+    pub(crate) fn mprgp_bound(&self) -> Option<(Vec<f64>, bool)> {
+        match &self.bounds {
+            [Some(l), _] => Some((l.clone(), false)),
+            [None, Some(u)] => Some((u.clone(), true)),
+            _ => None,
+        }
+    }
 }
 
 impl SolverCtx<'_> {
     /// `DetermineSoftLimiter(Solver)`: the dofs to fix at their limits.
     pub(crate) fn determine_soft_limiter(&mut self) -> Result<Vec<(u32, f64)>, SolverError> {
         let p = self.params().clone();
+        // DefUtils.F90:6290: a linear solver with limits of its own (MPRGP)
+        // gets the limit values instead.
+        if p.logical("linear system limiter") == Some(true) {
+            self.populate_limiter_values()?;
+            return Ok(Vec::new());
+        }
         for k in [
-            "linear system limiter",
             "apply limiter loads after",
             "apply limiter conservative add after iterations",
             "apply limiter conservative remove after iterations",
@@ -246,5 +267,70 @@ impl SolverCtx<'_> {
             self.sim.slots[self.slot].limiter = Some(state);
         }
         Ok(fixed)
+    }
+
+    /// `PopulateLimiterValues(Solver)` (SolverBasics.F90:1169): for each
+    /// component and direction with a `<name> Lower Limit` / `<name> Upper
+    /// Limit` in a body force or boundary condition, the dof's tightest
+    /// limit over the elements that give one (bulk elements through their
+    /// body's `Body Force`, boundary elements through their BC), the other
+    /// dofs at `-+1/EPSILON`. Kept over the calls, as the Fortran keeps the
+    /// variable's arrays.
+    fn populate_limiter_values(&mut self) -> Result<(), SolverError> {
+        const C: &str = "PopulateLimiterValues";
+        let id = self.sim.slots[self.slot].variable.ok_or_else(|| SolverError::fatal(C, "solver has no variable"))?;
+        let (name, dofs, totsize) = {
+            let v = self.sim.vars.by_id(id);
+            (v.name.clone(), v.dofs, v.values.len())
+        };
+        let comp_names: Vec<String> =
+            if dofs == 1 { vec![name.clone()] } else { (1..=dofs).map(|k| format!("{name} {k}")).collect() };
+        let bigval = 1.0 / f64::EPSILON;
+        let nb = self.mesh.n_bulk();
+        let n_all = nb + self.mesh.n_boundary();
+        let mut state = self.sim.slots[self.slot].limiter.take().unwrap_or_default();
+        let r = (|| {
+            for upper in [0usize, 1] {
+                for (dof, cname) in comp_names.iter().enumerate() {
+                    let limit_name = format!("{cname} {} limit", if upper == 0 { "lower" } else { "upper" });
+                    let model = &self.sim.model;
+                    let any_bc = model.boundary_conditions.iter().any(|b| b.get(&limit_name).is_some());
+                    let any_bf = model.body_forces.iter().any(|b| b.get(&limit_name).is_some());
+                    if !(any_bc || any_bf) {
+                        continue;
+                    }
+                    self.info(C, &format!("Populating limit: {limit_name}"), 10);
+                    let fill = if upper == 0 { -bigval } else { bigval };
+                    let vals = state.bounds[upper].get_or_insert_with(Vec::new);
+                    if vals.len() != totsize {
+                        *vals = vec![fill; totsize];
+                    }
+                    let first = if any_bf { 0 } else { nb };
+                    let last = if any_bc { n_all } else { nb };
+                    for t in first..last {
+                        let e = ElemId(t as u32);
+                        let entity = if t < nb {
+                            let Some(body) = self.sim.model.body_of_tag(self.mesh.element(e).tag) else { continue };
+                            let Some(bf) = self.sim.model.body_params(body).and_then(|b| b.body_force).cloned() else { continue };
+                            bf
+                        } else {
+                            let Some(bc) = self.sim.model.bc_of_tag(self.mesh.element(e).tag) else { continue };
+                            self.sim.model.boundary_conditions[bc - 1].clone()
+                        };
+                        let Some(lim) = self.real_at_nodes(&entity, &limit_name, e)? else { continue };
+                        let nodes = self.mesh.element(e).nodes.to_vec();
+                        let vals = state.bounds[upper].as_mut().expect("made above");
+                        for (i, &node) in nodes.iter().enumerate() {
+                            let Some(slot) = self.sim.vars.by_id(id).slot(node) else { continue };
+                            let ind = slot * dofs + dof;
+                            vals[ind] = if upper == 0 { vals[ind].max(lim[i]) } else { vals[ind].min(lim[i]) };
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.sim.slots[self.slot].limiter = Some(state);
+        r
     }
 }
