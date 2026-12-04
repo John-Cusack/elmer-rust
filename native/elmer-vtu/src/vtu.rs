@@ -197,6 +197,17 @@ pub(crate) fn select(
         return Err(invalid("Vtu Part Collection needs VtuOptions::geometry"));
     }
 
+    // `Mask Name` (SaveUtils.F90:494-512): a bulk element's tag is its body,
+    // a boundary element's its boundary condition (0 for none: no hit).
+    let mask = match opts.mask_name(mesh.dim()) {
+        None => None,
+        Some(name) => Some(
+            opts.mask_hits
+                .iter()
+                .find(|h| h.name == name)
+                .ok_or_else(|| invalid(format!("Mask Name {name} without its MaskHits")))?,
+        ),
+    };
     let mut elems = Vec::new();
     let mut used = vec![false; mesh.n_nodes()];
     for e in 0..total {
@@ -216,6 +227,13 @@ pub(crate) fn select(
         }
         if el.etype.0 < 200 {
             continue;
+        }
+        if let Some(h) = mask {
+            let hits = if boundary { &h.bc } else { &h.body };
+            let hit = usize::try_from(el.tag).ok().and_then(|t| t.checked_sub(1)).and_then(|i| hits.get(i));
+            if hit != Some(&true) {
+                continue;
+            }
         }
         let m = if opts.save_linear {
             written_node_count(el.etype, true)

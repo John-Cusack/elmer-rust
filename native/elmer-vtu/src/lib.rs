@@ -32,7 +32,7 @@ pub use collection::{
     pvd_time, render_pvd, render_pvtu, write_pvd, write_pvtu, PvdEntry,
 };
 pub use naming::{vtu_file_name, VtuNaming};
-pub use options::{DgLayout, FileIndexer, GeometryIds, VtuOptions};
+pub use options::{DgLayout, FileIndexer, GeometryIds, MaskHits, VtuOptions};
 pub use post_file::{
     post_file_solver, result_output_formats, result_output_prefix, OutputFormats,
 };

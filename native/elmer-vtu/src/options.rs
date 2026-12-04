@@ -17,9 +17,6 @@ const UNSUPPORTED_TRUE: &[&str] = &[
 ];
 const UNSUPPORTED_PRESENT: &[&str] = &[
     "mask variable",
-    "mask name",
-    "2d mask name",
-    "3d mask name",
     "mask condition",
     "active eigenmodes",
     "number of eigenmodes",
@@ -174,6 +171,11 @@ pub struct VtuOptions {
     pub scaling_revert: bool,
     /// Unsupported keywords found in the section; writers refuse these.
     pub unsupported: Vec<String>,
+    /// `Mask Name`, `2D Mask Name` and `3D Mask Name`, as given.
+    pub mask_names: [Option<String>; 3],
+    /// What each of [`VtuOptions::mask_names`] selects, supplied by the
+    /// caller from the model ([`MaskHits`]).
+    pub mask_hits: Vec<MaskHits>,
     /// `Discontinuous Galerkin` / `Discontinuous Bodies`: points per element
     /// or per body, with DG fields as point data (when a saved field is DG or
     /// integration-point, `CheckAnyDGField`). Needs [`VtuOptions::dg_layout`].
@@ -190,6 +192,19 @@ pub struct VtuOptions {
     /// Lagrange cells (`GetLagrangeIndexes` order, not reordered for VTK)
     /// with the fields on their points.
     pub lagrange_degree: usize,
+}
+
+/// The bodies and boundary conditions a `Mask Name` keyword selects
+/// (GenerateSaveMask, SaveUtils.F90:494-512): a body whose body force, else
+/// whose equation, has it true; a boundary condition that has it true.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskHits {
+    /// The keyword, as given.
+    pub name: String,
+    /// By 1-based body id less one.
+    pub body: Vec<bool>,
+    /// By 1-based boundary condition id less one.
+    pub bc: Vec<bool>,
 }
 
 /// `Element % DGIndexes` of every bulk and boundary element (0-based,
@@ -238,6 +253,8 @@ impl Default for VtuOptions {
             geometry: None,
             scaling_revert: false,
             unsupported: Vec::new(),
+            mask_names: [None, None, None],
+            mask_hits: Vec::new(),
             discontinuous_galerkin: false,
             discontinuous_bodies: false,
             average_within_materials: true,
@@ -338,7 +355,23 @@ impl VtuOptions {
             }
         }
         o.lagrange_degree = p.integer("lagrange element degree").unwrap_or(0).max(0) as usize;
+        for (slot, k) in o.mask_names.iter_mut().zip(["mask name", "2d mask name", "3d mask name"]) {
+            *slot = p.string(k).map(str::to_string);
+        }
         o
+    }
+
+    /// The mask name `GenerateSaveMask` uses on a mesh of dimension `dim`
+    /// (SaveUtils.F90:384-396): `2D Mask Name` on a 2D mesh, `3D Mask
+    /// Name` on a 3D one, else `Mask Name`. `Mask Variable` takes
+    /// precedence over all of them but is refused.
+    pub fn mask_name(&self, dim: usize) -> Option<&str> {
+        let by_dim = match dim {
+            2 => self.mask_names[1].as_deref(),
+            3 => self.mask_names[2].as_deref(),
+            _ => None,
+        };
+        by_dim.or(self.mask_names[0].as_deref())
     }
 
     /// Resolve `Coordinate Scaling Revert`, which reads `Coordinate Scaling`
@@ -422,12 +455,15 @@ mod tests {
         p.insert("Vector Field 1", Value::Str("displacement".into()));
         p.insert("Scalar Field 4", Value::Str("skipped: 3 missing".into()));
         p.insert("Discontinuous Galerkin", Value::Logical(true));
+        p.insert("Mask Condition", Value::Str("m".into()));
         p.insert("Mask Name", Value::Str("m".into()));
+        p.insert("3D Mask Name", Value::Str("m3".into()));
         let o = VtuOptions::from_params(&p);
         assert_eq!(o.scalar_fields, ["temperature", "pressure"]);
         assert_eq!(o.vector_fields, ["displacement"]);
         assert!(o.discontinuous_galerkin && !o.discontinuous_bodies && o.average_within_materials);
-        assert_eq!(o.unsupported, ["mask name"]);
+        assert_eq!(o.unsupported, ["mask condition"]);
+        assert_eq!((o.mask_name(2), o.mask_name(3)), (Some("m"), Some("m3")));
     }
 
     #[test]
