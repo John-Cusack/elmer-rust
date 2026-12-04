@@ -77,6 +77,21 @@ impl Particles {
         self.face = vec![0; n];
     }
 
+    /// `AllocateParticles` growing to `n` particles: the existing ones keep
+    /// their data, the new slots are as [`Particles::allocate`] leaves them.
+    pub fn grow(&mut self, n: usize) {
+        self.coord.resize(n, [0.0; 3]);
+        self.velo.resize(n, [0.0; 3]);
+        self.force.resize(n, [0.0; 3]);
+        self.prev_coord.resize(n, [0.0; 3]);
+        self.status.resize(n, PARTICLE_ALLOCATED);
+        self.element.resize(n, 0);
+        self.face.resize(n, 0);
+        for v in &mut self.vars {
+            v.values.resize(n, 0.0);
+        }
+    }
+
     /// `DeleteLostParticles`: packs the particles that are not lost.
     pub fn delete_lost(&mut self) {
         let prev = self.number;

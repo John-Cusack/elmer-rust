@@ -61,6 +61,95 @@ fn real_array(p: &ParamMap, k: &str) -> Option<(usize, usize, Vec<f64>)> {
     }
 }
 
+/// `Number Of Particle Groups` (0 without the keyword).
+fn groups(p: &ParamMap) -> usize {
+    int_of(p, "number of particle groups").unwrap_or(0).max(0) as usize
+}
+
+/// The keywords `InitializeParticles` may take from a `groupN:` namespace
+/// in this port; any other `groupN:` keyword is refused.
+const GROUP_KEYS: &[&str] = &[
+    "number of particles",
+    "coordinate initialization method",
+    "initial velocity",
+    "min initial coordinate 1",
+    "min initial coordinate 2",
+    "min initial coordinate 3",
+    "max initial coordinate 1",
+    "max initial coordinate 2",
+    "max initial coordinate 3",
+    "wall particle radius",
+    "particle cell radius",
+    "particle cell size",
+    "particle radius",
+];
+
+/// `ListPushNameSpace('groupN:')` over the solver section: the
+/// `groupN: <key>` entries override `<key>`.
+fn group_namespace(p: &ParamMap, group: usize) -> ParamMap {
+    let mut ns = p.clone();
+    let prefix = format!("group{group}:");
+    for (k, v) in &p.0 {
+        if let Some(rest) = k.strip_prefix(&prefix) {
+            ns.insert(rest.trim(), v.clone());
+        }
+    }
+    ns
+}
+
+/// Groups as far as ported: each group initialised from its own namespace
+/// with `AppendParticles`, and the per-group particle properties
+/// (`Particle Mass`, ... read as arrays when there is more than one group)
+/// given as a single value, so the group never changes a particle's motion.
+fn check_groups(ctx: &SolverCtx<'_>, p: &ParamMap) -> Result<(), SolverError> {
+    let n = groups(p);
+    for k in p.0.keys() {
+        let Some(rest) = k.strip_prefix("group") else {
+            continue;
+        };
+        let Some((num, key)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(g) = num.trim().parse::<usize>() else {
+            continue;
+        };
+        if g == 0 || g > n || !GROUP_KEYS.contains(&key.trim()) {
+            return Err(unsupported(&format!("the keyword '{k}'")));
+        }
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    for k in ["set particle group by domain", "set particle group by condition", "particle save group"] {
+        if p.get(k).is_some_and(|v| *v != Value::Logical(false)) {
+            return Err(unsupported(k));
+        }
+    }
+    if n > 1 {
+        for k in [
+            "particle mass",
+            "particle damping",
+            "particle radius",
+            "particle charge",
+            "particle drag coefficient",
+        ] {
+            match p.get(k) {
+                None => {}
+                Some(Value::Real { data, .. }) if data.len() == 1 => {}
+                Some(_) => return Err(unsupported(&format!("'{k}' other than one value with particle groups"))),
+            }
+        }
+    }
+    let model = &ctx.sim.model;
+    for name in ["particle distance integral", "particle time integral"] {
+        let src = format!("{name} source");
+        if model.body_forces.iter().any(|b| b.get(&src).is_some()) {
+            return Err(unsupported(&format!("'{src}' with particle groups")));
+        }
+    }
+    Ok(())
+}
+
 /// One particle-to-field operator (`Field i`).
 #[derive(Clone)]
 struct ActiveField {
@@ -236,8 +325,8 @@ fn element_real_at(
 impl Solver for ParticleDynamics {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let p = ctx.params().clone();
+        check_groups(ctx, &p)?;
         for k in [
-            "number of particle groups",
             "particle particle collision",
             "particle particle contact",
             "box particle collision",
@@ -347,7 +436,17 @@ impl Solver for ParticleDynamics {
             if self.particle_to_field {
                 self.field_reset = flag(&p, "particle to field reset");
             }
-            self.initialize_particles(ctx, &p)?;
+            let n = groups(&p);
+            if n > 0 {
+                // `Default Group` and the group-by-domain/condition branches
+                // are refused in `check_groups`.
+                for g in 1..=n {
+                    ctx.info(CALLER, &format!("Initializing particles in group {g}"), 5);
+                    self.initialize_particles(ctx, &group_namespace(&p, g), true)?;
+                }
+            } else {
+                self.initialize_particles(ctx, &p, false)?;
+            }
             self.located = false;
             if flag(&p, "particle distance") {
                 self.particles.var_create("particle distance");
@@ -438,11 +537,14 @@ impl ParticleDynamics {
         Ok(())
     }
 
-    /// `InitializeParticles` without groups, masks or weights.
+    /// `InitializeParticles` without masks or weights; `append`
+    /// (`AppendParticles`, one group) adds the new particles after the
+    /// existing ones.
     fn initialize_particles(
         &mut self,
         ctx: &SolverCtx<'_>,
         p: &ParamMap,
+        append: bool,
     ) -> Result<(), SolverError> {
         const C: &str = "InitializeParticles";
         let dim = self.particles.dim;
@@ -503,10 +605,16 @@ impl ParticleDynamics {
         }
         ctx.info(C, &format!("Number of Particles: {new}"), 6);
         let pt = &mut self.particles;
-        pt.allocate(new);
-        pt.number = new;
+        let offset = if append { pt.number } else { 0 };
+        let last = offset + new;
+        if append {
+            pt.grow(last);
+        } else {
+            pt.allocate(last);
+        }
+        pt.number = last;
         if method == "box random" {
-            for k in 0..new {
+            for k in offset..last {
                 let mut c = [0.0f64; 3];
                 for j in 0..dim {
                     c[j] = minc[j] + (maxc[j] - minc[j]) * elmer_itermethods::even_random();
@@ -515,7 +623,7 @@ impl ParticleDynamics {
             }
         } else {
             ctx.info(C, "Initializing particles in a grid", 10);
-            let mut k = 0;
+            let mut k = offset;
             for ix in 1..=nx {
                 for iy in 1..=ny {
                     for iz in 1..=nz {
@@ -537,7 +645,7 @@ impl ParticleDynamics {
                 ));
             }
             if rows == 1 {
-                for v in pt.velo.iter_mut() {
+                for v in pt.velo[offset..last].iter_mut() {
                     v[..dim].copy_from_slice(&data[..dim]);
                 }
             } else if rows != new {
@@ -546,12 +654,12 @@ impl ParticleDynamics {
                     "Wrong number of particles in Initial Velocity",
                 ));
             } else {
-                for (i, v) in pt.velo.iter_mut().enumerate() {
+                for (i, v) in pt.velo[offset..last].iter_mut().enumerate() {
                     v[..dim].copy_from_slice(&data[i * dim..(i + 1) * dim]);
                 }
             }
         }
-        for s in pt.status.iter_mut() {
+        for s in pt.status[offset..last].iter_mut() {
             *s = PARTICLE_INITIATED;
         }
         pt.prev_coord = pt.coord.clone();
@@ -1148,5 +1256,44 @@ impl ParticleDynamics {
             var.values.iter_mut().for_each(|x| *x = nrm);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ListPushNameSpace('group2:')`: the group's own keywords win, the
+    /// others fall back to the section's.
+    #[test]
+    fn group_namespace_overrides_the_section() {
+        let mut p = ParamMap::default();
+        p.insert("number of particles", Value::Integer(vec![100]));
+        p.insert("coordinate initialization method", Value::Str("box random".into()));
+        p.insert("group2: number of particles", Value::Integer(vec![30]));
+        let ns = group_namespace(&p, 2);
+        assert_eq!(int_of(&ns, "number of particles"), Some(30));
+        assert_eq!(ns.string("coordinate initialization method"), Some("box random"));
+        assert_eq!(int_of(&group_namespace(&p, 1), "number of particles"), Some(100));
+        assert_eq!(groups(&p), 0);
+    }
+
+    /// `AllocateParticles` with `AppendParticles`: the first group keeps
+    /// its particles and variables when the second is added.
+    #[test]
+    fn grow_keeps_the_existing_particles() {
+        let mut pt = Particles::default();
+        pt.allocate(2);
+        pt.coord[1] = [1.0, 2.0, 0.0];
+        pt.status[1] = PARTICLE_INITIATED;
+        pt.number = 2;
+        let v = pt.var_create("weight");
+        pt.vars[v].values[1] = 3.0;
+        pt.grow(5);
+        assert_eq!(pt.coord.len(), 5);
+        assert_eq!(pt.coord[1], [1.0, 2.0, 0.0]);
+        assert_eq!(pt.status[1], PARTICLE_INITIATED);
+        assert_eq!(pt.status[4], crate::particles::PARTICLE_ALLOCATED);
+        assert_eq!(pt.vars[v].values, vec![0.0, 3.0, 0.0, 0.0, 0.0]);
     }
 }

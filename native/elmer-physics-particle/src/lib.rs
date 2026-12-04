@@ -7,7 +7,12 @@
 //! box, with path integrals of body-force sources and the particle data
 //! summed to nodal `Particle <field>` variables (`Particle To Field`).
 //!
-//! Refused: groups, collisions and contacts, walls and the particle
+//! `Number Of Particle Groups` initialises each group from its own
+//! `groupN:` namespace, appended in group order; the per-group particle
+//! properties must then be single values, and groups set by domain or by
+//! condition are refused.
+//!
+//! Refused: collisions and contacts, walls and the particle
 //! boundary conditions, scattering, Runge-Kutta, variable particle steps,
 //! velocity fields (drag), release schedules, masks and weights, the other
 //! initialisation methods, `Output Interval` (SaveParticleData in the
