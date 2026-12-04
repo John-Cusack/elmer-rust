@@ -12,12 +12,12 @@
 //! the triangle inequality; `Dummy Distance Computation` takes `distcomp0`,
 //! the least squared distance by brute force.
 //!
-//! The shift: pristine Elmer moves the origin by `(2c - 1)` times the
-//! coordinate ranges with `c` from `RANDOM_NUMBER`, unseeded, so a fresh
-//! random shift each run (libgfortran seeds from the OS). The shift only
-//! decides the search order; the nearest point is the same, and the
-//! squared distances differ from the unshifted ones by the rounding of the
-//! shifted coordinates. This port takes `c = 1/2`, no shift.
+//! The shift: the origin moves by `(2c - 1)` times the coordinate ranges,
+//! `c` three draws of `RANDOM_NUMBER` from the run's stream, which
+//! ElmerSolver seeds with `Random Number Seed` (314159265 by default,
+//! `InitializeRandomSeed`); [`elmer_solver::even_random`] is that stream.
+//! The distances are measured from the shifted coordinates, so their
+//! rounding depends on it.
 //!
 //! Refused: a partitioned run (the `MPI_ALLREDUCE` of the known points).
 
@@ -273,7 +273,11 @@ impl Solver for DistanceSolver1 {
         let xyz: Vec<[f64; 3]> = (0..n as u32).map(|k| ctx.mesh.coord(k)).collect();
         let p: Vec<[f64; 3]> = known.aperm.iter().map(|&j| xyz[j]).collect();
         let bd: Vec<f64> = known.aperm.iter().map(|&j| known.bdist[j]).collect();
-        let at_nodes = if dummy { distcomp0(&xyz, &known, &p) } else { distcomp(&xyz, &known, &p, &bd, [0.5; 3]) };
+        let at_nodes = if dummy { distcomp0(&xyz, &known, &p) } else {
+            // CALL RANDOM_NUMBER(c), c(1:3) in order.
+            let c: [f64; 3] = std::array::from_fn(|_| elmer_solver::even_random());
+            distcomp(&xyz, &known, &p, &bd, c)
+        };
 
         let var = ctx.sim.vars.get_mut(&name).ok_or_else(|| SolverError::NoVariable(name.clone()))?;
         // distcomp0 starts from HUGE everywhere; distcomp writes the nodes.
