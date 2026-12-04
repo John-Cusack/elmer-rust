@@ -105,9 +105,6 @@ pub fn prepare_vtu_output(
         if !parallel {
             opts.unsupported.retain(|u| u != "skip halo elements" && u != "save halo elements only");
         }
-        if opts.time_collection || opts.part_collection {
-            opts.unsupported.push("vtu time/part collection (.pvd)".into());
-        }
         // ResultOutputSolver.F90:349: the solver's norm becomes
         // `AscBinCompareNorm(Reference Values)`, a pseudonorm of the written
         // data ([`asc_bin_sums`]), reproduced for one binary serial piece.
@@ -141,6 +138,13 @@ pub fn prepare_vtu_output(
                 opts.unsupported.push("Eigen Vector Component other than re".into());
             }
         }
+        // VtuOutputSolver.F90:652: the `.pvd` collections, serially and
+        // without the pseudonorm or Lagrange points.
+        if (opts.time_collection || opts.part_collection)
+            && (parallel || mode_files || opts.lagrange_degree > 0 || params.get("reference values").is_some())
+        {
+            opts.unsupported.push("vtu time/part collection (.pvd) in parallel, with mode files, Lagrange points or Reference Values".into());
+        }
         if opts.lagrange_degree > 0 {
             // The displaced-coordinate, discontinuous and mode paths are not
             // ported with Lagrange points.
@@ -156,7 +160,7 @@ pub fn prepare_vtu_output(
         if opts.output_file_name.contains('/') {
             return Err(SolverError::Unsupported(format!("Solver {id}: a directory in the VTU output file name")));
         }
-        if opts.save_geometry_ids {
+        if opts.save_geometry_ids || opts.part_collection {
             opts = opts.with_geometry(geometry(model));
         }
         let dir = match params
@@ -268,7 +272,7 @@ impl VtuOutput {
     /// The solver to install in this output's slot; it appends each file it
     /// writes to `written`.
     pub fn into_solver(self, written: Arc<Mutex<Vec<PathBuf>>>) -> VtuSolver {
-        VtuSolver { out: self, indexer: FileIndexer::new(), written, part: 0, parts: 1 }
+        VtuSolver { out: self, indexer: FileIndexer::new(), written, part: 0, parts: 1, pvd: Vec::new() }
     }
 }
 
@@ -280,6 +284,8 @@ pub struct VtuSolver {
     /// This rank and the number of ranks writing pieces (`Part`, `ParEnv % PEs`).
     part: usize,
     parts: usize,
+    /// The `DataSet`s of the `.pvd` so far (`WritePvdFile`'s saved lines).
+    pvd: Vec<elmer_vtu::PvdEntry>,
 }
 
 impl VtuSolver {
@@ -291,6 +297,58 @@ impl VtuSolver {
         self.part = part;
         self.parts = parts;
         self
+    }
+
+    /// `Vtu Time Collection` / `Vtu Part Collection` (VtuOutputSolver.F90:
+    /// 446-680): one `.vtu` per group (each body, then each BC, named after
+    /// its `Name`, else `Body<i>` / `BC<i>`; only the time collection's one
+    /// group 0 without parts), none for a group without nodes, and after
+    /// each written file a `DataSet` in `<base>.pvd`, which keeps the lines
+    /// of every visit.
+    fn write_collection(
+        &mut self,
+        ctx: &SolverCtx<'_>,
+        mesh: &dyn MeshView,
+        variables: &dyn FieldSource,
+        opts: &VtuOptions,
+        naming: &VtuNaming,
+        index: i32,
+    ) -> Result<(), SolverError> {
+        let model = &ctx.sim.model;
+        let groups: Vec<usize> =
+            if opts.part_collection { (1..=model.bodies.len() + model.boundary_conditions.len()).collect() } else { vec![0] };
+        let time = ctx.sim.vars.scalar("time").unwrap_or(0.0);
+        let dt = ctx.sim.vars.scalar("timestep size").unwrap_or(0.0);
+        let pvd = self.out.dir.join(format!("{}.pvd", opts.output_file_name));
+        for g in groups {
+            let mut naming = naming.clone();
+            if g > 0 {
+                let nb = model.bodies.len();
+                naming.group_name = Some(if g <= nb {
+                    model.bodies[g - 1].string("name").map_or_else(|| format!("Body{g}"), |n| n.trim().to_string())
+                } else {
+                    model.boundary_conditions[g - nb - 1].string("name").map_or_else(|| format!("BC{}", g - nb), |n| n.trim().to_string())
+                });
+            }
+            let group = (g > 0).then_some(g);
+            let Some(bytes) = elmer_vtu::render_vtu(mesh, variables, opts, group)? else { continue };
+            let path = self.out.dir.join(naming.file_name(&opts.output_file_name, ".vtu", index, None, false));
+            std::fs::write(&path, &bytes)?;
+            self.written.lock().unwrap().push(path);
+            self.pvd.push(elmer_vtu::PvdEntry {
+                timestep: elmer_vtu::pvd_time(time, dt, opts),
+                group: g,
+                file: naming.file_name(&opts.output_file_name, ".vtu", index, None, true),
+            });
+            elmer_vtu::write_pvd(&pvd, &self.pvd)?;
+        }
+        if !self.pvd.is_empty() {
+            let mut w = self.written.lock().unwrap();
+            if !w.contains(&pvd) {
+                w.push(pvd);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -472,7 +530,7 @@ impl VtuSolver {
 }
 
 impl Solver for VtuSolver {
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, _transient: bool) -> Result<(), SolverError> {
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
         if self.out.mode_files {
             return self.write_mode_files(ctx);
         }
@@ -497,6 +555,18 @@ impl Solver for VtuSolver {
         if let Some((enforce_vectors, dim)) = self.out.auto_fields {
             let saving = fields_for_saving(&ctx.sim.vars, enforce_vectors, dim)?;
             apply_saving(&mut owned, saving, &ctx.sim.model.solvers[self.out.index]);
+        }
+        // VtuOutputSolver.F90:435: a time collection needs the file index
+        // and a transient run.
+        if owned.time_collection {
+            if owned.no_fileindex {
+                ctx.warn("VtuOutputSolver", "Vtu time collection cannot work without file indexes");
+                owned.no_fileindex = false;
+            }
+            if !transient {
+                ctx.warn("VtuOutputSolver", "Vtu time collection requires a transient simulation!");
+                owned.time_collection = false;
+            }
         }
         prepare_discontinuous(ctx, &mut owned)?;
         let mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
@@ -541,6 +611,9 @@ impl Solver for VtuSolver {
             Some((m, f)) => (m, f),
             None => (&mapped, variables),
         };
+        if opts.time_collection || opts.part_collection {
+            return self.write_collection(ctx, mapped, variables, opts, &naming, index);
+        }
         let Some(reference) = self.out.reference else {
             elmer_vtu::write_vtu(&path, mapped, variables, opts)?;
             self.written.lock().unwrap().push(path);
