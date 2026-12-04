@@ -111,7 +111,9 @@ impl SolverCtx<'_> {
             let sys = self.sim.slots[self.slot].system.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "no system"))?;
             let x = &self.sim.vars.by_id(id).values;
             let mut t = vec![0.0; sys.matrix.nrows];
-            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, 0, x, &mut t);
+            // `MatrixVectorMultiply` of a matrix CreateMatrix made with
+            // `Ndeg = DOFs`: the blocked product for a vector variable.
+            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, dofs, x, &mut t);
             for (ti, bi) in t.iter_mut().zip(&sys.rhs) {
                 *ti -= bi;
             }

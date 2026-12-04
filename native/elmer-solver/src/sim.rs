@@ -1494,10 +1494,17 @@ impl Simulation {
         let with_halo = if dg_halo { self.active_with_halo(slot, mesh) } else { Vec::new() };
         let layout_active: &[ElemId] = if dg_halo { &with_halo } else { &slot.active };
         let layout: Option<Arc<dyn crate::SolverDofs>> = match &self.backends.dofs {
-            Some(b) => b
-                .for_solver_id(mesh, &self.model, slot.id, &slot.params, layout_active, spec.dofs)
-                .transpose()?
-                .map(Arc::from),
+            Some(b) => {
+                let asm = self.backends.assembly.as_deref();
+                let topology = |list: &mut elmer_assembly::ListMatrix, reorder: &[u32]| {
+                    if let Some(a) = asm {
+                        a.add_topology(list, reorder);
+                    }
+                };
+                b.for_solver_id_with_topology(mesh, &self.model, slot.id, &slot.params, layout_active, spec.dofs, &topology)
+                    .transpose()?
+                    .map(Arc::from)
+            }
             None => None,
         };
         let conforming = slot.params.logical("apply conforming bcs") == Some(true);
@@ -1508,7 +1515,13 @@ impl Simulation {
                     slot.id
                 )))
             }
-            (Some(d), _) => d.perm(),
+            (Some(d), asm) => {
+                let perm = d.perm();
+                if let (Some(a), Some(v)) = (asm, slot.params.string("variable")) {
+                    a.record_perm(v, &perm.perm);
+                }
+                perm
+            }
             // CreateMatrix: no bandwidth optimisation for conforming BCs.
             (None, Some(b)) if conforming => b.build_perm(mesh, &slot.active, false),
             (None, Some(_)) => {

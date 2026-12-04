@@ -15,6 +15,11 @@ use elmer_core::{
 use elmer_expr::UdfRegistry;
 
 use crate::error::SolverError;
+
+/// Extra couplings added to a solver's matrix graph before the bandwidth
+/// optimisation, given the initial permutation (`MakeListMatrix`'s
+/// projector connections, see [`AssemblyBackend::add_topology`]).
+pub type Topology<'a> = &'a dyn Fn(&mut elmer_assembly::ListMatrix, &[u32]);
 use crate::model::Model;
 
 /// A dof permutation for one solver: `perm[node]` is the slot or
@@ -156,6 +161,24 @@ pub trait DofsBackend: Send + Sync {
         let _ = solver_id;
         self.for_solver(mesh, model, solver, active, dofs)
     }
+
+    /// [`for_solver_id`](Self::for_solver_id) with `topology` added to the
+    /// matrix graph before the bandwidth optimisation. The default ignores
+    /// it.
+    #[allow(clippy::too_many_arguments)]
+    fn for_solver_id_with_topology(
+        &self,
+        mesh: &dyn MeshView,
+        model: &Model,
+        solver_id: usize,
+        solver: &ParamMap,
+        active: &[ElemId],
+        dofs: usize,
+        topology: Topology<'_>,
+    ) -> Option<Result<Box<dyn SolverDofs>, SolverError>> {
+        let _ = topology;
+        self.for_solver_id(mesh, model, solver_id, solver, active, dofs)
+    }
 }
 
 /// A matrix row set as a whole: `ZeroRow(A, row)`, then each `(col,
@@ -224,6 +247,15 @@ pub trait AssemblyBackend: Send + Sync {
     /// [`Self::build_perm_for`] with Elmer's permutation size `Ndeg` when it
     /// exceeds the node count (p dofs of other solvers on the mesh). The
     /// default ignores it.
+    /// Couplings this backend adds to a matrix graph built elsewhere (a p
+    /// solver's, from `elmer-pdofs`), `reorder` the initial permutation.
+    /// None by default.
+    fn add_topology(&self, _list: &mut elmer_assembly::ListMatrix, _reorder: &[u32]) {}
+
+    /// The permutation of the solver whose `Variable` keyword is `variable`
+    /// when it was not built here (p dofs). Ignored by default.
+    fn record_perm(&self, _variable: &str, _perm: &[u32]) {}
+
     fn build_perm_ndeg(&self, mesh: &dyn MeshView, active: &[ElemId], params: &ParamMap, _ndeg: usize) -> Result<Perm, SolverError> {
         self.build_perm_for(mesh, active, params)
     }

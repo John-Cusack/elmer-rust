@@ -329,6 +329,23 @@ pub fn create_p_system(
     opts: PermOptions,
     dofs: usize,
 ) -> PSystem {
+    create_p_system_with(pm, defs, global_bubbles, bubbles, active, opts, dofs, None)
+}
+
+/// [`create_p_system`] with `topology` (the periodic projectors'
+/// couplings of `MakeListMatrix`) added to the graph, by the initial
+/// permutation, before the bandwidth optimisation.
+#[allow(clippy::too_many_arguments)]
+pub fn create_p_system_with(
+    pm: &mut PMesh,
+    defs: &ElementDefs,
+    global_bubbles: bool,
+    bubbles: bool,
+    active: &dyn Fn(usize) -> bool,
+    opts: PermOptions,
+    dofs: usize,
+    topology: Option<elmer_solver::backend::Topology<'_>>,
+) -> PSystem {
     update_mesh_maxima(pm, global_bubbles);
     let lay = DofLayout {
         mesh: pm,
@@ -338,7 +355,10 @@ pub fn create_p_system(
     };
     let (perm, _) = initial_permutation(&lay, active);
     let init = Perm::from_perm(perm);
-    let list = list_matrix(&lay, active, &init);
+    let mut list = list_matrix(&lay, active, &init);
+    if let Some(t) = topology {
+        t(&mut list, &init.perm);
+    }
 
     // OptimizeBandwidth, as elmer-assembly's `create_system`.
     let initial = bandwidth(&list) + 1;

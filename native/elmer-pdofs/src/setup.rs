@@ -21,7 +21,7 @@ use elmer_fe_hp::PElementBasis;
 
 use crate::defs::{initial_max_defs, ElementDefs};
 use crate::dofs::DofLayout;
-use crate::perm::{create_p_system, PSystem};
+use crate::perm::{create_p_system_with, PSystem};
 use crate::pmesh::{MatcDegree, PMesh, PMeshOptions, SolverElements};
 use crate::Error;
 
@@ -160,6 +160,19 @@ impl PSetup {
         facts: ModelFacts<'_>,
         dofs: usize,
     ) -> Result<Self, Error> {
+        Self::new_with(mesh, solver, simulation, facts, dofs, None)
+    }
+
+    /// [`PSetup::new`] with `topology` added to the matrix graph before
+    /// the bandwidth optimisation (the periodic projectors' couplings).
+    pub fn new_with(
+        mesh: &dyn MeshView,
+        solver: &dyn Params,
+        simulation: &dyn Params,
+        facts: ModelFacts<'_>,
+        dofs: usize,
+        topology: Option<elmer_solver::backend::Topology<'_>>,
+    ) -> Result<Self, Error> {
         if solver.logical("discontinuous galerkin") == Some(true) {
             return Err(Error::Unsupported("Discontinuous Galerkin".into()));
         }
@@ -250,7 +263,7 @@ impl PSetup {
                 .unwrap_or(false),
         };
         let active = |e: usize| (facts.active)(ElemId(e as u32));
-        let system = create_p_system(&mut pm, &defs, gb, bubbles, &active, opts, dofs);
+        let system = create_p_system_with(&mut pm, &defs, gb, bubbles, &active, opts, dofs, topology);
         Ok(Self {
             mesh: pm,
             defs,

@@ -26,6 +26,9 @@
 //! by [`ns_condensate`]). Legacy bubbles, P2/P1, VMS, compressible models,
 //! porous media, non-newtonian viscosity and free-surface boundaries are
 //! refused instead of approximated.
+//!
+//! [`shallow_water`] ports `ShallowWaterNSSolver` (ShallowWaterNS.F90) on p
+//! elements.
 #![forbid(unsafe_code)]
 
 pub mod boundary;
@@ -39,6 +42,7 @@ pub mod adv_react;
 pub mod parstokes;
 pub mod poisson_dg;
 pub mod reynolds;
+pub mod shallow_water;
 pub mod solver;
 pub mod stokes;
 pub mod stream;
