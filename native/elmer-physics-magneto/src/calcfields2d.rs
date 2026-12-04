@@ -527,6 +527,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
         if !real {
             return Err(unsupported("nodal forces of a harmonic target"));
         }
+        if t.hcurl && crate::piola::is_piola(&psp) {
+            return Err(unsupported("nodal forces of a Piola edge-element target"));
+        }
         if axi {
             return Err(unsupported("nodal forces in axial symmetry"));
         }
@@ -1385,7 +1388,7 @@ fn edge_points(
                 ef[0][c] = -g[c];
             }
         }
-        out.push(Ip { s, basis: pt.basis[..n].to_vec(), db: Vec::new(), b, e: ef, vp });
+        out.push(Ip { s, basis: pt.basis[..n].to_vec(), db: pt.dbasis[..n].to_vec(), b, e: ef, vp });
     }
     Ok((out, np))
 }
