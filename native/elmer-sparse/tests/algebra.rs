@@ -100,13 +100,14 @@ fn arrow(n: usize) -> CsrMatrix<f64> {
 #[test]
 fn known_fill_pattern() {
     let a = arrow(4);
-    let ilu0 = Ilu::ilu_n(&a, 0).unwrap();
-    assert_eq!(ilu0.row_ptr(), &a.row_ptr[..]);
-    assert_eq!(ilu0.col_idx(), &a.col_idx[..]);
+    let (rows0, cols0, _, _) = Ilu::ilu_n(&a, 0).unwrap().crs();
+    assert_eq!(rows0, a.row_ptr);
+    assert_eq!(cols0, a.col_idx);
     let ilu1 = Ilu::ilu_n(&a, 1).unwrap();
     // eliminating column 0 fills every row of the arrow: the factor is dense
-    assert_eq!(ilu1.row_ptr(), &[0, 4, 8, 12, 16]);
-    assert_eq!(ilu1.diag_idx(), &[0, 5, 10, 15]);
+    let (rows1, _, diag1, _) = ilu1.crs();
+    assert_eq!(rows1, [0, 4, 8, 12, 16]);
+    assert_eq!(diag1, [0, 5, 10, 15]);
     let b = vec_n(4);
     let mut x = b.clone();
     ilu1.solve_in_place(&mut x);
