@@ -156,6 +156,11 @@ impl ParMesh {
         &mut self.coords
     }
 
+    /// Element `e`'s nodes, to reorder (ConvertToACTetra).
+    pub(crate) fn element_nodes_mut(&mut self, e: usize) -> &mut [u32] {
+        &mut self.elems[e].nodes
+    }
+
     pub fn node_gids(&self) -> &[u64] {
         &self.node_gid
     }

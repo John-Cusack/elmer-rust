@@ -86,15 +86,22 @@ impl elmer_run::follow::FitReduce for RankReduce<'_> {
 /// `FollowCurvedBoundary` of this rank's partition: LoadMesh2 calls it on
 /// the loaded piece and SplitMeshEqual after each split, the circle fits
 /// reduced over the ranks so that every rank fits the boundary's circle.
-/// Collective when a BC has a `Follow` keyword.
+/// The p tetrahedra are first put in their `ConvertToACTetra` order, as
+/// LoadMesh2 and SplitMeshEqual leave them, which fixes the edges the next
+/// split numbers (as the serial run's `follow_levels`). Collective when a
+/// BC has a `Follow` keyword.
 pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<(), SolverError> {
     if !elmer_run::follow::any_follow(&model.boundary_conditions) {
         return Ok(());
     }
     let mut m = Mesh::from_view(&*mesh);
+    elmer_run::follow::ac_tetra(&mut m, model)?;
     let r = RankReduce { ex, gids: mesh.node_gids(), parts: mesh.node_parts() };
     elmer_run::follow::follow_curved_boundary_with(&mut m, model, &r)?;
     mesh.coords_mut().copy_from_slice(&m.coords);
+    for (e, el) in m.elements.iter().enumerate() {
+        mesh.element_nodes_mut(e).copy_from_slice(&el.nodes);
+    }
     Ok(())
 }
 

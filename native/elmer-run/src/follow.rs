@@ -576,7 +576,7 @@ fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn 
 /// SplitMeshEqual each new one (MeshSplit.F90:1617). The order fixes the
 /// edges' numbering and so the nodes each split adds. A tetrahedron is a p
 /// element when a solver active on its body has a p `Element` definition.
-fn ac_tetra(mesh: &mut LevelsMesh, model: &Model) -> Result<(), SolverError> {
+pub fn ac_tetra(mesh: &mut LevelsMesh, model: &Model) -> Result<(), SolverError> {
     let p_solvers: Vec<usize> =
         model.solvers.iter().enumerate().filter(|(_, s)| elmer_pdofs::is_p_section(*s)).map(|(i, _)| i + 1).collect();
     if p_solvers.is_empty() {
