@@ -115,6 +115,13 @@ pub fn init_section(p: &mut ParamMap) {
         add_new(p, "Variable", Value::Str("E[E re:1 E im:1]".into()));
     }
     add_new(p, "Linear System Complex", Value::Logical(true));
+    // AddEquationBasics: `Variable Output = False` (and the loads, which
+    // follow it) stays out of the result files.
+    if p.logical("variable output") == Some(false) {
+        if let Some(v) = p.string("variable").filter(|v| !v.contains("-nooutput")).map(|v| format!("-nooutput {v}")) {
+            p.insert("Variable", Value::Str(v));
+        }
+    }
     // _Init: `ListCheckPrefix(..., 'Linear System Preconditioning Damp
     // Coefficient')`.
     if p.0.keys().any(|k| k.starts_with("linear system preconditioning damp coefficient")) {
@@ -123,10 +130,10 @@ pub fn init_section(p: &mut ParamMap) {
 }
 
 /// `VectorHelmholtzCalcFields_Init0` and `_Init` for solver section `i`:
-/// the primary solver's index, the result scalars that start at zero and
-/// the exported nodal (`Calculate Nodal Fields`, by default) and elemental
-/// (`Calculate Elemental Fields`, by default; `-dg` variables of this
-/// section in place of `_Init0`'s never-run DG solver) fields.
+/// the primary solver's index, the never-run DG solver that holds the
+/// elemental fields (`Calculate Elemental Fields`, by default), the result
+/// scalars that start at zero and the exported nodal fields (`Calculate
+/// Nodal Fields`, by default).
 pub fn calc_init_section(model: &mut elmer_solver::Model, i: usize) {
     let soln = match model.solvers[i].integer("primary solver index") {
         Some(s) if s > 0 => Some(s as usize),
@@ -136,6 +143,58 @@ pub fn calc_init_section(model: &mut elmer_solver::Model, i: usize) {
             .position(|s| s.string("procedure").is_some_and(|p| p.contains("VectorHelmholtzSolver")))
             .map(|s| s + 1),
     };
+    if let Some(s) = soln {
+        model.solvers[i].insert("Primary Solver Index", Value::Integer(vec![s as i32]));
+    }
+    let on = |p: &ParamMap, k: &str| p.logical(k) == Some(true);
+    let field = |name: &str, n: usize, e: &str| format!("{name}{e}[{name} re{e}:{n} {name} im{e}:{n}]");
+    // _Init0: a DG solver (`Exec Solver = Never`) after the others, active
+    // where this one is, with the elemental fields.
+    let sp = model.solvers[i].clone();
+    if !on(&sp, "discontinuous galerkin") && sp.logical("calculate elemental fields") != Some(false) {
+        let n = model.solvers.len() as i32;
+        for eq in model.equations.iter_mut() {
+            if let Some(Value::Integer(active)) = eq.get("active solvers").cloned() {
+                if active.contains(&(i as i32 + 1)) {
+                    let mut a = active;
+                    a.push(n + 1);
+                    eq.insert("Active Solvers", Value::Integer(a));
+                }
+            }
+        }
+        let mut dg = ParamMap::default();
+        dg.insert("Discontinuous Galerkin", Value::Logical(true));
+        dg.insert("Exec Solver", Value::Str("never".into()));
+        dg.insert("No Matrix", Value::Logical(true));
+        dg.insert("Equation", Value::Str("never".into()));
+        dg.insert("Procedure", Value::Str("\"VectorHelmholtz\" \"VectorHelmholtz_Dummy\"".into()));
+        dg.insert("Variable", Value::Str("-nooutput cf_dummy".into()));
+        if let Some(m) = soln.and_then(|s| model.solvers.get(s - 1)).and_then(|p| p.get("mesh")).cloned() {
+            dg.insert("Mesh", m);
+        }
+        let mut list = Vec::new();
+        if on(&sp, "calculate magnetic flux density") {
+            list.push(field("Magnetic Flux Density", 3, " E"));
+        }
+        if on(&sp, "calculate electric field") {
+            list.push(field("Electric field", 3, " E"));
+        }
+        if on(&sp, "calculate magnetic field strength") {
+            list.push(field("Magnetic Field Strength", 3, " E"));
+        }
+        if on(&sp, "calculate poynting vector") {
+            list.push(field("Poynting vector", 3, " E"));
+        }
+        if on(&sp, "calculate div of poynting vector") {
+            list.push(field("Div Poynting Vector", 1, " E"));
+            list.push(field("Joule Heating", 1, " E"));
+        }
+        for (k, s) in list.into_iter().enumerate() {
+            dg.insert(&format!("Exported Variable {}", k + 1), Value::Str(s));
+        }
+        model.solvers.push(dg);
+    }
+    // _Init.
     if model.solvers[i].logical("calculate energy functional") == Some(true) {
         elmer_solver::results::add_result(&mut model.simulation, "res: Energy Functional", 0.0);
         elmer_solver::results::add_result(&mut model.simulation, "res: Energy Functional im", 0.0);
@@ -144,35 +203,9 @@ pub fn calc_init_section(model: &mut elmer_solver::Model, i: usize) {
         elmer_solver::results::add_result(&mut model.simulation, "res: Angular Frequency", 0.0);
     }
     let p = &mut model.solvers[i];
-    if let Some(s) = soln {
-        p.insert("Primary Solver Index", Value::Integer(vec![s as i32]));
-    }
-    let on = |p: &ParamMap, k: &str| p.logical(k) == Some(true);
-    let field = |name: &str, n: usize, e: &str| format!("{name}{e}[{name} re{e}:{n} {name} im{e}:{n}]");
-    let mut list: Vec<String> = Vec::new();
-    // _Init0: the DG solver of the elemental fields.
-    if !on(p, "discontinuous galerkin") && p.logical("calculate elemental fields") != Some(false) {
-        let dg = |s: String| format!("-dg {s}");
-        if on(p, "calculate magnetic flux density") {
-            list.push(dg(field("Magnetic Flux Density", 3, " E")));
-        }
-        if on(p, "calculate electric field") {
-            list.push(dg(field("Electric field", 3, " E")));
-        }
-        if on(p, "calculate magnetic field strength") {
-            list.push(dg(field("Magnetic Field Strength", 3, " E")));
-        }
-        if on(p, "calculate poynting vector") {
-            list.push(dg(field("Poynting vector", 3, " E")));
-        }
-        if on(p, "calculate div of poynting vector") {
-            list.push(dg(field("Div Poynting Vector", 1, " E")));
-            list.push(dg(field("Joule Heating", 1, " E")));
-        }
-    }
-    // _Init.
     p.insert("Variable", Value::Str("-nooutput vectorhelmholtz_dummy".into()));
     p.insert("Linear System Refactorize", Value::Logical(false));
+    let mut list: Vec<String> = Vec::new();
     if on(p, "calculate electric potential") {
         list.push("Electric Potential[Electric Potential re:1 Electric Potential im:1]".into());
     }
