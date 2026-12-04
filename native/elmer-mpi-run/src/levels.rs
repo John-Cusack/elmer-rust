@@ -198,7 +198,12 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
     }
     let nodes = Nodes { coords: d.mesh.coords.clone(), gid, parts };
     let elems = d.mesh.elements.iter().map(|e| Elem { etype: e.etype, nodes: e.nodes.clone(), tag: e.tag, parents: e.parents }).collect();
-    Ok(Some(ParMesh::new(mesh.rank(), mesh.n_parts(), d.mesh.dim, nodes, elems, d.mesh.n_bulk)))
+    let mut new = ParMesh::new(mesh.rank(), mesh.n_parts(), d.mesh.dim, nodes, elems, d.mesh.n_bulk);
+    if !mesh.element_gids().is_empty() && mesh.element_gids().len() + d.element_copies.len() != d.mesh.elements.len() {
+        return Err(SolverError::fatal(CALLER, "the new mesh's elements are not the old ones and their copies"));
+    }
+    new.inherit_element_ids(mesh, &d.element_copies);
+    Ok(Some(new))
 }
 
 /// The old nodes each new node of `split_mesh_equal(old)` averages, in the
