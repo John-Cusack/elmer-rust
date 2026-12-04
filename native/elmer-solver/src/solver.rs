@@ -2737,12 +2737,9 @@ impl<'a> SolverCtx<'a> {
                     ));
                 }
                 let eliminate_constraints = p.logical("eliminate linear constraints") == Some(true);
-                if eliminate_constraints && sim.backends.collection.is_some() {
-                    return Err(SolverError::Unsupported("Eliminate Linear Constraints in a partitioned run".into()));
-                }
                 // ComputeChange over the multipliers too: their parallel
-                // norm is not ported.
-                if !skip_constraints && sim.backends.collection.is_some() {
+                // norm is not ported. Eliminated constraints add no rows.
+                if !skip_constraints && !eliminate_constraints && sim.backends.collection.is_some() {
                     return Err(SolverError::Unsupported(
                         "linear constraints in a partitioned run without Nonlinear System Consistent Norm".into(),
                     ));
@@ -2755,8 +2752,12 @@ impl<'a> SolverCtx<'a> {
                 } else {
                     crate::constraints::collection(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, &slot.asm.constrained, p, log)
                 };
+                // In parallel each partition eliminates its own constraint
+                // rows (EliminateLinearRestriction communicates nothing) and
+                // the collection matrix keeps the system's rows only
+                // (`ExtraDOFs = 0`).
                 if let Some(pc) = &sim.backends.collection {
-                    pc.register(&sys.matrix, &a, &c.inv_perm)?;
+                    pc.register(&sys.matrix, &a, if eliminate_constraints { &[] } else { &c.inv_perm })?;
                 }
                 let mut x = var.values.clone();
                 x.resize(a.nrows, 0.0);
