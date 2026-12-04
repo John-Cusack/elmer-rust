@@ -98,7 +98,7 @@ pub(crate) fn lib_dot(k: usize, term: impl Fn(usize) -> (f64, f64)) -> f64 {
 /// products; the remainder rows and columns add two rounded products.
 fn lib_blocked_k2(n: usize, i: usize, j: usize, a: [f64; 2], b: [f64; 2]) -> f64 {
     let core = n / 4 * 4;
-    if i < core && j < core && !(i % 4 < 2 && j % 4 == 0) {
+    if i < core && j < core && !(i % 4 < 2 && j.is_multiple_of(4)) {
         a[1].mul_add(b[1], a[0] * b[0])
     } else {
         a[0] * b[0] + a[1] * b[1]
