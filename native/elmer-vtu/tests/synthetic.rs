@@ -265,3 +265,69 @@ fn discontinuous_bodies_duplicate_shared_nodes_per_body() {
     o2.discontinuous_bodies = true;
     assert_eq!(text(&o2, &mesh(), &f, None), text(&ascii_opts(&["t"]), &mesh(), &f, None));
 }
+
+/// [`mesh`] with the boundary line's parent, the first triangle.
+struct WithParent(TestMesh);
+
+impl MeshView for WithParent {
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    fn n_nodes(&self) -> usize {
+        self.0.n_nodes()
+    }
+    fn coord(&self, node: u32) -> [f64; 3] {
+        self.0.coord(node)
+    }
+    fn n_bulk(&self) -> usize {
+        self.0.n_bulk()
+    }
+    fn n_boundary(&self) -> usize {
+        self.0.n_boundary()
+    }
+    fn element(&self, e: ElemId) -> ElementRef<'_> {
+        let mut el = self.0.element(e);
+        if e.0 == 2 {
+            el.parents = [Some(ElemId(0)), None];
+        }
+        el
+    }
+}
+
+/// SaveUtils.F90:465-497: in parallel a halo bulk element is skipped by
+/// default, and so is a boundary element none of whose parents is this
+/// partition's; `Save Halo Elements Only` keeps just those.
+#[test]
+fn halo_elements_are_skipped_in_parallel() {
+    let m = WithParent(mesh());
+    let f = TestFields::new(vec![OwnedField::nodal("t", 1, vec![1., 2., 3., 4., 5.])]);
+    let cells = |o: &VtuOptions| match render_vtu(&m, &f, o, None).unwrap() {
+        Some(b) => {
+            let t = String::from_utf8(b).unwrap();
+            let n = t.split("NumberOfCells=\"").nth(1).unwrap();
+            n[..n.find('"').unwrap()].parse::<usize>().unwrap()
+        }
+        None => 0,
+    };
+    let opts = |skip: Option<bool>, only: bool, halo: Option<[bool; 3]>| {
+        let mut o = ascii_opts(&["t"]);
+        if let Some(s) = skip {
+            o.skip_halo = s;
+        }
+        o.save_halo_only = only;
+        o.partition_halo = halo.map(|h| h.to_vec().into());
+        o
+    };
+    // Serially nothing is left out.
+    assert_eq!(cells(&opts(None, false, None)), 3);
+    // The parent triangle is a halo element: it and the line go.
+    assert_eq!(cells(&opts(None, false, Some([true, false, false]))), 1);
+    // The other triangle is: the line stays with its own parent.
+    assert_eq!(cells(&opts(None, false, Some([false, true, false]))), 2);
+    // Skip Halo Elements = False keeps everything.
+    assert_eq!(cells(&opts(Some(false), false, Some([true, false, false]))), 3);
+    // Save Halo Elements Only: the halo triangle and its line.
+    assert_eq!(cells(&opts(Some(false), true, Some([true, false, false]))), 2);
+    // With the default Skip Halo Elements as well, nothing is left.
+    assert_eq!(cells(&opts(None, true, Some([true, false, false]))), 0);
+}

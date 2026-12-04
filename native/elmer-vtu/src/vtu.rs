@@ -235,6 +235,19 @@ pub(crate) fn select(
                 continue;
             }
         }
+        // SaveUtils.F90:465-497: a boundary element is halo when neither
+        // parent is this partition's own (or it has none).
+        if let Some(halo) = opts.partition_halo.as_deref().filter(|_| opts.skip_halo || opts.save_halo_only) {
+            let own = |p: Option<ElemId>| p.is_some_and(|p| !halo.get(p.0 as usize).copied().unwrap_or(false));
+            let is_halo = if boundary {
+                !own(el.parents[0]) && !own(el.parents[1])
+            } else {
+                halo.get(e).copied().unwrap_or(false)
+            };
+            if if is_halo { opts.skip_halo } else { opts.save_halo_only } {
+                continue;
+            }
+        }
         let m = if opts.save_linear {
             written_node_count(el.etype, true)
         } else {
