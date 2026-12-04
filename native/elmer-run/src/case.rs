@@ -1391,9 +1391,11 @@ fn run_case_meshes(
     }
     install_statelec_boundary(&mut sim, mesh);
     install_level_set_timestep(&mut sim, mesh, coords.dim);
-    sim.setup(mesh, &registry, log, comm)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
-    // solvers' and the Simulation's `Restart File` under `Mesh % Name`.
+    // solvers' and the Simulation's `Restart File` under `Mesh % Name`,
+    // then the Dirichlet initialisation (in `restart`).
+    sim.restart_follows = true;
+    sim.setup(mesh, &registry, log, comm)?;
     elmer_solver::restart(&mut sim, mesh, &result_dir, &case_dir, log)?;
     if let Some(writer) = crate::result_file::writer(&sim.model, &result_dir, rank, size, log) {
         sim.set_save_current(Box::new(writer));
