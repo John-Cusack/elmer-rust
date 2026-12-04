@@ -86,9 +86,23 @@ pub(crate) enum Resolved<'a> {
 /// `VariableGet(Model % Variables, name)` with SaveScalars' fallback to the
 /// component variables. `Ok(None)` when nothing of that name exists.
 pub(crate) fn resolve<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<Resolved<'a>>, SolverError> {
+    resolve_kinds(vars, name, &|k| k == FieldKind::Nodal)
+}
+
+/// [`resolve`] as `SaveLine` reads a field (`EvaluateVariableAtGivenPoint`):
+/// a DG or an elemental variable too.
+pub(crate) fn resolve_line<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<Resolved<'a>>, SolverError> {
+    resolve_kinds(vars, name, &|k| matches!(k, FieldKind::Nodal | FieldKind::Dg | FieldKind::Elemental))
+}
+
+fn resolve_kinds<'a>(
+    vars: &'a VariableStore,
+    name: &str,
+    ok: &dyn Fn(FieldKind) -> bool,
+) -> Result<Option<Resolved<'a>>, SolverError> {
     let nodal = |v: &'a Variable, what: &str| -> Result<(), SolverError> {
         match v.kind {
-            FieldKind::Nodal => Ok(()),
+            k if ok(k) => Ok(()),
             k => Err(SolverError::Unsupported(format!("{what}: variable '{}' of kind {k:?}", v.name))),
         }
     };

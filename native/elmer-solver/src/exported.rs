@@ -1088,19 +1088,24 @@ impl Simulation {
     }
 
     /// `AverageBodyFields(Mesh)` of VtuOutputSolver: every output DG field
-    /// with one dof and more than one value gets `CalculateBodyAverage(Mesh,
-    /// Var, .FALSE.)`. Returns the number of fields reduced.
+    /// with more than one value gets `CalculateBodyAverage(Mesh, Var,
+    /// .FALSE.)`. Fortran averages the one-dof variables, which include the
+    /// components of a vector field (`VariableAddVector` gives them the
+    /// vector's `Output`), so a vector is averaged component by component.
+    /// Returns the number of one-dof fields reduced.
     pub fn average_body_fields(&mut self, mesh: &dyn MeshView) -> Result<usize, SolverError> {
         let ids: Vec<crate::VarId> = self
             .vars
             .iter()
-            .filter(|(_, v)| v.output && v.values.len() != v.dofs && v.dofs == 1 && v.kind == FieldKind::Dg)
+            .filter(|(_, v)| v.output && v.values.len() != v.dofs && v.kind == FieldKind::Dg)
             .map(|(id, _)| id)
             .collect();
+        let mut count = 0;
         for &id in &ids {
+            count += self.vars.by_id(id).dofs;
             self.calculate_body_average(mesh, id)?;
         }
-        Ok(ids.len())
+        Ok(count)
     }
 
     /// `CalculateBodyAverage(Mesh, Var, BodySum = .FALSE.)` (MeshBasics.F90):
