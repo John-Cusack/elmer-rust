@@ -105,6 +105,10 @@ pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exch
     Ok(())
 }
 
+/// A partition split by [`discont`], and its `Mesh % DiscontPerm` when the
+/// boundary was not doubled.
+pub type DiscontPiece = (ParMesh, Option<Vec<u32>>);
+
 /// `CreateDiscontMesh` (LoadMesh2) on this rank's partition, then
 /// `EnlargeParallelInfo` (MeshBasics.F90:1314): a new node copies the
 /// global number of the node it duplicates plus the largest global number
@@ -114,7 +118,7 @@ pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exch
 /// Refused: a halo partitioning (`MarkHaloNodes` keeps the nodes only halo
 /// elements touch from being duplicated) and DG or p solvers, whose element
 /// numbering the new mesh does not carry.
-pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<(ParMesh, Option<Vec<u32>>)>, SolverError> {
+pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<DiscontPiece>, SolverError> {
     const CALLER: &str = "CreateDiscontMesh";
     let bcs: Vec<&ParamMap> = model.boundary_conditions.iter().filter(|bc| bc.logical("discontinuous boundary") == Some(true)).collect();
     if bcs.is_empty() {

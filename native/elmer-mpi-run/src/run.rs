@@ -570,9 +570,19 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // Later `RUN` blocks, as the serial run composes them.
     elmer_run::case::check_reloads(&model, &reloads, &registry)?;
     // A solver that never runs and owns no variable is left out, as a gap in
-    // the numbering: its procedure would still be built at setup.
+    // the numbering, unless its procedure is ported: built at setup, it
+    // creates its variables (FluxSolver's `<name> Flux`), which the results
+    // save, as in a serial run.
     for p in &mut model.solvers {
-        if runs_never(p) && p.get("variable").is_none() {
+        let ported = || {
+            procedure_of(p)
+                .or_else(|| {
+                    let eq = p.string("equation")?;
+                    elmer_run::case::legacy_procedure(eq).map(|(l, e)| (l.to_string(), e.to_string()))
+                })
+                .is_some_and(|(lib, entry)| registry.get(&lib, &entry).is_some())
+        };
+        if runs_never(p) && p.get("variable").is_none() && !ported() {
             p.0.clear();
         }
     }
