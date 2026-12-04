@@ -609,6 +609,20 @@ impl<'a> SolverCtx<'a> {
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
     }
 
+    /// `ListGetElementReal(Handle, Basis, Element)` of a scalar keyword at
+    /// the point of element `e` whose basis values are `basis`: evaluated at
+    /// the element's nodes and interpolated, or, with `<key> At IP` or an
+    /// integration-point variable among its dependencies, evaluated at the
+    /// point itself (its dependencies interpolated there). `None` when the
+    /// section lacks the keyword.
+    pub fn element_real(&self, section: &ParamMap, key: &str, e: ElemId, basis: &[f64]) -> Result<Option<f64>, SolverError> {
+        let Some(v) = section.get(key) else { return Ok(None) };
+        let nodes = self.mesh.element(e).nodes;
+        self.set_current_element(e);
+        let fields = self.fields();
+        crate::exported::element_real_at_ip(v, section, key, self.sim, &fields, nodes, &basis[..nodes.len()]).map(Some)
+    }
+
     /// `ListGetRealArray(section, key, ..., Indexes)` at the nodes of `e`:
     /// `(rows, cols, values)`, node-major and row-major within a node;
     /// `None` when the section lacks the keyword.
