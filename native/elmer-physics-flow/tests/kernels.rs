@@ -42,6 +42,7 @@ fn input<'a>(
         power_law: None,
         ke: None,
         spalart_allmaras: None,
+        sst: None,
         bubbles: false,
         porous: None,
         potential: None,
@@ -172,6 +173,46 @@ fn ke_viscosity_is_the_turbulent_constant() {
         for (a, b) in out.stiff.iter().zip(&want.stiff) {
             assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "v2f {v2f:?}: {a} vs {b}");
         }
+    }
+}
+
+/// `Viscosity Model = sst k-omega` (MaterialModels' TurbulentViscosityVec
+/// with one point, as EffectiveViscosity calls it) bit for bit against the
+/// gfortran -O3 build of its arithmetic, scalar TANH: F2 strictly inside
+/// (0, 1) with either side of the limiter's MAX, and F2 = 1. Each row is
+/// the basis, nodal K, omega and wall distance, the 3x3 velocity gradient,
+/// the viscosity, the density and the effective viscosity.
+#[test]
+fn sst_viscosity_matches_the_release_build() {
+    use elmer_physics_flow::{sst_viscosity, SstViscosity};
+    let rows: [[u64; 24]; 3] = [
+        [
+            0x3FC48CA1CADC83E5, 0x3FDA77407EE14C92, 0x3FDB426E9BB0717C, 0x3F31F7F95501CD6C, 0x3F28AC1BA8FE7A51, 0x3F01FD8DB85FB7D4,
+            0x4005383098AF7DBF, 0x4040CEA4AE11AA15, 0x4054F3F7C06110E9, 0x3F7140DA2859D6FB, 0x3F60E04AE4FD20E9, 0x3F9AA4FA64775615,
+            0xC0216AB5A0AFAA07, 0xC03E5F382414F4E2, 0x0000000000000000, 0x400D559CFD3F4195, 0xC01FB0F2F919EC6C, 0x0000000000000000,
+            0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3EF862AF5DAF20B8, 0x3FFC087E62013BFC, 0x3EFC7D5AC0E09420,
+        ],
+        [
+            0x3FC443382969FBAB, 0x3FE944F2EB4F43D5, 0x3FAAA3F0A563D400, 0x3F2C636591F6EBF9, 0x3F10719DB79F5170, 0x3F091177E4AF24F1,
+            0x3FCB1F178F0AE979, 0x404DA36806097E46, 0x4022CFDEBD1A8389, 0x3F5924C58EA89D4F, 0x3F9B91AB6DE762E8, 0x3F8FAC8154C60500,
+            0x402051CBC632383D, 0x4016B6FFC0DF84EF, 0x0000000000000000, 0x40120D7603DDAAD2, 0xC004A9985DC71867, 0x0000000000000000,
+            0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3EF862AF5DAF20B8, 0x4000EF0332F3D3B0, 0x3EFC6EC734197CE0,
+        ],
+        [
+            0x3FD941A505B227F3, 0x3FD6C668EA2F5089, 0x3FCFEFE4203D0F06, 0x3EE971A9F4AEDDC5, 0x3EDE10BD1210754A, 0x3ED51FDF3F0A95A9,
+            0x3FDD11A943D9769A, 0x40057E2C34EB6FE2, 0x4020D31DE6DE362D, 0x3F72DB881BB7979F, 0x3F7FD6F460E45D3A, 0x3F87659C149DDBC2,
+            0x401A185AD7CF5468, 0x40493425467665B8, 0x0000000000000000, 0xC002F022233C5445, 0x401FB309752B9818, 0x0000000000000000,
+            0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3EF862AF5DAF20B8, 0x3FFF6C6203A8E274, 0x3EF87EAD2673996B,
+        ],
+    ];
+    for r in rows {
+        let v = r.map(f64::from_bits);
+        let mut g = [[0.0; 3]; 3];
+        for (i, gi) in g.iter_mut().enumerate() {
+            gi.copy_from_slice(&v[12 + 3 * i..15 + 3 * i]);
+        }
+        let sst = SstViscosity { kinetic_energy: &v[3..6], dissipation: &v[6..9], wall_distance: &v[9..12] };
+        assert_eq!(sst_viscosity(&sst, &v[0..3], &g, v[21], v[22]).to_bits(), r[23]);
     }
 }
 
