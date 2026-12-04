@@ -21,8 +21,8 @@
 //!
 //! Not ported (refused): `Mesh Keep Grading`, `Follow * Boundary` curved
 //! boundaries, pyramids, higher-order elements, parallel meshes,
-//! `Extruded Mesh Slices`, `Extruded Mesh Rotational`, `Extruded Mesh End
-//! Map`, `Extruded Elements`, rotor skew, and the `PrepareMesh` options that
+//! `Extruded Mesh Slices` of a 1D mesh, `Extruded Mesh Rotational`,
+//! `Extruded Mesh End Map`, `Extruded Elements`, rotor skew, and the `PrepareMesh` options that
 //! rework the new mesh (`Split Mesh Quads`, `Increase Element Order`,
 //! `Constant Stencil`). Solver-specific `Mesh Levels` and extrusion are the
 //! caller's choice of keyword list.

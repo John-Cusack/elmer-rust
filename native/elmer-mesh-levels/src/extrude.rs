@@ -9,6 +9,12 @@
 //! of the old bulk mesh per BC layer (bottom, the `Extruded BC Layers`,
 //! top); and with `Preserve Baseline` the old boundaries again on the
 //! baseline layer, parented by that layer's plane elements.
+//!
+//! `Extruded Mesh Slices` (`MeshExtrudeSlices`, MeshExtrusion.F90:1122) in
+//! a serial run builds the same mesh except that `Extruded BC Layers` is not
+//! read (only the bottom and top planes) and side boundaries tagged 0 are
+//! kept, with tag 0. Its parallel split of the layers among the ranks is the
+//! caller's to refuse.
 
 use elmer_core::{ElemId, ElementType, MeshView, ParamMap, Params, Value};
 
@@ -29,6 +35,8 @@ pub struct ExtrudeOptions {
     pub baseline_layer: usize,
     /// `Extruded BCs Collect`: one BC per plane instead of one per body.
     pub collect_bcs: bool,
+    /// `Extruded Mesh Slices`: `MeshExtrudeSlices` in place of `MeshExtrude`.
+    pub slices: bool,
 }
 
 impl ExtrudeOptions {
@@ -51,8 +59,11 @@ impl ExtrudeOptions {
         }
         check_prepare_mesh(sim)?;
         let refuse = |what: &str| Err(MeshLevelsError::Unsupported(what.to_string()));
-        if sim.logical("extruded mesh slices") == Some(true) {
-            return refuse("Extruded Mesh Slices");
+        let slices = sim.logical("extruded mesh slices") == Some(true);
+        if slices && sim.logical("preserve baseline") == Some(true) {
+            return Err(MeshLevelsError::Invalid(
+                "The slice version cannot handle \"Preserve Baseline\"!".into(),
+            ));
         }
         if sim.logical("extruded mesh rotational") == Some(true) {
             return refuse("Extruded Mesh Rotational");
@@ -126,7 +137,7 @@ impl ExtrudeOptions {
             None => dim.min(2),
         };
         let mut bc_layers = vec![0];
-        if let Some(v) = sim.get("extruded bc layers") {
+        if let Some(v) = sim.get("extruded bc layers").filter(|_| !slices) {
             let Value::Integer(v) = v else {
                 return Err(MeshLevelsError::Invalid(
                     "Extruded BC Layers is not an integer array".into(),
@@ -163,6 +174,7 @@ impl ExtrudeOptions {
             preserve_baseline,
             baseline_layer,
             collect_bcs: sim.logical("extruded bcs collect") == Some(true),
+            slices,
         }))
     }
 }
@@ -201,6 +213,12 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
     let n = old.coords.len();
     let nb = old.n_bulk;
     let in_levels = opts.layers() - 1;
+    if opts.slices && old.bulk().iter().any(|e| e.etype.family() < 3) {
+        // MeshExtrudeSlices gives extruded 202s and 101s no type of their own.
+        return Err(MeshLevelsError::Unsupported(
+            "Extruded Mesh Slices of a 1D mesh".into(),
+        ));
+    }
     check_point_element_parents(&mut old);
 
     let mut coords = Vec::with_capacity((in_levels + 2) * n);
@@ -267,7 +285,7 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
     let mut max_bid = 0;
     for i in 0..=in_levels {
         for el in old.boundary() {
-            if el.tag == 0 {
+            if el.tag == 0 && !opts.slices {
                 continue;
             }
             let mut tag = el.tag + bcoffset;
