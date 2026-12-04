@@ -139,6 +139,13 @@ impl RankContext {
         Ok(layout)
     }
 
+    /// The global dof ids, owners and Dirichlet rows a registered matrix's
+    /// rows have (`None` when `a` is not registered).
+    pub fn rows_of(&self, a: &CsrMatrix<f64>) -> Option<(Vec<u64>, Vec<usize>, Vec<u32>)> {
+        let m = self.matrices.borrow();
+        m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map(|r| (r.gid.clone(), r.owner.clone(), r.dirichlet.clone()))
+    }
+
     /// Records the Dirichlet rows of a registered matrix, every holder's
     /// copies included (`CommunicateDirichletBCs`).
     pub fn set_dirichlet_rows(&self, a: &CsrMatrix<f64>, rows: Vec<u32>) {

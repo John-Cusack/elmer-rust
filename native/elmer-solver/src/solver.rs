@@ -2701,7 +2701,24 @@ impl<'a> SolverCtx<'a> {
         };
         // SolveWithLinearRestriction gets the residual in residual mode
         // (SolveCore.F90:3183-3186), its initial guess zeroed.
-        let restricted = match slot.constraints.as_ref().or(slot.own_constraints.as_ref()) {
+        // In a partitioned run the collection system is solved by every
+        // rank once any has constraint rows; one without takes none.
+        let local = slot.constraints.as_ref().or(slot.own_constraints.as_ref());
+        let no_rows;
+        let local = match (local, &sim.backends.collection) {
+            (local, Some(_)) => {
+                let mut any = [if local.is_some() { 1.0 } else { 0.0 }];
+                comm.max_f64(&mut any);
+                no_rows = crate::constraints::ConstraintMatrix {
+                    matrix: elmer_core::CsrMatrix { nrows: 0, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None },
+                    rhs: Vec::new(),
+                    inv_perm: Vec::new(),
+                };
+                local.or((any[0] != 0.0).then_some(&no_rows))
+            }
+            (local, None) => local,
+        };
+        let restricted = match local {
             None => None,
             Some(c) => {
                 crate::constraints::refuse_options(p)?;
@@ -2717,7 +2734,18 @@ impl<'a> SolverCtx<'a> {
                         "linear constraints on a variable longer than its system".into(),
                     ));
                 }
-                let (a, b) = if p.logical("eliminate linear constraints") == Some(true) {
+                let eliminate_constraints = p.logical("eliminate linear constraints") == Some(true);
+                if eliminate_constraints && sim.backends.collection.is_some() {
+                    return Err(SolverError::Unsupported("Eliminate Linear Constraints in a partitioned run".into()));
+                }
+                // ComputeChange over the multipliers too: their parallel
+                // norm is not ported.
+                if !skip_constraints && sim.backends.collection.is_some() {
+                    return Err(SolverError::Unsupported(
+                        "linear constraints in a partitioned run without Nonlinear System Consistent Norm".into(),
+                    ));
+                }
+                let (a, b) = if eliminate_constraints {
                     if mult.is_some() {
                         return Err(SolverError::Unsupported("Export Lagrange Multiplier with Eliminate Linear Constraints".into()));
                     }
@@ -2725,6 +2753,9 @@ impl<'a> SolverCtx<'a> {
                 } else {
                     crate::constraints::collection(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, &slot.asm.constrained, p, log)
                 };
+                if let Some(pc) = &sim.backends.collection {
+                    pc.register(&sys.matrix, &a, &c.inv_perm)?;
+                }
                 let mut x = var.values.clone();
                 x.resize(a.nrows, 0.0);
                 if let Some((_, init)) = &mult {

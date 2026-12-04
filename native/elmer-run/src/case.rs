@@ -1405,8 +1405,6 @@ fn run_case_meshes(
             slot.set_instance(Box::new(crate::stl::StlSolver { params: params.clone(), case_dir: case_dir.clone() }));
         }
     }
-    // `Apply Mortar BCs`, or a `Periodic BC Use Lagrange Coefficient` of its
-    // variable: the slot's solver behind the mortar constraints.
     let discont_perm = discont_perm.map(Arc::new);
     for slot in &mut sim.slots {
         let params = &sim.model.solvers[slot.id - 1];
@@ -1425,24 +1423,12 @@ fn run_case_meshes(
                 case_dir: case_dir.to_path_buf(),
                 discont_perm: discont_perm.clone(),
             }));
-            continue;
         }
-        if !crate::mortar::applies(params) && !crate::mortar::lagrange_periodic(params, &sim.model.boundary_conditions) {
-            continue;
-        }
-        let factory = procedure_of(params)
-            .and_then(|(lib, entry)| registry.get(&lib, &entry))
-            .ok_or_else(|| SolverError::Unsupported(format!("Solver {}: Apply Mortar BCs without a registered Procedure", slot.id)))?;
-        let inner = factory(params)?;
-        slot.set_instance(Box::new(crate::mortar::MortarSolver {
-            inner,
-            coord_dim: coords.dim,
-            case_dir: case_dir.clone(),
-            ready: false,
-            discont_perm: discont_perm.clone(),
-            jump: Default::default(),
-        }));
     }
+    // `Apply Mortar BCs`, or a `Periodic BC Use Lagrange Coefficient` of its
+    // variable: the slot's solver behind the mortar constraints.
+    let special = |p: &ParamMap| crate::openfoam::is_section(p) || crate::gmsh_reader::is_section(p) || crate::saveprojection::is_section(p);
+    crate::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &special)?;
     let mut report = sim.run(mesh, log, comm)?;
     for block in &reloads {
         sim.reload(block, mesh, &registry, log, comm)?;
