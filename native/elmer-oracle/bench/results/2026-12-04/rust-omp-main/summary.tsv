@@ -1,0 +1,6 @@
+case	kind	mode	scale	workers	dofs	runs	median_wall_s	median_elmer_real_s	median_max_rss_kb
+eigen3d	rust	omp	full	8	89373	3	147.650	-	382424
+elast3d	rust	omp	full	8	680943	3	52.050	-	1446768
+heat3d	rust	omp	full	8	1030301	3	16.400	-	1015496
+ns2d	rust	omp	full	8	271803	3	51.180	-	292512
+poisson2d	rust	omp	full	8	4004001	3	149.490	-	1919336

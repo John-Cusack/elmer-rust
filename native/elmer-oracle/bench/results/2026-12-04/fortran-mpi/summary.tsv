@@ -1,0 +1,6 @@
+case	kind	mode	scale	workers	dofs	runs	median_wall_s	median_elmer_real_s	median_max_rss_kb
+eigen3d	fortran	mpi	full	8	89373	5	102.485	102.340	800468
+elast3d	fortran	mpi	full	8	680943	5	41.118	40.950	2680048
+heat3d	fortran	mpi	full	8	1030301	5	13.174	13.020	2216636
+ns2d	fortran	mpi	full	8	271803	5	48.491	48.330	764768
+poisson2d	fortran	mpi	full	8	4004001	5	158.540	158.340	4825764

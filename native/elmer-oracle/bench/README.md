@@ -133,7 +133,84 @@ thread count reaches only the Fortran arm.
   - Heat, elasticity and Poisson converge.
   - The cavity's Newton iteration converges in 7 nonlinear iterations.
   - ARPACK returns the 10 modes.
-- **Full baselines:** taken 2026-11-21 (01:01Z to 03:55Z), see below.
+- **Full baselines:** taken 2026-11-21 (01:01Z to 03:55Z), and with the Rust
+  arm and fixed MPI pinning on 2026-12-04 (02:05 to 04:55 EST), see below.
+
+## Results: Rust vs Fortran, 2026-12-04
+
+Raw data: `results/2026-12-04/<arm>/{runs,summary}.tsv`, `progress.log`, and
+the host monitor's per-case summary in `monitor.md`.
+
+- **Host:** the super server (Ryzen 9 5950X, 16 cores / 32 threads, 62 GB RAM).
+- **Window:** a quiet window granted for this run; the other Elmer lane
+  started no server runs during it.
+- **Fortran arm:** the oracle's Release+OpenMP build, used read-only (as in 2026-11-21).
+- **Rust arms:**
+  - **serial kernels:** main `ca1c41e`. The engine runs on one thread;
+    `--threads 8` reaches only the Fortran arm.
+  - **threaded:** `ca1c41e` plus the unmerged branch that runs SpMV and the
+    ILU triangular solves on a rayon pool of `OMP_NUM_THREADS` workers
+    (commit `da21e41`; bitwise the serial result at 1 to 16 threads).
+  - **MPI:** the serial-kernels binary, one rank per cpu.
+- **Settings:** full scale on cpus 0-7. OpenMP used 8 threads, MPI 8 ranks on
+  an 8-part mesh with the fixed pinning (one rank per cpu). Five runs per case,
+  except the serial-kernels arm, which has three. The tables show medians.
+- **Grading:** every Rust run passed Tier A against the Fortran reference of
+  its mode (`tier-a-pass`; eigen3d `eigen-pass`).
+- **Gate:** the run started once every cpu in 0-7 and 16-23 was under 15% busy
+  for three consecutive minutes (load 2.06). The host's idle floor is 11-12%
+  busy per cpu, so the first gate, at 10%, never opened.
+- **Load:** other processes used at most 1.6% of the 8 benchmark cpus' time
+  during any case, and under 1% in all but two (mostly `beam.smp`; see
+  `monitor.md`). Run-to-run spread is under 1% for every arm except the
+  threaded one, under 3%. No case was re-run.
+
+Median wall time (s):
+
+| Case | DOF | Fortran OpenMP 8 | Rust serial kernels | Rust threaded 8 | Fortran MPI 8 | Rust MPI 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| heat3d | 1,030,301 | 14.27 | 16.40 | 19.13 | 13.17 | 13.12 |
+| elast3d | 680,943 | 63.18 | 52.05 | 41.06 | 41.12 | 38.62 |
+| poisson2d | 4,004,001 | 126.41 | 149.49 | 185.23 | 158.54 | 163.89 |
+| ns2d | 271,803 | 51.82 | 51.18 | 125.72 | 48.49 | 46.76 |
+| eigen3d | 89,373 | 165.83 | 147.65 | 260.30 | 102.49 | 104.31 |
+
+Fortran time over Rust time (above 1, Rust is faster):
+
+| Case | OpenMP 8 vs Rust serial kernels | OpenMP 8 vs Rust threaded 8 | MPI 8 vs Rust MPI 8 |
+|---|---:|---:|---:|
+| heat3d | 0.87 | 0.75 | 1.00 |
+| elast3d | 1.21 | 1.54 | 1.06 |
+| poisson2d | 0.85 | 0.68 | 0.97 |
+| ns2d | 1.01 | 0.41 | 1.04 |
+| eigen3d | 1.12 | 0.64 | 0.98 |
+
+Median max RSS (MB; MPI summed over ranks):
+
+| Case | Fortran OpenMP 8 | Rust serial kernels | Fortran MPI 8 | Rust MPI 8 |
+|---|---:|---:|---:|---:|
+| heat3d | 1,293 | 992 | 2,165 | 2,945 |
+| elast3d | 1,289 | 1,413 | 2,617 | 4,587 |
+| poisson2d | 3,127 | 1,874 | 4,713 | 5,098 |
+| ns2d | 334 | 286 | 747 | 892 |
+| eigen3d | 292 | 373 | 782 | 1,016 |
+
+- **MPI:** at 8 ranks Rust and Fortran run within 6% of each other on every case.
+- **One Rust thread vs 8 Fortran threads:**
+  - elast3d and eigen3d are 21% and 12% faster in Rust;
+  - ns2d is even;
+  - heat3d and poisson2d are 13% and 15% slower.
+- **Instruction counts:** on the small meshes single-thread Rust executes
+  0.42x to 0.71x single-thread Fortran's instructions in every case
+  (callgrind).
+- **Threaded Rust:** the threaded branch is faster than the serial kernels
+  only on elast3d (0.79x). It is slower on the other four, by up to 2.46x on
+  ns2d. It is therefore not merged.
+- **MPI baseline:** this table replaces the invalid MPI half of the
+  2026-11-21 baseline. With one rank per cpu, Fortran MPI takes 0.62x
+  (eigen3d) to 1.25x (poisson2d) of Fortran OpenMP's time. The mis-pinned
+  runs took 1.5x to 6.0x.
+- **Fortran OpenMP vs 2026-11-21:** the five medians are 1.6% to 2.4% lower today.
 
 ## Results: S0 baseline, 2026-11-21
 

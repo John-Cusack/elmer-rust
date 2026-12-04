@@ -1,0 +1,6 @@
+case	kind	mode	scale	workers	dofs	runs	median_wall_s	median_elmer_real_s	median_max_rss_kb
+eigen3d	fortran	omp	full	8	89373	5	165.830	165.810	299292
+elast3d	fortran	omp	full	8	680943	5	63.180	63.090	1319824
+heat3d	fortran	omp	full	8	1030301	5	14.270	14.210	1324464
+ns2d	fortran	omp	full	8	271803	5	51.820	51.790	341884
+poisson2d	fortran	omp	full	8	4004001	5	126.410	126.290	3201540

@@ -1,0 +1,26 @@
+case	kind	mode	scale	workers	run	dofs	wall_s	elmer_real_s	max_rss_kb	tier_a
+heat3d	rust	mpi	full	8	1	1030301	13.157913752		3013516	tier-a-pass
+heat3d	rust	mpi	full	8	2	1030301	13.229307021		3015984	tier-a-pass
+heat3d	rust	mpi	full	8	3	1030301	13.070441853		3018224	tier-a-pass
+heat3d	rust	mpi	full	8	4	1030301	13.122642933		3022324	tier-a-pass
+heat3d	rust	mpi	full	8	5	1030301	13.037805368		3013608	tier-a-pass
+elast3d	rust	mpi	full	8	1	680943	38.555321590		4697352	tier-a-pass
+elast3d	rust	mpi	full	8	2	680943	38.761402311		4696696	tier-a-pass
+elast3d	rust	mpi	full	8	3	680943	38.676172826		4700376	tier-a-pass
+elast3d	rust	mpi	full	8	4	680943	38.527789198		4692788	tier-a-pass
+elast3d	rust	mpi	full	8	5	680943	38.620573491		4698424	tier-a-pass
+poisson2d	rust	mpi	full	8	1	4004001	165.912053545		5220164	tier-a-pass
+poisson2d	rust	mpi	full	8	2	4004001	162.883129940		5219884	tier-a-pass
+poisson2d	rust	mpi	full	8	3	4004001	163.338216356		5227836	tier-a-pass
+poisson2d	rust	mpi	full	8	4	4004001	164.589095641		5201860	tier-a-pass
+poisson2d	rust	mpi	full	8	5	4004001	163.893676470		5210932	tier-a-pass
+ns2d	rust	mpi	full	8	1	271803	47.184605132		910172	tier-a-pass
+ns2d	rust	mpi	full	8	2	271803	46.449623330		913836	tier-a-pass
+ns2d	rust	mpi	full	8	3	271803	46.762065464		915952	tier-a-pass
+ns2d	rust	mpi	full	8	4	271803	46.677903408		912468	tier-a-pass
+ns2d	rust	mpi	full	8	5	271803	46.765833388		913076	tier-a-pass
+eigen3d	rust	mpi	full	8	1	89373	104.320648513		1045388	eigen-pass
+eigen3d	rust	mpi	full	8	2	89373	104.082856053		1045208	eigen-pass
+eigen3d	rust	mpi	full	8	3	89373	104.307886546		1036368	eigen-pass
+eigen3d	rust	mpi	full	8	4	89373	104.349019062		1040708	eigen-pass
+eigen3d	rust	mpi	full	8	5	89373	104.198107048		1038972	eigen-pass
