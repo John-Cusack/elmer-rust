@@ -1,9 +1,11 @@
-//! Element kernels of the k-epsilon and V2-F turbulence solvers
-//! (fem/src/modules/TurbulenceModels): `LocalMatrixVec` of KESolver.F90
-//! (`KESolverLocalForms`) and of V2FSolver.F90 (`V2FSolverLocalForms`),
-//! Cartesian coordinates, without SUPG.
+//! Element kernels of the k-epsilon, V2-F and Spalart-Allmaras turbulence
+//! solvers (fem/src/modules/TurbulenceModels): `LocalMatrixVec` of
+//! KESolver.F90 (`KESolverLocalForms`) and of V2FSolver.F90
+//! (`V2FSolverLocalForms`), Cartesian coordinates, without SUPG; and of
+//! Spalart-Allmaras.F90 (`SpalartAllmarasLocalForms`), one field, Cartesian,
+//! with its optional SUPG block.
 //!
-//! Both solve two interleaved fields per basis function: K and epsilon,
+//! The first two solve two interleaved fields per basis function: K and epsilon,
 //! or V2 and F (odd local rows the first, even rows the second, as the
 //! Fortran's `STIFF(1:2*ntot-1:2, ..)`). Each block is built with the forms
 //! of `LinearForms.F90` (see `linear_forms`) in the order the Fortran calls
@@ -476,6 +478,178 @@ pub fn v2f_bulk_local_vec(
     Ok(())
 }
 
+/// What Spalart-Allmaras.F90's `LocalMatrixVec` reads for one bulk element,
+/// at its `n` nodes. A missing material keyword is `None`.
+#[derive(Clone, Copy)]
+pub struct SaBulkInput<'a> {
+    /// `CoordinateSystemDimension()`.
+    pub dim: usize,
+    /// `GetElementNOFDOFs` and `GetElementNOFBDOFs`: the basis has `nd + nb`
+    /// functions, the bubbles last.
+    pub nd: usize,
+    pub nb: usize,
+    /// A transient run: also build the mass matrix (and SUPG's
+    /// streamline-weighted mass).
+    pub want_mass: bool,
+    /// `Velocity 1..dim` of the flow solution.
+    pub velocity: &'a [[f64; 3]],
+    /// The solver variable (`Turbulent Viscosity`) and `Wall Distance`.
+    pub turbulent_viscosity: &'a [f64],
+    pub wall_distance: &'a [f64],
+    pub density: Option<&'a [f64]>,
+    pub viscosity: Option<&'a [f64]>,
+    /// SUPG (`GetStabilizeFlag`): `Element % hK` and `Element %
+    /// StabilizationMK`.
+    pub supg: Option<(f64, f64)>,
+}
+
+/// `x**3` of a variable: gfortran's `x*(x*x)`.
+fn cube(x: f64) -> f64 {
+    x * (x * x)
+}
+
+/// Spalart-Allmaras.F90's `LocalMatrixVec` (`SpalartAllmarasLocalForms`)
+/// before the time discretization and the condensation: the `nd + nb`
+/// local system of the turbulent viscosity, Cartesian coordinates, with
+/// the optional SUPG block. The rotation and curvature correction is left
+/// out as there (`r = 1`).
+pub fn sa_bulk_local_vec(
+    basis: &dyn ElementBasis,
+    quad: &dyn Quadrature,
+    etype: ElementType,
+    xyz: &[[f64; 3]],
+    inp: &SaBulkInput<'_>,
+    out: &mut LocalSystem,
+) -> Result<(), HeatError> {
+    let n = xyz.len();
+    let dim = inp.dim;
+    let ntot = inp.nd + inp.nb;
+    check("velocity", n, inp.velocity.len())?;
+    check("turbulent viscosity", n, inp.turbulent_viscosity.len())?;
+    check("wall distance", n, inp.wall_distance.len())?;
+    check_opt("density", n, inp.density)?;
+    check_opt("viscosity", n, inp.viscosity)?;
+    if !(1..=3).contains(&dim) || ntot < n {
+        return Err(HeatError::Invalid(format!("SpalartAllmaras: dim {dim}, {ntot} functions on {n} nodes")));
+    }
+    let pts = Points::eval(basis, quad, etype, xyz, ntot, dim)?;
+    let ngp = pts.ngp;
+    let (bas, dbas, w) = (&pts.bas, &pts.dbas, &pts.w);
+
+    let rho = pts.keyword(inp.density, 0.0);
+    let mu = pts.keyword(inp.viscosity, 0.0);
+
+    let (velo, dvdx) = pts.velocity(inp.velocity, dim);
+    let tmu = pts.field(inp.turbulent_viscosity);
+    let mut grad_tmu = vec![[0.0; 3]; ngp];
+    for k in 0..dim {
+        for (t, g) in pts.grad(inp.turbulent_viscosity, k).into_iter().enumerate() {
+            grad_tmu[t][k] = g;
+        }
+    }
+    let dist: Vec<f64> = pts.field(inp.wall_distance).into_iter().map(|d| d.max(1.0e-10)).collect();
+
+    // The strain-rate and vorticity measures SQRT(2*SUM(T(i,k)**2)), i
+    // outer, k inner.
+    let mut strain_m = vec![0.0; ngp];
+    let mut vort_m = vec![0.0; ngp];
+    for t in 0..ngp {
+        let g = &dvdx[t];
+        let (mut s, mut v) = (0.0, 0.0);
+        for i in 0..dim {
+            for k in 0..dim {
+                let st = 0.5 * (g[i][k] + g[k][i]);
+                let vo = 0.5 * (g[i][k] - g[k][i]);
+                s += st * st;
+                v += vo * vo;
+            }
+        }
+        strain_m[t] = (2.0 * s).sqrt();
+        vort_m[t] = (2.0 * v).sqrt();
+    }
+
+    let cb1 = 0.1355;
+    let cb2 = 0.6220;
+    let cv1: f64 = 7.1;
+    let sigma = 2.0 / 3.0;
+    // 0.41_dp**2, folded: the one correctly rounded product.
+    let kappa2 = 0.41 * 0.41;
+    let cw1 = cb1 / kappa2 + (1.0 + cb2) / sigma;
+    let cw2 = 0.3;
+    let cw3: f64 = 2.0;
+    let cw3_6 = cube(cw3) * cube(cw3);
+    let cv1_3 = cube(cv1);
+
+    let mut react = vec![0.0; ngp];
+    let mut load = vec![0.0; ngp];
+    let mut effmu = vec![0.0; ngp];
+    let mut eff_velo = vec![[0.0; 3]; ngp];
+    for t in 0..ngp {
+        let xi = tmu[t] / (mu[t] / rho[t]);
+        let fw1 = cube(xi) / (cube(xi) + cv1_3);
+        let fw2 = 1.0 - xi / (1.0 + xi * fw1);
+        let d2 = dist[t] * dist[t];
+        let mut st = vort_m[t] + 2.0 * 0.0f64.min(strain_m[t] - vort_m[t]);
+        st += tmu[t] / d2 / kappa2 * fw2;
+        let r = tmu[t] / st.max(1.0e-10) / kappa2 / d2;
+        let r6 = cube(r) * cube(r);
+        let g = r + cw2 * (r6 - r);
+        let g6 = cube(g) * cube(g);
+        let fw = g * ((1.0 + cw3_6) / (g6 + cw3_6)).powf(1.0 / 6.0);
+        effmu[t] = (mu[t] + rho[t] * tmu[t]) / sigma;
+        react[t] = rho[t] * (-(cb1 * st / 4.0) + cw1 * fw * tmu[t] / d2);
+        load[t] = 3.0 * rho[t] * cb1 * st * tmu[t] / 4.0;
+        for i in 0..dim {
+            eff_velo[t][i] = velo[t][i] - (cb2 / sigma) * grad_tmu[t][i];
+        }
+    }
+
+    reset(out, ntot, inp.want_mass);
+    if let Some(m) = out.mass.as_mut() {
+        u_dot_v(ngp, ntot, bas, bas, w, m, Some(&rho));
+    }
+    u_dot_v(ngp, ntot, bas, bas, w, &mut out.stiff, Some(&react));
+    grad_u_dot_grad_u(ngp, ntot, dim, dbas, w, &mut out.stiff, &effmu);
+    grad_u_dot_u(ngp, ntot, dim, dbas, bas, w, &mut out.stiff, &rho, &eff_velo);
+    u_dot_f(ngp, ntot, bas, w, &load, &mut out.force);
+
+    // SUPG: the streamline-weighted test function rho EffVelo.grad(Basis)
+    // and Franca's tau; the reaction stays out of the residual.
+    if let Some((h_k, m_k)) = inp.supg {
+        let mut stream = vec![0.0; ngp * ntot];
+        for i in 0..dim {
+            for p in 0..ntot {
+                for t in 0..ngp {
+                    stream[t * ntot + p] += rho[t] * eff_velo[t][i] * dbas[(i * ngp + t) * ntot + p];
+                }
+            }
+        }
+        let tau: Vec<f64> = (0..ngp)
+            .map(|t| {
+                let mut s = 0.0;
+                for i in 0..dim {
+                    s += eff_velo[t][i] * eff_velo[t][i];
+                }
+                let vnorm = s.sqrt();
+                if vnorm > 0.0 && effmu[t] != 0.0 {
+                    let tau = (m_k * h_k * rho[t] * vnorm / (2.0 * effmu[t].abs())).min(1.0);
+                    h_k * tau / (2.0 * rho[t] * vnorm)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let tw: Vec<f64> = (0..ngp).map(|t| tau[t] * w[t]).collect();
+        u_dot_v(ngp, ntot, &stream, &stream, &tw, &mut out.stiff, None);
+        u_dot_f(ngp, ntot, &stream, &tw, &load, &mut out.force);
+        if let Some(m) = out.mass.as_mut() {
+            let tw: Vec<f64> = (0..ngp).map(|t| tau[t] * rho[t] * w[t]).collect();
+            u_dot_v(ngp, ntot, &stream, bas, &tw, m, None);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +877,154 @@ mod tests {
                 assert!((a - b).abs() < 1e-12 * (1.0 + b.abs()), "v2f {v2f} entry {i}: {a} vs {b}");
             }
         }
+    }
+
+    /// The legacy `ElementKernel` of Spalart-Allmaras.F90 (`LocalMatrixScalar`),
+    /// Cartesian, no bubbles, one point at a time: stiffness, force, mass.
+    fn sa_legacy(xyz: &[[f64; 3]], v: &[[f64; 3]], tv: &[f64], d: &[f64], rho: f64, mu: f64) -> [Vec<f64>; 3] {
+        let n = 4;
+        let basis = elmer_fe::LagrangeBasis::new(2);
+        let mut be = BasisEval::default();
+        let (mut stiff, mut force, mut mass) = (vec![0.0; 16], vec![0.0; 4], vec![0.0; 16]);
+        for qp in elmer_fe::ElmerQuadrature.gauss_points(ElementType(404), None) {
+            basis.eval(ElementType(404), xyz, qp.uvw, &mut be).unwrap();
+            let s = be.det_j * qp.weight;
+            let (b, db) = (&be.basis, &be.dbasis_dx);
+            let at = |f: &dyn Fn(usize) -> f64| (0..n).map(|j| f(j) * b[j]).sum::<f64>();
+            let velo = [at(&|j| v[j][0]), at(&|j| v[j][1])];
+            let g = |c: usize, i: usize| (0..n).map(|j| v[j][c] * db[j][i]).sum::<f64>();
+            let (mut sm, mut vm) = (0.0, 0.0);
+            for i in 0..2 {
+                for j in 0..2 {
+                    sm += (0.5 * (g(i, j) + g(j, i))).powi(2);
+                    vm += (0.5 * (g(i, j) - g(j, i))).powi(2);
+                }
+            }
+            let (sm, vm) = ((2.0 * sm).sqrt(), (2.0 * vm).sqrt());
+            let tmu = at(&|j| tv[j]);
+            let gt: Vec<f64> = (0..2).map(|i| (0..n).map(|j| tv[j] * db[j][i]).sum()).collect();
+            let dist = at(&|j| d[j]).max(1e-10);
+            let (cb1, cb2, cv1, sigma) = (0.1355, 0.622, 7.1f64, 2.0 / 3.0);
+            let cw1 = cb1 / 0.41f64.powi(2) + (1.0 + cb2) / sigma;
+            let (cw2, cw3) = (0.3, 2.0f64);
+            let xi = tmu / (mu / rho);
+            let fw1 = xi.powi(3) / (xi.powi(3) + cv1.powi(3));
+            let fw2 = 1.0 - xi / (1.0 + xi * fw1);
+            let mut st = vm + 2.0 * (sm - vm).min(0.0);
+            st += tmu / dist.powi(2) / 0.41f64.powi(2) * fw2;
+            let r = tmu / st.max(1e-10) / 0.41f64.powi(2) / dist.powi(2);
+            let gg = r + cw2 * (r.powi(6) - r);
+            let fw = gg * ((1.0 + cw3.powi(6)) / (gg.powi(6) + cw3.powi(6))).powf(1.0 / 6.0);
+            let effmu = (mu + rho * tmu) / sigma;
+            for p in 0..n {
+                for q in 0..n {
+                    let mut a = -rho * cb1 * st * b[q] * b[p] / 4.0;
+                    a += rho * cw1 * fw * tmu / dist.powi(2) * b[q] * b[p];
+                    for i in 0..2 {
+                        a += effmu * db[q][i] * db[p][i];
+                    }
+                    for i in 0..2 {
+                        a += rho * (velo[i] - cb2 * gt[i] / sigma) * db[q][i] * b[p];
+                    }
+                    stiff[p * n + q] += s * a;
+                    mass[p * n + q] += s * rho * b[q] * b[p];
+                }
+                force[p] += s * 3.0 * rho * cb1 * st * tmu / 4.0 * b[p];
+            }
+        }
+        [stiff, force, mass]
+    }
+
+    fn sa_input<'a>(v: &'a [[f64; 3]], tv: &'a [f64], d: &'a [f64], rho: &'a [f64], mu: &'a [f64]) -> SaBulkInput<'a> {
+        SaBulkInput {
+            dim: 2,
+            nd: 4,
+            nb: 0,
+            want_mass: true,
+            velocity: v,
+            turbulent_viscosity: tv,
+            wall_distance: d,
+            density: Some(rho),
+            viscosity: Some(mu),
+            supg: None,
+        }
+    }
+
+    /// Spalart-Allmaras's LocalMatrixVec and its legacy kernel agree to
+    /// rounding, in both the production- and the destruction-dominated
+    /// regimes (near and far from the wall).
+    #[test]
+    fn sa_vec_matches_legacy_kernel() {
+        let (xyz, v, _, _, _) = distorted();
+        let (rho, mu) = (vec![1.2; 4], vec![0.01; 4]);
+        for (tv, d) in [
+            (vec![0.02, 0.05, 0.03, 0.01], vec![0.01, 0.02, 0.4, 0.3]),
+            (vec![0.5, 0.1, 0.9, 0.3], vec![1.5, 2.0, 0.7, 1.1]),
+        ] {
+            let inp = sa_input(&v, &tv, &d, &rho, &mu);
+            let mut out = LocalSystem::zeros(0);
+            sa_bulk_local_vec(&ElementInfoVec { cdim: 2 }, &elmer_fe::ElmerQuadrature, ElementType(404), &xyz, &inp, &mut out)
+                .unwrap();
+            let [stiff, force, mass] = sa_legacy(&xyz, &v, &tv, &d, 1.2, 0.01);
+            let got = out.stiff.iter().zip(&stiff).chain(out.force.iter().zip(&force));
+            for (a, b) in got.chain(out.mass.as_ref().unwrap().iter().zip(&mass)) {
+                assert!((a - b).abs() < 1e-12 * (1.0 + b.abs()), "{a} vs {b}");
+            }
+        }
+    }
+
+    /// SUPG adds tau (rho a.grad u, rho a.grad v) to the stiffness and tau
+    /// (load, rho a.grad v) to the force, `a` the effective convection
+    /// velocity; at rest with a uniform field nothing changes.
+    #[test]
+    fn sa_supg_terms() {
+        let (xyz, v, _, _, _) = distorted();
+        let (rho, mu) = (vec![1.2; 4], vec![0.01; 4]);
+        let (tv, d) = (vec![0.02, 0.05, 0.03, 0.01], vec![0.01, 0.02, 0.4, 0.3]);
+        let basis = ElementInfoVec { cdim: 2 };
+        let q = elmer_fe::ElmerQuadrature;
+        let plain = sa_input(&v, &tv, &d, &rho, &mu);
+        let (h_k, m_k) = (0.8, 1.0 / 3.0);
+        let supg = SaBulkInput { supg: Some((h_k, m_k)), ..plain };
+        let (mut a, mut b) = (LocalSystem::zeros(0), LocalSystem::zeros(0));
+        sa_bulk_local_vec(&basis, &q, ElementType(404), &xyz, &plain, &mut a).unwrap();
+        sa_bulk_local_vec(&basis, &q, ElementType(404), &xyz, &supg, &mut b).unwrap();
+        // The difference, rebuilt point by point.
+        let pts = Points::eval(&basis, &q, ElementType(404), &xyz, 4, 2).unwrap();
+        let (velo, _) = pts.velocity(&v, 2);
+        let tmu = pts.field(&tv);
+        let (g0, g1) = (pts.grad(&tv, 0), pts.grad(&tv, 1));
+        let (mut ds, mut dm) = (vec![0.0; 16], vec![0.0; 16]);
+        for t in 0..pts.ngp {
+            let ev = [velo[t][0] - 0.622 / (2.0 / 3.0) * g0[t], velo[t][1] - 0.622 / (2.0 / 3.0) * g1[t]];
+            let effmu = (0.01 + 1.2 * tmu[t]) / (2.0 / 3.0);
+            let vn = (ev[0] * ev[0] + ev[1] * ev[1]).sqrt();
+            let tau = h_k * (m_k * h_k * 1.2 * vn / (2.0 * effmu)).min(1.0) / (2.0 * 1.2 * vn);
+            let sv = |p: usize| (0..2).map(|i| 1.2 * ev[i] * pts.dbas[(i * pts.ngp + t) * 4 + p]).sum::<f64>();
+            for p in 0..4 {
+                for q in 0..4 {
+                    ds[p * 4 + q] += tau * pts.w[t] * sv(p) * sv(q);
+                    dm[p * 4 + q] += tau * 1.2 * pts.w[t] * sv(p) * pts.bas[t * 4 + q];
+                }
+            }
+        }
+        for i in 0..16 {
+            let got = b.stiff[i] - a.stiff[i];
+            assert!((got - ds[i]).abs() < 1e-12 * (1.0 + ds[i].abs()), "stiff {i}: {got} vs {}", ds[i]);
+            let got = b.mass.as_ref().unwrap()[i] - a.mass.as_ref().unwrap()[i];
+            assert!((got - dm[i]).abs() < 1e-12 * (1.0 + dm[i].abs()), "mass {i}: {got} vs {}", dm[i]);
+        }
+        assert!(b.force.iter().zip(&a.force).any(|(x, y)| x != y));
+
+        // At rest with a uniform turbulent viscosity there is no streamline.
+        let rest = vec![[0.0; 3]; 4];
+        let flat = vec![0.03; 4];
+        let plain = sa_input(&rest, &flat, &d, &rho, &mu);
+        let supg = SaBulkInput { supg: Some((h_k, m_k)), ..plain };
+        sa_bulk_local_vec(&basis, &q, ElementType(404), &xyz, &plain, &mut a).unwrap();
+        sa_bulk_local_vec(&basis, &q, ElementType(404), &xyz, &supg, &mut b).unwrap();
+        assert_eq!(a.stiff, b.stiff);
+        assert_eq!(a.force, b.force);
     }
 
     /// V2FSolver's LocalMatrixVec against its legacy kernel.

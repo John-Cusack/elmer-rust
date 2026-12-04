@@ -194,14 +194,14 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
         if m.get("viscosity model").is_some() {
             match m.string("viscosity model").map(elmer_core::normalize_key).as_deref() {
                 Some("power law") => {}
-                Some("ke") | Some("k-epsilon") => {
+                Some("ke") | Some("k-epsilon") | Some("spalart-allmaras") => {
                     if m.get("viscosity temp exp").is_some() {
-                        return Err(unsupported("Viscosity Temp Exp with a k-epsilon viscosity"));
+                        return Err(unsupported("Viscosity Temp Exp with a turbulence model viscosity"));
                     }
                 }
                 _ => {
                     return Err(unsupported(
-                        "Viscosity Model other than power law and ke (non-newtonian, other turbulence models or anisotropic viscosity)",
+                        "Viscosity Model other than power law, ke and spalart-allmaras (non-newtonian, other turbulence models or anisotropic viscosity)",
                     ))
                 }
             }
@@ -534,28 +534,32 @@ struct KeFields {
     cmu: f64,
 }
 
-fn ke_fields(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<KeFields, SolverError> {
+/// `InterpVar` of `TurbulentViscosityVec`: a variable at the element's
+/// nodes (`Values(Perm(NodeIndexes))`).
+fn turbulent_nodal(ctx: &SolverCtx<'_>, e: ElemId, name: &str) -> Result<Vec<f64>, SolverError> {
     const CALLER: &str = "TurbulentViscosityVec";
     let nodes = ctx.mesh.element(e).nodes;
-    let at = |name: &str| -> Result<Vec<f64>, SolverError> {
-        let v = ctx
-            .component(name)
-            .ok_or_else(|| SolverError::fatal(CALLER, format!("Variable not defined: {name}")))?;
-        nodes
-            .iter()
-            .map(|&k| {
-                let slot = match v.perm {
-                    Some(p) => p.get(k as usize).copied().unwrap_or(NO_DOF),
-                    None => k,
-                };
-                if slot == NO_DOF {
-                    Err(SolverError::fatal(CALLER, format!("element {} has a node outside {name}", e.0)))
-                } else {
-                    Ok(v.get(slot as usize))
-                }
-            })
-            .collect()
-    };
+    let v = ctx
+        .component(name)
+        .ok_or_else(|| SolverError::fatal(CALLER, format!("Variable not defined: {name}")))?;
+    nodes
+        .iter()
+        .map(|&k| {
+            let slot = match v.perm {
+                Some(p) => p.get(k as usize).copied().unwrap_or(NO_DOF),
+                None => k,
+            };
+            if slot == NO_DOF {
+                Err(SolverError::fatal(CALLER, format!("element {} has a node outside {name}", e.0)))
+            } else {
+                Ok(v.get(slot as usize))
+            }
+        })
+        .collect()
+}
+
+fn ke_fields(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<KeFields, SolverError> {
+    let at = |name: &str| turbulent_nodal(ctx, e, name);
     let k = at("kinetic energy")?;
     let dissipation = at("kinetic dissipation")?;
     if m.string("ke model").is_some_and(|s| elmer_core::normalize_key(s) == "v2-f") {
@@ -805,12 +809,10 @@ impl Solver for FlowSolver {
                 // ViscNonnewtonian: a `Viscosity Model`, unless the `Newtonian
                 // Viscosity Condition` holds.
                 let nonnewtonian = mat.is_some_and(|m| m.get("viscosity model").is_some()) && !newtonian;
-                let turbulent = nonnewtonian
-                    && matches!(
-                        mat.and_then(|m| m.string("viscosity model")).map(elmer_core::normalize_key).as_deref(),
-                        Some("ke") | Some("k-epsilon")
-                    );
-                let power_law = nonnewtonian && !turbulent;
+                let model = mat.and_then(|m| m.string("viscosity model")).map(elmer_core::normalize_key);
+                let turbulent = nonnewtonian && matches!(model.as_deref(), Some("ke") | Some("k-epsilon"));
+                let spalart = nonnewtonian && model.as_deref() == Some("spalart-allmaras");
+                let power_law = nonnewtonian && !turbulent && !spalart;
                 let ke = if turbulent {
                     if cyl {
                         return Err(unsupported("Viscosity Model = ke in Cylindric Symmetric coordinates"));
@@ -819,6 +821,18 @@ impl Solver for FlowSolver {
                         return Err(unsupported("Viscosity Model = ke on p elements"));
                     }
                     Some(ke_fields(ctx, mat.expect("checked above"), e)?)
+                } else {
+                    None
+                };
+                // TurbulentViscosityVec's `Turbulent Viscosity` at the nodes.
+                let sa_tv = if spalart {
+                    if cyl {
+                        return Err(unsupported("Viscosity Model = spalart-allmaras in Cylindric Symmetric coordinates"));
+                    }
+                    if pe.is_some() {
+                        return Err(unsupported("Viscosity Model = spalart-allmaras on p elements"));
+                    }
+                    Some(turbulent_nodal(ctx, e, "turbulent viscosity")?)
                 } else {
                     None
                 };
@@ -950,6 +964,7 @@ impl Solver for FlowSolver {
                         v2f: f.v2f.as_ref().map(|(v, ct)| (v.as_slice(), *ct)),
                         cmu: f.cmu,
                     }),
+                    spalart_allmaras: sa_tv.as_deref(),
                 };
                 match &pe {
                     None if bubbles => {
