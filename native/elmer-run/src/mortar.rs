@@ -37,6 +37,38 @@ fn is_lagrange(bc: &dyn Params, name: &str) -> bool {
     bc.logical("periodic bc use lagrange coefficient") == Some(true) && periodic_active(bc, name)
 }
 
+/// Puts each slot whose section has `Apply Mortar BCs`, or a `Periodic
+/// BC Use Lagrange Coefficient` of its variable, behind its mortar
+/// constraints. Sections `skip` names keep their solver.
+pub fn wrap(
+    sim: &mut elmer_solver::Simulation,
+    registry: &elmer_solver::SolverRegistry,
+    coord_dim: usize,
+    case_dir: &std::path::Path,
+    discont_perm: Option<Arc<Vec<u32>>>,
+    skip: &dyn Fn(&ParamMap) -> bool,
+) -> Result<(), SolverError> {
+    for slot in &mut sim.slots {
+        let params = &sim.model.solvers[slot.id - 1];
+        if skip(params) || !applies(params) && !lagrange_periodic(params, &sim.model.boundary_conditions) {
+            continue;
+        }
+        let factory = elmer_solver::solver::procedure_of(params)
+            .and_then(|(lib, entry)| registry.get(&lib, &entry))
+            .ok_or_else(|| SolverError::Unsupported(format!("Solver {}: Apply Mortar BCs without a registered Procedure", slot.id)))?;
+        let inner = factory(params)?;
+        slot.set_instance(Box::new(MortarSolver {
+            inner,
+            coord_dim,
+            case_dir: case_dir.to_path_buf(),
+            ready: false,
+            discont_perm: discont_perm.clone(),
+            jump: Default::default(),
+        }));
+    }
+    Ok(())
+}
+
 /// `inner` with its mortar constraint matrix installed before the first
 /// solve. `inner` was built from the registry after setup, so its `init`
 /// runs then too.

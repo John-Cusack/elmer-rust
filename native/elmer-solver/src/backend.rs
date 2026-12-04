@@ -560,6 +560,9 @@ pub struct Backends {
     /// The split matrix-vector product of a partitioned run; `None` in a
     /// serial run.
     pub matvec: Option<Box<dyn ParMatrixVector>>,
+    /// The rows a partitioned run gives the collection system of linear
+    /// constraints; `None` in a serial run.
+    pub collection: Option<Box<dyn ParCollection>>,
 }
 
 /// The parallel part of `InterpolateMeshToMesh` (InterpolateMeshToMesh.F90):
@@ -630,6 +633,19 @@ pub trait ParMatrixVector: Send + Sync {
     fn owned_residual(&self, a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError>;
 }
 
+/// `SetupExtraDOFs` (ParallelUtils.F90) of a partitioned run: the parallel
+/// numbering of the rows `SolveWithLinearRestriction` adds below a system.
+pub trait ParCollection: Send + Sync {
+    /// Makes `coll`, the collection matrix of `base` (registered for the
+    /// partitioned solve) and the constraint rows whose `InvPerm` is
+    /// `inv_perm`, solvable in parallel. Constraint row `i` takes the
+    /// global number of the dof `inv_perm[i] % n` of `base` in block
+    /// `inv_perm[i] / n + 1` past the base's numbers, and that dof's
+    /// owner; the ranks that hold such a row sum their parts of it, as of
+    /// any shared row. Collective.
+    fn register(&self, base: &CsrMatrix<f64>, coll: &CsrMatrix<f64>, inv_perm: &[u32]) -> Result<(), SolverError>;
+}
+
 /// The three places the library calls into mortar contact during a
 /// solver's nonlinear iteration (DefUtils.F90). The backend keeps its own
 /// per-solver state.
@@ -676,6 +692,7 @@ impl Default for Backends {
             eigen: None,
             points: None,
             matvec: None,
+            collection: None,
         }
     }
 }

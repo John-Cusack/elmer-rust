@@ -40,7 +40,7 @@ mod find_optimum;
 mod lagrange;
 pub mod matc;
 pub mod mesh_db;
-mod mortar;
+pub mod mortar;
 mod motion;
 mod elec_force;
 mod fluidic_force;

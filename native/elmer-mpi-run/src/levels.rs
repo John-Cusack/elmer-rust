@@ -60,7 +60,7 @@ pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverEr
 /// Refused: a halo partitioning (`MarkHaloNodes` keeps the nodes only halo
 /// elements touch from being duplicated) and DG or p solvers, whose element
 /// numbering the new mesh does not carry.
-pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<ParMesh>, SolverError> {
+pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<(ParMesh, Vec<u32>)>, SolverError> {
     const CALLER: &str = "CreateDiscontMesh";
     let bcs: Vec<&ParamMap> = model.boundary_conditions.iter().filter(|bc| bc.logical("discontinuous boundary") == Some(true)).collect();
     if bcs.is_empty() {
@@ -149,7 +149,7 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
         return Err(SolverError::fatal(CALLER, "the new mesh's elements are not the old ones and their copies"));
     }
     new.inherit_element_ids(mesh, &d.element_copies);
-    Ok(Some(new))
+    Ok(Some((new, d.perm)))
 }
 
 /// The old nodes each new node of `split_mesh_equal(old)` averages, in the
