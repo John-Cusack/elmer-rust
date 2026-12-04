@@ -344,7 +344,7 @@ pub fn create_p_system_with(
     active: &dyn Fn(usize) -> bool,
     opts: PermOptions,
     dofs: usize,
-    topology: Option<&dyn Fn(&mut ListMatrix, &[u32])>,
+    topology: Option<elmer_solver::backend::Topology<'_>>,
 ) -> PSystem {
     update_mesh_maxima(pm, global_bubbles);
     let lay = DofLayout {

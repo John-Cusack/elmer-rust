@@ -365,7 +365,7 @@ mod tests {
         assert!((out.force[0] - 1.0).abs() < 1e-15);
         assert!((out.force[2] - 1.0).abs() < 1e-15);
         // F row of dof 1 from div(h U): dB(q)*h*B(p) at q = 1.
-        assert!((out.stiff[4] - (-1.0 * 0.5 * 0.5)).abs() < 1e-15);
+        assert!((out.stiff[4] - (-0.5 * 0.5)).abs() < 1e-15);
         let mass = out.mass.unwrap();
         assert!((mass[0] - 0.25).abs() < 1e-15 && (mass[5] - 0.25).abs() < 1e-15);
     }

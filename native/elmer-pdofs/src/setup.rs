@@ -171,7 +171,7 @@ impl PSetup {
         simulation: &dyn Params,
         facts: ModelFacts<'_>,
         dofs: usize,
-        topology: Option<&dyn Fn(&mut elmer_assembly::ListMatrix, &[u32])>,
+        topology: Option<elmer_solver::backend::Topology<'_>>,
     ) -> Result<Self, Error> {
         if solver.logical("discontinuous galerkin") == Some(true) {
             return Err(Error::Unsupported("Discontinuous Galerkin".into()));
