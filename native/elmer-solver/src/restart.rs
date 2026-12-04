@@ -39,8 +39,9 @@ const LOAD: &str = "LoadRestartFile";
 /// mesh's name under `case_dir` for a solver mesh), once per mesh; then
 /// the Simulation's `Restart File` on the first mesh unless a solver
 /// restarted it. With `Restart Before Initial Conditions` the initial
-/// conditions and the Dirichlet initialisation follow (`mesh` is the
-/// run's first mesh).
+/// conditions and the Dirichlet initialisation follow, otherwise the
+/// Dirichlet initialisation when [`Simulation::restart_follows`] deferred
+/// it (`mesh` is the run's first mesh).
 pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &Path, log: &dyn Logger) -> Result<(), SolverError> {
     let mut done = vec![false; sim.solver_meshes().len() + 1];
     for i in 0..sim.model.solvers.len() {
@@ -100,6 +101,10 @@ pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: 
     }
     if simp.logical("restart before initial conditions") == Some(true) {
         sim.initial_conditions_after_restart(mesh, log)?;
+    } else if sim.restart_follows {
+        // SetInitialConditions: InitCond, Restart, then the Dirichlet
+        // initialisation, whose boundary values override restarted ones.
+        sim.initialize_dirichlet_after_restart(mesh, log)?;
     }
     Ok(())
 }

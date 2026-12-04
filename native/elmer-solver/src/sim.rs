@@ -464,6 +464,11 @@ pub struct Simulation {
     pub(crate) adaptive: crate::remesh::AdaptiveMeshes,
     /// Solver-specific meshes and their variable lists ([`crate::multimesh`]).
     pub(crate) meshes: crate::multimesh::Meshes,
+    /// Set by a caller that runs [`crate::restart`] after [`Self::setup`]:
+    /// the Dirichlet initialisation of `SetInitialConditions` then waits for
+    /// the restart (InitCond, Restart, then the boundary values), so a
+    /// restarted field takes its boundary condition values at the boundary.
+    pub restart_follows: bool,
 }
 
 /// `mesh` with its elements' nodes in a p layout's order.
@@ -595,6 +600,7 @@ impl Simulation {
             p_element_nodes: None,
             adaptive: Default::default(),
             meshes: Default::default(),
+            restart_follows: false,
         }
     }
 
@@ -902,8 +908,10 @@ impl Simulation {
                 r?;
             }
         }
+        // The Dirichlet initialisation follows the restart when one is run.
+        let defer = after_restart || self.restart_follows;
         if self.meshes.is_empty() {
-            return if after_restart { Ok(()) } else { self.initialize_dirichlet(mesh) };
+            return if defer { Ok(()) } else { self.initialize_dirichlet(mesh) };
         }
         // SetInitialConditions on every mesh, in `Model % Meshes` order; the
         // Dirichlet values read the other meshes' fields through copies.
@@ -913,7 +921,7 @@ impl Simulation {
             let r = self
                 .make_mesh_copies(m, mr.get())
                 .and_then(|_| self.refresh_mesh_copies(mr.get(), mesh, log))
-                .and_then(|_| if after_restart { Ok(()) } else { self.initialize_dirichlet(mr.get()) });
+                .and_then(|_| if defer { Ok(()) } else { self.initialize_dirichlet(mr.get()) });
             self.enter_mesh(0);
             r?;
         }
@@ -1620,6 +1628,24 @@ impl Simulation {
         }
         slot.perm = Some(perm_arc);
         slot.variable = Some(self.vars.add_with_components(v, &spec.components)?);
+        Ok(())
+    }
+
+    /// The Dirichlet initialisation of SetInitialConditions after
+    /// `Restart` ([`Self::restart_follows`]): on every mesh in
+    /// `Model % Meshes` order, reading the other meshes' fields through
+    /// fresh copies. `mesh` is the run's first mesh.
+    pub fn initialize_dirichlet_after_restart(&mut self, mesh: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
+        if self.meshes.is_empty() {
+            return self.initialize_dirichlet(mesh);
+        }
+        for m in 0..=self.solver_meshes().len() {
+            let mr = self.mesh_ref(m, mesh);
+            self.enter_mesh(m);
+            let r = self.refresh_mesh_copies(mr.get(), mesh, log).and_then(|_| self.initialize_dirichlet(mr.get()));
+            self.enter_mesh(0);
+            r?;
+        }
         Ok(())
     }
 
