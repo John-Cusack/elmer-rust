@@ -211,9 +211,11 @@ impl DgDofs {
             let both: Vec<u32> = ix.index[lt].iter().chain(&ix.index[rt]).copied().collect();
             add(&mut list, &both);
         }
-        // OptimizeBandwidth (CreateMatrix suppresses it for a reduced basis).
+        // OptimizeBandwidth (CreateMatrix suppresses it for a reduced basis,
+        // and a `No Matrix` solver returns before it, ElementUtils.F90:2229).
         let mut map = None;
-        if !reduced && n_slots > 0 && solver.logical("optimize bandwidth") != Some(false) {
+        let no_matrix = solver.logical("no matrix") == Some(true);
+        if !reduced && !no_matrix && n_slots > 0 && solver.logical("optimize bandwidth") != Some(false) {
             let initial = bandwidth(&list) + 1;
             let new_index = rcm_order(&list);
             let optimized = bandwidth_reordered(&list, &new_index) + 1;

@@ -389,10 +389,11 @@ impl Simulation {
         if slot.params.logical(&format!("calculate {what}")) == Some(false) {
             return Ok(());
         }
-        for k in ["calculate energy inner product", "calculate energy norm"] {
-            if slot.params.logical(k) == Some(true) {
-                return Err(SolverError::Unsupported(k.into()));
-            }
+        let energy_on = ["calculate energy inner product", "calculate energy norm"]
+            .iter()
+            .any(|k| slot.params.logical(k) == Some(true));
+        if energy_on && self.node_owned().is_some() {
+            return Err(SolverError::Unsupported("Calculate Energy Inner Product in a partitioned run".into()));
         }
         let Some(sys) = slot.system.as_ref() else { return Ok(()) };
         let x = &self.vars.by_id(id).values[..n];
@@ -406,6 +407,26 @@ impl Simulation {
         } else {
             (&sys.matrix.values[..], &sys.rhs[..n])
         };
+        // SolveCore.F90:431-475: `x . (A x)` of the matrix the loads take,
+        // over complex pairs with `Linear System Complex`.
+        let energy = energy_on.then(|| {
+            let ax = residual(&sys.matrix, values, x, &vec![0.0; sys.matrix.nrows]);
+            if slot.params.logical("linear system complex") == Some(true) {
+                let (mut re, mut im) = (0.0, 0.0);
+                for i in 0..n / 2 {
+                    re = re + x[2 * i] * ax[2 * i] + x[2 * i + 1] * ax[2 * i + 1];
+                    im = im + x[2 * i] * ax[2 * i + 1] - x[2 * i + 1] * ax[2 * i];
+                }
+                (re, Some(im))
+            } else {
+                let mut re = 0.0;
+                for i in 0..n {
+                    re += x[i] * ax[i];
+                }
+                (re, None)
+            }
+        });
+        let var_name = self.vars.by_id(id).name.clone();
         let mut r = residual(&sys.matrix, values, x, rhs);
         // In a partitioned run (a solver numbered by nodes): on the owned
         // rows the split matrix's product less the rhs summed over the
@@ -458,6 +479,17 @@ impl Simulation {
             };
             each_dof(&mut y, &|node, a| if owned[node] { a } else { 0.0 })?;
             r = y;
+        }
+        if let Some((re, im)) = energy {
+            let sim = &mut self.model.simulation;
+            crate::results::add_result(sim, &format!("res: {var_name} Energy inner product"), re);
+            match im {
+                Some(im) => {
+                    crate::results::add_result(sim, &format!("res: {var_name} Energy inner product im"), im);
+                    log.info("CalculateLoads", &format!("Energy inner product: {re} {im}"), 5);
+                }
+                None => log.info("CalculateLoads", &format!("Energy inner product: {re}"), 5),
+            }
         }
         let loads = self.vars.by_id_mut(lid);
         let m = loads.values.len().min(r.len());
