@@ -100,7 +100,8 @@ fn faces(code: u16) -> Result<&'static [&'static [usize]], MagnetoError> {
 }
 
 /// `NormalVector(Element, Nodes)` of a linear boundary face at its default
-/// point, up to orientation (only `|n . J|` is used).
+/// point, up to orientation: only `|n . J|` is used (hybrid BCs, which use
+/// its sign, are refused).
 fn normal(code: u16, x: &[[f64; 3]]) -> Result<[f64; 3], MagnetoError> {
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let (xu, xv) = match code {
@@ -304,6 +305,11 @@ impl Jfix {
             stat_curr = !auto;
         } else if !(neu || dir || hybrid) {
             auto = true;
+        }
+        if hybrid && !dir {
+            // The sign of `J . n` needs `NormalVector(..., Check=.TRUE.)`'s
+            // outward orientation, which `normal` does not give.
+            return Err(MagnetoError::unsupported("Jfix Hybrid BCs"));
         }
         for bc in case.bcs.iter().flatten() {
             if bc.get("jfix").is_some() || bc.get("jfix condition").is_some() {
