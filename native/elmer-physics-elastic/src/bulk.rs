@@ -703,7 +703,7 @@ fn incompressible_impl(
 ) -> Result<(), StressError> {
     let n = inp.etype.n_nodes();
     let cdim = inp.cdim;
-    let ElasticLaw::Isotropic { young, poisson } = inp.law else {
+    let ElasticLaw::Isotropic { young, .. } = inp.law else {
         return Err(StressError::Unsupported("\"Incompressible\" with an anisotropic material".into()));
     };
     let unsupported = inp.coord == CoordSystem::AxiSymmetric
@@ -796,23 +796,17 @@ fn incompressible_impl(
                 }
             }
             tensor_to_packed(&relaxed, cdim, false, &mut ve_load[..nve]);
-            // `LocalStress`: the elastic stress of the current displacement
-            // with the material's own Poisson ratio.
-            let e_ip = y;
-            let nu: f64 = (0..n).map(|k| poisson[k] * bas[k]).sum();
-            let lame1 = if inp.plane_stress && cdim == 2 {
-                e_ip * nu / (1.0 - nu * nu)
-            } else {
-                e_ip * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
-            };
-            let law = PointLaw::Iso { lame1, lame2: e_ip / (2.0 * (1.0 + nu)) };
             let mut grad = ZERO3;
             for a in 0..cdim {
                 for b in 0..cdim {
                     grad[a][b] = (0..nd).map(|k| m.disp[k][a] * db[k][b]).sum();
                 }
             }
-            let elastic = law.stress(cdim, false, &symmetrize(&grad));
+            // `LocalStress(..., ApplyPressure = .FALSE.)` under `Incompressible`
+            // (Stress.F90): `Stress = 2 Young Strain / 3`, the strain of all
+            // the element's dofs, no pressure.
+            let eps = symmetrize(&grad);
+            let elastic = eps.map(|row| row.map(|v| 2.0 * y * v / 3.0));
             let mut new = ZERO3;
             for i in 0..3 {
                 for j in 0..3 {

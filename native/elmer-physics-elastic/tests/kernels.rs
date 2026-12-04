@@ -551,7 +551,7 @@ fn unsupported_shapes_are_refused() {
 /// `ViscoElasticLoad` scales the displacement block by `xPhi = 1/(1 +
 /// (Y/3)/eta dt)` and leaves the pressure couplings; the lag stress less the
 /// previous pressure, relaxed by xPhi, loads the nodes through the shape
-/// gradients; the new lag stress is `(1-xPhi) C:u + xPhi (d - p0 I) + p I`.
+/// gradients; the new lag stress is `(1-xPhi) 2Y/3 eps(u) + xPhi (d - p0 I) + p I`.
 #[test]
 fn incompressible_maxwell_relaxes_shear_and_carries_the_lag_stress() {
     use elmer_physics_elastic::bulk::Maxwell;
@@ -626,8 +626,8 @@ fn incompressible_maxwell_relaxes_shear_and_carries_the_lag_stress() {
         }
         assert_eq!(mx.force[3 * p + 2], 0.0);
     }
-    // Plane stress with nu = 0: sigma_xx = Y * 0.1.
-    let want = [(1.0 - x_phi) * 0.3 + relaxed[0][0] + 0.7, relaxed[1][1] + 0.7, relaxed[0][1]];
+    // `LocalStress` under Incompressible: sigma = 2 Y eps / 3, sigma_xx = 2 * 0.1.
+    let want = [(1.0 - x_phi) * 0.2 + relaxed[0][0] + 0.7, relaxed[1][1] + 0.7, relaxed[0][1]];
     let got = new_lag.borrow();
     for k in 0..3 {
         assert!((got[k] - want[k]).abs() < TOL, "new lag {k}: {} vs {}", got[k], want[k]);
