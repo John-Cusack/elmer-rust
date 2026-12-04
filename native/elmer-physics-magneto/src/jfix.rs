@@ -393,6 +393,12 @@ impl Jfix {
 
         fixed.sort_unstable();
         fixed.dedup();
+        {
+            let rs: f64 = self.rhs.iter().sum();
+            let first: Vec<u32> = self.perm.iter().take(12).copied().collect();
+            let bw = (0..self.a.nrows).map(|i| (self.a.row_ptr[i]..self.a.row_ptr[i + 1]).map(|k| (self.a.col_idx[k] as i64 - i as i64).unsigned_abs()).max().unwrap_or(0)).max().unwrap_or(0);
+            eprintln!("JFIXDBG fixed={} n={} rhssum={rs:e} surf={} bw={bw} perm0={first:?} rhs0={:e} a00={:e}", fixed.len(), self.rhs.len(), self.surface_vec.len() / 3, self.rhs[0], self.a.values[self.a.row_ptr[0]]);
+        }
         let list: Vec<(u32, f64)> = fixed.iter().map(|&k| (k, 0.0)).collect();
         let mode = elmer_solver::assembly::dirichlet_mode(ns)?;
         let mut a = self.a.clone();

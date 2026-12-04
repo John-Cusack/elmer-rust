@@ -420,7 +420,10 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
                 Some(f) => f(sp, a)?,
                 None => Box::new(elmer_core::IdentityPrecond),
             };
-            solver.solve(a, &*m, b, x, &comm).map(|_| ())
+            solver.solve(a, &*m, b, x, &comm).map(|st| {
+                let xs: f64 = x.iter().sum();
+                eprintln!("JFIXDBG solve n={} nnz={} bnorm={bnorm:e} iters={} res={:e} xsum={xs:e} x0={:e}", a.nrows, a.values.len(), st.iterations, st.residual, x[0]);
+            })
         }
     };
     if let Some(rs) = scaling {
