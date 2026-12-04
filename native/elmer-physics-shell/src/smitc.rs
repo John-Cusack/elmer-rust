@@ -328,9 +328,6 @@ impl Solver for SmitcSolver {
         if p.logical("harmonic analysis") == Some(true) {
             return Err(unsupported("harmonic analysis (damping matrix)"));
         }
-        if p.logical("harmonic mode") == Some(true) && p.logical("eigen analysis") != Some(true) {
-            return Err(unsupported("Harmonic Mode outside an eigen analysis"));
-        }
         if ctx.comm.size() > 1 {
             return Err(unsupported("more than one partition"));
         }
@@ -363,7 +360,8 @@ impl Solver for SmitcSolver {
         );
         let p = ctx.params().clone();
         let alpha = ctx.creal(&p, "shear relaxation alpha")?.unwrap_or(1.0);
-        let eigen = p.logical("eigen analysis") == Some(true);
+        // `EigenOrHarmonic`: an eigen analysis or `Harmonic Mode`.
+        let eigen = p.logical("eigen analysis") == Some(true) || p.logical("harmonic mode") == Some(true);
         let kernel = p.logical("kernel interpolation") == Some(true);
         let mut grav = 0.0;
         if p.logical("use gravity") == Some(true) {

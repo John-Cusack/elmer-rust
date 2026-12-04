@@ -20,7 +20,7 @@
 
 use num_complex::Complex64;
 
-use elmer_core::{CsrMatrix, Params};
+use elmer_core::{CsrMatrix, ParamMap, Params};
 
 use crate::error::SolverError;
 use crate::solver::SolverCtx;
@@ -68,6 +68,219 @@ fn doubled(g: &CsrMatrix<f64>, kmw: impl Fn(usize) -> f64) -> CsrMatrix<f64> {
     CsrMatrix { nrows: 2 * n, ncols: 2 * n, row_ptr, col_idx, values, diag: (diag.len() == 2 * n).then_some(diag) }
 }
 
+/// `ListGetAngularFrequency(Solver % Values, Found)` (Lists.F90:10543):
+/// `Frequency` (times 2 pi), else `Angular Frequency`, from the solver, the
+/// simulation, then the equation and the material of the solver's first
+/// active element. (Its `CurrentModel % Solver % Values` is the solver's.)
+fn angular_frequency(ctx: &SolverCtx<'_>, solver: &ParamMap) -> Result<Option<f64>, SolverError> {
+    let first = ctx.active_elements().next().and_then(|e| ctx.body_params(e));
+    let sections = [
+        Some(solver),
+        Some(ctx.simulation_params()),
+        first.as_ref().and_then(|b| b.equation),
+        first.as_ref().and_then(|b| b.material),
+    ];
+    for s in sections.into_iter().flatten() {
+        if let Some(f) = ctx.creal(s, "frequency")? {
+            return Ok(Some(2.0 * std::f64::consts::PI * f));
+        }
+        if let Some(w) = ctx.creal(s, "angular frequency")? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+/// `ChangeToHarmonicSystem(Solver)` (SolveCore.F90:4811) with `Harmonic
+/// Mode Real`: `A = A - omega**2 M` on the real system, then
+/// EnforceDirichletConditions again; the solve stays real.
+pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    const CALLER: &str = "ChangeToHarmonicSystem";
+    let p = ctx.params().clone();
+    if p.logical("harmonic mode real") != Some(true) {
+        return Err(SolverError::Unsupported("Harmonic Mode other than Harmonic Mode Real".into()));
+    }
+    if ctx.comm.size() > 1 {
+        return Err(SolverError::Unsupported("Harmonic Mode Real in parallel".into()));
+    }
+    ctx.info(CALLER, "Changing the real transient system to harmonic one!", 6);
+    let omega = angular_frequency(ctx, &p)?
+        .ok_or_else(|| SolverError::fatal(CALLER, "> Frequency < must be given for harmonic analysis."))?;
+    let frequency = omega / (2.0 * std::f64::consts::PI);
+    ctx.info(CALLER, &format!("Frequency value: {}", crate::fortran_fmt::es(frequency, 12, 3)), 5);
+    let omega = 2.0 * std::f64::consts::PI * frequency;
+    crate::results::add_result(&mut ctx.sim.model.simulation, "res: frequency", frequency);
+    ctx.info(CALLER, "Enforcing harmonic system to be real valued", 8);
+    let fixed = ctx.dirichlet_values()?;
+    let ix = ctx.slot;
+    let sim = &mut *ctx.sim;
+    let slot = &mut sim.slots[ix];
+    let sys = slot.system.as_mut().ok_or_else(|| SolverError::fatal(CALLER, "no assembled system"))?;
+    let mass = sys.mass.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "Harmonic system requires mass!"))?;
+    let w2 = omega * omega;
+    for (v, m) in sys.matrix.values.iter_mut().zip(&mass.values) {
+        *v -= w2 * m;
+    }
+    let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
+    Ok(())
+}
+
+/// `ChangeToHarmonicSystem(Solver)` (SolveCore.F90:4811-5169) outside an
+/// eigen analysis, `SolveSystem` on the harmonic system, then the change
+/// back: the real system's rows interleaved with their imaginary twins.
+/// With `Time Derivative Order` 2 each entry is `K - omega**2 M` on both
+/// parts and `-/+ omega D` between them (zero without DampValues); first
+/// order, `K` and `-/+ omega M`. The Dirichlet dofs of the real parts get
+/// zero imaginary twins. `Linear System Complex` defaults to true. The real
+/// parts go back to the variable, the imaginary ones to `<name> im`.
+pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
+    const CALLER: &str = "ChangeToHarmonicSystem";
+    let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
+    if comm.size() > 1 {
+        return Err(SolverError::Unsupported("Harmonic Mode in parallel".into()));
+    }
+    let p = ctx.params().clone();
+    ctx.info(CALLER, "Changing the real transient system to harmonic one!", 6);
+    let omega = angular_frequency(ctx, &p)?
+        .ok_or_else(|| SolverError::fatal(CALLER, "> Frequency < must be given for harmonic analysis."))?;
+    let frequency = omega / (2.0 * std::f64::consts::PI);
+    ctx.info(CALLER, &format!("Frequency value: {}", crate::fortran_fmt::es(frequency, 12, 3)), 5);
+    let omega = 2.0 * std::f64::consts::PI * frequency;
+    crate::results::add_result(&mut ctx.sim.model.simulation, "res: frequency", frequency);
+    let time_order = (ctx.sim.slots[ix].time_order as i32).max(p.integer("time derivative order").unwrap_or(0));
+
+    let id = ctx.sim.slots[ix].variable.ok_or_else(|| SolverError::fatal(CALLER, "solver has no variable"))?;
+    let comps = ctx.sim.vars.component_names(id);
+    let vname = ctx.sim.vars.by_id(id).name.clone();
+    let dofs = ctx.sim.vars.by_id(id).dofs;
+    if vname.contains('[') {
+        return Err(SolverError::Unsupported("Harmonic Mode of a variable with named components (Imaginary Variable)".into()));
+    }
+    let names: Vec<String> = if dofs == 1 {
+        vec![vname.clone()]
+    } else {
+        (0..dofs).map(|k| comps.get(k).cloned().unwrap_or_else(|| format!("{vname} {}", k + 1))).collect()
+    };
+    for bc in &ctx.sim.model.boundary_conditions {
+        if names.iter().any(|n| bc.get(&format!("{n} im")).is_some()) {
+            return Err(SolverError::Unsupported("Harmonic Mode with Dirichlet values of the imaginary part".into()));
+        }
+    }
+    let fixed = ctx.dirichlet_values()?;
+    let fixed2: Vec<(u32, f64)> = fixed.iter().flat_map(|&(r, v)| [(2 * r, v), (2 * r + 1, 0.0)]).collect();
+
+    let sim = &mut *ctx.sim;
+    let slot = &mut sim.slots[ix];
+    let sys = slot.system.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "no assembled system"))?;
+    let g = &sys.matrix;
+    let mass = sys.mass.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "We do not have mass matrix values!"))?;
+    let damp = sys.damp.as_ref();
+    let diagonal = if time_order == 2 {
+        let d = p.logical("harmonic mode block diagonal").unwrap_or(damp.is_none());
+        if d && damp.is_some() {
+            return Err(SolverError::fatal(CALLER, "Damping matrix cannot be block diagonal!"));
+        }
+        d
+    } else {
+        false
+    };
+    if diagonal {
+        return Err(SolverError::Unsupported("Harmonic Mode of a block diagonal (undamped) system".into()));
+    }
+    let complex = p.logical("linear system complex").unwrap_or(!diagonal);
+    let w2 = omega * omega;
+    let mut a = doubled_coupled(
+        g,
+        |j| if time_order == 2 { g.values[j] - w2 * mass.values[j] } else { g.values[j] },
+        |j| {
+            if time_order == 2 {
+                damp.map(|d| d.values[j] * omega)
+            } else {
+                Some(mass.values[j] * omega)
+            }
+        },
+    );
+    let n = g.nrows;
+    let mut b = vec![0.0f64; 2 * n];
+    for k in 0..n {
+        b[2 * k] = sys.rhs[k];
+    }
+    if !fixed2.is_empty() {
+        let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+        backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
+    }
+    // The harmonic variable's values are the initial guess: the real parts
+    // from the variable, the imaginary ones from `<name> im`.
+    let im_name = format!("{vname} im");
+    let mut x = vec![0.0f64; 2 * n];
+    {
+        let var = sim.vars.by_id(id);
+        for k in 0..n.min(var.values.len()) {
+            x[2 * k] = var.values[k];
+        }
+        if let Some(iv) = sim.vars.get(&im_name) {
+            for k in 0..n.min(iv.values.len()) {
+                x[2 * k + 1] = iv.values[k];
+            }
+        }
+    }
+    let mut cp = slot.params.clone();
+    cp.insert("Linear System Complex", elmer_core::Value::Logical(complex));
+    let converged = crate::solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, &cp, &mut a, &mut b, &mut x, None, log, comm)?;
+    if !converged && slot.params.logical("linear system abort not converged").unwrap_or(true) {
+        return Err(SolverError::fatal("SolveLinearSystem", "Failed convergence tolerances."));
+    }
+    let spec = crate::norm::NormSpec::from_params(&slot.params, 2 * dofs);
+    let norm = crate::norm::compute_norm(&spec, &x, 2 * n, comm);
+    let (vperm, vlen) = {
+        let v = sim.vars.by_id(id);
+        (v.perm.clone(), v.values.len())
+    };
+    if sim.vars.get(&im_name).is_none() {
+        sim.vars.add(crate::Variable::new(&im_name, elmer_core::FieldKind::Nodal, dofs, vperm, vec![0.0; vlen]))?;
+    }
+    {
+        let var = sim.vars.by_id_mut(id);
+        for k in 0..n.min(var.values.len()) {
+            var.values[k] = x[2 * k];
+        }
+    }
+    let im_id = sim.vars.id(&im_name).ok_or_else(|| SolverError::fatal(CALLER, "imaginary variable missing"))?;
+    let iv = sim.vars.by_id_mut(im_id);
+    for k in 0..n.min(iv.values.len()) {
+        iv.values[k] = x[2 * k + 1];
+    }
+    log.info(CALLER, "Changing the harmonic results back to real system!", 6);
+    sim.vars.by_id_mut(id).conv.norm = norm;
+    Ok(norm)
+}
+
+/// [`doubled`] with the real-imaginary coupling of
+/// ChangeToHarmonicSystem: `(re, im) = -off`, `(im, re) = off`, zero where
+/// `off` is `None` (no DampValues).
+fn doubled_coupled(g: &CsrMatrix<f64>, val: impl Fn(usize) -> f64, off: impl Fn(usize) -> Option<f64>) -> CsrMatrix<f64> {
+    let mut a = doubled(g, &val);
+    let n = g.nrows;
+    for k in 0..n {
+        for part in 0..2 {
+            let row = 2 * k + part;
+            let mut at = a.row_ptr[row];
+            for j in g.row_ptr[k]..g.row_ptr[k + 1] {
+                if let Some(o) = off(j) {
+                    if part == 0 {
+                        a.values[at + 1] = -o;
+                    } else {
+                        a.values[at] = o;
+                    }
+                }
+                at += 2;
+            }
+        }
+    }
+    a
+}
+
 pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
     if comm.size() > 1 {
@@ -77,9 +290,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     if p.integer("harmonic system values").is_some_and(|n| n > 1) {
         return Err(unsupported("frequency sweeps (Harmonic System Values > 1)"));
     }
-    let omega = ctx
-        .creal(&p, "angular frequency")?
-        .or(ctx.creal(&p, "frequency")?.map(|f| 2.0 * std::f64::consts::PI * f))
+    let omega = angular_frequency(ctx, &p)?
         .ok_or_else(|| SolverError::fatal(CALLER, "> Frequency < must be given for harmonic analysis."))?;
     // `Frequency = ListGetAngularFrequency / (2 PI)`, then `omega = 2 PI
     // Frequency`.
