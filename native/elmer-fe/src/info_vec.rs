@@ -15,8 +15,8 @@
 //! which this module does not reproduce.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType};
-use elmer_fe::basis::{nodal_basis, nodal_first_derivatives};
-use elmer_fe::element_type;
+use crate::basis::{nodal_basis, nodal_first_derivatives};
+use crate::element_type;
 
 /// [`ElementBasis`] with `ElementInfoVec`'s metric. `cdim` plays
 /// `CoordinateSystemDimension()`.
@@ -197,7 +197,7 @@ mod tests {
             let et = ElementType(code);
             let (mut a, mut b) = (BasisEval::default(), BasisEval::default());
             ElementInfoVec { cdim }.eval(et, &xyz, uvw, &mut a).unwrap();
-            elmer_fe::LagrangeBasis::new(cdim)
+            crate::LagrangeBasis::new(cdim)
                 .eval(et, &xyz, uvw, &mut b)
                 .unwrap();
             assert!((a.det_j - b.det_j).abs() < 1e-14 * b.det_j.abs(), "{code}");

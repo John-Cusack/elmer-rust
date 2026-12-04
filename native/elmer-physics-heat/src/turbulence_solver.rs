@@ -21,7 +21,7 @@ use elmer_core::{ElemId, ElementBasis, LocalSystem, ParamMap, Params, QuadPoint,
 use elmer_solver::{Solver, SolverCtx, SolverError};
 
 use crate::condense::{condensate_p, condensate_p_transient};
-use crate::info_vec::ElementInfoVec;
+use elmer_fe::ElementInfoVec;
 use crate::turbulence::{ke_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, V2fBulkInput};
 
 /// `Procedure = "KESolver" "KESolver"`.

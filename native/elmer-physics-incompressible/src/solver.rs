@@ -986,6 +986,8 @@ impl Solver for IncompressibleNsSolver {
         let (Some(basis), Some(quad)) = (self.basis.as_deref(), self.quad.as_deref()) else {
             return Err(SolverError::fatal(CALLER, "solve before init"));
         };
+        // LocalBulkMatrix's basis for the nodal bulk elements.
+        let info_vec = elmer_fe::ElementInfoVec { cdim: dim };
 
         if transient {
             let step = ctx.scalar("timestep").map_or(-1, |t| t.round() as i64);
@@ -1235,7 +1237,13 @@ impl Solver for IncompressibleNsSolver {
                             None => quad.gauss_points(el.etype, inp.np),
                         };
                         let local = &mut self.local;
-                        incompressible_bulk_local_full(basis, &points, n, &inp, local, want_sums, want_schur)?
+                        // LocalBulkMatrix takes the basis from ElementInfoVec,
+                        // whose metric multiplies by the reciprocal of the
+                        // determinant (LocalBoundaryMatrix's ElementInfo
+                        // divides). Ported for its path of at most
+                        // VECTOR_SMALL_THRESH (9) points.
+                        let bulk: &dyn ElementBasis = if points.len() <= 9 { &info_vec } else { basis };
+                        incompressible_bulk_local_full(bulk, &points, n, &inp, local, want_sums, want_schur)?
                     }
                     Some(p) => {
                         let local = &mut self.local;

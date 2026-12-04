@@ -479,7 +479,7 @@ pub fn v2f_bulk_local_vec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::info_vec::ElementInfoVec;
+    use elmer_fe::ElementInfoVec;
 
     fn square() -> Vec<[f64; 3]> {
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
