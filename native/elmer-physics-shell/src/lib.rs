@@ -37,6 +37,7 @@
 )]
 
 mod beam;
+mod cartesian;
 mod facetshell;
 mod geom;
 mod kernel;

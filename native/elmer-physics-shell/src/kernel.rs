@@ -132,7 +132,7 @@ fn shear_correction(h: f64, x: &[f64; 4], y: &[f64; 4], stab: f64) -> f64 {
 }
 
 /// `ElasticityMatrix( CMat, GMat, A1, A2, E, nu )` without drilling DOFs.
-fn elasticity(a1: f64, a2: f64, e: f64, nu: f64) -> ([[f64; 4]; 4], [[f64; 2]; 2]) {
+pub(crate) fn elasticity(a1: f64, a2: f64, e: f64, nu: f64) -> ([[f64; 4]; 4], [[f64; 2]; 2]) {
     let mut c = [[0.0f64; 4]; 4];
     c[0][0] = 1.0;
     c[0][1] = nu;
