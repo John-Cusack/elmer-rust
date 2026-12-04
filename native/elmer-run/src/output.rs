@@ -100,11 +100,6 @@ pub fn prepare_vtu_output(
         }
         let mut opts = VtuOptions::from_params(params);
         opts.apply_simulation(&model.simulation);
-        // `Skip Halo Elements` / `Save Halo Elements Only` are read only in a
-        // parallel run; serially both are off (SaveUtils.F90:373-379).
-        if !parallel {
-            opts.unsupported.retain(|u| u != "skip halo elements" && u != "save halo elements only");
-        }
         if opts.time_collection || opts.part_collection {
             opts.unsupported.push("vtu time/part collection (.pvd)".into());
         }
@@ -240,6 +235,14 @@ impl MeshView for MappedTags<'_> {
 }
 
 impl VtuOutput {
+    /// A parallel run's halo: which elements belong to another partition
+    /// (`PartIndex /= myPE`), for `Skip Halo Elements` / `Save Halo Elements
+    /// Only` (SaveUtils.F90:465-497). Not called serially, where both are
+    /// off.
+    pub fn set_partition_halo(&mut self, halo: std::sync::Arc<[bool]>) {
+        self.opts.partition_halo = Some(halo);
+    }
+
     /// `CreateListForSaving` (Lists.F90:10031) when the section names no
     /// `Scalar Field 1` / `Vector Field 1`: every output variable of the
     /// mesh's variable list ([`ElmerVariables`]) in order. Multi-dof

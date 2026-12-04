@@ -6,14 +6,12 @@ use elmer_core::{Params, Value};
 
 /// Keywords `VtuOutputSolver` honours that this crate cannot yet act on,
 /// because the corresponding data (eigenvectors, masks, higher order
-/// Lagrange tables, partition halos) is not reachable through `elmer-core`.
+/// Lagrange tables) is not reachable through `elmer-core`.
 /// A section that sets any of them is refused at write time rather than
 /// written differently from Fortran.
 const UNSUPPORTED_TRUE: &[&str] = &[
     "eigen analysis",
     "constraint modes analysis",
-    "skip halo elements",
-    "save halo elements only",
 ];
 const UNSUPPORTED_PRESENT: &[&str] = &[
     "mask variable",
@@ -190,6 +188,15 @@ pub struct VtuOptions {
     /// Lagrange cells (`GetLagrangeIndexes` order, not reordered for VTK)
     /// with the fields on their points.
     pub lagrange_degree: usize,
+    /// `Skip Halo Elements` (default true) and `Save Halo Elements Only`,
+    /// read in a parallel run only (SaveUtils.F90:373-379): they act when
+    /// the caller supplies [`VtuOptions::partition_halo`].
+    pub skip_halo: bool,
+    pub save_halo_only: bool,
+    /// In a parallel run, which bulk elements belong to another partition
+    /// (`PartIndex /= myPE`), indexed like the mesh's elements; `None`
+    /// serially.
+    pub partition_halo: Option<std::sync::Arc<[bool]>>,
 }
 
 /// `Element % DGIndexes` of every bulk and boundary element (0-based,
@@ -243,6 +250,9 @@ impl Default for VtuOptions {
             average_within_materials: true,
             dg_layout: None,
             lagrange_degree: 0,
+            skip_halo: true,
+            save_halo_only: false,
+            partition_halo: None,
         }
     }
 }
@@ -267,6 +277,8 @@ impl VtuOptions {
         o.save_bulk_only = p.logical("save bulk only").unwrap_or(false);
         o.save_boundaries_only = p.logical("save boundaries only").unwrap_or(false);
         o.save_geometry_ids = p.logical("save geometry ids").unwrap_or(false);
+        o.skip_halo = p.logical("skip halo elements").unwrap_or(true);
+        o.save_halo_only = p.logical("save halo elements only").unwrap_or(false);
         o.default_body_id = p.integer("default body id");
         o.default_bc_id = p.integer("default bc id");
         o.bc_id_offset = p.integer("bc id offset");
