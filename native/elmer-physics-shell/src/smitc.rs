@@ -328,12 +328,6 @@ impl Solver for SmitcSolver {
         if p.logical("harmonic analysis") == Some(true) {
             return Err(unsupported("harmonic analysis (damping matrix)"));
         }
-        if p.logical("harmonic mode") == Some(true)
-            && p.logical("eigen analysis") != Some(true)
-            && p.logical("harmonic mode real") != Some(true)
-        {
-            return Err(unsupported("Harmonic Mode outside an eigen analysis (other than Harmonic Mode Real)"));
-        }
         if ctx.comm.size() > 1 {
             return Err(unsupported("more than one partition"));
         }

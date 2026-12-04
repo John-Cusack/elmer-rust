@@ -752,9 +752,9 @@ impl<'a> SolverCtx<'a> {
         }
         if self.params().logical("harmonic mode") == Some(true)
             && self.params().logical("eigen analysis") != Some(true)
-            && self.params().logical("harmonic mode real") != Some(true)
+            && self.comm.size() > 1
         {
-            return Err(SolverError::Unsupported("Harmonic Mode outside an eigen analysis (other than Harmonic Mode Real)".into()));
+            return Err(SolverError::Unsupported("Harmonic Mode outside an eigen analysis in parallel".into()));
         }
         let eq = self.params().string("equation").unwrap_or_default().to_string();
         self.info("DefaultStart", &format!("Starting solver: {eq}"), 10);
@@ -878,7 +878,7 @@ impl<'a> SolverCtx<'a> {
         // A harmonic eigen analysis's DampValues (DefaultUpdateDamp) start
         // each assembly from zero, as do those of a second-order solver with
         // `Use Global Mass Matrix`.
-        let harmonic_eigen = (slot.nof_eigen > 0 && slot.params.logical("harmonic mode") == Some(true))
+        let harmonic_eigen = slot.params.logical("harmonic mode") == Some(true)
             || (slot.time_order >= 2 && slot.params.logical("use global mass matrix") == Some(true));
         let sys = slot.system.as_mut().expect("system created above");
         sys.matrix.values.iter_mut().for_each(|v| *v = 0.0);
@@ -996,9 +996,9 @@ impl<'a> SolverCtx<'a> {
         }
         let local = LocalSystem { n, stiff: damp.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
         let slot = &mut sim.slots[self.slot];
-        // `Matrix % DampValues`: a harmonic eigen analysis's, or of a
-        // second-order solver with `Use Global Mass Matrix`.
-        let harmonic_eigen = slot.nof_eigen > 0 && slot.params.logical("harmonic mode") == Some(true);
+        // `Matrix % DampValues`: a `Harmonic Mode` solver's (eigen or not),
+        // or of a second-order solver with `Use Global Mass Matrix`.
+        let harmonic_eigen = slot.params.logical("harmonic mode") == Some(true);
         let global_2nd = slot.time_order >= 2 && slot.params.logical("use global mass matrix") == Some(true);
         if !harmonic_eigen && !global_2nd {
             return Ok(());
@@ -2506,10 +2506,13 @@ impl<'a> SolverCtx<'a> {
         if crate::harmonic::active(self) {
             return crate::harmonic::solve(self);
         }
-        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535): only `Harmonic
-        // Mode Real` reaches here (DefaultStart refuses the complex one).
+        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535).
         if self.params().logical("harmonic mode") == Some(true) {
-            crate::harmonic::harmonic_mode_real(self)?;
+            if self.params().logical("harmonic mode real") == Some(true) {
+                crate::harmonic::harmonic_mode_real(self)?;
+            } else {
+                return crate::harmonic::harmonic_mode(self);
+            }
         }
         self.solve_system()
     }
