@@ -166,7 +166,13 @@ pub(crate) fn postprocess(
     let (mut pot_int, mut pot_vol) = (vec![0.0; n_bodies], vec![0.0; n_bodies]);
     let mut total = 0.0;
 
-    let elems: Vec<ElemId> = ctx.active_elements().collect();
+    // In a partitioned run each rank integrates its own elements only
+    // (`Element % PartIndex == MyPe`).
+    let halo: Option<Vec<bool>> = ctx.sim.halo_elements().map(<[bool]>::to_vec);
+    let elems: Vec<ElemId> = ctx
+        .active_elements()
+        .filter(|e| halo.as_ref().is_none_or(|h| !h[e.0 as usize]))
+        .collect();
     let mut slots = Vec::new();
     for e in elems {
         let el = ctx.mesh.element(e);
@@ -242,7 +248,15 @@ pub(crate) fn postprocess(
         }
     }
 
+    let parallel = ctx.comm.size() > 1;
     if need_scaling || control {
+        // `ParallelReduction(HeatingTot)`.
+        let mut total = total;
+        if parallel {
+            let mut t = [total];
+            ctx.comm.sum_f64(&mut t);
+            total = t[0];
+        }
         let total = total * spec.total_factor;
         ctx.info(
             caller,
@@ -253,14 +267,17 @@ pub(crate) fn postprocess(
             .model
             .simulation
             .insert(spec.total_key, Value::real(total));
+        // `DirichletDofsRange`: the range of the fixed values over every
+        // rank (`ParallelReduction` min and max).
         let fixed = ctx.dirichlet_values()?;
-        let pot_diff = if fixed.is_empty() {
-            0.0
-        } else {
-            let max = fixed.iter().fold(f64::NEG_INFINITY, |m, &(_, v)| m.max(v));
-            let min = fixed.iter().fold(f64::INFINITY, |m, &(_, v)| m.min(v));
-            max - min
-        };
+        let mut ends = [
+            fixed.iter().fold(f64::NEG_INFINITY, |m, &(_, v)| m.max(v)),
+            -fixed.iter().fold(f64::INFINITY, |m, &(_, v)| m.min(v)),
+        ];
+        if parallel {
+            ctx.comm.max_f64(&mut ends);
+        }
+        let pot_diff = if ends[0].is_finite() && ends[1].is_finite() { ends[0] + ends[1] } else { 0.0 };
         if pot_diff > f64::MIN_POSITIVE {
             if let Some(k) = spec.potential_difference_key {
                 ctx.sim.model.simulation.insert(k, Value::real(pot_diff));
@@ -271,6 +288,37 @@ pub(crate) fn postprocess(
             };
             ctx.info(caller, &format!("{key}: {v:12.3E}"), 6);
             ctx.sim.model.simulation.insert(key, Value::real(v));
+        }
+        // `ParallelSumVector` of the weights and of each distributed field,
+        // component by component, before the division.
+        if parallel && need_scaling {
+            let perm: Option<Vec<u32>> = ctx.primary().and_then(|p| p.perm.map(|q| q.to_vec()));
+            let n_nodes = ctx.mesh.n_nodes();
+            let slot_of = |n: usize| perm.as_ref().map_or(n as u32, |p| p[n]);
+            let mut v = vec![0.0; n_nodes];
+            let mut sum = |y: &mut [f64], stride: usize, k: usize| -> Result<(), SolverError> {
+                for (n, x) in v.iter_mut().enumerate() {
+                    let s = slot_of(n);
+                    *x = if s == NO_DOF { 0.0 } else { y[stride * s as usize + k] };
+                }
+                ctx.nodes_sum(&mut v)?;
+                for (n, x) in v.iter().enumerate() {
+                    let s = slot_of(n);
+                    if s != NO_DOF {
+                        y[stride * s as usize + k] = *x;
+                    }
+                }
+                Ok(())
+            };
+            sum(&mut weight_vector, 1, 0)?;
+            for (f, vdofs, acc) in active.iter_mut() {
+                if f.nodal {
+                    continue;
+                }
+                for k in 0..*vdofs {
+                    sum(acc, *vdofs, k)?;
+                }
+            }
         }
         for (f, vdofs, acc) in active.iter_mut() {
             if f.nodal {
@@ -347,6 +395,10 @@ pub(crate) fn postprocess(
     }
 
     if calc_ave {
+        if parallel {
+            ctx.comm.sum_f64(&mut pot_vol);
+            ctx.comm.sum_f64(&mut pot_int);
+        }
         for i in 0..n_bodies {
             if pot_vol[i] < f64::EPSILON {
                 continue;
