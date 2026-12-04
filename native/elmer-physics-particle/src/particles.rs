@@ -140,15 +140,45 @@ pub(crate) struct MarchParams {
 
 /// What a face's boundary condition makes of a particle crossing it
 /// (`LocateParticleInMeshMarch`): nothing (no boundary, or one without the
-/// particle keywords), `Particle Outlet`, `Particle Wall` or `Particle
-/// Reflect`, tested in that order.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// particle keywords), `Particle Outlet`, `Particle Wall`, `Particle
+/// Reflect` or `Particle Tangent`, tested in that order. A tangent face
+/// carries its outward unit normal (`NormalVector( FaceElement,
+/// ElementNodes, Check=.TRUE. )`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) enum FaceBc {
     #[default]
     None,
     Outlet,
     Wall,
     Reflect,
+    Tangent(V3),
+}
+
+/// `SolveLinSys2x2( Amat, c, b )`: zero when the matrix is singular.
+pub(crate) fn solve_lin_sys_2x2(a: [[f64; 2]; 2], b: [f64; 2]) -> [f64; 2] {
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if det == 0.0 {
+        return [0.0; 2];
+    }
+    let det = 1.0 / det;
+    [det * (a[1][1] * b[0] - a[0][1] * b[1]), det * (a[0][0] * b[1] - a[1][0] * b[0])]
+}
+
+/// The `Particle Tangent` branch of `LocateParticleInMeshMarch` in 2-D:
+/// with the face's first node `r0`, its edge `r1 - r0` and the outward
+/// normal as the basis, the normal component of `rfin - r0`; a positive
+/// one (outside) is removed from `rfin`. Returns whether it was.
+pub(crate) fn tangent_project(r0: V3, r1: V3, normal: V3, rfin: &mut V3) -> bool {
+    let a = [[r1[0] - r0[0], normal[0]], [r1[1] - r0[1], normal[1]]];
+    let c = solve_lin_sys_2x2(a, [rfin[0] - r0[0], rfin[1] - r0[1]]);
+    if c[1] > 0.0 {
+        for d in 0..3 {
+            rfin[d] -= c[1] * normal[d];
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// `NormalVector( FaceElement, ElementNodes )` of a two-node face: the
@@ -276,6 +306,15 @@ pub(crate) fn march(
                     velo[d] = unit[d] / un * speed;
                 }
                 bounce = true;
+                continue;
+            }
+            FaceBc::Tangent(normal) => {
+                // Remove the outward normal component of the end point and
+                // search on in the same element.
+                let (r0, r1) = (mesh.coord(fc.nodes[0]), mesh.coord(fc.nodes[1]));
+                if tangent_project(r0, r1, normal, rfin) {
+                    bounce = true;
+                }
                 continue;
             }
             FaceBc::None => {}
@@ -443,5 +482,24 @@ pub(crate) fn locate_particles(
         particles.face[no] = face_index;
         particles.coord[no] = rfin;
         particles.velo[no] = velo;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tangent_removes_the_outward_component() {
+        // The face y = 0 from (0, 0) to (1, 0), outward normal -y.
+        let n = [0.0, -1.0, 0.0];
+        let mut rfin = [0.5, -0.25, 0.0];
+        assert!(tangent_project([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], n, &mut rfin));
+        assert_eq!(rfin, [0.5, 0.0, 0.0]);
+        // Inside: untouched.
+        let mut rfin = [0.5, 0.25, 0.0];
+        assert!(!tangent_project([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], n, &mut rfin));
+        assert_eq!(rfin, [0.5, 0.25, 0.0]);
+        assert_eq!(solve_lin_sys_2x2([[1.0, 2.0], [2.0, 4.0]], [1.0, 1.0]), [0.0, 0.0]);
     }
 }

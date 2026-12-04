@@ -766,13 +766,26 @@ impl Simulation {
             .live
             .get_or_insert_with(|| Arc::new(LiveModel::new(mesh, &self.vars)));
         live.publish(&self.vars);
+        live.publish_simulation(&self.model.simulation);
         Arc::clone(live)
     }
 
-    /// Copies the current field values into the live model view, if any.
+    /// Copies the current field values (and the Simulation section's
+    /// constant reals) into the live model view, if any.
     pub(crate) fn publish_live(&self) {
         if let Some(l) = &self.live {
             l.publish(&self.vars);
+            l.publish_simulation(&self.model.simulation);
+        }
+    }
+
+    /// Adds the `res:` results user functions queued on the live model
+    /// ([`LiveModel::add_result`]) to the Simulation section, in the order
+    /// they were added (`ListAddConstReal` during the keyword fetch).
+    pub(crate) fn apply_live_results(&mut self) {
+        let Some(live) = self.live.clone() else { return };
+        for (k, v) in live.take_results() {
+            crate::results::add_result(&mut self.model.simulation, &k, v);
         }
     }
 
@@ -2208,6 +2221,8 @@ impl Simulation {
                     )
                 };
                 self.slots[ix].instance = Some(inst);
+                // The `res:` results of user functions the solver evaluated.
+                self.apply_live_results();
                 r?;
             }
             // `Pre Solvers` and `Post Solvers` run from DefaultStart and
@@ -2689,7 +2704,12 @@ impl Simulation {
                 };
                 cum += 1;
                 self.vars.set_scalar("timestep", cum as f64);
+                // A `Timestep Size` function reading the fields the last
+                // solvers of the previous step left (LevelSetTimestep).
+                self.publish_live();
                 dt = self.step_size(&simp, timed, cum, interval, timestep, &sizes, ratios.as_deref(), dt, mesh, log)?;
+                // A `Timestep Size` function's `res:` results (LevelSetTimestep).
+                self.apply_live_results();
                 if simp.logical("predictor-corrector control") == Some(true) {
                     dt = self.predictor_corrector_control(dt, timestep as usize, log)?;
                 }

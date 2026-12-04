@@ -170,6 +170,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if crate::gmsh_reader::is_section(params) {
             crate::gmsh_reader::init_section(params);
         }
+        // `LevelSetIntegrate_init`: its scalar `LevelsetIntegVar`.
+        if elmer_physics_advdiff::level_set::is_integrate_section(params) {
+            elmer_physics_advdiff::level_set::integrate_defaults(params);
+        }
         // `ElasticSolver_Init` (StressSolve delegates to it): without a
         // `Variable`, the displacement of the coordinate dimension.
         let elastic = procedure_of(params).is_some_and(|(lib, entry)| {
@@ -468,6 +472,38 @@ fn install_statelec_boundary(sim: &mut Simulation, mesh: &dyn MeshView) {
         let lists = Lists { bcs: lists.bcs.clone(), materials: lists.materials.clone(), list_of: lists.list_of.clone(), eps0: lists.eps0 };
         register(into, lists, Arc::clone(&fields), Arc::new(SifMatc), Arc::clone(&udfs));
     }
+}
+
+/// `LevelSetTimestep` (LevelSet.F90's `Real Procedure` for `Timestep
+/// Size`), when the Simulation section names the library: it reads
+/// `Surface` and the materials' `Levelset Velocity i` of the bulk
+/// elements through the live model.
+fn install_level_set_timestep(sim: &mut Simulation, mesh: &dyn MeshView, dim: usize) {
+    use elmer_physics_advdiff::level_set::timestep::{register, TimestepElement, TimestepModel};
+    use elmer_physics_advdiff::level_set::LIBRARY;
+    let m = &sim.model;
+    if !names_library(&m.simulation, LIBRARY) {
+        return;
+    }
+    let elements = (0..mesh.n_bulk())
+        .map(|t| {
+            let el = mesh.element(elmer_core::ElemId(t as u32));
+            let material = m
+                .body_of_tag(el.tag)
+                .and_then(|b| m.bodies.get(b - 1)?.integer("material"))
+                .and_then(|k| (k >= 1).then(|| k as usize - 1));
+            TimestepElement {
+                etype: el.etype,
+                nodes: el.nodes.to_vec(),
+                xyz: el.nodes.iter().map(|&n| mesh.coord(n)).collect(),
+                material,
+            }
+        })
+        .collect();
+    let model = TimestepModel::new(&m.simulation, elements, m.materials.clone(), dim);
+    let live = sim.live_model(mesh);
+    let udfs = Arc::clone(&sim.backends.udfs);
+    register(&sim.backends.udfs, model, live, Arc::new(SifMatc), udfs);
 }
 
 /// Refuses solver sections this build cannot run: `Simulation` skips a
@@ -1343,6 +1379,7 @@ fn run_case_meshes(
         );
     }
     install_statelec_boundary(&mut sim, mesh);
+    install_level_set_timestep(&mut sim, mesh, coords.dim);
     sim.setup(mesh, &registry, log, comm)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
     // solvers' and the Simulation's `Restart File` under `Mesh % Name`.

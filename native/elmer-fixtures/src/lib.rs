@@ -56,6 +56,7 @@ pub mod face_fe_interpolation;
 pub mod hooks;
 pub mod hrot;
 pub mod l2nd_derivatives;
+pub mod levelset;
 pub mod linalg;
 pub mod model_pde_handle;
 pub mod model_pde_splitted;
@@ -93,6 +94,16 @@ pub trait ModelView: FieldLookup + Send + Sync {
     /// P % PrevValues(:,:) = value`: queued for the solver that evaluated
     /// the fixture to apply ([`elmer_solver::SolverCtx::apply_assignments`]).
     fn assign(&self, var: &str, value: f64);
+
+    /// `ListGetConstReal(Model % Simulation, key, Found)` of a constant
+    /// real (a `res:` result another solver left): `None` when absent.
+    fn simulation_real(&self, _key: &str) -> Option<f64> {
+        None
+    }
+
+    /// `ListAddConstReal(Model % Simulation, key, value)`: queued for the
+    /// simulation to add ([`elmer_solver::LiveModel::add_result`]).
+    fn add_result(&self, _key: &str, _value: f64) {}
 }
 
 /// The simulation's own view, kept current by `elmer-solver`.
@@ -103,6 +114,14 @@ impl ModelView for LiveModel {
 
     fn assign(&self, var: &str, value: f64) {
         LiveModel::assign(self, var, value);
+    }
+
+    fn simulation_real(&self, key: &str) -> Option<f64> {
+        LiveModel::simulation_real(self, key)
+    }
+
+    fn add_result(&self, key: &str, value: f64) {
+        LiveModel::add_result(self, key, value);
     }
 }
 

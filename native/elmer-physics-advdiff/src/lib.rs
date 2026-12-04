@@ -25,6 +25,7 @@ mod advdiff_solver;
 mod compose;
 mod error;
 mod fe;
+pub mod level_set;
 mod model_pde;
 pub mod model_pde_cutfem;
 mod model_pde_solver;
@@ -48,9 +49,11 @@ pub use preflight::{
 use elmer_solver::SolverRegistry;
 
 /// Registers `("AdvectionDiffusion", "AdvectionDiffusionSolver")`,
-/// `("ModelPDE", "AdvDiffSolver")` and `("ModelPDECutFEM", "AdvDiffSolver")`.
+/// `("ModelPDE", "AdvDiffSolver")`, `("ModelPDECutFEM", "AdvDiffSolver")`
+/// and the `"LevelSet"` solvers ([`level_set`]).
 pub fn register(registry: &mut SolverRegistry) {
     register_advdiff(registry);
     register_model_pde(registry);
     model_pde_cutfem::register(registry);
+    level_set::register(registry);
 }
