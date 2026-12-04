@@ -478,8 +478,10 @@ impl Solver for VectorHelmholtz {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, _transient: bool) -> Result<(), SolverError> {
         let sp = ctx.params().clone();
         check(ctx, &sp)?;
+        // Only a partitioned run lacks the backend: edge DOFs are not
+        // numbered across partitions yet.
         if ctx.solver_dofs().is_none() {
-            return Err(SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"));
+            return Err(SolverError::Unsupported(format!("{CALLER}: edge element DOFs in this run (no DofsBackend)")));
         }
         if ctx.primary().map(|v| v.dofs) != Some(2) {
             return Err(SolverError::fatal(CALLER, "Variable is not of size two, Use: Variable = E[E re:1 E im:1]"));
