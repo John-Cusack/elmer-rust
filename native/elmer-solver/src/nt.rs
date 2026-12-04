@@ -15,8 +15,7 @@
 //! Refused, not approximated: conditional n-t boundaries (`<name>
 //! Condition`), a given
 //! `Normals` variable, `Normal-Tangential Priority`, `Use p Normals`,
-//! normal-tangential systems on mortar or contact boundaries in 3D (the
-//! left-hand tangent system), and periodic projectors that are not nodal.
+//! `Use Cylinder System` in 3D, and periodic projectors that are not nodal.
 
 use elmer_core::{ElemId, LocalSystem, MeshView, ParamMap, Params, Value};
 
@@ -208,20 +207,14 @@ impl NtSystem {
                     return Err(unsupported(what));
                 }
             }
-            if dim == 3 && (bc.get("mortar bc").is_some() || bc.get("contact bc").is_some()) {
-                return Err(unsupported("normal-tangential mortar or contact boundaries in 3D"));
-            }
         }
         if model.solvers.iter().any(|s| s.logical("use p normals") == Some(true)) {
             return Err(unsupported("Use p Normals"));
         }
-        // BoundaryConditionUtils.F90:4168-4250: both only orient the second
-        // tangent, which a 2D system does not have.
-        if dim == 3
-            && (model.simulation.logical("use cylinder system").is_some()
-                || model.simulation.logical("use lhs system") == Some(true))
-        {
-            return Err(unsupported("Use Cylinder System / Use Lhs System"));
+        // BoundaryConditionUtils.F90:4168-4250: the cylinder system only
+        // orients the second tangent, which a 2D system does not have.
+        if dim == 3 && model.simulation.logical("use cylinder system").is_some() {
+            return Err(unsupported("Use Cylinder System"));
         }
         let nb = mesh.n_bulk();
         let boundary: Vec<ElemId> = (nb..nb + mesh.n_boundary()).map(|t| ElemId(t as u32)).collect();
@@ -426,10 +419,51 @@ impl NtSystem {
                 }
             }
         }
+        // BoundaryConditionUtils.F90:4168-4222, the left-hand tangent system
+        // (`Use Lhs System`, by default in 3D without `Use Cylinder System`):
+        // a BC with a `Normal-Tangential` keyword and a `Mortar BC` (else
+        // `Contact BC`) names an n-t master BC, and the second tangent is
+        // reversed at the nodes of master boundaries. (Fortran's warnings
+        // about a BC or a node on both sides are not repeated here.)
+        let lhs_tangent: Option<Vec<bool>> = {
+            let lhs = model.simulation.logical("use lhs system").unwrap_or(dim == 3);
+            let mut master = vec![false; bcs.len()];
+            if lhs {
+                let first = |bc: &ParamMap, key: &str| match bc.get(key) {
+                    Some(Value::Integer(v)) => Some(v.first().copied().unwrap_or(0)),
+                    Some(Value::Real { data, .. }) => Some(data.first().map_or(0, |&x| x as i32)),
+                    _ => None,
+                };
+                for bc in bcs {
+                    if !bc.0.keys().any(|k| k.starts_with("normal-tangential")) {
+                        continue;
+                    }
+                    let j = first(bc, "mortar bc").or_else(|| first(bc, "contact bc")).unwrap_or(0);
+                    if j > 0 && j as usize <= bcs.len() {
+                        master[j as usize - 1] = true;
+                    }
+                }
+            }
+            master.iter().any(|&b| b).then(|| {
+                let mut lhs_nodes = vec![false; mesh.n_nodes()];
+                for &e in &boundary {
+                    let el = mesh.element(e);
+                    if el.etype.0 < 200 {
+                        continue;
+                    }
+                    if bc_of(e).is_some_and(|i| master[i - 1]) {
+                        for &n in el.nodes {
+                            lhs_nodes[n as usize] = true;
+                        }
+                    }
+                }
+                lhs_nodes
+            })
+        };
         // Normalize, and the tangents in 3D.
         let mut tangent1 = vec![[0.0f64; 3]; m];
         let mut tangent2 = vec![[0.0f64; 3]; m];
-        for &k in &reorder {
+        for (node, &k) in reorder.iter().enumerate() {
             let k = k as usize;
             if k == 0 {
                 continue;
@@ -439,7 +473,10 @@ impl NtSystem {
             if s > f64::MIN_POSITIVE {
                 normals[k - 1] = nk.map(|c| c / s);
                 if dim > 2 {
-                    let (t1, t2) = tangent_directions(normals[k - 1]);
+                    let (t1, mut t2) = tangent_directions(normals[k - 1]);
+                    if lhs_tangent.as_ref().is_some_and(|l| l[node]) {
+                        t2 = t2.map(|c| -c);
+                    }
                     tangent1[k - 1] = t1;
                     tangent2[k - 1] = t2;
                 }
