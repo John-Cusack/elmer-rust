@@ -763,7 +763,7 @@ fn check_mesh_and_elements(model: &Model) -> Result<(), SolverError> {
 /// (#206), StatElecSolve (#208), IncompressibleNS (Taylor-Hood), HeatSolve
 /// (its residual-free bubble; nothing beyond `p:1`), ModelPDE's
 /// AdvDiffSolver and the test-local `Poisson` / `PoissonML`
-/// `PoissonSolver`, `ModelPDEsplitted`, `SingleElements`, `BenchmarkShell`,
+/// `PoissonSolver`, `ModelPDEsplitted`, `SingleElements`, `BenchmarkShell`, `ShellSolver`,
 /// `Stokes1`, `AdvReactDG_P` (DG on p elements) and `ShallowWaterNS` ports.
 pub fn native_element(params: &ParamMap) -> bool {
     let Some(e) = params.string("element") else { return true };
@@ -778,7 +778,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 36] = [
+    const P_DOFS: [(&str, &str); 37] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -789,6 +789,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("meshsolve", "meshsolver"),
         ("p2ndderivativestest", "testsolver"),
         ("benchmarkshell", "shellsolver"),
+        // ShellSolver's Cartesian formulation on p elements.
+        ("shellsolver", "shellsolver"),
         ("elasticsolve", "elasticsolver"),
         ("filmflowsolver", "filmflowsolver"),
         ("flowsolve", "flowsolver"),

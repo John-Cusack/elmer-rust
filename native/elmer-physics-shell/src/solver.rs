@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 
-use elmer_core::{normalize_key, ElemId, LocalSystem, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{normalize_key, ElemId, ElementBasis, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::basis::{nodal_basis, nodal_first_derivatives};
 use elmer_fe::element_type;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
-use crate::geom::{cross, dot, element_frame, hermite_form, norm, Frame, V3};
+use crate::geom::{cross, dot, element_frame, hermite_form, norm, surface_basis, Frame, V3};
 use crate::kernel::{shell_local_matrix, KernelInput, KernelOpts, M};
 use crate::ShellError;
 
@@ -122,12 +122,17 @@ fn vector_at_nodes(
 
 /// `ShellBoundaryMatrix`: the dead `Resultant Force`, `Resultant Couple`
 /// and `Spring` of an edge (or point) element. Returns the local system and
-/// `RHSForce`, `None` when the boundary has none of them.
+/// `RHSForce`, `None` when the boundary has none of them. With p elements
+/// (`pversion`) the edge's p basis and rule come from the solver's dof
+/// layout and the local system covers its `nd` dofs; `local_sol` is
+/// `LocalSol(k, j)` at `j * M + k`.
 fn boundary_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
     ld: bool,
     local_sol: &[f64],
+    pversion: bool,
+    live: Option<&LiveData<'_>>,
 ) -> Result<Option<(LocalSystem, Vec<f64>)>, SolverError> {
     let Some(bc) = ctx.bc_params(e) else {
         return Ok(None);
@@ -138,34 +143,103 @@ fn boundary_matrix(
     if force.is_none() && couple.is_none() && springs.is_none() {
         return Ok(None);
     }
-    if bc.logical("dead loads") == Some(false) && ld {
-        return Err(unsupported("live edge loads (Dead Loads = False)"));
-    }
     let el = ctx.mesh.element(e);
+    // LiveLoads: `Dead Loads = False` under large deflection, with a parent.
+    let parent = el.parents[0].or(el.parents[1]);
+    let live = match (bc.logical("dead loads") == Some(false) && ld, parent) {
+        (true, Some(parent)) => {
+            let live = live.ok_or_else(|| unsupported("live edge loads (Dead Loads = False) without p elements"))?;
+            let pe = live
+                .pelems
+                .get(&parent.0)
+                .ok_or_else(|| unsupported("live edge loads on a parent outside the shell elements"))?;
+            if ctx.mesh.element(parent).etype.0 != 404 {
+                return Err(unsupported("live edge loads on a parent other than a quadrilateral"));
+            }
+            Some((live, parent, pe))
+        }
+        _ => None,
+    };
     let n = el.nodes.len();
-    let dofs = M * n;
-    let xyz: Vec<V3> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let fe = ctx
         .sim
         .backends
         .fe
         .as_ref()
         .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
+    // The basis, its node order, the rule and the dof count.
+    let (owned, order, rule, nd) = if pversion {
+        let d = ctx
+            .solver_dofs()
+            .ok_or_else(|| SolverError::NotWired("p element dofs (elmer-pdofs)".into()))?;
+        let fatal = |m: String| SolverError::fatal("ElementInfo", m);
+        let mut slots = Vec::new();
+        d.element_slots(e, &mut slots);
+        (
+            Some(d.element_basis_scalar(e).map_err(fatal)?),
+            d.element_nodes(e),
+            d.element_rule(e).map_err(fatal)?,
+            slots.len(),
+        )
+    } else {
+        (
+            None,
+            el.nodes.to_vec(),
+            fe.quadrature.gauss_points(el.etype, None),
+            n,
+        )
+    };
+    let basis: &dyn ElementBasis = match &owned {
+        Some(b) => b.as_ref(),
+        None => fe.basis.as_ref(),
+    };
+    // The keyword values in the basis's node order.
+    let reorder = |v: Vec<Vec<f64>>| -> Result<Vec<Vec<f64>>, SolverError> {
+        let pos: Vec<usize> = order
+            .iter()
+            .map(|k| {
+                el.nodes.iter().position(|m| m == k).ok_or_else(|| {
+                    SolverError::fatal("ShellBoundaryMatrix", "basis node order is not the element's node set")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(v.into_iter().map(|row| pos.iter().map(|&i| row[i]).collect()).collect())
+    };
+    let force = force.map(reorder).transpose()?;
+    let couple = couple.map(reorder).transpose()?;
+    let springs = springs.map(reorder).transpose()?;
+    let dofs = M * nd;
+    let xyz: Vec<V3> = order.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let zero = vec![vec![0.0; n]; 3];
     let fz = force.unwrap_or_else(|| zero.clone());
     let cz = couple.unwrap_or(zero);
     let mut stiff = vec![0.0f64; dofs * dofs];
     let mut f = vec![0.0f64; dofs];
     let mut ev = elmer_core::BasisEval::default();
-    for qp in fe.quadrature.gauss_points(el.etype, None) {
-        fe.basis
+    for qp in &rule {
+        basis
             .eval(el.etype, &xyz, qp.uvw, &mut ev)
             .map_err(|m| SolverError::fatal("ElementInfo", m))?;
-        let b = &ev.basis[..n];
-        let res = |m: &[Vec<f64>]| -> V3 { std::array::from_fn(|k| dot(&m[k], b)) };
-        let (rf, rc) = (res(&fz), res(&cz));
+        let b = &ev.basis[..nd];
+        let bn = &b[..n];
+        let res = |m: &[Vec<f64>]| -> V3 { std::array::from_fn(|k| dot(&m[k], bn)) };
+        let (mut rf, mut rc) = (res(&fz), res(&cz));
         let w = qp.weight * ev.det_j;
-        for i in 0..n {
+        if let Some((live, parent, pe)) = live {
+            let rot = live_rotation(ctx, live, parent, pe, &order[..n], bn)?;
+            let turn = |v: V3| -> V3 {
+                std::array::from_fn(|i| {
+                    let mut acc = 0.0;
+                    for k in 0..3 {
+                        acc += rot[i][k] * v[k];
+                    }
+                    acc
+                })
+            };
+            rf = turn(rf);
+            rc = turn(rc);
+        }
+        for i in 0..nd {
             for k in 0..3 {
                 f[i * M + k] += w * rf[k] * b[i];
             }
@@ -174,10 +248,10 @@ fn boundary_matrix(
             }
         }
         if let Some(sp) = &springs {
-            let spring: [f64; 6] = std::array::from_fn(|k| dot(&sp[k], b));
+            let spring: [f64; 6] = std::array::from_fn(|k| dot(&sp[k], bn));
             for k in 0..3 {
-                for i in 0..n {
-                    for j in 0..n {
+                for i in 0..nd {
+                    for j in 0..nd {
                         stiff[(i * M + k) * dofs + j * M + k] += spring[k] * b[i] * b[j] * w;
                         stiff[(i * M + 3 + k) * dofs + j * M + 3 + k] +=
                             spring[k + 3] * b[i] * b[j] * w;
@@ -206,6 +280,97 @@ fn boundary_matrix(
         },
         rhs,
     )))
+}
+
+/// What the live edge loads of p elements need from the solve.
+struct LiveData<'a> {
+    pelems: &'a HashMap<u32, PElement>,
+    geometry: &'a HashMap<u32, ElementGeometry>,
+    /// The current solution (`GetVectorLocalSolution( ParentSol, UElement=Parent )`).
+    total: &'a [f64],
+}
+
+/// The live loads' turn of `ShellBoundaryMatrix` at one point: the parent's
+/// point (`GetParentUVW` from the boundary basis `basis` at its nodes
+/// `bnodes`), the surface basis there deformed by the current solution and
+/// normalized, column by column (`NewCovariantBasis`).
+fn live_rotation(
+    ctx: &SolverCtx<'_>,
+    live: &LiveData<'_>,
+    parent: ElemId,
+    pe: &PElement,
+    bnodes: &[u32],
+    basis: &[f64],
+) -> Result<[V3; 3], SolverError> {
+    let pel = ctx.mesh.element(parent);
+    let pdef = element_type(pel.etype.0).map_err(|m| SolverError::fatal("GetParentUVW", m.to_string()))?;
+    let mut uvw = [0.0f64; 3];
+    for (i, b) in bnodes.iter().enumerate() {
+        let j = pel
+            .nodes
+            .iter()
+            .position(|p| p == b)
+            .ok_or_else(|| SolverError::fatal("GetParentUVW", "a boundary node is not in the parent"))?;
+        uvw[0] += basis[i] * pdef.node_u[j];
+        uvw[1] += basis[i] * pdef.node_v[j];
+        uvw[2] += basis[i] * pdef.node_w[j];
+    }
+    let mut ev = elmer_core::BasisEval::default();
+    pe.basis
+        .eval(pel.etype, &pe.nodes, uvw, &mut ev)
+        .map_err(|m| SolverError::fatal("ElementInfo", m))?;
+    let nd = pe.slots.len();
+    let (pb, db) = (&ev.basis[..nd], &ev.dbasis_dx[..nd]);
+    let (a1, a2) = match live.geometry.get(&parent.0) {
+        Some(g) => {
+            let (mut y1, mut y2) = (0.0, 0.0);
+            for i in 0..nd {
+                y1 += pe.nodes[i][0] * pb[i];
+            }
+            for i in 0..nd {
+                y2 += pe.nodes[i][1] * pb[i];
+            }
+            let s = surface_basis(y1, y2, &g.frame);
+            (s.a1, s.a2)
+        }
+        None => {
+            // `ParentNodes % x(n+1:nd_parent)` are zeros.
+            let k = pe.nodes.len().min(nd);
+            let (mut y1, mut y2) = (0.0, 0.0);
+            for i in 0..k {
+                y1 += pe.nodes[i][0] * pb[i];
+            }
+            for i in 0..k {
+                y2 += pe.nodes[i][1] * pb[i];
+            }
+            let crate::cartesian::Surface::Chart { spherical, cylindrical, .. } = chart(ctx, parent, false) else {
+                unreachable!("chart() gives a chart")
+            };
+            let (a, _, _) = crate::cartesian::chart_basis(y1, y2, spherical, cylindrical);
+            (a[0], a[1])
+        }
+    };
+    // PrevGrad = MATMUL( ParentSol(1:3,1:nd_parent), dParentBasis(1:nd_parent,1:2) )
+    let mut grad = [[0.0f64; 2]; 3];
+    for i in 0..3 {
+        for j in 0..2 {
+            let mut acc = 0.0;
+            for k in 0..nd {
+                acc += live.total[pe.slots[k] as usize * M + i] * db[k][j];
+            }
+            grad[i][j] = acc;
+        }
+    }
+    let c1: V3 = std::array::from_fn(|i| a1[i] + grad[i][0]);
+    let c2: V3 = std::array::from_fn(|i| a2[i] + grad[i][1]);
+    let c3 = cross(c1, c2);
+    let unit = |c: V3| -> V3 {
+        let nr = norm(&c);
+        [c[0] / nr, c[1] / nr, c[2] / nr]
+    };
+    let cols = [unit(c1), unit(c2), unit(c3)];
+    // NewCovariantBasis(i, k): row i of the columns.
+    Ok(std::array::from_fn(|i| [cols[0][i], cols[1][i], cols[2][i]]))
 }
 
 /// `BeamStiffnessMatrix( BGElement, 2, 3, 1, ..., CombineWithShell=.TRUE.,
@@ -760,15 +925,206 @@ fn at_nodes(
     }
 }
 
+/// `INDEX(ElementDef, 'p:') > 0`: the p version (and the Cartesian
+/// formulation).
+fn pversion(p: &ParamMap) -> bool {
+    p.string("element").is_some_and(|s| s.contains("p:"))
+}
+
+/// The p element data of one shell element, fixed over the solve.
+struct PElement {
+    /// `Perm(Indexes(1:nd))`.
+    slots: Vec<u32>,
+    /// The node order of the basis.
+    order: Vec<u32>,
+    basis: Box<dyn ElementBasis + Send + Sync>,
+    rule: Vec<elmer_core::QuadPoint>,
+    /// `SolveNodesVariables`: the patch coordinates of the dofs.
+    nodes: Vec<V3>,
+}
+
+/// The p elements of `shells`: the layout's slots, basis and rule, and the
+/// patch coordinates of their dofs.
+fn p_elements(
+    ctx: &SolverCtx<'_>,
+    shells: &[ElemId],
+    geometry: &HashMap<u32, ElementGeometry>,
+    skip: bool,
+) -> Result<HashMap<u32, PElement>, SolverError> {
+    let d = ctx
+        .solver_dofs()
+        .ok_or_else(|| SolverError::NotWired("p element dofs (elmer-pdofs)".into()))?;
+    let fatal = |m: String| SolverError::fatal("ElementInfo", m);
+    let mut out = HashMap::new();
+    for &e in shells {
+        let el = ctx.mesh.element(e);
+        if d.local_bubbles(e) > 0 {
+            return Err(SolverError::fatal(
+                CALLER,
+                "Static condensation for p-bubbles is not supported",
+            ));
+        }
+        let mut slots = Vec::new();
+        d.element_slots(e, &mut slots);
+        if slots.contains(&NO_DOF) {
+            return Err(SolverError::fatal(CALLER, "an element dof without a Perm slot"));
+        }
+        let basis = d.element_basis_scalar(e).map_err(fatal)?;
+        let rule = d.element_rule(e).map_err(fatal)?;
+        let order = d.element_nodes(e);
+        let nodes = if skip {
+            // GetElementNodes: the mesh nodes.
+            order.iter().map(|&k| ctx.mesh.coord(k)).collect()
+        } else {
+            crate::cartesian::solve_nodes_variables(
+                &geometry[&e.0].frame.patch,
+                el.etype,
+                el.nodes.len(),
+                slots.len(),
+                basis.as_ref(),
+                &rule,
+            )?
+        };
+        out.insert(
+            e.0,
+            PElement {
+                slots,
+                order,
+                basis,
+                rule,
+                nodes,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// `SurfaceBasis`'s chart for element `e`: its body's `Spherical Body` and
+/// `Cylindrical Body`.
+fn chart(ctx: &SolverCtx<'_>, e: ElemId, benchmark: bool) -> crate::cartesian::Surface<'static> {
+    let body = |k: &str| ctx.body_params(e).is_some_and(|b| b.body.logical(k) == Some(true));
+    crate::cartesian::Surface::Chart {
+        spherical: body("spherical body"),
+        cylindrical: body("cylindrical body"),
+        benchmark,
+    }
+}
+
+/// Nodal values `v` (in the element's node order) in the node order `order`.
+fn in_order(ctx: &SolverCtx<'_>, e: ElemId, order: &[u32], v: Vec<f64>) -> Result<Vec<f64>, SolverError> {
+    let nodes = ctx.mesh.element(e).nodes;
+    order
+        .iter()
+        .map(|k| {
+            nodes
+                .iter()
+                .position(|m| m == k)
+                .map(|i| v[i])
+                .ok_or_else(|| SolverError::fatal(CALLER, "basis node order is not the element's node set"))
+        })
+        .collect()
+}
+
+impl ShellSolver {
+    /// `ShellLocalMatrixCartesian` of one p element, assembled, with its
+    /// load part added to `bulk_rhs` on the first nonlinear iteration.
+    #[allow(clippy::too_many_arguments)]
+    fn p_element(
+        &self,
+        ctx: &mut SolverCtx<'_>,
+        e: ElemId,
+        pe: &PElement,
+        surface: crate::cartesian::Surface<'_>,
+        total: &[f64],
+        ld: bool,
+        opts: &KernelOpts,
+        iter: usize,
+        bulk_rhs: &mut [f64],
+    ) -> Result<(), SolverError> {
+        let nd = pe.slots.len();
+        let mut sol = vec![0.0f64; M * nd];
+        if ld {
+            for (j, &s) in pe.slots.iter().enumerate() {
+                for c in 0..M {
+                    sol[j * M + c] = total[s as usize * M + c];
+                }
+            }
+        }
+        let bp = ctx.body_params(e);
+        let material = bp.and_then(|b| b.material);
+        if material.is_some_and(|m| m.logical("3d material law") == Some(true)) {
+            return Err(unsupported("3D Material Law"));
+        }
+        let get = |key: &str| -> Result<Option<Vec<f64>>, SolverError> {
+            at_nodes(ctx, material, key, e)?
+                .map(|v| in_order(ctx, e, &pe.order, v))
+                .transpose()
+        };
+        let need = |key: &str| -> Result<Vec<f64>, SolverError> {
+            get(key)?.ok_or_else(|| SolverError::fatal("ShellLocalMatrixCartesian", format!("{key} not found")))
+        };
+        let poisson = need("poisson ratio")?;
+        let youngs = need("youngs modulus")?;
+        let thickness = match get("shell thickness")? {
+            Some(t) => t,
+            None => get("thickness")?.ok_or_else(|| {
+                SolverError::fatal("ShellLocalMatrixCartesian", "Shell Thickness/Thickness undefined")
+            })?,
+        };
+        let pressure = at_nodes(ctx, bp.and_then(|b| b.body_force), "normal pressure", e)?
+            .map(|v| in_order(ctx, e, &pe.order, v))
+            .transpose()?;
+        let el = ctx.mesh.element(e);
+        let out = crate::cartesian::shell_local_matrix_cartesian(
+            surface,
+            &crate::cartesian::CartesianInput {
+                etype: el.etype,
+                n: el.nodes.len(),
+                nd,
+                basis: pe.basis.as_ref(),
+                rule: &pe.rule,
+                nodes: &pe.nodes,
+                thickness: &thickness,
+                poisson: &poisson,
+                youngs: &youngs,
+                pressure: pressure.as_deref(),
+                local_sol: &sol,
+            },
+            ld,
+            opts.nonlinear_bending,
+        )?;
+        let ls = LocalSystem {
+            n: M * nd,
+            stiff: out.stiff,
+            mass: None,
+            damp: None,
+            force: out.force,
+        };
+        ctx.default_update(&ls, e)?;
+        if ld && iter == 1 {
+            for (j, &s) in pe.slots.iter().enumerate() {
+                for c in 0..M {
+                    bulk_rhs[s as usize * M + c] += out.rhs_force[j * M + c];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Solver for ShellSolver {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let p = ctx.params();
-        if p.string("element").is_some_and(|s| s.contains("p:")) {
-            return Err(unsupported("p elements (Cartesian Formulation)"));
+        // A p element definition switches to the Cartesian components
+        // formulation unless `Cartesian Formulation` is given.
+        if pversion(p) && p.get("cartesian formulation").is_some() {
+            return Err(unsupported("Cartesian Formulation with a p element definition"));
+        }
+        if flag(p, "skip surface reconstruction") && !pversion(p) {
+            return Err(unsupported("skip surface reconstruction without p elements"));
         }
         for k in [
             "cartesian formulation",
-            "skip surface reconstruction",
             "mesh reparametrization",
             "drilling dofs",
             "rotate dofs",
@@ -877,11 +1233,28 @@ impl Solver for ShellSolver {
             .copied()
             .filter(|&e| matches!(ctx.mesh.element(e).etype.0 / 100, 3 | 4))
             .collect();
+        let pv = pversion(&p);
+        // SKIP_BLENDING: no directors and no reparametrization.
+        let skip = pv && flag(&p, "skip surface reconstruction");
         let directors = match p.string("mesh director file") {
-            Some(f) => Some(read_directors(f)?),
-            None => None,
+            Some(f) if !skip => Some(read_directors(f)?),
+            _ => None,
         };
-        let geometry = element_geometry(ctx, &shells, directors.as_ref())?;
+        let geometry = if skip {
+            HashMap::new()
+        } else {
+            element_geometry(ctx, &shells, directors.as_ref())?
+        };
+        let pelems = if pv {
+            ctx.info(CALLER, "APPLYING CARTESIAN COMPONENTS FORMULATION", 3);
+            ctx.info(CALLER, "USE HIGH-ORDER BASIS FUNCTIONS TO HANDLE LOCKING", 3);
+            if !beams.is_empty() {
+                return Err(unsupported("beam sections with p elements"));
+            }
+            p_elements(ctx, &shells, &geometry, skip)?
+        } else {
+            HashMap::new()
+        };
         let fe = ctx
             .sim
             .backends
@@ -906,6 +1279,14 @@ impl Solver for ShellSolver {
             let total: Vec<f64> = ctx.primary().expect("checked").values.to_vec();
             ctx.default_initialize()?;
             for &e in &shells {
+                if pv {
+                    let surface = match geometry.get(&e.0) {
+                        Some(g) => crate::cartesian::Surface::Patch(&g.frame),
+                        None => chart(ctx, e, flag(&p, "benchmark problem")),
+                    };
+                    self.p_element(ctx, e, &pelems[&e.0], surface, &total, ld, &opts, iter, &mut bulk_rhs)?;
+                    continue;
+                }
                 let nodes = ctx.mesh.element(e).nodes.to_vec();
                 let mut sol = vec![0.0f64; M * nodes.len()];
                 if ld {
@@ -1004,31 +1385,47 @@ impl Solver for ShellSolver {
                 }
             }
             ctx.default_finish_bulk_assembly()?;
+            let live = pv.then(|| LiveData {
+                pelems: &pelems,
+                geometry: &geometry,
+                total: &total,
+            });
             // BOUNDARY_ASSEMBLY: edges and points whose nodes all have dofs.
             let nb = ctx.mesh.n_bulk();
             for t in nb..nb + ctx.mesh.n_boundary() {
                 let e = ElemId(t as u32);
                 let el = ctx.mesh.element(e);
-                if el.etype.0 / 100 > 2 || el.nodes.iter().any(|&k| perm[k as usize] == NO_DOF) {
+                if el.etype.0 / 100 > 2 {
                     continue;
                 }
-                let nodes = el.nodes.to_vec();
-                let mut sol = vec![0.0f64; M * nodes.len()];
+                // ActiveBoundaryElement: every dof in the system; the
+                // slots of Perm(Indexes(1:nd)).
+                let slots: Vec<u32> = if pv {
+                    let mut v = Vec::new();
+                    ctx.element_slots(e, &mut v);
+                    v
+                } else {
+                    el.nodes.iter().map(|&k| perm[k as usize]).collect()
+                };
+                if slots.is_empty() || slots.contains(&NO_DOF) {
+                    continue;
+                }
+                let mut sol = vec![0.0f64; M * slots.len()];
                 if ld {
-                    for (i, &k) in nodes.iter().enumerate() {
-                        let s = perm[k as usize] as usize;
+                    for (i, &s) in slots.iter().enumerate() {
+                        let s = s as usize;
                         for c in 0..M {
                             sol[i * M + c] = total[s * M + c];
                         }
                     }
                 }
-                let Some((ls, rhs)) = boundary_matrix(ctx, e, ld, &sol)? else {
+                let Some((ls, rhs)) = boundary_matrix(ctx, e, ld, &sol, pv, live.as_ref())? else {
                     continue;
                 };
                 ctx.default_update(&ls, e)?;
                 if ld && iter == 1 {
-                    for (i, &k) in nodes.iter().enumerate() {
-                        let s = perm[k as usize] as usize;
+                    for (i, &s) in slots.iter().enumerate() {
+                        let s = s as usize;
                         for c in 0..M {
                             bulk_rhs[s * M + c] += rhs[i * M + c];
                         }
