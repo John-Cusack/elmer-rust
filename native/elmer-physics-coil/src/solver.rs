@@ -34,8 +34,8 @@ fn add_exported(p: &mut ParamMap, spec: &str) {
     p.insert(&format!("Exported Variable {k}"), Value::Str(spec.into()));
 }
 
-/// The solver's `Coil Closed` (`Component` sections, which may also set
-/// it, are refused before a solver is built).
+/// The solver's `Coil Closed` (a `Component` section that sets it alone
+/// is refused in `init`).
 fn coil_closed(p: &ParamMap) -> bool {
     flag(p, "coil closed")
 }
@@ -45,8 +45,7 @@ fn coil_closed(p: &ParamMap) -> bool {
 /// `CoilPotB`, `PotSelect`, `CoilSet(B)` and the `dim`-component nodal
 /// `CoilCurrent`, and `Calculate Loads`. Call it before the variables are
 /// created. `dim` is `CoordinateSystemDimension()`. The elemental
-/// `CoilCurrent e` and `CoilIndex e` fields are left to the solver to
-/// refuse.
+/// `CoilCurrent e` field is left to the solver to refuse.
 pub fn solver_defaults(p: &mut ParamMap, dim: usize) {
     let nodal = p.logical("calculate nodal fields").unwrap_or(true);
     if p.get("variable").is_none() {
@@ -66,6 +65,9 @@ pub fn solver_defaults(p: &mut ParamMap, dim: usize) {
     if flag(p, "save coil set") {
         add_exported(p, "CoilSet");
     }
+    if flag(p, "save coil index") {
+        add_exported(p, "-elem CoilIndex e");
+    }
     if nodal {
         add_exported(p, &format!("-dofs {dim} CoilCurrent"));
     }
@@ -73,6 +75,41 @@ pub fn solver_defaults(p: &mut ParamMap, dim: usize) {
 }
 
 pub struct CoilSolver;
+
+/// One coil's wishes (CoilSolver.F90:423-448), from its `Component`
+/// section or, for the one coil of the solver section, from that.
+struct Coil {
+    desired_curr: f64,
+    got_curr: bool,
+    desired_dens: f64,
+    got_dens: bool,
+    normalize: bool,
+}
+
+impl Coil {
+    fn of(ctx: &SolverCtx<'_>, c: &ParamMap, solver_normalize: bool) -> Result<Self, SolverError> {
+        let curr = ctx.creal(c, "desired coil current")?;
+        let dens = ctx.creal(c, "desired current density")?;
+        let mut k = Coil {
+            desired_curr: curr.unwrap_or(1.0),
+            got_curr: curr.is_some(),
+            desired_dens: dens.unwrap_or(1.0),
+            got_dens: dens.is_some(),
+            normalize: c.logical("normalize coil current").unwrap_or(solver_normalize),
+        };
+        // A known cross section relates the total current and the density.
+        if let Some(cross) = ctx.creal(c, "coil cross section")? {
+            if k.got_curr {
+                k.desired_dens = k.desired_curr / cross;
+                k.got_dens = true;
+            } else if k.got_dens {
+                k.desired_curr = k.desired_dens * cross;
+                k.got_curr = true;
+            }
+        }
+        Ok(k)
+    }
+}
 
 /// The element's basis and Gauss points, as `ElementInfo` gives them.
 pub(crate) struct Point {
@@ -320,7 +357,6 @@ impl Solver for CoilSolver {
             "calculate elemental fields",
             "fix input current density",
             "use wall distance",
-            "save coil index",
         ] {
             if flag(p, k) {
                 return Err(unsupported(k));
@@ -328,6 +364,21 @@ impl Solver for CoilSolver {
         }
         if p.get("coil helicity").is_some() {
             return Err(unsupported("Coil Helicity"));
+        }
+        // `Component` sections: the coils of CoilSolver.F90:345-449.
+        // `_init` reads `Coil Closed` and `Electrode Boundaries` from them
+        // too; elmer-run's defaults read only the solver section.
+        let closed = coil_closed(p);
+        for c in &ctx.sim.model.components {
+            if c.get("coil helicity").is_some() {
+                return Err(unsupported("Coil Helicity"));
+            }
+            if c.get("electrode boundaries").is_some() {
+                return Err(unsupported("Electrode Boundaries of a Component"));
+            }
+            if !closed && flag(c, "coil closed") {
+                return Err(unsupported("Coil Closed in a Component section"));
+            }
         }
         if p.logical("calculate nodal fields") == Some(false) {
             return Err(unsupported("Calculate Nodal Fields = False"));
@@ -423,32 +474,118 @@ impl Solver for CoilSolver {
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut set_a = vec![0i32; nsize];
         let mut set_b = vec![0i32; if closed { nsize } else { 0 }];
-        if closed {
-            let center = crate::fit::coil_center(ctx, &p, &elems)?;
-            let axes = crate::fit::coil_axes(ctx, &p, &elems, center)?;
-            choose_fixed_bulk_nodes(ctx, &perm, &mut set_a, 1, center, &axes)?;
-            choose_fixed_bulk_nodes(ctx, &perm, &mut set_b, 2, center, &axes)?;
-        } else {
-            choose_fixed_end_nodes(ctx, &perm, &mut set_a);
+        // `CoilIndex`: the coil of each node (by node, as `LoadVar % Perm`).
+        let mut coil_index = vec![0usize; perm.len()];
+        if ctx.variable("coilindex e").is_some() {
+            ctx.info(CALLER, "Saving elemental coil index to variable >CoilIndex e<", 4);
         }
-        let desired_curr = ctx.creal(&p, "desired coil current")?;
-        let got_curr = desired_curr.is_some();
-        let mut desired_curr = desired_curr.unwrap_or(1.0);
-        let desired_dens = ctx.creal(&p, "desired current density")?;
-        let mut got_dens = desired_dens.is_some();
-        let mut desired_dens = desired_dens.unwrap_or(1.0);
-        let mut got_curr = got_curr;
-        let normalize = flag(&p, "normalize coil current");
-        if let Some(cross) = ctx.creal(&p, "coil cross section")? {
-            if got_curr {
-                desired_dens = desired_curr / cross;
-                got_dens = true;
-            } else if got_dens {
-                desired_curr = desired_dens * cross;
-                got_curr = true;
+        let solver_normalize = flag(&p, "normalize coil current");
+        let mut coils: Vec<Coil> = Vec::new();
+        // CoilSolver.F90:345-449: each `Component` with a keyword starting
+        // with "Coil" is a coil on its `Master Bodies`; without any, the
+        // solver section is the one coil.
+        let components = ctx.sim.model.components.clone();
+        let mut coil_bodies = vec![false; ctx.sim.model.bodies.len() + 1];
+        let solver_id = ctx.solver_id();
+        for (ci, c) in components.iter().enumerate() {
+            if !c.0.keys().any(|k| k.starts_with("coil")) {
+                continue;
+            }
+            let bodies = match c.get("master bodies").or_else(|| c.get("body")) {
+                Some(Value::Integer(v)) => v.clone(),
+                _ => {
+                    return Err(SolverError::fatal(
+                        CALLER,
+                        "Coil fitting requires > Master Bodies <",
+                    ))
+                }
+            };
+            ctx.info(CALLER, &format!("Treating coil in Component: {}", ci + 1), 7);
+            for &b in &bodies {
+                if let Some(x) = usize::try_from(b).ok().and_then(|b| coil_bodies.get_mut(b)) {
+                    *x = true;
+                }
+            }
+            if ci == 0 {
+                if p.get("coil normal").is_some() {
+                    return Err(SolverError::fatal(
+                        CALLER,
+                        "Place \"Coil Normal\" also in component section",
+                    ));
+                }
+                if p.get("coil center").is_some() {
+                    return Err(SolverError::fatal(
+                        CALLER,
+                        "Place \"Coil Center\" also in component section",
+                    ));
+                }
+            }
+            let no = coils.len() + 1;
+            // MarkCoilNodes: every target body must have the solver active.
+            let mut active = true;
+            for &b in &bodies {
+                let on = usize::try_from(b)
+                    .is_ok_and(|b| ctx.sim.model.solver_active_on_body(solver_id, b));
+                if !on {
+                    active = false;
+                    ctx.warn(
+                        CALLER,
+                        &format!("CoilSolver body {b} active in Component but not in Equation!"),
+                    );
+                }
+            }
+            if !active {
+                continue;
+            }
+            let in_coil = |ctx: &SolverCtx<'_>, e: ElemId| {
+                ctx.body_params(e)
+                    .is_some_and(|bp| bodies.contains(&(bp.body_id as i32)))
+            };
+            let coil_elems: Vec<ElemId> = elems.iter().copied().filter(|&e| in_coil(ctx, e)).collect();
+            for &e in &coil_elems {
+                for &k in ctx.mesh.element(e).nodes {
+                    coil_index[k as usize] = no;
+                }
+                if let Some(v) = ctx.variable_mut("coilindex e") {
+                    let k = v.perm.map_or(e.0, |pm| pm.get(e.0 as usize).copied().unwrap_or(NO_DOF));
+                    if k != NO_DOF {
+                        v.values[k as usize] = no as f64;
+                    }
+                }
+            }
+            if closed {
+                let center = crate::fit::coil_center(ctx, c, &coil_elems, false)?;
+                let axes = crate::fit::coil_axes(ctx, c, &coil_elems, center, false)?;
+                choose_fixed_bulk_nodes(ctx, &perm, &mut set_a, 1, no, Some(&coil_index), center, &axes)?;
+                choose_fixed_bulk_nodes(ctx, &perm, &mut set_b, 2, no, Some(&coil_index), center, &axes)?;
+            } else {
+                choose_fixed_end_nodes(ctx, &perm, &mut set_a, no);
+            }
+            coils.push(Coil::of(ctx, c, solver_normalize)?);
+        }
+        if coils.is_empty() {
+            if closed {
+                let center = crate::fit::coil_center(ctx, &p, &elems, true)?;
+                let axes = crate::fit::coil_axes(ctx, &p, &elems, center, true)?;
+                choose_fixed_bulk_nodes(ctx, &perm, &mut set_a, 1, 1, None, center, &axes)?;
+                choose_fixed_bulk_nodes(ctx, &perm, &mut set_b, 2, 1, None, center, &axes)?;
+            } else {
+                choose_fixed_end_nodes(ctx, &perm, &mut set_a, 1);
+            }
+            coils.push(Coil::of(ctx, &p, solver_normalize)?);
+        } else {
+            // The coil equations may not reach outside the components' bodies.
+            for &e in &elems {
+                let b = ctx.body_params(e).map_or(0, |bp| bp.body_id);
+                if !coil_bodies.get(b).copied().unwrap_or(false) {
+                    return Err(SolverError::fatal(
+                        CALLER,
+                        format!("CoilSolver body {b} active in Equation but not in Component!"),
+                    ));
+                }
             }
         }
-        ctx.info(CALLER, "Coil system consists of 1 coils", 7);
+        ctx.info(CALLER, &format!("Coil system consists of {} coils", coils.len()), 7);
         for (k, set) in [&set_a, &set_b].into_iter().take(parts).enumerate() {
             // CountFixingNodes: in parallel the owned nodes, summed.
             let mut n = [0.0f64; 2];
@@ -560,7 +697,7 @@ impl Solver for CoilSolver {
                     .expect("checked")
                     .values
                     .copy_from_slice(&sol);
-                scale_potential(ctx, set, desired_curr, &loads_name, pot_name)?;
+                scale_potential(ctx, set, &coils, &coil_index, &loads_name, pot_name)?;
             }
         }
 
@@ -619,8 +756,8 @@ impl Solver for CoilSolver {
                 &format!("Maximum current components: {max_curr:?}"),
                 7,
             );
-            if normalize {
-                normalize_current_density(ctx, &elems, dim, got_dens, got_curr, desired_dens)?;
+            if coils.iter().any(|c| c.normalize) {
+                normalize_current_density(ctx, &elems, dim, &coils, &coil_index)?;
             } else {
                 ctx.info(CALLER, "No normalization of current requested!", 20);
             }
@@ -653,9 +790,11 @@ impl Solver for CoilSolver {
     }
 }
 
-/// `ChooseFixedEndNodes`: `+12` on `Coil Start`, `-12` on `Coil End`
-/// (`2 + ioffset`, `ioffset = 10 * NoCoils`).
-fn choose_fixed_end_nodes(ctx: &SolverCtx<'_>, perm: &[u32], set: &mut [i32]) {
+/// `ChooseFixedEndNodes`: the set cleared, then `2 + ioffset` on `Coil
+/// Start` and its negative on `Coil End` (`ioffset = 10 * NoCoils`).
+fn choose_fixed_end_nodes(ctx: &SolverCtx<'_>, perm: &[u32], set: &mut [i32], coil: usize) {
+    set.fill(0);
+    let mark = 2 + 10 * coil as i32;
     let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
     for &e in &bnd {
         let nodes = ctx.mesh.element(e).nodes;
@@ -664,9 +803,9 @@ fn choose_fixed_end_nodes(ctx: &SolverCtx<'_>, perm: &[u32], set: &mut [i32]) {
         }
         let Some(bc) = ctx.bc_params(e) else { continue };
         let v = if flag(bc, "coil start") {
-            12
+            mark
         } else if flag(bc, "coil end") {
-            -12
+            -mark
         } else {
             continue;
         };
@@ -680,11 +819,14 @@ fn choose_fixed_end_nodes(ctx: &SolverCtx<'_>, perm: &[u32], set: &mut [i32]) {
 /// the bulk elements on the `tangent1 >= 0` half (mirrored for set 2) that
 /// the plane `tangent2 = 0` cuts are fixed, `+12` on its positive side and
 /// `-12` on the other. Set 1 also stores `tangent1 . r` in `PotSelect`.
+#[allow(clippy::too_many_arguments)]
 fn choose_fixed_bulk_nodes(
     ctx: &mut SolverCtx<'_>,
     perm: &[u32],
     set: &mut [i32],
     set_no: usize,
+    coil: usize,
+    coil_index: Option<&[usize]>,
     center: [f64; 3],
     axes: &crate::fit::Axes,
 ) -> Result<(), SolverError> {
@@ -705,8 +847,13 @@ fn choose_fixed_bulk_nodes(
         }
         s
     };
+    let mark = 2 + 10 * coil as i32;
     for t in 0..ctx.mesh.n_bulk() {
         let nodes = ctx.mesh.element(ElemId(t as u32)).nodes.to_vec();
+        // `SelectNodes`: only the elements wholly in this coil.
+        if coil_index.is_some_and(|ci| nodes.iter().any(|&k| ci[k as usize] != coil)) {
+            continue;
+        }
         let mut wrong_side = false;
         let mut cut: Vec<f64> = Vec::with_capacity(nodes.len());
         for &i in &nodes {
@@ -742,7 +889,7 @@ fn choose_fixed_bulk_nodes(
                 if j == NO_DOF {
                     continue;
                 }
-                set[j as usize] = if cut[l] > 0.0 { 12 } else { -12 };
+                set[j as usize] = if cut[l] > 0.0 { mark } else { -mark };
                 l += 1;
             }
         }
@@ -814,130 +961,175 @@ fn cut_interface_connections(ctx: &mut SolverCtx<'_>, set: &[i32]) -> Result<(),
 fn scale_potential(
     ctx: &mut SolverCtx<'_>,
     set: &[i32],
-    desired: f64,
+    coils: &[Coil],
+    coil_index: &[usize],
     loads_name: &str,
     pot_name: &str,
 ) -> Result<(), SolverError> {
-    let (possum, negsum) = {
-        let lv = ctx.variable(loads_name).expect("checked");
-        let lperm = lv
-            .perm
-            .ok_or_else(|| SolverError::fatal(CALLER, "loads without Perm"))?;
-        let (mut possum, mut negsum) = (0.0, 0.0);
-        let owned = ctx.node_owned();
-        for (i, &j) in lperm.iter().enumerate() {
-            if j == NO_DOF || owned.is_some_and(|o| !o[i]) {
-                continue;
+    let multi = coils.len() > 1;
+    let mut fail = false;
+    for (c, coil) in coils.iter().enumerate() {
+        let no = c + 1;
+        if multi {
+            ctx.info(CALLER, &format!("Scaling coil number: {no}"), 4);
+        }
+        let (possum, negsum) = {
+            let lv = ctx.variable(loads_name).expect("checked");
+            let lperm = lv
+                .perm
+                .ok_or_else(|| SolverError::fatal(CALLER, "loads without Perm"))?;
+            let (mut possum, mut negsum) = (0.0, 0.0);
+            let owned = ctx.node_owned();
+            for (i, &j) in lperm.iter().enumerate() {
+                if j == NO_DOF || owned.is_some_and(|o| !o[i]) {
+                    continue;
+                }
+                if multi && coil_index[i] != no {
+                    continue;
+                }
+                let sgn = set[j as usize];
+                if sgn == 0 {
+                    continue;
+                }
+                if sgn.rem_euclid(10) == 2 {
+                    possum += lv.values[j as usize];
+                } else if sgn.rem_euclid(10) - 10 == -2 {
+                    negsum += lv.values[j as usize];
+                }
             }
-            let sgn = set[j as usize];
-            if sgn == 0 {
-                continue;
+            let mut s = [possum, negsum];
+            if ctx.comm.size() > 1 {
+                ctx.comm.sum_f64(&mut s);
             }
-            if sgn.rem_euclid(10) == 2 {
-                possum += lv.values[j as usize];
-            } else if sgn.rem_euclid(10) - 10 == -2 {
-                negsum += lv.values[j as usize];
+            (s[0], s[1])
+        };
+        let mut ok = true;
+        if possum.abs() < f64::EPSILON {
+            ctx.warn(CALLER, &format!("No positive current sources on coil {no} end!"));
+            ok = false;
+        }
+        if negsum.abs() < f64::EPSILON {
+            ctx.warn(CALLER, &format!("No negative current sources on coil {no} end!"));
+            ok = false;
+        }
+        if !ok {
+            ctx.warn(CALLER, &format!("Crappy potentials in coil {no}"));
+            fail = true;
+            continue;
+        }
+        let sumerr = 2.0 * (possum.abs() - negsum.abs()).abs() / (possum.abs() + negsum.abs());
+        if sumerr > 0.5 {
+            ctx.warn(CALLER, "Positive and negative sums differ quite a bit!");
+        }
+        let initial = (possum - negsum) / 2.0;
+        ctx.info(CALLER, &format!("Initial coil current for coil {no}: {initial:e}"), 5);
+        let coeff = coil.desired_curr / initial;
+        ctx.info(CALLER, &format!("Coil potential multiplier: {coeff:e}"), 5);
+        let pv = ctx.variable_mut(pot_name).expect("checked");
+        if multi {
+            let pperm = pv
+                .perm
+                .ok_or_else(|| SolverError::fatal(CALLER, "CoilPot without Perm"))?
+                .to_vec();
+            for (i, &j) in pperm.iter().enumerate() {
+                if coil_index.get(i) == Some(&no) && j != NO_DOF {
+                    pv.values[j as usize] *= coeff;
+                }
+            }
+        } else {
+            for v in pv.values.iter_mut() {
+                *v *= coeff;
             }
         }
-        let mut s = [possum, negsum];
-        if ctx.comm.size() > 1 {
-            ctx.comm.sum_f64(&mut s);
-        }
-        (s[0], s[1])
-    };
-    let mut ok = true;
-    if possum.abs() < f64::EPSILON {
-        ctx.warn(CALLER, "No positive current sources on coil 1 end!");
-        ok = false;
     }
-    if negsum.abs() < f64::EPSILON {
-        ctx.warn(CALLER, "No negative current sources on coil 1 end!");
-        ok = false;
-    }
-    if !ok {
-        ctx.warn(CALLER, "Crappy potentials in coil 1");
+    if fail {
         return Err(SolverError::fatal(CALLER, "Scaling of potential failed!"));
-    }
-    let sumerr = 2.0 * (possum.abs() - negsum.abs()).abs() / (possum.abs() + negsum.abs());
-    if sumerr > 0.5 {
-        ctx.warn(CALLER, "Positive and negative sums differ quite a bit!");
-    }
-    let initial = (possum - negsum) / 2.0;
-    let coeff = desired / initial;
-    ctx.info(CALLER, &format!("Coil potential multiplier: {coeff:e}"), 5);
-    let pv = ctx.variable_mut(pot_name).expect("checked");
-    for v in pv.values.iter_mut() {
-        *v *= coeff;
     }
     Ok(())
 }
 
-/// `NormalizeCurrentDensity` for the nodal `CoilCurrent` of one coil: each
-/// node's current scaled to the desired density, or to the average density
-/// when only the current is given.
+/// `NormalizeCurrentDensity` for the nodal `CoilCurrent`: in each coil
+/// that asks for it, each node's current is scaled to the desired density,
+/// or to the coil's average density when only the current is given.
 fn normalize_current_density(
     ctx: &mut SolverCtx<'_>,
     elems: &[ElemId],
     dim: usize,
-    got_dens: bool,
-    got_curr: bool,
-    desired_dens: f64,
+    coils: &[Coil],
+    coil_index: &[usize],
 ) -> Result<(), SolverError> {
     ctx.info(
         CALLER,
         "Normalizing current density (as for stranded coil)",
         5,
     );
-    let (values, cperm) = {
+    let multi = coils.len() > 1;
+    let cperm = {
         let f = ctx.variable("coilcurrent").ok_or_else(|| {
             SolverError::fatal(CALLER, "CoilCurrent (nodal and elemental) not associated!")
         })?;
-        let cperm = f
-            .perm
-            .ok_or_else(|| SolverError::fatal(CALLER, "CoilCurrent without Perm"))?;
-        (f.values.to_vec(), cperm.to_vec())
+        f.perm
+            .ok_or_else(|| SolverError::fatal(CALLER, "CoilCurrent without Perm"))?
+            .to_vec()
     };
-    let target = if !got_dens && got_curr {
-        let (mut tot_vol, mut tot_curr) = (0.0, 0.0);
-        for &e in elems {
-            let nodes = ctx.mesh.element(e).nodes.to_vec();
-            let n = nodes.len();
-            let mut nc = vec![vec![0.0; n]; dim];
-            for d in 0..dim {
-                for (i, &k) in nodes.iter().enumerate() {
-                    nc[d][i] = values[dim * cperm[k as usize] as usize + d];
-                }
-            }
-            for pt in element_points(ctx, e)? {
-                let mut local = [0.0f64; 3];
-                for d in 0..dim {
-                    local[d] = dot(&pt.basis, &nc[d]);
-                }
-                let abs = norm(&local[..dim]);
-                tot_vol += pt.weight;
-                tot_curr += pt.weight * abs;
-            }
-        }
-        let t = tot_curr / tot_vol;
-        ctx.info(CALLER, &format!("Average current density: {t:e}"), 4);
-        t
-    } else {
-        desired_dens
-    };
-    let n_nodes = ctx.mesh.n_nodes();
-    let f = ctx.variable_mut("coilcurrent").expect("checked");
-    for i in 0..n_nodes {
-        let j = cperm[i];
-        if j == NO_DOF {
+    for (c, coil) in coils.iter().enumerate() {
+        let no = c + 1;
+        if !coil.normalize {
             continue;
         }
-        let j = j as usize;
-        let local: Vec<f64> = f.values[dim * j..dim * j + dim].to_vec();
-        let abs = norm(&local);
-        if abs > f64::MIN_POSITIVE {
-            let scale = target / abs;
-            for d in 0..dim {
-                f.values[dim * j + d] = scale * local[d];
+        let target = if !coil.got_dens && coil.got_curr {
+            let values = ctx.variable("coilcurrent").expect("checked").values.to_vec();
+            let (mut tot_vol, mut tot_curr) = (0.0, 0.0);
+            for &e in elems {
+                let nodes = ctx.mesh.element(e).nodes.to_vec();
+                if multi && nodes.iter().any(|&k| coil_index[k as usize] != no) {
+                    continue;
+                }
+                let n = nodes.len();
+                let mut nc = vec![vec![0.0; n]; dim];
+                for d in 0..dim {
+                    for (i, &k) in nodes.iter().enumerate() {
+                        nc[d][i] = values[dim * cperm[k as usize] as usize + d];
+                    }
+                }
+                for pt in element_points(ctx, e)? {
+                    let mut local = [0.0f64; 3];
+                    for d in 0..dim {
+                        local[d] = dot(&pt.basis, &nc[d]);
+                    }
+                    let abs = norm(&local[..dim]);
+                    tot_vol += pt.weight;
+                    tot_curr += pt.weight * abs;
+                }
+            }
+            let mut s = [tot_curr, tot_vol];
+            if ctx.comm.size() > 1 {
+                ctx.comm.sum_f64(&mut s);
+            }
+            let t = s[0] / s[1];
+            ctx.info(CALLER, &format!("Average current density: {t:e}"), 4);
+            t
+        } else {
+            coil.desired_dens
+        };
+        let n_nodes = ctx.mesh.n_nodes();
+        let f = ctx.variable_mut("coilcurrent").expect("checked");
+        for i in 0..n_nodes {
+            if multi && coil_index[i] != no {
+                continue;
+            }
+            let j = cperm[i];
+            if j == NO_DOF {
+                continue;
+            }
+            let j = j as usize;
+            let local: Vec<f64> = f.values[dim * j..dim * j + dim].to_vec();
+            let abs = norm(&local);
+            if abs > f64::MIN_POSITIVE {
+                let scale = target / abs;
+                for d in 0..dim {
+                    f.values[dim * j + d] = scale * local[d];
+                }
             }
         }
     }
@@ -967,5 +1159,21 @@ mod tests {
             ["CoilPot", "CoilFix", "CoilSet", "-dofs 3 CoilCurrent"]
         );
         assert_eq!(p.logical("calculate loads"), Some(true));
+    }
+
+    #[test]
+    fn init_adds_the_elemental_coil_index_after_the_sets() {
+        let mut p = ParamMap::new();
+        p.insert("Coil Closed", Value::Logical(true));
+        p.insert("Save Coil Set", Value::Logical(true));
+        p.insert("Save Coil Index", Value::Logical(true));
+        solver_defaults(&mut p, 3);
+        let exported: Vec<String> = (1..=7)
+            .filter_map(|k| s(&p, &format!("exported variable {k}")))
+            .collect();
+        assert_eq!(
+            exported,
+            ["CoilPot", "CoilPotB", "PotSelect", "CoilSetB", "CoilSet", "-elem CoilIndex e", "-dofs 3 CoilCurrent"]
+        );
     }
 }

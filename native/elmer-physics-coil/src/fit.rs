@@ -87,12 +87,14 @@ fn point(xyz: &[[f64; 3]], basis: &[f64]) -> [f64; 3] {
 }
 
 /// `DefineCoilCenter( CoilCenter, Params )`: `Coil Center` (or `Coil x0`,
-/// `y0`, `z0`), else the volume centre of the active elements, which is then
-/// stored as `Coil Center`.
+/// `y0`, `z0`), else the volume centre of `elems`, which is then stored as
+/// the solver's `Coil Center` when `store` (the Fortran stores it in the
+/// section it read, a `Component`'s too; nothing reads it back there).
 pub(crate) fn coil_center(
     ctx: &mut SolverCtx<'_>,
     p: &ParamMap,
     elems: &[ElemId],
+    store: bool,
 ) -> Result<[f64; 3], SolverError> {
     let mut center = [0.0f64; 3];
     if let Some(c) = array3(p, "coil center") {
@@ -143,20 +145,23 @@ pub(crate) fn coil_center(
     }
     ctx.info(CALLER, &format!("Coil volume: {volume:e}"), 7);
     ctx.info(CALLER, &format!("Coil center: {center:?}"), 7);
-    ctx.set_param("Coil Center", column3(center));
+    if store {
+        ctx.set_param("Coil Center", column3(center));
+    }
     Ok(center)
 }
 
 /// `DefineCoilParameters( CoilNormal, CoilTangent1, CoilTangent2, Params )`:
 /// a given `Coil Normal` (and `Coil Tangent`), or with `Fit Coil` (default)
 /// the axis of maximum inertia (minimum for a tall coil), signed by the
-/// largest component of `center x normal`; the fitted normal is stored as
-/// `Coil Normal`.
+/// largest component of `center x normal`; with `store` the fitted normal
+/// is stored as the solver's `Coil Normal`.
 pub(crate) fn coil_axes(
     ctx: &mut SolverCtx<'_>,
     p: &ParamMap,
     elems: &[ElemId],
     center: [f64; 3],
+    store: bool,
 ) -> Result<Axes, SolverError> {
     let fit = p.logical("fit coil").unwrap_or(true);
     let given = array3(p, "coil normal");
@@ -262,7 +267,9 @@ pub(crate) fn coil_axes(
     }
     let (tangent1, tangent2) = tangent_directions(normal);
     ctx.info(CALLER, &format!("Coil axis normal: {normal:?}"), 7);
-    ctx.set_param("Coil Normal", column3(normal));
+    if store {
+        ctx.set_param("Coil Normal", column3(normal));
+    }
     Ok(Axes { tangent1, tangent2 })
 }
 
