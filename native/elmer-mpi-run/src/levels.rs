@@ -94,7 +94,13 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
     let mut goffset = [gids.iter().copied().max().unwrap_or(0) as f64];
     ex.max_f64(&mut goffset);
     let goffset = goffset[0] as u64;
-    let Some(d) = d else { return Ok(None) };
+    let Some(d) = d else {
+        // The holders' check below is collective: answer with nothing.
+        let asked = ex.all_to_all_u64(&vec![Vec::new(); ex.size()]);
+        let answers: Vec<Vec<u64>> = asked.iter().map(|q| vec![0; q.len()]).collect();
+        ex.all_to_all_u64(&answers);
+        return Ok(None);
+    };
     let n0 = gids.len();
     let n1 = d.mesh.coords.len();
     let mut gid: Vec<u64> = gids.to_vec();
@@ -110,6 +116,31 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
     }
     if gid[n0..].contains(&0) {
         return Err(SolverError::fatal(CALLER, "a new node that copies no node"));
+    }
+    // A neighbour of the original that did not duplicate the node has no
+    // copy: it is dropped from the copy's holders (its owner stays first).
+    let me = mesh.rank();
+    let mut ask = vec![Vec::new(); ex.size()];
+    for j in n0..n1 {
+        for &r in parts[j].iter().filter(|&&r| r != me) {
+            ask[r].push(gid[j]);
+        }
+    }
+    let asked = ex.all_to_all_u64(&ask);
+    let mine: std::collections::HashSet<u64> = gid[n0..].iter().copied().collect();
+    let answers: Vec<Vec<u64>> = asked.iter().map(|q| q.iter().map(|g| u64::from(mine.contains(g))).collect()).collect();
+    let got = ex.all_to_all_u64(&answers);
+    let mut has: std::collections::HashSet<(usize, u64)> = std::collections::HashSet::new();
+    for (r, yes) in got.iter().enumerate() {
+        for (&g, &y) in ask[r].iter().zip(yes) {
+            if y == 1 {
+                has.insert((r, g));
+            }
+        }
+    }
+    for j in n0..n1 {
+        let g = gid[j];
+        parts[j].retain(|&r| r == me || has.contains(&(r, g)));
     }
     let nodes = Nodes { coords: d.mesh.coords.clone(), gid, parts };
     let elems = d.mesh.elements.iter().map(|e| Elem { etype: e.etype, nodes: e.nodes.clone(), tag: e.tag, parents: e.parents }).collect();
