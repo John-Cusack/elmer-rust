@@ -96,6 +96,26 @@ fn doubling_needs_a_target_boundary() {
 }
 
 #[test]
+fn a_doubled_boundary_element_names_its_original() {
+    let mesh = two_triangles();
+    let mut b = bc(true);
+    b.insert("Discontinuous Target Bodies", Value::Integer(vec![2]));
+    b.insert("Mortar BC", Value::Integer(vec![2]));
+    let out = create_discont_mesh(&mesh, &ParamMap::new(), &[b])
+        .unwrap()
+        .unwrap();
+    assert!(!out.discont_mesh);
+    // The copy of boundary element 2 comes last, on the copied nodes and
+    // the target boundary; DiscontPerm is not kept, the copies are.
+    assert_eq!(out.mesh.elements.len(), 4);
+    assert_eq!(out.element_copies, vec![2]);
+    assert_eq!(out.mesh.elements[3].tag, 2);
+    assert_eq!(out.mesh.elements[3].nodes, [4, 5]);
+    assert_eq!(out.perm, vec![0; 4]);
+    assert_eq!(out.copies, vec![0, 1, 2, 0]);
+}
+
+#[test]
 fn higher_order_input_is_refused() {
     let mut mesh = two_triangles();
     mesh.elements[0].etype = ElementType(306);

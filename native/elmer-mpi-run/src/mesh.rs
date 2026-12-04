@@ -93,6 +93,17 @@ impl ParMesh {
     }
 
     /// Global element ids (`GElementIndex`), bulk then boundary.
+    /// Gives the elements of a mesh made from `from` (its elements in their
+    /// order, then copies of the elements `copies` names) their global ids
+    /// and owners: a copy keeps its original's.
+    pub(crate) fn inherit_element_ids(&mut self, from: &ParMesh, copies: &[u32]) {
+        if from.elem_gid.is_empty() {
+            return;
+        }
+        let pick = |i: usize| (from.elem_gid[i], from.elem_owner[i]);
+        (self.elem_gid, self.elem_owner) = (0..from.elem_gid.len()).chain(copies.iter().map(|&c| c as usize)).map(pick).unzip();
+    }
+
     pub fn element_gids(&self) -> &[u64] {
         &self.elem_gid
     }

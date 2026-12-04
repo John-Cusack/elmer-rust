@@ -37,6 +37,14 @@ pub struct DiscontMesh {
     pub n_discont_nodes: usize,
     /// `Mesh % DiscontMesh`: false when the boundary was doubled.
     pub discont_mesh: bool,
+    /// The `DiscontPerm` the routine built, also when the boundary was
+    /// doubled: what `EnlargeParallelInfo` gives the new nodes their
+    /// global numbers and neighbours from.
+    pub copies: Vec<u32>,
+    /// For each element appended after the original ones (the doubled
+    /// boundary's second side), the index of the element it copies: a copy
+    /// keeps its original's `GElementIndex` and `PartIndex`.
+    pub element_copies: Vec<u32>,
 }
 
 fn bc_logical(bcs: &[ParamMap], tag: i32, key: &str) -> bool {
@@ -272,6 +280,7 @@ pub fn create_discont_mesh(
         }
     }
 
+    let mut element_copies = Vec::new();
     if double_bc {
         // The boundary is duplicated and no information of it is saved.
         for t in (0..n_bound).filter(|&t| elem[t]) {
@@ -290,15 +299,18 @@ pub fn create_discont_mesh(
             other.tag = target;
             mesh.elements[n_bulk + t].parents[1] = None;
             mesh.elements.push(other);
+            element_copies.push((n_bulk + t) as u32);
         }
         drop_false_parents(&mut mesh);
     }
 
     Ok(Some(DiscontMesh {
         mesh,
-        perm: if double_bc { vec![0; no_nodes] } else { perm },
+        perm: if double_bc { vec![0; no_nodes] } else { perm.clone() },
         n_discont_nodes: if double_bc { 0 } else { n_discont as usize },
         discont_mesh: !double_bc,
+        copies: perm,
+        element_copies,
     }))
 }
 

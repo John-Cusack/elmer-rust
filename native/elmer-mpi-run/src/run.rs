@@ -180,6 +180,65 @@ impl elmer_solver::NodeInterface for ParNodes {
     }
 }
 
+/// [`elmer_solver::ParCollection`] over the thread's [`RankContext`]:
+/// `SetupExtraDOFs` (ParallelUtils.F90) for constraint rows that each
+/// constrain a dof of the base system. A row's global number is that dof's
+/// `GlobalDOFs` plus its block times the base's greatest global number, its
+/// owner that dof's, unless the owner has no such row: then the least rank
+/// that has it.
+struct ParCollect;
+
+impl elmer_solver::ParCollection for ParCollect {
+    fn register(&self, base: &elmer_core::CsrMatrix<f64>, coll: &elmer_core::CsrMatrix<f64>, inv_perm: &[u32]) -> Result<(), SolverError> {
+        const CALLER: &str = "SetupExtraDOFs";
+        let ctx = RankContext::current().ok_or_else(|| unsupported("a collection matrix outside a partitioned run"))?;
+        let ex = &*ctx.ex;
+        let (me, np) = (ex.rank(), ex.size());
+        let found = ctx.rows_of(base);
+        let n = base.nrows;
+        // Every row must stand for a dof of the base system.
+        let local_ok = found.is_some() && inv_perm.len() == coll.nrows - n && inv_perm.iter().all(|&k| k != NO_DOF && n > 0);
+        let mut bad = [if local_ok { 0.0 } else { 1.0 }];
+        ex.max_f64(&mut bad);
+        let Some((mut gid, mut owner, dirichlet)) = found.filter(|_| bad[0] == 0.0) else {
+            return Err(unsupported("linear constraints in a partitioned run whose rows are not each a dof's (SetupExtraDOFs' own rows)"));
+        };
+        let mut g = [gid.iter().copied().max().unwrap_or(0) as f64];
+        ex.max_f64(&mut g);
+        let g_beg = g[0] as u64;
+        for &k in inv_perm {
+            let (row, block) = (k as usize % n, k as u64 / n as u64);
+            gid.push(gid[row] + (block + 1) * g_beg);
+            owner.push(owner[row]);
+        }
+        // Which ranks have each constraint row: every rank's list to all.
+        let extra: Vec<u64> = gid[n..].to_vec();
+        let lists = ex.all_to_all_u64(&(0..np).map(|r| if r == me { Vec::new() } else { extra.clone() }).collect::<Vec<_>>());
+        let mut has: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+        for (r, l) in lists.iter().enumerate() {
+            for &x in l {
+                has.entry(x).or_default().push(r);
+            }
+        }
+        for (i, &x) in extra.iter().enumerate() {
+            let o = owner[n + i];
+            if o == me {
+                continue;
+            }
+            let holders = has.get(&x).map_or(&[][..], Vec::as_slice);
+            if !holders.contains(&o) {
+                owner[n + i] = holders.iter().copied().chain([me]).min().unwrap_or(me);
+            }
+        }
+        if gid[n..].iter().collect::<std::collections::HashSet<_>>().len() != extra.len() {
+            return Err(SolverError::fatal(CALLER, "two constraint rows of a dof on one rank"));
+        }
+        ctx.register_rows(gid, owner, coll);
+        ctx.set_dirichlet_rows(coll, dirichlet);
+        Ok(())
+    }
+}
+
 /// [`elmer_solver::ParMatrixVector`] over the thread's [`RankContext`]:
 /// the matrix's split form ([`elmer_dist::DistCsr`], with the dofs per node
 /// it was registered with) times the owned part of `x`, less the rhs summed
@@ -511,9 +570,22 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // Later `RUN` blocks, as the serial run composes them.
     elmer_run::case::check_reloads(&model, &reloads, &registry)?;
     // A solver that never runs and owns no variable is left out, as a gap in
-    // the numbering: its procedure would still be built at setup.
+    // the numbering, unless its procedure is ported: built at setup, it
+    // creates its variables (FluxSolver's `<name> Flux`), which the results
+    // save, as in a serial run.
     for p in &mut model.solvers {
-        if runs_never(p) && p.get("variable").is_none() {
+        let ported = || {
+            procedure_of(p)
+                .or_else(|| {
+                    let eq = p.string("equation")?;
+                    elmer_run::case::legacy_procedure(eq).map(|(l, e)| (l.to_string(), e.to_string()))
+                })
+                .is_some_and(|(lib, entry)| registry.get(&lib, &entry).is_some())
+        };
+        // A SaveData section is blanked, as serially (`drop_never_savedata`):
+        // some of its operators refuse when built.
+        let savedata = procedure_of(p).is_some_and(|(lib, _)| lib.eq_ignore_ascii_case("savedata"));
+        if runs_never(p) && p.get("variable").is_none() && (savedata || !ported()) {
             p.0.clear();
         }
     }
@@ -532,9 +604,19 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
         solver_meshes.push((name.to_string(), m));
     }
-    // LoadMesh2 and each SplitMeshEqual follow the curved boundaries.
+    // CreateDiscontMesh (LoadMesh2) on the loaded piece.
+    let n_splits = crate::levels::splits(&model.simulation)?;
+    if n_splits > 0 && model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true)) {
+        return Err(unsupported("Discontinuous Boundary with Mesh Levels in a partitioned run"));
+    }
+    let mut discont_perm = None;
+    if let Some((m, perm)) = crate::levels::discont(&mesh, &mut model, &*ex)? {
+        mesh = m;
+        discont_perm = perm.map(Arc::new);
+    }
+    // PrepareMesh and each SplitMeshEqual follow the curved boundaries.
     crate::levels::follow(&mut mesh, &mut model, &*ex)?;
-    for _ in 0..crate::levels::splits(&model.simulation)? {
+    for _ in 0..n_splits {
         mesh = crate::levels::split(&mesh, &*ex)?;
         crate::levels::follow(&mut mesh, &mut model, &*ex)?;
     }
@@ -586,6 +668,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     }
     sim.backends.points = Some(Box::new(ParPoints));
     sim.backends.matvec = Some(Box::new(ParMatVec));
+    sim.backends.collection = Some(Box::new(ParCollect));
     sim.set_matc(Rc::new(SifMatc));
     sim.backends.assembly = Some(Box::new(ParAssembly));
     sim.backends.linear = linear_registry();
@@ -653,6 +736,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
             .ok_or_else(|| SolverError::fatal("ResultOutputSolver", format!("no slot for Solver {id}")))?;
         slot.set_instance(Box::new(out.into_solver(Arc::clone(&written)).in_job(rank, np)));
     }
+    // `Apply Mortar BCs`: each rank's constraint rows from its own boundary
+    // elements, numbered by SetupExtraDOFs ([`ParCollect`]).
+    elmer_run::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &|_| false)?;
     for slot in &mut sim.slots {
         if slot.variable.is_some() {
             prepare_slot(&mut slot.params);
