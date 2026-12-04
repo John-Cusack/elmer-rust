@@ -102,3 +102,29 @@ fn mortar_slave_keywords_reach_the_master_bc() {
     // A master number past the last boundary condition is skipped.
     assert!(run.bcs.iter().filter(|b| b.get("mass consistent normals").is_some()).count() == 1);
 }
+
+/// `CompleteModelKeywords`: with `Use Contact Names`, `<x>_contact` becomes
+/// the `Contact BC` of the boundary condition named `<x>`, which then also
+/// hands its normals keywords on to it.
+#[test]
+fn contact_names_pair_a_boundary_with_its_contact_twin() {
+    let mut run = parse_body(
+        "Header\n  Mesh DB \".\" \"m\"\nEnd\nSimulation\n  Use Contact Names = Logical True\nEnd\n\
+         Boundary Condition 1\n  Name = \"top\"\n  Mass Consistent Normals = True\nEnd\n\
+         Boundary Condition 2\n  Name = \"top_contact\"\nEnd\n\
+         Boundary Condition 3\n  Name = \"topx\"\nEnd\n\
+         Boundary Condition 4\n  Name = \"side_contact\"\n  Contact BC = 3\nEnd\n\
+         Boundary Condition 5\n  Name = \"side\"\nEnd\n",
+    );
+    elmer_sif::complete::complete_run(&mut run, "contract.sif").unwrap();
+    let bc = |id: u32| run.bcs.iter().find(|b| b.id == id).unwrap();
+    let contact = |id: u32| match bc(id).get("contact bc").map(|e| &e.value) {
+        Some(elmer_sif::Value::IntArray { values }) => values.first().copied(),
+        _ => None,
+    };
+    assert_eq!(contact(1), Some(2));
+    assert_eq!(contact(3), None);
+    // A `_contact` boundary that already names its own Contact BC pairs nothing.
+    assert_eq!(contact(5), None);
+    assert!(bc(2).get("mass consistent normals").is_some());
+}

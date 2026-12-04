@@ -124,6 +124,32 @@ fn line_normal(code: u16, x: &[[f64; 3]], u: f64) -> Result<[f64; 3], MortarErro
     Ok([-dydu * det, dxdu * det, 0.0])
 }
 
+/// `NormalVector( Element, Nodes, u, v, .FALSE. )` of a linear surface
+/// element: `(x_u x x_v) / sqrt(det A)` with the metric `A` of the
+/// surface.
+fn surface_normal(code: u16, x: &[[f64; 3]], u: f64, v: f64) -> Result<[f64; 3], MortarError> {
+    let (du, dv): (Vec<f64>, Vec<f64>) = match code {
+        303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
+        404 => (
+            vec![-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0],
+            vec![-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0],
+        ),
+        t => {
+            return Err(MortarError::Unsupported(format!(
+                "Plane Projector Normal detection on boundary elements of type {t}"
+            )))
+        }
+    };
+    let dot = |d: &[f64], a: usize| d.iter().zip(x).fold(0.0, |s, (di, xi)| s + di * xi[a]);
+    let (xu, yu, zu) = (dot(&du, 0), dot(&du, 1), dot(&du, 2));
+    let (xv, yv, zv) = (dot(&dv, 0), dot(&dv, 1), dot(&dv, 2));
+    let auu = xu * xu + yu * yu + zu * zu;
+    let auv = xu * xv + yu * yv + zu * zv;
+    let avv = xv * xv + yv * yv + zv * zv;
+    let det = 1.0 / (auu * avv - auv * auv).sqrt();
+    Ok([(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det])
+}
+
 /// `PlaneInterfaceMeshes`: coordinates in the frame `(t1, t2, n)` of the
 /// plane normal, `y` zeroed in 2D. Without `Plane Projector Normal` the
 /// normal is the area-weighted mean normal of the flatter mesh (the master
@@ -145,11 +171,6 @@ pub fn plane_interface_meshes(
     let normal = match given {
         Some(n) => n,
         None => {
-            if model_dim == 3 {
-                return Err(MortarError::Unsupported(
-                    "Plane Projector Normal detection in 3D".into(),
-                ));
-            }
             let mut st = MetricStatus::default();
             let mut be = BasisEval::default();
             let (mut pn1, mut planeness1) = ([0.0; 3], 0.0);
@@ -166,7 +187,16 @@ pub fn plane_interface_meshes(
                     for k in 0..rule.s.len() {
                         element_info(def, &xyz, [rule.u[k], rule.v[k], rule.w[k]], coord_dim, &mut st, &mut be)
                             .map_err(fe)?;
-                        let mut n = line_normal(el.etype.0, &xyz, rule.u[k])?;
+                        // NormalVector by the element's own dimension.
+                        let mut n = if el.etype.0 >= 300 {
+                            surface_normal(el.etype.0, &xyz, rule.u[k], rule.v[k])?
+                        } else if model_dim == 3 {
+                            return Err(MortarError::Unsupported(
+                                "Plane Projector Normal detection on line elements in 3D".into(),
+                            ));
+                        } else {
+                            line_normal(el.etype.0, &xyz, rule.u[k])?
+                        };
                         let n0 = *normal0.get_or_insert(n);
                         if n[0] * n0[0] + n[1] * n0[1] + n[2] * n0[2] < 0.0 {
                             n = n.map(|x| -x);

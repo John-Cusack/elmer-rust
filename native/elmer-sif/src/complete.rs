@@ -36,8 +36,53 @@ pub fn complete_run(run: &mut Model, sif_path: &str) -> Result<(), String> {
         });
     }
     check_obsolete_transmittivity(run)?;
+    contact_names(run);
     copy_to_master_bcs(run);
     Ok(())
+}
+
+/// `CompleteModelKeywords` (ModelDescription.F90:3612-3636): with the
+/// Simulation's `Use Contact Names`, the boundary condition named
+/// `<x>_contact` becomes the `Contact BC` of the one named exactly `<x>`
+/// (the first such, in id order), unless it already has a `Contact BC`
+/// itself. Names compare case-sensitively, as `INDEX` does.
+fn contact_names(run: &mut Model) {
+    let on = run
+        .simulation
+        .as_ref()
+        .is_some_and(|s| matches!(s.get("use contact names"), Some(Entry { value: Value::Logical(true), .. })));
+    if !on {
+        return;
+    }
+    let name = |s: &crate::model::Section| match s.get("name").map(|e| &e.value) {
+        Some(Value::Text { text, .. }) => Some(text.clone()),
+        _ => None,
+    };
+    let mut order: Vec<usize> = (0..run.bcs.len()).collect();
+    order.sort_by_key(|&i| run.bcs[i].id);
+    for &i in &order {
+        let Some(own) = name(&run.bcs[i]) else { continue };
+        let n = match own.find("_contact") {
+            Some(n) if n > 0 => n,
+            _ => continue,
+        };
+        if run.bcs[i].get("contact bc").is_some() {
+            continue;
+        }
+        let id = run.bcs[i].id as i32;
+        for &j in &order {
+            let Some(other) = name(&run.bcs[j]) else { continue };
+            if other.trim_end().len() == n && other.as_bytes()[..n] == own.as_bytes()[..n] {
+                run.bcs[j].set(Entry {
+                    name: "contact bc".to_string(),
+                    value: Value::IntArray { values: vec![id] },
+                    partag: None,
+                    distribute: false,
+                });
+                break;
+            }
+        }
+    }
 }
 
 /// `CompleteModelKeywords` (ModelDescription.F90:3640-3666): a boundary

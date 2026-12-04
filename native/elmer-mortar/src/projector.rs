@@ -613,21 +613,22 @@ pub fn generate_mortar_projectors(
                 "{CALLER}: Body Force {i} can only have integral bc!"
             )));
         }
-        if contact.is_some() {
-            return Err(MortarError::Unsupported(format!(
-                "Boundary {i}: Contact BC"
-            )));
-        }
         if integral_bc {
             return Err(MortarError::Unsupported(format!(
                 "Boundary {i}: Integral BC"
             )));
         }
-        if bc.logical("mortar bc nonlinear").unwrap_or(false) != nonlinear {
+        // `Mortar BC Nonlinear`, by default a contact boundary's unless it
+        // is a tie contact.
+        let require_nonlinear = bc
+            .logical("mortar bc nonlinear")
+            .unwrap_or_else(|| contact.is_some() && bc.logical("tie contact") != Some(true));
+        if require_nonlinear != nonlinear {
             out.push(None);
             continue;
         }
-        let j = mortar.unwrap_or(0).max(0) as usize;
+        // `j = Mortar BC + Contact BC`, only one of which is given.
+        let j = (mortar.unwrap_or(0) + contact.unwrap_or(0)).max(0) as usize;
         let p = periodic_projector(env, i, j, Some(true))?;
         let stop = save_if_requested(bc, p.as_ref(), i, save_dir, timestep)?;
         out.push(p);

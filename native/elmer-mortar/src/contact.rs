@@ -147,6 +147,21 @@ struct SolverContact {
     bcs: HashMap<usize, MortarBc>,
     /// The mesh as `begin_initialize` moved it, with the move to undo.
     moved: Option<Moved>,
+    /// The static projectors (no `Mortar BC Nonlinear`: tie contacts),
+    /// generated once per solver activation as SolverActivate does
+    /// (MainUtils.F90:5475), with their interface data, and the
+    /// (timestep, coupled iteration) of that activation.
+    statics: Option<Generated>,
+    static_key: Option<(i64, i64)>,
+}
+
+/// Projectors with their `Flat Projector Coordinate` and `Plane Projector
+/// Normal`.
+#[derive(Clone)]
+struct Generated {
+    projectors: Vec<Option<Projector>>,
+    flat_dim: Vec<usize>,
+    plane_normal: Vec<Option<[f64; 3]>>,
 }
 
 /// (moved coordinates, solution, perm, dofs) of a `DisplaceMesh(+1)`.
@@ -222,7 +237,6 @@ fn check_bc(bc: &dyn Params) -> Result<(), SolverError> {
         }
     }
     for k in [
-        "contact bc",
         "stick contact coefficient",
         "contact active condition",
         "contact passive condition",
@@ -245,9 +259,6 @@ fn check_bc(bc: &dyn Params) -> Result<(), SolverError> {
         if bc.get(k).is_some() {
             return Err(unsupported(&format!("'{k}'")));
         }
-    }
-    if !flag(bc, "mortar bc nonlinear") {
-        return Err(unsupported("a contact boundary without Mortar BC Nonlinear"));
     }
     Ok(())
 }
@@ -286,8 +297,90 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
     Ok(ContactType::Slip)
 }
 
+impl MortarContact {
+    /// `GenerateProjectors( Model, Solver, Nonlinear )` on `view`, with the
+    /// interface data FlatInterfaceMeshes and PlaneInterfaceMeshes
+    /// re-detect at each generation (CU:260 and CU:263 read them back).
+    fn generate(&self, ctx: &SolverCtx<'_>, view: &DisplacedMesh<'_>, nonlinear: bool) -> Result<Generated, SolverError> {
+        let model = &ctx.sim.model;
+        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+        let bc_of = |tag: i32| model.bc_of_tag(tag);
+        let env = ProjectorEnv {
+            mesh: view,
+            bcs: &bcs,
+            bc_of: &bc_of,
+            simulation: &model.simulation,
+            solver: Some(ctx.params()),
+            coord_dim: self.coord_dim,
+            log: ctx.log,
+            discont_perm: None,
+            edges: None,
+        };
+        let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
+        let projectors = match generate_mortar_projectors(&env, &[], nonlinear, &self.case_dir, timestep).map_err(mortar_err)? {
+            Some((p, false)) => p,
+            Some((_, true)) => return Err(unsupported("Save Projector And Stop")),
+            None => vec![None; bcs.len()],
+        };
+        // FlatInterfaceMeshes re-detects the coordinate at each generation
+        // and stores it in the boundary condition (CU:260 reads it back).
+        // PlaneInterfaceMeshes likewise the plane normal (CU:263).
+        let mut flat_dim = vec![0usize; bcs.len()];
+        let mut plane_normal = vec![None; bcs.len()];
+        for (i, p) in projectors.iter().enumerate() {
+            let (flat, plane) = (flag(bcs[i], "flat projector"), flag(bcs[i], "plane projector"));
+            if p.is_none() || !(flat || plane) {
+                continue;
+            }
+            let target = bcs[i].integer("mortar bc").or_else(|| bcs[i].integer("contact bc")).unwrap_or(0).max(0) as usize;
+            let split = model.simulation.logical("mortar bcs split quadratic").unwrap_or(false);
+            if let Some((mut b1, mut b2)) =
+                create_interface_meshes(view, &bc_of, bcs.len(), i + 1, target, split).map_err(mortar_err)?
+            {
+                let map: Option<Vec<i32>> = match bcs[i].get("projector coordinate mapping") {
+                    Some(elmer_core::Value::Integer(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                map_interface_coordinate(&mut b1, &mut b2, map.as_deref()).map_err(mortar_err)?;
+                if flat {
+                    flat_dim[i] = crate::level::flat_interface_meshes(&mut b1, &mut b2, bcs[i], self.coord_dim, &NullLogger);
+                } else {
+                    plane_normal[i] = Some(
+                        crate::level::plane_interface_meshes(&mut b1, &mut b2, bcs[i], self.coord_dim, self.coord_dim, &NullLogger)
+                            .map_err(mortar_err)?,
+                    );
+                }
+            }
+        }
+        Ok(Generated { projectors, flat_dim, plane_normal })
+    }
+
+    /// The static projectors of this activation of the solver: generated
+    /// on the undisplaced mesh when the (timestep, coupled iteration) is
+    /// new, kept through its nonlinear iterations.
+    fn activate_statics(&self, ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+        let it = |k: &str| ctx.sim.vars.scalar(k).map_or(0, |v| v.round() as i64);
+        let key = (it("timestep"), it("coupled iter"));
+        let id = ctx.solver_id();
+        if self.state.lock().expect("contact state").get(&id).is_some_and(|s| s.static_key == Some(key)) {
+            return Ok(());
+        }
+        let f = ctx.primary().ok_or_else(|| fatal("solver has no variable"))?;
+        let perm = f.perm.ok_or_else(|| fatal("solver variable has no permutation"))?.to_vec();
+        let zeros = vec![0.0; f.values.len()];
+        let view = DisplacedMesh { mesh: ctx.mesh, values: &zeros, perm: &perm, dofs: f.dofs };
+        let g = self.generate(ctx, &view, false)?;
+        let mut state = self.state.lock().expect("contact state");
+        let s = state.entry(id).or_default();
+        s.statics = Some(g);
+        s.static_key = Some(key);
+        Ok(())
+    }
+}
+
 impl elmer_solver::ContactBackend for MortarContact {
     fn begin_initialize(&self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+        self.activate_statics(ctx)?;
         // DefUtils.F90:3916-3928: with an n-t boundary or a nonlinear
         // projector, `Displace Mesh At Init` (ElasticSolver_Init's default)
         // moves the mesh by the solution for the n-t setup and the
@@ -352,64 +445,35 @@ impl elmer_solver::ContactBackend for MortarContact {
         // Without the runner's mover, a displaced view of the mesh instead.
         let view_values = if do_displace && moved.is_none() { values.clone() } else { vec![0.0; values.len()] };
         let disp = DisplacedMesh { mesh: ctx.mesh, values: &view_values, perm: &perm, dofs };
-        let model = &ctx.sim.model;
-        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
-        let bc_of = |tag: i32| model.bc_of_tag(tag);
-        let env = ProjectorEnv {
-            mesh: &disp,
-            bcs: &bcs,
-            bc_of: &bc_of,
-            simulation: &model.simulation,
-            solver: Some(ctx.params()),
-            coord_dim: self.coord_dim,
-            log: ctx.log,
-            discont_perm: None,
-            edges: None,
+        let generated = if any_proj {
+            Some(self.generate(ctx, &disp, true)?)
+        } else {
+            None
         };
-        let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
-        let projectors = match generate_mortar_projectors(&env, &[], true, &self.case_dir, timestep).map_err(mortar_err)? {
-            Some((p, false)) => p,
-            Some((_, true)) => return Err(unsupported("Save Projector And Stop")),
-            None => vec![None; bcs.len()],
-        };
-        // FlatInterfaceMeshes re-detects the coordinate at each generation
-        // and stores it in the boundary condition (CU:260 reads it back).
-        // PlaneInterfaceMeshes likewise the plane normal (CU:263).
-        let mut flat_dim = vec![0usize; bcs.len()];
-        let mut plane_normal = vec![None; bcs.len()];
-        for (i, p) in projectors.iter().enumerate() {
-            let (flat, plane) = (flag(bcs[i], "flat projector"), flag(bcs[i], "plane projector"));
-            if p.is_none() || !(flat || plane) {
-                continue;
-            }
-            let target = bcs[i].integer("mortar bc").unwrap_or(0).max(0) as usize;
-            let split = model.simulation.logical("mortar bcs split quadratic").unwrap_or(false);
-            if let Some((mut b1, mut b2)) =
-                create_interface_meshes(&disp, &bc_of, bcs.len(), i + 1, target, split).map_err(mortar_err)?
-            {
-                let map: Option<Vec<i32>> = match bcs[i].get("projector coordinate mapping") {
-                    Some(elmer_core::Value::Integer(v)) => Some(v.clone()),
-                    _ => None,
-                };
-                map_interface_coordinate(&mut b1, &mut b2, map.as_deref()).map_err(mortar_err)?;
-                if flat {
-                    flat_dim[i] = crate::level::flat_interface_meshes(&mut b1, &mut b2, bcs[i], self.coord_dim, &NullLogger);
-                } else {
-                    plane_normal[i] = Some(
-                        crate::level::plane_interface_meshes(&mut b1, &mut b2, bcs[i], self.coord_dim, self.coord_dim, &NullLogger)
-                            .map_err(mortar_err)?,
-                    );
-                }
-            }
-        }
         if let (Some(m), Some((x, u, p, d))) = (mover(), &moved) {
             m(&displaced(x, u, -1.0, p, *d));
         }
+        let n_bcs = ctx.sim.model.boundary_conditions.len();
         let mut state = self.state.lock().expect("contact state");
         let s = state.entry(id).or_default();
-        s.projectors = projectors;
-        s.flat_dim = flat_dim;
-        s.plane_normal = plane_normal;
+        // A boundary's projector is its static one or its nonlinear one.
+        let mut all = s.statics.clone().unwrap_or_else(|| Generated {
+            projectors: vec![None; n_bcs],
+            flat_dim: vec![0; n_bcs],
+            plane_normal: vec![None; n_bcs],
+        });
+        if let Some(g) = generated {
+            for (i, p) in g.projectors.into_iter().enumerate() {
+                if p.is_some() {
+                    all.projectors[i] = p;
+                    all.flat_dim[i] = g.flat_dim[i];
+                    all.plane_normal[i] = g.plane_normal[i];
+                }
+            }
+        }
+        s.projectors = all.projectors;
+        s.flat_dim = all.flat_dim;
+        s.plane_normal = all.plane_normal;
         Ok(())
     }
 
@@ -649,7 +713,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         // CU:299-310: an n-t contact boundary works in the n-t components,
         // the normal first, and its master side enters with -1.
         if rotated {
-            let master_ind = bc.integer("mortar bc").unwrap_or(0).max(0) as usize;
+            let master_ind = bc.integer("mortar bc").or_else(|| bc.integer("contact bc")).unwrap_or(0).max(0) as usize;
             let master_nt = master_ind > 0
                 && ctx.sim.model.boundary_conditions.get(master_ind - 1).is_some_and(|m| flag(m, &format!("normal-tangential {name}")));
             if master_ind > 0 && !master_nt {
