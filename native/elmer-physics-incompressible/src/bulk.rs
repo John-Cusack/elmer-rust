@@ -16,8 +16,8 @@
 //! ([`ViscosityModel`], Picard and Newton), and p
 //! elements: Taylor-Hood (the edge and face pressure dofs pinned,
 //! [`pin_pressure`]) and the MINI element (velocity bubbles condensed,
-//! [`lcondensate`], [`lcondensate_bdf1`]). Not ported (the solver refuses
-//! them): the turbulence viscosity models.
+//! [`lcondensate`], [`lcondensate_bdf1`]), and the `ke`, `spalart-allmaras`
+//! and `sst k-omega` turbulence viscosities.
 
 // A structural transliteration of Fortran loops over `1:dim` that index several
 // arrays by the same component number.
@@ -95,6 +95,9 @@ pub struct IncompressibleBulkInput<'a> {
     /// The nodal `Turbulent Viscosity` of a `spalart-allmaras` model
     /// ([`ViscosityModel::SpalartAllmaras`]).
     pub sa_fields: Option<&'a [f64]>,
+    /// The nodal `Kinetic Energy`, `Kinetic Dissipation` and `Wall
+    /// distance` of an `sst k-omega` model ([`ViscosityModel::Sst`]).
+    pub sst_fields: Option<[&'a [f64]; 3]>,
     /// The body force's `Boussinesq` buoyancy.
     pub boussinesq: Option<Boussinesq<'a>>,
 }
@@ -146,6 +149,11 @@ pub enum ViscosityModel {
     /// (Xi^3 + 7.1^3)`, `Xi = T rho / mu0`, `T` the `Turbulent Viscosity`
     /// interpolated from `sa_fields`; no Newton term.
     SpalartAllmaras,
+    /// `sst k-omega` (`TurbulentViscosityVec`): `mu0 + 0.31 rho K /
+    /// max(0.31 omega, sqrt(ss) F2)`, `F2 = tanh(max(2 sqrt(K) / (0.09 omega
+    /// d), 500 mu0 / (rho omega d^2))^2)`, the fields interpolated from
+    /// `sst_fields`, omega and d at least 1e-10; no Newton term.
+    Sst,
 }
 
 /// The constants of the k-epsilon viscosity: `KE Cmu` and, for `KE Model =
@@ -235,7 +243,7 @@ impl ViscosityModel {
     /// writes it.
     pub fn derivative(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
-            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras => 0.0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => 0.0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).1,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -275,7 +283,7 @@ impl ViscosityModel {
     pub fn viscosity(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
             // The fields are needed: see `KeParams::at`.
-            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras => mu0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => mu0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).0,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -652,6 +660,14 @@ pub fn incompressible_bulk_local_full(
     if let Some(tv) = inp.sa_fields {
         check_len("turbulent viscosity", n, tv.len())?;
     }
+    if let Some(f) = inp.sst_fields {
+        for (what, v) in ["kinetic energy", "kinetic dissipation", "wall distance"].into_iter().zip(f) {
+            check_len(what, n, v.len())?;
+        }
+    }
+    // sst k-omega: K, omega and F2's TANH argument at the points, the TANH
+    // taken over all of them below.
+    let mut sst_at = vec![[0.0; 3]; ngp];
     let mut mu = at_points(inp.viscosity, &bas, nf, ngp);
     // ViscDerVec, for the Newton linearization; ss for Save Viscosity.
     let mut mu_der = vec![0.0; ngp];
@@ -677,6 +693,19 @@ pub fn incompressible_bulk_local_full(
                 let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
                 let v2 = kf.v2.map_or(0.0, at);
                 mu[t] = kp.at(mu[t], rho, at(kf.kinetic_energy), at(kf.dissipation), v2);
+                continue;
+            }
+            if let ViscosityModel::Sst = model {
+                let Some([kn, en, dn]) = inp.sst_fields else {
+                    return Err(IncompressibleError::Unsupported("an SST k-omega viscosity without its fields".into()));
+                };
+                // InterpVar: MATMUL(BasisVec(1:ngp,1:n), values).
+                let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
+                let k = at(kn);
+                let e = at(en).max(1.0e-10);
+                let d = at(dn).max(1.0e-10);
+                let a = (2.0 * k.sqrt() / (0.09 * e * d)).max(500.0 * mu[t] / (rho * e * (d * d)));
+                sst_at[t] = [k, e, a * a];
                 continue;
             }
             if let ViscosityModel::SpalartAllmaras = model {
@@ -707,6 +736,16 @@ pub fn incompressible_bulk_local_full(
                 mu_der[t] = model.derivative(mu[t], 0.5 * ss);
             }
             mu[t] = model.viscosity(mu[t], 0.5 * ss);
+        }
+        if let ViscosityModel::Sst = model {
+            // F2Vec(1:ngp) = TANH(...): gfortran -O3 vectorizes the loop, a
+            // pair of points through libmvec's two-lane tanh and an odd last
+            // point through scalar tanh.
+            let f2 = elmer_fe::libmvec::tanh_vec_loop(&sst_at.iter().map(|a| a[2]).collect::<Vec<_>>());
+            for t in 0..ngp {
+                let [k, e, _] = sst_at[t];
+                mu[t] += 0.31 * rho * k / (0.31 * e).max(ss_at[t].sqrt() * f2[t]);
+            }
         }
     }
     if let Some(sm) = sums {
@@ -1252,4 +1291,66 @@ pub fn lcondensate_bdf1(
     let cur = (0..nbb).map(|p| (0..nbb).map(|q| inv[p * nbb + q] * r[q]).sum()).collect();
     lcondensate(local, nd, nb, dim)?;
     Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_fe::libmvec::svml_tanh;
+
+    /// `sst k-omega` (TurbulentViscosityVec) at a triangle's three points:
+    /// the TANH of the first two through libmvec's two-lane routine, the
+    /// last through scalar tanh, as gfortran -O3 vectorizes `F2Vec(1:ngp)`.
+    #[test]
+    fn sst_viscosity_pairs_the_points() {
+        let xyz = [[0.0, 0.0, 0.0], [0.04, 0.0, 0.0], [0.01, 0.03, 0.0]];
+        let solution = [[0.0, 0.0, 0.0, 0.0], [0.9, 0.1, 0.0, 0.0], [0.3, -0.2, 0.0, 0.0]];
+        let (k, w, d) = ([2.3e-3, 3.1e-3, 1.2e-3], [8.0, 12.0, 10.0], [0.1, 0.12, 0.09]);
+        let mu0 = 1.0 / 43000.0;
+        let inp = IncompressibleBulkInput {
+            etype: ElementType(303),
+            xyz: &xyz,
+            dim: 2,
+            density: 1.2,
+            viscosity: &[mu0; 3],
+            load: &[[0.0; 3]; 3],
+            solution: Some(&solution),
+            stokes: false,
+            newton: false,
+            want_mass: false,
+            gradp: false,
+            div_curl: false,
+            specific_load: false,
+            pstab: PressureStab { coeff: 1.0, hmode: HMode::Default, hk: 0.03 },
+            np: None,
+            compress: None,
+            axisymmetric: false,
+            viscosity_model: Some(ViscosityModel::Sst),
+            glen_fields: None,
+            ke_fields: None,
+            sa_fields: None,
+            sst_fields: Some([&k, &w, &d]),
+            boussinesq: None,
+        };
+        let basis = elmer_fe::ElementInfoVec { cdim: 2 };
+        let points = elmer_fe::ElmerQuadrature.gauss_points(ElementType(303), None);
+        assert_eq!(points.len(), 3);
+        let mut out = LocalSystem::zeros(0);
+        let mut sums = ViscositySums::default();
+        incompressible_bulk_local_sums(&basis, &points, 3, &inp, &mut out, Some(&mut sums)).unwrap();
+        let mut be = BasisEval::default();
+        for (t, qp) in points.iter().enumerate() {
+            basis.eval(ElementType(303), &xyz, qp.uvw, &mut be).unwrap();
+            let at = |v: &[f64; 3]| (0..3).fold(0.0, |acc, i| acc + be.basis[i] * v[i]);
+            let (kt, wt, dt) = (at(&k), at(&w).max(1.0e-10), at(&d).max(1.0e-10));
+            let a = (2.0 * kt.sqrt() / (0.09 * wt * dt)).max(500.0 * mu0 / (1.2 * wt * (dt * dt)));
+            let f2 = if t < 2 { svml_tanh(a * a) } else { (a * a).tanh() };
+            let ss = sums.shear_rate_points[t];
+            assert!(ss.sqrt() * f2 > 0.31 * wt, "the F2 side of the limiter");
+            // Here the two routines round each point's F2 differently.
+            assert_ne!(svml_tanh(a * a), (a * a).tanh());
+            let want = mu0 + 0.31 * 1.2 * kt / (0.31 * wt).max(ss.sqrt() * f2);
+            assert_eq!(sums.viscosity_points[t].to_bits(), want.to_bits(), "point {t}");
+        }
+    }
 }

@@ -22,6 +22,15 @@
 //! Refused: `Legacy Assembly`, the SUPG path (`Stabilize` / `Stabilization
 //! Method = Stabilized`) and the scalar fallback (`LocalMatrixScalar`:
 //! non-Cartesian coordinates, a `Compressibility Model`, `KE Model = rng`).
+//!
+//! `SSTKomega` (SSTKomega.F90, `Procedure = "SSTKomega" "SSTKomega"`):
+//! Cartesian coordinates, the p-element bubbles of `SSTKOmega_Init0`
+//! (condensed as KESolver's) or its SUPG path, and the `Wall Law` boundary
+//! (`KomegaWallLaw`: `KEWall`'s K and omega as Dirichlet values).
+//! Refused: `Legacy Assembly`, the scalar fallback (`LocalMatrixScalar`:
+//! non-Cartesian coordinates, a `Compressibility Model`), the axisymmetric
+//! weights of `LocalMatrixVec`, and `OmegaWall` (`Omega Wall BC`, `Noslip
+//! Wall BC`).
 
 use std::collections::BTreeMap;
 
@@ -31,7 +40,8 @@ use elmer_solver::{Solver, SolverCtx, SolverError};
 use crate::condense::{condensate_p, condensate_p_transient};
 use elmer_fe::ElementInfoVec;
 use crate::turbulence::{
-    ke_bulk_local_vec, sa_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput, V2fBulkInput,
+    ke_bulk_local_vec, sa_bulk_local_vec, sst_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput,
+    SstBulkInput, V2fBulkInput,
 };
 
 /// `Procedure = "KESolver" "KESolver"`.
@@ -40,6 +50,8 @@ pub const KE_PROCEDURE: (&str, &str) = ("KESolver", "KESolver");
 pub const V2F_PROCEDURE: (&str, &str) = ("V2FSolver", "V2F_LDM");
 /// `Procedure = "Spalart-Allmaras" "SpalartAllmaras"`.
 pub const SA_PROCEDURE: (&str, &str) = ("Spalart-Allmaras", "SpalartAllmaras");
+/// `Procedure = "SSTKomega" "SSTKomega"`.
+pub const SST_PROCEDURE: (&str, &str) = ("SSTKomega", "SSTKomega");
 
 fn unsupported(caller: &str, what: impl std::fmt::Display) -> SolverError {
     SolverError::Unsupported(format!("{caller}: {what}"))
@@ -148,6 +160,17 @@ pub fn sa_solver_defaults(p: &mut ParamMap, serendipity: bool, transient: bool) 
     }
     init0(p, serendipity);
     init_bubbles(p, transient, false);
+}
+
+/// `SSTKOmega_Init0` and `SSTKOmega_Init` (SSTKomega.F90): as
+/// SpalartAllmaras's, the element (`n:1` for SUPG, else the p bubble
+/// element) and the bubble keywords.
+pub fn sst_solver_defaults(p: &mut ParamMap, serendipity: bool, transient: bool) {
+    sa_solver_defaults(p, serendipity, transient);
+}
+
+pub fn sst_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
+    Ok(Box::new(SstSolver::default()))
 }
 
 pub fn sa_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -387,6 +410,21 @@ fn nonlinear_iterations(ctx: &SolverCtx<'_>) -> i32 {
     ctx.params().integer("nonlinear system max iterations").unwrap_or(1)
 }
 
+/// `GetParentMatProp(key, Element)`: `key` of the first parent's material
+/// that has it, at the boundary element's nodes; zero without one.
+fn parent_mat_prop(ctx: &SolverCtx<'_>, e: ElemId, key: &str) -> Result<Vec<f64>, SolverError> {
+    let el = ctx.mesh.element(e);
+    let n = el.nodes.len();
+    for parent in el.parents.into_iter().flatten() {
+        if let Some(m) = ctx.body_params(parent).and_then(|b| b.material) {
+            if m.get(key).is_some() {
+                return Ok(ctx.real_at_nodes(m, key, e)?.unwrap_or_else(|| vec![0.0; n]));
+            }
+        }
+    }
+    Ok(vec![0.0; n])
+}
+
 /// A boundary element's nodes, its basis, its rule, the parent's basis and
 /// `GetElementNOFDOFs(Parent)`.
 type WallFe = (Vec<u32>, Box<dyn ElementBasis>, Vec<QuadPoint>, Box<dyn ElementBasis>, usize);
@@ -556,16 +594,7 @@ impl KeSolver {
         let n = el.nodes.len();
         let bc = ctx.bc_params(e).expect("boundary_elements filters on BC");
         let thickness = ctx.real_at_nodes(bc, "boundary layer thickness", e)?.unwrap_or_else(|| vec![0.0; n]);
-        let parent_prop = |key: &str| -> Result<Vec<f64>, SolverError> {
-            for parent in el.parents.into_iter().flatten() {
-                if let Some(m) = ctx.body_params(parent).and_then(|b| b.material) {
-                    if m.get(key).is_some() {
-                        return Ok(ctx.real_at_nodes(m, key, e)?.unwrap_or_else(|| vec![0.0; n]));
-                    }
-                }
-            }
-            Ok(vec![0.0; n])
-        };
+        let parent_prop = |key: &str| parent_mat_prop(ctx, e, key);
         let (density, viscosity) = (parent_prop("density")?, parent_prop("viscosity")?);
         // FlowSolution(NSDOFs*FlowPerm(node) - ...): U, V (and W with four
         // dofs), zero outside the flow.
@@ -1008,6 +1037,180 @@ impl Solver for SaSolver {
             ctx.default_solve()?;
             // The turbulent viscosity stays positive: every value the
             // permutation reaches.
+            if let Some(var) = ctx.primary_mut() {
+                for x in var.values.iter_mut() {
+                    *x = x.max(1.0e-12);
+                }
+            }
+            if ctx.default_converged() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `SSTKOmega` (SSTKomega.F90).
+pub struct SstSolver {
+    local: LocalSystem,
+    bubbles: BubbleHistory,
+}
+
+impl Default for SstSolver {
+    fn default() -> Self {
+        Self { local: LocalSystem::zeros(0), bubbles: BubbleHistory::default() }
+    }
+}
+
+const SST: &str = "SSTKomega";
+
+impl SstSolver {
+    /// `Legacy Assembly`, `UseScalarFallback` (`LocalMatrixScalar`), the
+    /// axisymmetric weights and `OmegaWall`, which are not ported.
+    fn check(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+        check_cartesian(ctx, SST)?;
+        let m = &ctx.sim.model;
+        if m.materials.iter().any(|p| p.get("compressibility model").is_some()) {
+            return Err(unsupported(SST, "a Compressibility Model (LocalMatrixScalar)"));
+        }
+        if m.boundary_conditions.iter().any(|b| flag(b, "omega wall bc") || flag(b, "noslip wall bc")) {
+            return Err(unsupported(SST, "Omega Wall BC / Noslip Wall BC (OmegaWall)"));
+        }
+        Ok(())
+    }
+
+    /// The bulk elements of one nonlinear iteration: `LocalMatrixVec`, the
+    /// time discretization and condensation, `DefaultUpdateEquations`.
+    fn assemble_bulk(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        let dim = ctx.mesh.dim();
+        let stabilize = stabilize_flag(ctx.params());
+        // `Element % hK` and `StabilizationMK`, which `MeshStabParams` fills
+        // at mesh load (`StabParam`).
+        let long_edge = ctx.simulation_params().logical("stabilization use longest element edge").unwrap_or(false);
+        let elems: Vec<ElemId> = ctx.active_elements().collect();
+        let mut dofs = Vec::new();
+        for e in elems {
+            ctx.element_dofs(e, &mut dofs);
+            if dofs.contains(&NO_DOF) {
+                return Err(SolverError::fatal(SST, format!("active element {} has nodes outside the system", e.0)));
+            }
+            let el = ctx.mesh.element(e);
+            let nodes = el.nodes.to_vec();
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            let fe = bulk_fe(ctx, SST, e)?;
+            let mat = ctx.body_params(e).and_then(|b| b.material);
+            let density = opt_nodal(ctx, mat, "density", e)?;
+            let viscosity = opt_nodal(ctx, mat, "viscosity", e)?;
+            let velocity = velocity_at(ctx, &nodes, dim);
+            let k = local_solution(ctx, "kinetic energy", &nodes);
+            let omega = local_solution(ctx, "kinetic dissipation", &nodes);
+            let dist = local_solution(ctx, "wall distance", &nodes);
+            let pressure = local_solution(ctx, "pressure", &nodes);
+            let supg = if stabilize {
+                let (m_k, h_k) =
+                    elmer_fe::stab_param(el.etype, &xyz, dim, long_edge).map_err(|m| SolverError::fatal(SST, m.to_string()))?;
+                Some((h_k, m_k))
+            } else {
+                None
+            };
+            let inp = SstBulkInput {
+                dim,
+                nd: fe.nd,
+                nb: fe.nb,
+                want_mass: transient,
+                velocity: &velocity,
+                kinetic_energy: &k,
+                dissipation: &omega,
+                wall_distance: &dist,
+                pressure: &pressure,
+                density: density.as_deref(),
+                viscosity: viscosity.as_deref(),
+                specific_heat_ratio: creal(ctx, mat, "specific heat ratio")?.unwrap_or(0.0),
+                reference_pressure: creal(ctx, mat, "reference pressure")?.unwrap_or(0.0),
+                supg,
+            };
+            sst_bulk_local_vec(&*fe.basis, &FixedRule(fe.rule), el.etype, &xyz, &inp, &mut self.local)?;
+            finish_element(ctx, SST, &mut self.local, e, fe.nd, fe.nb, 2, dt, transient, &mut self.bubbles)?;
+        }
+        Ok(())
+    }
+
+    /// `KomegaWallLaw`: `KEWall` (Walls.F90) at each node of boundary
+    /// element `e` from the speed of `Velocity 1..3` there, the BC's
+    /// `Boundary Layer Thickness` and the parent's `Density` and `Viscosity`
+    /// (`GetParentMatProp`); K and omega fixed to its values
+    /// (`UpdateDirichletDof`, in `wall`). `Surface Roughness` is passed
+    /// there but not used.
+    fn wall_law(ctx: &SolverCtx<'_>, e: ElemId, wall: &mut Vec<(u32, f64)>) -> Result<(), SolverError> {
+        let el = ctx.mesh.element(e);
+        let n = el.nodes.len();
+        let bc = ctx.bc_params(e).expect("boundary_elements filters on BC");
+        let density = parent_mat_prop(ctx, e, "density")?;
+        let viscosity = parent_mat_prop(ctx, e, "viscosity")?;
+        let thickness = ctx.real_at_nodes(bc, "boundary layer thickness", e)?.unwrap_or_else(|| vec![0.0; n]);
+        let u = local_solution(ctx, "velocity 1", el.nodes);
+        let v = local_solution(ctx, "velocity 2", el.nodes);
+        let w = local_solution(ctx, "velocity 3", el.nodes);
+        let perm = ctx.primary().and_then(|v| v.perm.map(|p| p.to_vec()));
+        for (j, &node) in el.nodes.iter().enumerate() {
+            let speed = (u[j] * u[j] + v[j] * v[j] + w[j] * w[j]).sqrt();
+            let [tk, _, tomega] = crate::walls::kewall(speed, thickness[j], viscosity[j], density[j])
+                .map_err(|m| SolverError::fatal("KEWall", m))?;
+            let k = match &perm {
+                Some(p) => p.get(node as usize).copied().unwrap_or(NO_DOF),
+                None => node,
+            };
+            if k != NO_DOF {
+                wall.push((2 * k, tk));
+                wall.push((2 * k + 1, tomega));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Solver for SstSolver {
+    fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+        Self::check(ctx)?;
+        if ctx.primary().map(|v| v.dofs) != Some(2) {
+            return Err(SolverError::fatal(SST, "the solver variable must have two components (K and omega)"));
+        }
+        Ok(())
+    }
+
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        Self::check(ctx)?;
+        // DefaultBubbleHistoryUpdate(Dofs=2).
+        if transient {
+            self.bubbles.update(ctx);
+        }
+        let iters = nonlinear_iterations(ctx);
+        for iter in 1..=iters {
+            ctx.info(SST, " ", 4);
+            ctx.info(SST, " ", 4);
+            ctx.info(SST, "-------------------------------------", 4);
+            ctx.info(SST, &format!("SSTKomega iteration: {iter}"), 4);
+            ctx.info(SST, "-------------------------------------", 4);
+            ctx.default_initialize()?;
+            self.assemble_bulk(ctx, dt, transient)?;
+            ctx.default_finish_bulk_assembly()?;
+            // UpdateDirichletDof of the wall law, before DefaultDirichletBCs.
+            let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
+            let mut dofs = Vec::new();
+            let mut wall = Vec::new();
+            for e in bnd {
+                ctx.element_dofs(e, &mut dofs);
+                if dofs.contains(&NO_DOF) {
+                    continue;
+                }
+                let bc = ctx.bc_params(e).expect("boundary_elements filters on BC");
+                if flag(bc, "wall law") {
+                    Self::wall_law(ctx, e, &mut wall)?;
+                }
+            }
+            ctx.default_dirichlet_after(&wall)?;
+            ctx.default_solve()?;
+            // K and omega stay positive: every value the permutation reaches.
             if let Some(var) = ctx.primary_mut() {
                 for x in var.values.iter_mut() {
                     *x = x.max(1.0e-12);

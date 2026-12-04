@@ -18,6 +18,7 @@ pub mod error;
 mod gauss1d;
 pub mod info;
 pub mod info_vec;
+pub mod libmvec;
 mod lapack;
 mod lu;
 pub mod metric;

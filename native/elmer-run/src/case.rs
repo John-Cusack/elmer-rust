@@ -312,6 +312,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_heat::SA_PROCEDURE) {
             elmer_physics_heat::sa_solver_defaults(params, serendipity, transient);
         }
+        // `SSTKOmega_Init0` / `_Init`: likewise.
+        if is(params, elmer_physics_heat::SST_PROCEDURE) {
+            elmer_physics_heat::sst_solver_defaults(params, serendipity, transient);
+        }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
         }
@@ -774,12 +778,13 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 35] = [
+    const P_DOFS: [(&str, &str); 36] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
         ("v2fsolver", "v2f_ldm"),
         ("spalart-allmaras", "spalartallmaras"),
+        ("sstkomega", "sstkomega"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
         ("p2ndderivativestest", "testsolver"),

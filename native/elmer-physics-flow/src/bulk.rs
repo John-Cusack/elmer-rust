@@ -13,8 +13,9 @@
 //! Coriolis term. Bubbles, P2/P1, VMS, compressible models, porous drag,
 //! Lorentz and potential forces, anisotropic and non-newtonian viscosity are
 //! not ported; the solver refuses cases that ask for them. Of the latter the
-//! power law, the k-epsilon viscosity (`ke`, `k-epsilon`) and the
-//! Spalart-Allmaras one (`spalart-allmaras`) are.
+//! power law, the k-epsilon viscosity (`ke`, `k-epsilon`), the
+//! Spalart-Allmaras one (`spalart-allmaras`) and the SST k-omega one (`sst
+//! k-omega`) are.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
@@ -78,6 +79,9 @@ pub struct FlowBulkInput<'a> {
     /// `Viscosity Model = spalart-allmaras`: the nodal `Turbulent Viscosity`
     /// of [`spalart_allmaras_viscosity`], `None` otherwise.
     pub spalart_allmaras: Option<&'a [f64]>,
+    /// `Viscosity Model = sst k-omega`: the nodal fields of
+    /// [`sst_viscosity`], `None` otherwise.
+    pub sst: Option<SstViscosity<'a>>,
     /// Legacy bubbles (`Stabilization Method = bubbles`): `2n` basis
     /// functions, the nodal ones times the element bubble (ElementInfo's
     /// `EvalBubbleBasis`), on the `GaussPoints2` rule, without
@@ -122,6 +126,15 @@ pub struct KeViscosity<'a> {
     pub v2f: Option<(&'a [f64], f64)>,
     /// `KE Cmu`.
     pub cmu: f64,
+}
+
+/// The nodal `Kinetic Energy`, `Kinetic Dissipation` (omega) and `Wall
+/// Distance` of the SST k-omega viscosity of `TurbulentViscosityVec`.
+#[derive(Clone, Copy)]
+pub struct SstViscosity<'a> {
+    pub kinetic_energy: &'a [f64],
+    pub dissipation: &'a [f64],
+    pub wall_distance: &'a [f64],
 }
 
 fn check_len(what: &'static str, expected: usize, got: usize) -> Result<(), FlowError> {
@@ -169,6 +182,14 @@ pub fn flow_bulk_local(
         check_len("turbulent viscosity", n, tv.len())?;
         if inp.power_law.is_some() || inp.ke.is_some() {
             return Err(FlowError::Unsupported("a Spalart-Allmaras viscosity with another viscosity model".into()));
+        }
+    }
+    if let Some(sst) = &inp.sst {
+        check_len("kinetic energy", n, sst.kinetic_energy.len())?;
+        check_len("kinetic dissipation", n, sst.dissipation.len())?;
+        check_len("wall distance", n, sst.wall_distance.len())?;
+        if inp.power_law.is_some() || inp.ke.is_some() || inp.spalart_allmaras.is_some() {
+            return Err(FlowError::Unsupported("an SST k-omega viscosity with another viscosity model".into()));
         }
     }
     if inp.bubbles && inp.power_law.is_some() {
@@ -263,6 +284,9 @@ pub fn flow_bulk_local(
             // InterpVar: MATMUL(Basis(1:n), values).
             let t = (0..n).fold(0.0, |acc, k| acc + phi[k] * tv[k]);
             mu = spalart_allmaras_viscosity(mu, rho, t);
+        }
+        if let Some(sst) = &inp.sst {
+            mu = sst_viscosity(sst, phi, &grad, mu, rho);
         }
         if let Some(pl) = inp.power_law {
             let muder = power_law(&pl, phi, &grad, &mut mu);
@@ -592,6 +616,32 @@ pub fn spalart_allmaras_viscosity(mu0: f64, rho: f64, t: f64) -> f64 {
     // (7.1*7.1)*7.1.
     let cv1_3 = 7.1 * 7.1 * 7.1;
     mu0 + t * rho * xi3 / (xi3 + cv1_3)
+}
+
+/// `EffectiveViscosity` for `sst k-omega` (`TurbulentViscosityVec` with
+/// one point, Cartesian): `mu0 + 0.31 rho K / max(0.31 omega, sqrt(ss)
+/// F2)`, `F2 = tanh(max(2 sqrt(K) / (0.09 omega d), 500 mu0 / (rho omega
+/// d^2))^2)`, `ss` half the second invariant of the velocity gradient
+/// `grad`, omega and the wall distance `d` at least 1e-10; the fields
+/// interpolated as `MATMUL(Basis, values)`. One point is the vectorized
+/// loop's scalar epilogue: the scalar `tanh`.
+pub fn sst_viscosity(sst: &SstViscosity<'_>, phi: &[f64], grad: &[[f64; 3]; 3], mu0: f64, rho: f64) -> f64 {
+    let at_ip = |v: &[f64]| (0..phi.len()).fold(0.0, |acc, k| acc + phi[k] * v[k]);
+    // SecondInvariant (Cartesian): sum of (dV(i,j) + dV(j,i))^2.
+    let mut sec = 0.0;
+    for i in 0..3 {
+        for j in 0..3 {
+            let s = grad[i][j] + grad[j][i];
+            sec += s * s;
+        }
+    }
+    let ss = 0.5 * sec;
+    let k = at_ip(sst.kinetic_energy);
+    let e = at_ip(sst.dissipation).max(1.0e-10);
+    let d = at_ip(sst.wall_distance).max(1.0e-10);
+    let a = (2.0 * k.sqrt() / (0.09 * e * d)).max(500.0 * mu0 / (rho * e * (d * d)));
+    let f2 = (a * a).tanh();
+    mu0 + 0.31 * rho * k / (0.31 * e).max(ss.sqrt() * f2)
 }
 
 /// `EffectiveViscosity` for `power law` in cartesian coordinates: replaces
