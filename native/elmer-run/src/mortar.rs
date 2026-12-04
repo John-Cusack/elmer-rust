@@ -51,6 +51,10 @@ pub(crate) struct MortarSolver {
     /// A mortar jump was set: the constraints are rebuilt before each solve
     /// (`MortarBCsChanged`).
     pub jump: std::cell::Cell<bool>,
+    /// The first projector of each `Mortar BC Static` boundary (index =
+    /// boundary condition - 1): GenerateProjectors keeps it (`IF(
+    /// StaticProj ) CYCLE`) when the others are regenerated.
+    pub static_projectors: std::cell::RefCell<Vec<Option<Projector>>>,
 }
 
 impl MortarSolver {
@@ -94,6 +98,19 @@ impl MortarSolver {
             Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
             None => vec![None; bcs.len()],
         };
+        {
+            let mut kept = self.static_projectors.borrow_mut();
+            kept.resize(projectors.len(), None);
+            for (i, p) in projectors.iter_mut().enumerate() {
+                if p.is_none() || !bcs.get(i).is_some_and(|bc| bc.logical("mortar bc static") == Some(true)) {
+                    continue;
+                }
+                match &kept[i] {
+                    Some(k) => *p = Some(k.clone()),
+                    None => kept[i] = p.clone(),
+                }
+            }
+        }
         // SetPeriodicBoundariesPass1: a Lagrange periodic boundary becomes a
         // constraint, SlaveScale = -Scale and MasterScale = -1.
         for (i, bc) in bcs.iter().enumerate() {
@@ -254,23 +271,16 @@ impl Solver for MortarSolver {
         }
         // SolverActivate (MainUtils.F90:5473-5476) regenerates the projectors
         // at each activation, a moving mesh's included, unless `Mortar BCs
-        // Fixed`; GenerateProjectors keeps a `Mortar BC Static` boundary's.
-        let regenerate = if ctx.params().logical("mortar bcs fixed") == Some(true) {
-            false
-        } else {
-            let mortar: Vec<bool> = ctx
+        // Fixed`; GenerateProjectors keeps a `Mortar BC Static` boundary's
+        // first projector (`constraint_matrix`), so with only static ones
+        // nothing changes.
+        let regenerate = ctx.params().logical("mortar bcs fixed") != Some(true)
+            && ctx
                 .sim
                 .model
                 .boundary_conditions
                 .iter()
-                .filter(|bc| bc.get("mortar bc").is_some())
-                .map(|bc| bc.logical("mortar bc static") == Some(true))
-                .collect();
-            if mortar.iter().any(|&s| s) && !mortar.iter().all(|&s| s) {
-                return Err(SolverError::Unsupported("Mortar BC Static on only some of the mortar boundaries".into()));
-            }
-            !mortar.iter().all(|&s| s)
-        };
+                .any(|bc| bc.get("mortar bc").is_some() && bc.logical("mortar bc static") != Some(true));
         if !self.ready || self.jump.get() || regenerate {
             let c = self.constraint_matrix(ctx)?;
             ctx.set_constraint_matrix(c);

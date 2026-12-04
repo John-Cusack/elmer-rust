@@ -1414,6 +1414,7 @@ fn run_case_meshes(
             ready: false,
             discont_perm: discont_perm.clone(),
             jump: Default::default(),
+            static_projectors: Default::default(),
         }));
     }
     let mut report = sim.run(mesh, log, comm)?;
