@@ -18,8 +18,10 @@
 //! Limit`), its dof `dofs*(j-1)+k`; limits come from body forces (the bulk
 //! elements) and boundary conditions (the boundary elements).
 //!
-//! Refused: `Linear System Limiter`,
-//! `Apply Limiter Loads After`, the conservative and downstream options,
+//! `Apply Limiter Loads After` adds the nodal loads after the limiter
+//! (DefaultDirichletBCs) instead of in DefaultFinishBoundaryAssembly.
+//!
+//! Refused: `Linear System Limiter`, the conservative and downstream options,
 //! relative tolerances, the global active/passive conditions, given
 //! initial or active sets and `Save Limiter`.
 
@@ -46,7 +48,6 @@ impl SolverCtx<'_> {
         let p = self.params().clone();
         for k in [
             "linear system limiter",
-            "apply limiter loads after",
             "apply limiter conservative add after iterations",
             "apply limiter conservative remove after iterations",
             "apply limiter remove downstream",

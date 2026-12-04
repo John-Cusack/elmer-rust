@@ -1425,6 +1425,12 @@ impl<'a> SolverCtx<'a> {
         Ok(())
     }
 
+    /// `Apply Limiter` with `Apply Limiter Loads After`.
+    fn limiter_loads_after(&self) -> bool {
+        let p = self.params();
+        p.logical("apply limiter") == Some(true) && p.logical("apply limiter loads after") == Some(true)
+    }
+
     /// `DefaultFinishBoundaryAssembly`: adds the `<var> Load` nodal loads of
     /// boundary conditions and body forces to the right-hand side
     /// (`SetNodalLoads`). [`default_dirichlet`](Self::default_dirichlet)
@@ -1441,7 +1447,11 @@ impl<'a> SolverCtx<'a> {
         }
         if !self.sim.slots[self.slot].asm.boundary_done {
             self.global_time_terms()?;
-            self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            // DefUtils.F90:7879: `Apply Limiter Loads After` moves the nodal
+            // loads after the limiter (in `default_dirichlet_after`).
+            if !self.limiter_loads_after() {
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            }
             self.sim.slots[self.slot].asm.boundary_done = true;
             // DefUtils.F90:7917: `Constant System` keeps the whole system
             // (bulk and boundary, before the Dirichlet conditions) in
@@ -2288,6 +2298,11 @@ impl<'a> SolverCtx<'a> {
         } else {
             Vec::new()
         };
+        // DefUtils.F90:6298: the nodal loads after the limiter, which may
+        // read its `<var> Contact Load`.
+        if self.limiter_loads_after() {
+            self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+        }
         // The body-force values are in `values`, after the BCs' own.
         let (values, rows) = self.dirichlet_values_with_rows()?;
         let mut fixed: BTreeMap<u32, f64> = first.iter().copied().collect();
