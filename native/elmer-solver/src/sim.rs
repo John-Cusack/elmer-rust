@@ -1489,10 +1489,12 @@ impl Simulation {
         if spec.kind != FieldKind::Nodal {
             return Err(SolverError::Unsupported(format!("{:?} solver variable", spec.kind)));
         }
-        // A DG solver also numbers the DG nodes of its halo elements.
-        let dg_halo = slot.params.logical("discontinuous galerkin") == Some(true) && self.halo.is_some();
-        let with_halo = if dg_halo { self.active_with_halo(slot, mesh) } else { Vec::new() };
-        let layout_active: &[ElemId] = if dg_halo { &with_halo } else { &slot.active };
+        // InitialPermutation and MakeListMatrix test the equation, not
+        // `PartIndex`: every solver numbers the nodes (a DG solver the DG
+        // nodes) of its halo elements too, and their couplings are in the
+        // matrix graph, though DefaultUpdateEquations assembles none of them.
+        let with_halo = self.active_with_halo(slot, mesh);
+        let layout_active: &[ElemId] = &with_halo;
         let layout: Option<Arc<dyn crate::SolverDofs>> = match &self.backends.dofs {
             Some(b) => {
                 let asm = self.backends.assembly.as_deref();
@@ -1523,7 +1525,7 @@ impl Simulation {
                 perm
             }
             // CreateMatrix: no bandwidth optimisation for conforming BCs.
-            (None, Some(b)) if conforming => b.build_perm(mesh, &slot.active, false),
+            (None, Some(b)) if conforming => b.build_perm(mesh, layout_active, false),
             (None, Some(_)) => {
                 let ndeg = self.nodal_ndeg(mesh, slot)?;
                 let b = self.backends.assembly.as_ref().expect("matched above");
@@ -1531,15 +1533,15 @@ impl Simulation {
                     match &self.p_element_nodes {
                         Some(nodes) => {
                             let view = PNodeOrder { mesh, nodes };
-                            b.build_perm_ndeg(&view, &slot.active, &slot.params, ndeg)?
+                            b.build_perm_ndeg(&view, layout_active, &slot.params, ndeg)?
                         }
-                        None => b.build_perm_ndeg(mesh, &slot.active, &slot.params, ndeg)?,
+                        None => b.build_perm_ndeg(mesh, layout_active, &slot.params, ndeg)?,
                     }
                 } else {
-                    b.build_perm_for(mesh, &slot.active, &slot.params)?
+                    b.build_perm_for(mesh, layout_active, &slot.params)?
                 }
             }
-            (None, None) => node_order_perm(mesh, &slot.active),
+            (None, None) => node_order_perm(mesh, layout_active),
         };
         let mut perm = perm;
         if conforming {

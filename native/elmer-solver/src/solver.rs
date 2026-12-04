@@ -820,6 +820,8 @@ impl<'a> SolverCtx<'a> {
         self.sim.run_slave_solvers(self.slot, "Nonlinear Pre Solvers", mesh, log, comm)?;
         self.sim.publish_live();
         self.sim.slots[self.slot].asm = Default::default();
+        // MakeListMatrix's elements: the halo ones too.
+        let graph = self.sim.halo_elements().is_some().then(|| self.sim.active_with_halo(&self.sim.slots[self.slot], mesh));
         let sim = &mut *self.sim;
         let slot = &mut sim.slots[self.slot];
         // `Allocate Preconditioning Matrix` (CreateMatrix) / InitializeToZero:
@@ -874,7 +876,7 @@ impl<'a> SolverCtx<'a> {
             };
             let matrix = match &slot.dofs {
                 Some(d) => d.create_matrix(v.dofs),
-                None => backend.create_matrix(self.mesh, &slot.active, &perm, v.dofs),
+                None => backend.create_matrix(self.mesh, graph.as_deref().unwrap_or(&slot.active), &perm, v.dofs),
             };
             let n = matrix.nrows;
             // `Matrix % MassValues` of an eigen solver, or of a solver with
