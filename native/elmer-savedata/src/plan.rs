@@ -365,6 +365,9 @@ pub struct LinePlan {
     pub(crate) polyline_cols: usize,
     /// `Polyline Divisions` (or `Polyline Intervals`), one per line.
     pub(crate) divisions: Vec<i32>,
+    /// `Det Epsilon` of the edge intersections, default `1.0e-6` (a
+    /// default-real literal).
+    pub(crate) det_epsilon: f64,
     /// `Show Norm Index`, 0 when absent.
     pub(crate) norm_index: i32,
     /// `Equation`, for the norm variable `<Equation>_var`.
@@ -425,10 +428,16 @@ impl LinePlan {
             None => Vec::new(),
         };
         if !polylines.is_empty() {
-            if divisions.is_empty() {
-                return Err(unsupported(format!("{H}: polylines without Polyline Divisions (edge intersections)")));
+            // Without divisions the position of a point is SavePolyLines'
+            // SAVEd `linepos`, `linepos + 2*(Line-1)` at each point: 0 all
+            // along a single line, and the line is written as it is visited.
+            // More lines would accumulate it (and tabulate and sort them).
+            if divisions.is_empty() && polylines.len() > 1 {
+                return Err(unsupported(format!(
+                    "{H}: more than one polyline without Polyline Divisions (the SAVEd linepos ordering)"
+                )));
             }
-            if divisions.len() < polylines.len() {
+            if !divisions.is_empty() && divisions.len() < polylines.len() {
                 return Err(SolverError::fatal(H, "Polyline divisions size too small!"));
             }
         }
@@ -436,6 +445,7 @@ impl LinePlan {
             polylines,
             polyline_cols,
             divisions,
+            det_epsilon: p.real("det epsilon").unwrap_or(f64::from(1.0e-6f32)),
             norm_index: p.integer("show norm index").unwrap_or(0),
             equation: p.string("equation").map(clean_name),
             section: p.clone(),
