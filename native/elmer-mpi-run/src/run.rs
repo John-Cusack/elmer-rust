@@ -548,7 +548,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // Linear p elements (`Element = "p:1"`) have only the nodal dofs, so a
     // 3D mesh needs neither SParEdgeNumbering's nor SParFaceNumbering's
     // global numbers; register_p_matrices refuses an element with more.
-    let linear_p = !any_dg && model.solvers.iter().filter(|p| !runs_never(p)).filter_map(|p| p_solver(p)).all(|d| d == 1);
+    let linear_p = !any_dg && model.solvers.iter().filter(|p| !runs_never(p)).filter_map(p_solver).all(|d| d == 1);
     if np > 1 && (any_p || any_dg) && !(mesh.dim() != 2 && linear_p) {
         if mesh.dim() != 2 {
             return Err(unsupported("Discontinuous Galerkin or p elements above p:1 on a partitioned 3D mesh (SParFaceNumbering)"));
