@@ -582,7 +582,10 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
                 })
                 .is_some_and(|(lib, entry)| registry.get(&lib, &entry).is_some())
         };
-        if runs_never(p) && p.get("variable").is_none() && !ported() {
+        // A SaveData section is blanked, as serially (`drop_never_savedata`):
+        // some of its operators refuse when built.
+        let savedata = procedure_of(p).is_some_and(|(lib, _)| lib.eq_ignore_ascii_case("savedata"));
+        if runs_never(p) && p.get("variable").is_none() && (savedata || !ported()) {
             p.0.clear();
         }
     }
