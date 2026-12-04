@@ -13,6 +13,10 @@
 //! point first (`ElementInfoVec`) on the `nd + nb` functions of the
 //! element, bubbles last; the driver condenses them (`CondensateP`).
 //!
+//! Spalart-Allmaras's `fw` takes its `**(1/6)` as the release (-O3) build
+//! does in that vectorized point loop: pairs of points through libmvec's
+//! `pow` ([`crate::libmvec`]), an odd last point through scalar `pow`.
+//!
 //! Solution fields are interpolated with the first `n` (nodal) functions,
 //! as `MATMUL(BasisVec(1:ngp,1:n), Nodal(1:n))`. Material keywords are taken
 //! as `ListGetElementRealVec` returns them: their nodal values exactly when
@@ -26,6 +30,7 @@ use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
 use crate::bulk::reset;
 use crate::error::HeatError;
+use crate::libmvec::pow_vec_loop;
 use crate::linear_forms::{grad_u_dot_grad_u, grad_u_dot_u, u_dot_f, u_dot_v};
 
 /// `ElementInfoVec` at the points of `GaussPointsAdapt`: `Basis(t,p)`,
@@ -580,22 +585,33 @@ pub fn sa_bulk_local_vec(
     let cw3_6 = cube(cw3) * cube(cw3);
     let cv1_3 = cube(cv1);
 
-    let mut react = vec![0.0; ngp];
-    let mut load = vec![0.0; ngp];
-    let mut effmu = vec![0.0; ngp];
-    let mut eff_velo = vec![[0.0; 3]; ngp];
+    let mut st = vec![0.0; ngp];
+    let mut g = vec![0.0; ngp];
+    let mut base = vec![0.0; ngp];
     for t in 0..ngp {
         let xi = tmu[t] / (mu[t] / rho[t]);
         let fw1 = cube(xi) / (cube(xi) + cv1_3);
         let fw2 = 1.0 - xi / (1.0 + xi * fw1);
         let d2 = dist[t] * dist[t];
-        let mut st = vort_m[t] + 2.0 * 0.0f64.min(strain_m[t] - vort_m[t]);
-        st += tmu[t] / d2 / kappa2 * fw2;
-        let r = tmu[t] / st.max(1.0e-10) / kappa2 / d2;
+        st[t] = vort_m[t] + 2.0 * 0.0f64.min(strain_m[t] - vort_m[t]);
+        st[t] += tmu[t] / d2 / kappa2 * fw2;
+        let r = tmu[t] / st[t].max(1.0e-10) / kappa2 / d2;
         let r6 = cube(r) * cube(r);
-        let g = r + cw2 * (r6 - r);
-        let g6 = cube(g) * cube(g);
-        let fw = g * ((1.0 + cw3_6) / (g6 + cw3_6)).powf(1.0 / 6.0);
+        g[t] = r + cw2 * (r6 - r);
+        let g6 = cube(g[t]) * cube(g[t]);
+        base[t] = (1.0 + cw3_6) / (g6 + cw3_6);
+    }
+    // `( ... )**(1._dp/6._dp)` over the points: the release build
+    // vectorizes this loop, so pairs of points take libmvec's `pow`.
+    let root = pow_vec_loop(&base, &vec![1.0 / 6.0; ngp]);
+
+    let mut react = vec![0.0; ngp];
+    let mut load = vec![0.0; ngp];
+    let mut effmu = vec![0.0; ngp];
+    let mut eff_velo = vec![[0.0; 3]; ngp];
+    for t in 0..ngp {
+        let (st, d2) = (st[t], dist[t] * dist[t]);
+        let fw = g[t] * root[t];
         effmu[t] = (mu[t] + rho[t] * tmu[t]) / sigma;
         react[t] = rho[t] * (-(cb1 * st / 4.0) + cw1 * fw * tmu[t] / d2);
         load[t] = 3.0 * rho[t] * cb1 * st * tmu[t] / 4.0;
@@ -971,6 +987,46 @@ mod tests {
                 assert!((a - b).abs() < 1e-12 * (1.0 + b.abs()), "{a} vs {b}");
             }
         }
+    }
+
+    /// The steady SUPG element of a Step_sa_vec run (wall row, uniform
+    /// turbulent viscosity) bit for bit against LocalMatrixVec's arithmetic
+    /// as gfortran 13 -O3 compiles it, with the point loops vectorized and
+    /// `fw`'s `**(1/6)` through libmvec; scalar `pow` there moves entries.
+    #[test]
+    fn sa_matches_the_release_build() {
+        let xyz = [
+            [1.27e-1, 0.0, 0.0],
+            [1.3259411738983987e-1, 0.0, 0.0],
+            [1.3259411738983987e-1, 1.10780595168751e-3, 0.0],
+            [1.27e-1, 1.10780595168751e-3, 0.0],
+        ];
+        let v = [
+            [1.6815125418382152e-3, 0.0, 0.0],
+            [1.681512541838216e-3, 0.0, 0.0],
+            [-1.0919872074553075e-1, 2.0393398387097486e-2, 0.0],
+            [1.6815125418382165e-3, 0.0, 0.0],
+        ];
+        let (tv, d) = ([0.1; 4], [0.0, 0.0, 1.10780595168751e-3, 0.0]);
+        let (rho, mu) = ([1.0; 4], [1.49691e-5; 4]);
+        let inp = SaBulkInput {
+            want_mass: false,
+            supg: Some((1.5368297598224794e-3, 1.0 / 3.0)),
+            ..sa_input(&v, &tv, &d, &rho, &mu)
+        };
+        let mut out = LocalSystem::zeros(0);
+        sa_bulk_local_vec(&ElementInfoVec { cdim: 2 }, &elmer_fe::ElmerQuadrature, ElementType(404), &xyz, &inp, &mut out)
+            .unwrap();
+        let stiff: [u64; 16] = [
+            0x40641f03c6b290e0, 0x4047042b91fc8db7, 0x4029f9b4c733776a, 0x4046d596775cb71f,
+            0x4047042bb7b618ff, 0x40373874a0c59af9, 0x40193f5fb758e3e8, 0x4029f9b56881c809,
+            0x4029f9b4c90498ce, 0x40193f5bfa595fe8, 0x400c56557817ee96, 0x401ab40d56ce38cf,
+            0x4046d5964f7cbc49, 0x4029f9b427b0cffd, 0x401ab4097a122d3f, 0x40373875bd4106de,
+        ];
+        let force: [u64; 4] = [0x3f384a4aa1a87555, 0x3f204f4df72b53a0, 0x3f062167270d4fc4, 0x3f203e61fd93d72d];
+        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&out.stiff), stiff);
+        assert_eq!(bits(&out.force), force);
     }
 
     /// SUPG adds tau (rho a.grad u, rho a.grad v) to the stiffness and tau

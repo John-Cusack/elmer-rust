@@ -54,6 +54,7 @@ mod error;
 mod info_vec;
 mod legacy;
 mod legacy_compose;
+mod libmvec;
 mod linear_forms;
 mod material;
 mod preflight;
