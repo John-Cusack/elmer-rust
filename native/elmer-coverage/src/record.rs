@@ -15,6 +15,11 @@ pub struct Record {
     pub blockers: Vec<String>,
     /// Failed comparison, fatal message or refusal text.
     pub detail: String,
+    /// The reference comparisons of the runs before the last one
+    /// (`EXECUTE_ELMER_SOLVER(x.sif)` steps), `x.sif: Solver 1 PASSED: Norm
+    /// = .. RefNorm = ..`. ctest judges only the last run's `TEST.PASSED`,
+    /// so these do not decide the verdict; they are kept to be seen.
+    pub steps: Vec<String>,
 }
 
 impl Record {
@@ -24,7 +29,10 @@ impl Record {
     }
 }
 
-pub const HEADER: &str = "test\tnprocs\tverdict\tsecs\tlibs\tblockers\tdetail";
+pub const HEADER: &str = "test\tnprocs\tverdict\tsecs\tlibs\tblockers\tdetail\tsteps";
+
+/// The header before the `steps` column, still read.
+const HEADER_V1: &str = "test\tnprocs\tverdict\tsecs\tlibs\tblockers\tdetail";
 
 fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
@@ -47,14 +55,15 @@ pub fn to_tsv(records: &[Record]) -> String {
     let mut out = format!("{HEADER}\n");
     for r in records {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\n",
             clean(&r.name),
             r.nprocs,
             r.verdict.name(),
             r.secs,
             r.libs.join(","),
             clean(&r.blockers.join(" || ")),
-            clean(&r.detail)
+            clean(&r.detail),
+            clean(&r.steps.join(" || "))
         ));
     }
     out
@@ -62,15 +71,21 @@ pub fn to_tsv(records: &[Record]) -> String {
 
 pub fn from_tsv(text: &str) -> Result<Vec<Record>, String> {
     let mut lines = text.lines().skip_while(|l| l.starts_with('#'));
-    if lines.next() != Some(HEADER) {
-        return Err("results.tsv: unexpected header".into());
-    }
+    let ncol = match lines.next() {
+        Some(HEADER) => 8,
+        Some(HEADER_V1) => 7,
+        _ => return Err("results.tsv: unexpected header".into()),
+    };
     lines
         .map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            let [name, nprocs, verdict, secs, libs, blockers, detail] = f[..] else {
+            if f.len() != ncol {
+                return Err(format!("results.tsv: bad row `{l}`"));
+            }
+            let [name, nprocs, verdict, secs, libs, blockers, detail] = f[..7] else {
                 return Err(format!("results.tsv: bad row `{l}`"));
             };
+            let steps = f.get(7).copied().unwrap_or_default();
             Ok(Record {
                 name: name.to_string(),
                 nprocs: nprocs.parse().map_err(|_| format!("bad nprocs in `{l}`"))?,
@@ -79,6 +94,7 @@ pub fn from_tsv(text: &str) -> Result<Vec<Record>, String> {
                 libs: libs.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
                 blockers: blockers.split(" || ").filter(|s| !s.is_empty()).map(str::to_string).collect(),
                 detail: detail.to_string(),
+                steps: steps.split(" || ").filter(|s| !s.is_empty()).map(str::to_string).collect(),
             })
         })
         .collect()
@@ -99,13 +115,33 @@ mod tests {
                 libs: vec!["heatsolve".into(), "savedata".into()],
                 blockers: vec!["solver: savedata savescalars".into(), "feature: eigenvalue analysis".into()],
                 detail: "Solver 2: x".into(),
+                steps: vec![],
             },
-            Record { name: "B".into(), nprocs: 2, verdict: Verdict::Match, secs: 1.25, libs: vec![], blockers: vec![], detail: String::new() },
+            Record {
+                name: "B".into(),
+                nprocs: 2,
+                verdict: Verdict::Match,
+                secs: 1.25,
+                libs: vec![],
+                blockers: vec![],
+                detail: String::new(),
+                steps: vec!["part.sif: Solver 1 FAILED: Norm = 3.8E+00 RefNorm = 3.7E+00".into()],
+            },
         ];
         assert_eq!(from_tsv(&to_tsv(&rs)).unwrap(), rs);
         let stamped = to_tsv_stamped(&rs, "abc1234", "2026-12-03");
         assert_eq!(from_tsv(&stamped).unwrap(), rs);
         assert_eq!(stamp_of(&stamped), Some(("abc1234".into(), "2026-12-03".into())));
         assert_eq!(stamp_of(&to_tsv(&rs)), None);
+    }
+
+    /// A results file written before the `steps` column still reads.
+    #[test]
+    fn reads_the_header_without_steps() {
+        let text = format!("{HEADER_V1}\nA\t1\tmatch\t0.50\t\t\t\n");
+        let rs = from_tsv(&text).unwrap();
+        assert_eq!(rs.len(), 1);
+        assert!(rs[0].steps.is_empty());
+        assert!(from_tsv(&format!("{HEADER}\nA\t1\tmatch\t0.50\t\t\t\n")).is_err());
     }
 }

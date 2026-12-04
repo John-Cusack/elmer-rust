@@ -228,6 +228,16 @@ fn run_mpi(cfg: &Config, mpi_run: &Path, dir: &Path, sif: &str, np: u32, recipe:
 }
 
 /// Runs one test and classifies it.
+/// `CompareToReferenceSolution`'s per-solver lines of a run's log,
+/// `Solver 1 FAILED: Norm = .. RefNorm = ..`, whitespace collapsed.
+pub fn comparison_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|l| l.split_once("CompareToReferenceSolution:").map(|(_, rest)| rest.trim()))
+        .filter(|rest| rest.starts_with("Solver ") && rest.contains("Norm"))
+        .map(|rest| rest.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
 pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     let recipe = stage::recipe(test);
     let mut blockers = Vec::new();
@@ -250,6 +260,7 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
         libs: vec![],
         blockers: vec![],
         detail: String::new(),
+        steps: vec![],
     };
     let mesh_steps: Vec<Step> = if static_only { vec![] } else { recipe.steps.clone() };
     let dir = match stage::stage(test, &mesh_steps, &cfg.scratch, &cfg.elmergrid, &cfg.mesh2d) {
@@ -293,11 +304,13 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     let mut verdict: Option<Verdict> = None;
     let mut libs = Vec::new();
     for (i, sif) in sifs.iter().enumerate() {
+        let mut via_mpi = false;
         let r = match mpi_run {
             // The static screen first: a case it refuses is not run.
             Some(bin) if !static_only && !serial[i] => {
                 let screen = run_child(cfg, &dir, sif, &recipe, true);
                 if screen.verdict == Verdict::Refused && screen.blockers.is_empty() {
+                    via_mpi = true;
                     ChildReport { libs: screen.libs, ..run_mpi(cfg, bin, &dir, sif, test.nprocs, &recipe) }
                 } else {
                     screen
@@ -305,18 +318,27 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             }
             _ => run_child(cfg, &dir, sif, &recipe, static_only),
         };
-        // A preparatory run without a reference (`EXECUTE_ELMER_SOLVER(init.sif)`
-        // writing a restart file) proves nothing by itself: ctest judges only
-        // the last run's TEST.PASSED, and the field check still grades what
-        // the preparatory run wrote.
-        let prestep_unchecked = i + 1 < sifs.len() && r.verdict == Verdict::NoOracle;
+        // ctest judges only the last run's TEST.PASSED: a run before it
+        // (`EXECUTE_ELMER_SOLVER(x.sif)`) decides nothing by its own
+        // reference comparison, as Elmer's next run rewrites the file. A
+        // preparatory run without a reference (writing a restart file) or
+        // whose own comparison failed is therefore not folded in; its
+        // comparisons are kept in `steps`, and a refusal or a failed run
+        // still decides. The field check still grades what it wrote.
+        let last = i + 1 == sifs.len();
+        if !last && !static_only {
+            let log = dir.join(if via_mpi { "mpi.out" } else { "native.log" });
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            record.steps.extend(comparison_lines(&text).into_iter().map(|l| format!("{sif}: {l}")));
+        }
+        let prestep_unchecked = !last && matches!(r.verdict, Verdict::NoOracle | Verdict::Mismatch);
         if !prestep_unchecked {
             verdict = Some(match verdict {
                 None => r.verdict.clone(),
                 Some(v) => v.worst(r.verdict.clone()),
             });
         }
-        if !r.detail.is_empty() && record.detail.is_empty() {
+        if !r.detail.is_empty() && record.detail.is_empty() && !prestep_unchecked {
             record.detail = if sifs.len() > 1 { format!("{sif}: {}", r.detail) } else { r.detail.clone() };
         }
         blockers.extend(r.blockers);
@@ -346,4 +368,25 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
         let _ = fs::remove_dir_all(&dir);
     }
     record
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_lines_take_each_solvers_norms() {
+        let log = "PartitionMesh: done\n\
+                   WARNING:: CompareToReferenceSolution: Solver 1 FAILED:  Norm = 3.81365041E+00  RefNorm = 3.77775139E+00\n\
+                   CompareToReferenceSolution: Relative Error to reference norm: 9.502749E-03\n\
+                   CompareToReferenceSolution: Solver 2 PASSED:  Norm = 1.0E+00  RefNorm = 1.0E+00\n\
+                   WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 2!\n";
+        assert_eq!(
+            comparison_lines(log),
+            vec![
+                "Solver 1 FAILED: Norm = 3.81365041E+00 RefNorm = 3.77775139E+00".to_string(),
+                "Solver 2 PASSED: Norm = 1.0E+00 RefNorm = 1.0E+00".to_string(),
+            ]
+        );
+    }
 }

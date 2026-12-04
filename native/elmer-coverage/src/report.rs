@@ -129,6 +129,30 @@ fn verdict_table(out: &mut String, records: &[&Record]) {
     let _ = writeln!(out, "| **total** | **{n}** | |");
 }
 
+/// The tests whose earlier run (`EXECUTE_ELMER_SOLVER(x.sif)`) failed its
+/// own reference comparison. ctest judges only the last run's
+/// `TEST.PASSED`, so the verdict above does not count them; they are listed
+/// so that none is hidden.
+fn earlier_runs_section(out: &mut String, records: &[&Record], h: &str) {
+    let failed: Vec<&&Record> = records.iter().filter(|r| r.steps.iter().any(|s| s.contains(" FAILED"))).collect();
+    let _ = writeln!(out, "\n{h} Earlier runs whose own comparison failed\n");
+    let _ = writeln!(
+        out,
+        "A test that runs ElmerSolver more than once is judged, as ctest judges it, by the last run's \
+         `TEST.PASSED` alone; a failed reference comparison of an earlier run (`EXECUTE_ELMER_SOLVER(x.sif)`) \
+         does not decide the verdict, while a refusal or a failed earlier run still does. Each earlier run's \
+         comparisons are kept in the `steps` column of the results file.\n"
+    );
+    if failed.is_empty() {
+        let _ = writeln!(out, "None.");
+        return;
+    }
+    let _ = writeln!(out, "| Test | Verdict | Earlier run |\n|---|---|---|");
+    for r in failed {
+        let _ = writeln!(out, "| {} | {} | {} |", md(&r.name), r.verdict.name(), md(&r.steps.join("; ")));
+    }
+}
+
 /// `COVERAGE.md`: the quick suite, then the non-quick tests outside the
 /// held-out seal when a run of them is at hand.
 pub fn render(records: &[Record], meta: &Meta, nonquick: Option<(&[Record], &Meta)>) -> String {
@@ -158,6 +182,7 @@ pub fn render(records: &[Record], meta: &Meta, nonquick: Option<(&[Record], &Met
     );
     let _ = writeln!(out, "## Result\n");
     verdict_table(&mut out, &all);
+    earlier_runs_section(&mut out, &all, "###");
 
     let pool: Vec<&Record> = records.iter().filter(|r| in_heat_pool(r)).collect();
     let _ = writeln!(out, "\n## Heat + SaveData pool (strategy 2.4 / 5.4)\n");
@@ -318,6 +343,7 @@ fn nonquick_section(out: &mut String, records: &[Record], meta: &Meta) {
         meta.commit, meta.date
     );
     verdict_table(out, &all);
+    earlier_runs_section(out, &all, "###");
     sections(out, records, "###", 40);
 }
 
@@ -366,7 +392,23 @@ mod tests {
             libs: vec!["heatsolve".into()],
             blockers: blockers.iter().map(|b| b.to_string()).collect(),
             detail: String::new(),
+            steps: vec![],
         }
+    }
+
+    #[test]
+    fn earlier_failed_comparisons_are_listed() {
+        let mut a = rec("InternalPartitioning3", Verdict::Match, &[]);
+        a.steps = vec!["part.sif: Solver 1 FAILED: Norm = 3.81365041E+00 RefNorm = 3.77775139E+00".into()];
+        let mut b = rec("b", Verdict::Match, &[]);
+        b.steps = vec!["init.sif: Solver 1 PASSED: Norm = 1.0E+00 RefNorm = 1.0E+00".into()];
+        let mut out = String::new();
+        earlier_runs_section(&mut out, &[&a, &b], "###");
+        assert!(out.contains("| InternalPartitioning3 | match | part.sif: Solver 1 FAILED"));
+        assert!(!out.contains("| b |"));
+        let mut none = String::new();
+        earlier_runs_section(&mut none, &[&b], "###");
+        assert!(none.ends_with("None.\n"));
     }
 
     #[test]
