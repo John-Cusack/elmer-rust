@@ -43,10 +43,12 @@ fn unported_options_are_refused() {
         ("Use Piola Transform", Value::Logical(true)),
         ("Use Lagrange Gauge", Value::Logical(true)),
         ("Linear System Solver", Value::Str("Direct".into())),
-        ("Fix Input Current Density", Value::Logical(true)),
+        ("Single Node Projection BC", Value::Logical(true)),
     ] {
         let mut case = load("mgdyn_airgap", "airgap.sif");
-        case.solvers[0].as_mut().unwrap().insert(key, value);
+        let sp = case.solvers[0].as_mut().unwrap();
+        sp.insert("Fix Input Current Density", Value::Logical(key == "Single Node Projection BC"));
+        sp.insert(key, value);
         match solve_steady(&case, 1) {
             Err(MagnetoError::Unsupported(_)) => {}
             Err(e) => panic!("{key}: unexpected error {e}"),
