@@ -971,7 +971,22 @@ impl<'a> SolverCtx<'a> {
         if let Some((m, x, values, perm, dofs)) = moved {
             m(&crate::node_mover::displaced(&x, &values, -1.0, &perm, dofs));
         }
-        self.sim.slots[self.slot].nt = nt?;
+        let nt = nt?;
+        if let Some(nt) = nt.as_ref().filter(|_| self.sim.model.simulation.logical("save averaged normals") == Some(true)) {
+            let v = nt.averaged_normals();
+            match self.sim.vars.get_mut("averaged normals") {
+                // VariableGet: the existing variable keeps its Perm and
+                // takes the new normals.
+                Some(old) => {
+                    old.values = v.values;
+                    old.values_changed = true;
+                }
+                None => {
+                    self.sim.vars.add(v)?;
+                }
+            }
+        }
+        self.sim.slots[self.slot].nt = nt;
         Ok(())
     }
 
