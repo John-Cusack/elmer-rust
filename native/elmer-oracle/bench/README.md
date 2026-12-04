@@ -212,6 +212,39 @@ Median max RSS (MB; MPI summed over ranks):
   runs took 1.5x to 6.0x.
 - **Fortran OpenMP vs 2026-11-21:** the five medians are 1.6% to 2.4% lower today.
 
+What the OpenMP comparison measures:
+
+- **Cores used:** Fortran's OpenMP build reports its own CPU and real time
+  (`SOLVER TOTAL TIME`). Its 8 threads keep 2.2 to 4.9 cores busy. The Rust
+  serial-kernels arm uses one.
+
+  | Case | Fortran OpenMP 8 CPU (s) | Real (s) | Cores busy |
+  |---|---:|---:|---:|
+  | heat3d | 55.8 | 14.3 | 3.9 |
+  | elast3d | 142.1 | 63.2 | 2.2 |
+  | poisson2d | 619.6 | 126.4 | 4.9 |
+  | ns2d | 207.9 | 51.8 | 4.0 |
+  | eigen3d | 680.3 | 165.8 | 4.1 |
+
+- **Iteration counts:** Rust reproduces serial Fortran's arithmetic, so its
+  Krylov iteration counts are serial Fortran's. Fortran's OpenMP build sums
+  its dot products in another order, and on poisson2d its CG converges in
+  957 iterations instead of 1078. Per iteration, Rust on one thread takes
+  0.139 s and Fortran on 8 threads 0.132 s.
+  - **heat3d:** 142 iterations in every arm.
+  - **MPI:** Rust and Fortran match each other (heat3d 183, poisson2d 1452).
+
+Measured afterwards on the same day, loaded host, cores 8-15, interleaved
+pairs, results byte-identical:
+
+- **Threaded SpMV alone** (branch `fm/elmer-lane-perf-spmv-par`, 8 threads,
+  bitwise the serial product):
+  - heat3d 16.82 s to 16.33 s (n=5) and poisson2d 158.3 s to 153.1 s (n=3);
+  - 2.6x to 2.8x the CPU time.
+
+  It is not proposed.
+- **LU factors split by triangle** (#610), one thread: elast3d 55.9 s to 36.2 s (n=3).
+
 ## Results: S0 baseline, 2026-11-21
 
 **The MPI half of this baseline is invalid.** All 8 ranks ran on one core
