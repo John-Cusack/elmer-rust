@@ -482,10 +482,22 @@ impl NtSystem {
                 }
             }
         }
-        if model.simulation.logical("save averaged normals") == Some(true) {
-            return Err(unsupported("Save Averaged Normals"));
+        if dim > 2
+            && model.simulation.logical("save averaged normals") == Some(true)
+            && model.simulation.logical("save averaged tangents") == Some(true)
+        {
+            return Err(unsupported("Save Averaged Tangents"));
         }
         Ok(Some(NtSystem { name: name.to_string(), reorder, normals, tangent1, tangent2 }))
+    }
+
+    /// `Save Averaged Normals` (BoundaryConditionUtils.F90:4312): the
+    /// nodal vector `Averaged Normals` (3 dofs) on `BoundaryReorder`, the
+    /// normal of each n-t node.
+    pub(crate) fn averaged_normals(&self) -> crate::Variable {
+        let perm: Vec<u32> = self.reorder.iter().map(|&k| if k == 0 { elmer_core::NO_DOF } else { k - 1 }).collect();
+        let values = self.normals.iter().flatten().copied().collect();
+        crate::Variable::new("Averaged Normals", elmer_core::FieldKind::Nodal, 3, Some(perm.into()), values)
     }
 
     /// `RotateNTSystem(Vec, node)`: a Cartesian vector in the n-t system of
@@ -779,5 +791,16 @@ mod tests {
         assert!(nt.reorder[0] == 0 && close(normal(&nt, 1), [0.0, 1.0, 0.0]));
         let r5 = 5f64.sqrt();
         assert!(close(normal(&nt, 3), [1.0 / r5, 2.0 / r5, 0.0]));
+
+        // `Save Averaged Normals`: three dofs per n-t node on its
+        // `BoundaryReorder` slot, none at the node left out.
+        let v = nt.averaged_normals();
+        let perm = v.perm.as_deref().unwrap();
+        assert_eq!((v.dofs, perm[0]), (3, elmer_core::NO_DOF));
+        for n in 1..4 {
+            let k = perm[n] as usize;
+            assert_eq!(k, nt.reorder[n] as usize - 1);
+            assert_eq!(v.values[3 * k..3 * k + 3], normal(&nt, n));
+        }
     }
 }
