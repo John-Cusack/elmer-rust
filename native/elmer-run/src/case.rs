@@ -1310,8 +1310,8 @@ fn run_case_meshes(
     install_statelec_boundary(&mut sim, mesh);
     sim.setup(mesh, &registry, log, comm)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
-    // Simulation's `Restart File` under `Mesh % Name`.
-    elmer_solver::restart(&mut sim, &result_dir, log)?;
+    // solvers' and the Simulation's `Restart File` under `Mesh % Name`.
+    elmer_solver::restart(&mut sim, mesh, &result_dir, &case_dir, log)?;
     if let Some(writer) = crate::result_file::writer(&sim.model, &result_dir, rank, size, log) {
         sim.set_save_current(Box::new(writer));
     }

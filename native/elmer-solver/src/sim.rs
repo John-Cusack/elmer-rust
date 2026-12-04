@@ -853,13 +853,17 @@ impl Simulation {
         if n_ext > 0 {
             log.info(MAP, &format!("\"Default External BC\" count: {}", crate::fortran_fmt::i2s(n_ext as i64)), 6);
         }
+        // `Restart Before Initial Conditions`: the initial conditions and
+        // the Dirichlet initialisation wait for the restart
+        // ([`Simulation::initial_conditions_after_restart`]).
+        let after_restart = self.model.simulation.logical("restart before initial conditions") == Some(true);
         // AddSolvers: each solver on its mesh (`Solver % Mesh`), with that
         // mesh's variable list.
         for i in 0..self.model.solvers.len() {
             let m = self.mesh_index_of(&self.model.solvers[i].clone())?;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
-            let built = self.build_slot(i, mr.get(), Some(registry), true);
+            let built = self.build_slot(i, mr.get(), Some(registry), !after_restart);
             self.enter_mesh(0);
             if let Some(mut slot) = built? {
                 slot.mesh_ix = m;
@@ -886,7 +890,7 @@ impl Simulation {
             }
         }
         if self.meshes.is_empty() {
-            return self.initialize_dirichlet(mesh);
+            return if after_restart { Ok(()) } else { self.initialize_dirichlet(mesh) };
         }
         // SetInitialConditions on every mesh, in `Model % Meshes` order; the
         // Dirichlet values read the other meshes' fields through copies.
@@ -896,7 +900,7 @@ impl Simulation {
             let r = self
                 .make_mesh_copies(m, mr.get())
                 .and_then(|_| self.refresh_mesh_copies(mr.get(), mesh, log))
-                .and_then(|_| self.initialize_dirichlet(mr.get()));
+                .and_then(|_| if after_restart { Ok(()) } else { self.initialize_dirichlet(mr.get()) });
             self.enter_mesh(0);
             r?;
         }
@@ -1589,6 +1593,74 @@ impl Simulation {
         slot.perm = Some(perm_arc);
         slot.variable = Some(self.vars.add_with_components(v, &spec.components)?);
         Ok(())
+    }
+
+    /// SetInitialConditions' `InitCond` after `Restart` (`Restart Before
+    /// Initial Conditions`), then the Dirichlet initialisation: on every
+    /// mesh in `Model % Meshes` order, the initial conditions of each
+    /// solver's variable and exported variables overwrite the restarted
+    /// values, reading the other meshes' fields through fresh copies.
+    /// `mesh` is the run's first mesh. Initial conditions of fields that
+    /// are not nodal are refused here.
+    pub fn initial_conditions_after_restart(&mut self, mesh: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
+        for m in 0..=self.solver_meshes().len() {
+            let mr = self.mesh_ref(m, mesh);
+            self.enter_mesh(m);
+            let r = self.init_cond_on_mesh(m, mr.get(), mesh, log);
+            self.enter_mesh(0);
+            r?;
+        }
+        Ok(())
+    }
+
+    fn init_cond_on_mesh(&mut self, m: usize, mesh: &dyn MeshView, first: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
+        if !self.meshes.is_empty() {
+            self.refresh_mesh_copies(mesh, first, log)?;
+        }
+        for ix in 0..self.slots.len() {
+            if self.slots[ix].mesh_ix != m {
+                continue;
+            }
+            let params = self.slots[ix].params.clone();
+            let mut specs = Vec::new();
+            if let (Some(vs), Some(_)) = (params.string("variable"), self.slots[ix].variable) {
+                specs.push(parse_variable_spec(vs, params.integer("variable dofs"))?);
+            }
+            for l in 1.. {
+                let key = format!("exported variable {l}");
+                let Some(text) = params.string(&key) else { break };
+                specs.push(parse_variable_spec(text, params.integer(&format!("{key} dofs")))?);
+            }
+            for spec in &specs {
+                self.reapply_initial_conditions(ix, spec, mesh)?;
+            }
+        }
+        self.initialize_dirichlet(mesh)
+    }
+
+    /// The initial conditions of `spec` (slot `ix`'s) over its current
+    /// values, where an initial condition gives them.
+    fn reapply_initial_conditions(&mut self, ix: usize, spec: &VarSpec, mesh: &dyn MeshView) -> Result<(), SolverError> {
+        let named = self
+            .model
+            .initial_conditions
+            .iter()
+            .any(|ic| ic.get(&spec.name).is_some() || spec.components.iter().any(|c| ic.get(c).is_some()));
+        let Some(id) = self.vars.id(&spec.name).filter(|_| named) else { return Ok(()) };
+        let v = self.vars.by_id(id);
+        let perm = match (v.kind, &v.perm) {
+            (FieldKind::Nodal, Some(p)) => p.clone(),
+            (k, _) => {
+                return Err(SolverError::Unsupported(format!(
+                    "Restart Before Initial Conditions: the initial condition of the {k:?} variable {}",
+                    spec.name
+                )))
+            }
+        };
+        let mut values = std::mem::take(&mut self.vars.by_id_mut(id).values);
+        let r = self.apply_initial_conditions(&self.slots[ix], spec, mesh, &perm, &mut values);
+        self.vars.by_id_mut(id).values = values;
+        r
     }
 
     /// `Initial Condition` values for the variable (or its components),

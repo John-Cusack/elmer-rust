@@ -15,14 +15,17 @@
 //! With `Mesh Levels` the file belongs to the finest mesh, the only one
 //! here (`Skipping restart for child mesh` for the coarser ones).
 //!
+//! A solver's own `Restart File` restarts its mesh first, each mesh once;
+//! the Simulation's then restarts the first mesh unless a solver did. The
+//! Simulation's file is not read into the solver meshes.
+//!
 //! Refused: variables the file holds but the case lacks (`Restart Create
 //! Variables`), `Restart File Cycle`, `Transient Restart`, integration-point
-//! variables, a solver's own `Restart File`, `Restart File Number`, `Meshes
-//! To Restart` and `Restart Before Initial Conditions`.
+//! variables, `Restart File Number` and `Meshes To Restart`.
 
 use std::path::Path;
 
-use elmer_core::{normalize_key, FieldKind, Logger, ParamMap, Params, NO_DOF};
+use elmer_core::{normalize_key, FieldKind, Logger, MeshView, ParamMap, Params, NO_DOF};
 use elmer_saveio::result::{read_result, PermRecord, ResultFile};
 
 use crate::sim::Simulation;
@@ -31,31 +34,72 @@ use crate::SolverError;
 
 const LOAD: &str = "LoadRestartFile";
 
-/// The Simulation's `Restart File`, read from `dir` (`Mesh % Name`), after
-/// the initial conditions. Nothing without one.
-pub fn restart(sim: &mut Simulation, dir: &Path, log: &dyn Logger) -> Result<(), SolverError> {
-    if let Some(i) = sim.model.solvers.iter().position(|p| p.get("restart file").is_some()) {
-        return Err(SolverError::Unsupported(format!("Solver {}: Restart File (a solver-specific restart)", i + 1)));
+/// `Restart` (ElmerSolver.F90:2519): each solver's own `Restart File`,
+/// read from its mesh's directory (`dir` for the run's first mesh, the
+/// mesh's name under `case_dir` for a solver mesh), once per mesh; then
+/// the Simulation's `Restart File` on the first mesh unless a solver
+/// restarted it. With `Restart Before Initial Conditions` the initial
+/// conditions and the Dirichlet initialisation follow (`mesh` is the
+/// run's first mesh).
+pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &Path, log: &dyn Logger) -> Result<(), SolverError> {
+    let mut done = vec![false; sim.solver_meshes().len() + 1];
+    for i in 0..sim.model.solvers.len() {
+        let p = sim.model.solvers[i].clone();
+        let Some(file) = p.string("restart file") else { continue };
+        let m = sim.mesh_index_of(&p)?;
+        if std::mem::replace(&mut done[m], true) {
+            continue;
+        }
+        let (base, name) = if m == 0 {
+            (dir.to_path_buf(), dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        } else {
+            let name = sim.solver_meshes()[m - 1].name.clone();
+            (case_dir.join(&name), name)
+        };
+        log.info("Restart", &format!("Perfoming solver specific Restart for: {name}"), 6);
+        let k = p.integer("restart position").unwrap_or(0);
+        if k < 0 {
+            return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
+        }
+        let path = base.join(file.trim());
+        let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
+        log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
+        sim.enter_mesh(m);
+        let r = load_restart(sim, &rf, k, &p, log);
+        if r.is_ok() {
+            if let Some(t) = p.real("restart time") {
+                sim.vars.set_scalar("time", t);
+            }
+        }
+        sim.enter_mesh(0);
+        r?;
+        sim.invalidate_copies_of_mesh(m);
     }
     let simp = sim.model.simulation.clone();
-    let Some(file) = simp.string("restart file") else { return Ok(()) };
-    // `Restart File Cycle` names the file by the writer's `_last_nc` index:
-    // refused here, before the named file is read, as `load_restart` would.
-    for key in ["restart file number", "restart file cycle", "meshes to restart", "restart before initial conditions"] {
-        if simp.get(key).is_some() {
-            return Err(SolverError::Unsupported(format!("Simulation: {key}")));
+    if let Some(file) = simp.string("restart file").filter(|_| !done[0]) {
+        // `Restart File Cycle` names the file by the writer's `_last_nc`
+        // index: refused here, before the named file is read, as
+        // `load_restart` would.
+        for key in ["restart file number", "restart file cycle", "meshes to restart"] {
+            if simp.get(key).is_some() {
+                return Err(SolverError::Unsupported(format!("Simulation: {key}")));
+            }
         }
+        let k = simp.integer("restart position").unwrap_or(0);
+        if k < 0 {
+            return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
+        }
+        let path = dir.join(file.trim());
+        let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
+        log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
+        load_restart(sim, &rf, k, &simp, log)?;
+        if let Some(t) = simp.real("restart time") {
+            sim.vars.set_scalar("time", t);
+        }
+        sim.invalidate_copies_of_mesh(0);
     }
-    let k = simp.integer("restart position").unwrap_or(0);
-    if k < 0 {
-        return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
-    }
-    let path = dir.join(file.trim());
-    let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
-    log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
-    load_restart(sim, &rf, k, &simp, log)?;
-    if let Some(t) = simp.real("restart time") {
-        sim.vars.set_scalar("time", t);
+    if simp.logical("restart before initial conditions") == Some(true) {
+        sim.initial_conditions_after_restart(mesh, log)?;
     }
     Ok(())
 }

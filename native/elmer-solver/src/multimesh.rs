@@ -204,6 +204,23 @@ impl Simulation {
                 }
             }
         }
+        // The fields the initial conditions of this mesh's variables
+        // depend on (InitCond reads them with `ThisOnly = .FALSE.`).
+        for ic in &self.model.initial_conditions {
+            for (k, v) in &ic.0 {
+                if !own.iter().any(|o| o == k) {
+                    continue;
+                }
+                if let Value::Dependent(d) = v {
+                    for dep in &d.variables {
+                        let dep = elmer_core::normalize_key(dep);
+                        if !wanted.contains(&dep) {
+                            wanted.push(dep);
+                        }
+                    }
+                }
+            }
+        }
         for name in wanted {
             if self.vars.resolve(&name).is_some() {
                 continue;
@@ -375,6 +392,16 @@ impl Simulation {
             }
         }
         Ok(())
+    }
+
+    /// After a restart of mesh `m`: the copies of its fields on other
+    /// meshes are stale (`InvalidateVariable` in LoadRestartFile).
+    pub(crate) fn invalidate_copies_of_mesh(&mut self, m: usize) {
+        for c in &mut self.meshes.copies {
+            if c.source == m {
+                c.stale = true;
+            }
+        }
     }
 
     /// After slot `ix` ran: its field's copies on other meshes are stale
