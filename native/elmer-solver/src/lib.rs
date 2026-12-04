@@ -52,6 +52,7 @@ pub mod live;
 mod loads;
 mod lumped;
 mod mesh_pieces;
+mod plane;
 mod matvec;
 mod monolithic;
 mod multigrid;
