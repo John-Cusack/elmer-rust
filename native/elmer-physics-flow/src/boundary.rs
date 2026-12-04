@@ -52,7 +52,7 @@ pub fn element_center(xyz: &[[f64; 3]]) -> [f64; 3] {
 /// Unit normal of a line (in 2D) or face (in 3D) at reference point `uvw`
 /// (`NormalVector` without the orientation check), from the parametric
 /// derivatives of the geometry.
-fn raw_normal(etype: ElementType, xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<[f64; 3], FlowError> {
+pub(crate) fn raw_normal(etype: ElementType, xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<[f64; 3], FlowError> {
     let (u, v) = (uvw[0], uvw[1]);
     // dx/du, dx/dv of the linear boundary element maps.
     let (du, dv): ([f64; 3], [f64; 3]) = match etype.0 {
@@ -102,7 +102,7 @@ pub fn outward_normal(
 }
 
 /// `TangentDirections(Normal, Tangent1, Tangent2)`.
-fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let (n1, n2, n3) = (n[0].abs(), n[1].abs(), n[2].abs());
     let mut t1 = if n1 <= n3 && n2 <= n3 { [0.0, -n[2], n[1]] } else { [-n[1], n[0], 0.0] };
     let s = (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]).sqrt();

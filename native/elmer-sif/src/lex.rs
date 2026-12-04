@@ -99,6 +99,10 @@ pub struct Lexer {
     /// File/line of the most recently read physical line (diagnostics).
     pub file: String,
     pub line: u32,
+    /// The lines after the first of a multi-line MATC result (`$ for(i=0:n)
+    /// { x(i) y(i) }` prints one line per pass): ReadAndTrim returns them
+    /// one per call, as they are, before reading the file again.
+    matc_rest: std::collections::VecDeque<String>,
 }
 
 impl Lexer {
@@ -113,6 +117,7 @@ impl Lexer {
             fresh_splice: false,
             file: path.to_string(),
             line: 0,
+            matc_rest: std::collections::VecDeque::new(),
         })
     }
 
@@ -325,6 +330,9 @@ impl Lexer {
                 (combined, self.file.clone(), self.line)
             }
             None => {
+                if let Some(next) = self.matc_rest.pop_front() {
+                    return Ok(Some(self.emit(next, self.file.clone(), self.line)));
+                }
                 let (raw, _spliced) = match self.fresh_text()? {
                     Some(v) => v,
                     None => return Ok(None),
@@ -332,14 +340,23 @@ impl Lexer {
                 (raw, self.file.clone(), self.line)
             }
         };
-        let echo = self.process(text, file.clone(), line)?;
+        let mut echo = self.process(text, file.clone(), line)?;
+        if let Some(i) = echo.find('\n') {
+            self.matc_rest.extend(echo[i + 1..].split('\n').map(str::to_string));
+            echo.truncate(i);
+        }
+        Ok(Some(self.emit(echo, file, line)))
+    }
+
+    /// The echo and token of one processed line.
+    fn emit(&mut self, echo: String, file: String, line: u32) -> (Option<String>, Token) {
         // Elmer echoes only when the trimmed length is nonzero.
         let echo_text = echo.clone();
         let echo = if echo_text.trim().is_empty() { None } else { Some(echo_text) };
         let mut stash = None;
         let tok = split_token(&echo.clone().unwrap_or_default(), &file, line, &mut stash);
         self.pending = stash;
-        Ok(Some((echo, tok)))
+        (echo, tok)
     }
 
     /// Next token. `None` at end of input (callers treat a section-level

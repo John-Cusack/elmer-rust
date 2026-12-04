@@ -1236,6 +1236,23 @@ mod tests {
     }
 
     #[test]
+    fn matc_loop_rows_each_make_a_table_row() {
+        // `$ for` prints one line per pass; each is a row (ReadAndTrim).
+        let sif = format!(
+            "{}Body Force 1\n$ y = 1 2 3\n$ v = 10 20 30\nSource = Variable Coordinate 1\nReal\n$ for(i=0:2) {{ y(i) v(i) }}\nEnd\nHeat Source = 7\nEnd\n",
+            header()
+        );
+        let r = parse_text(&sif).unwrap().sif;
+        let bf = &r.runs[0].body_forces[0];
+        let Value::Table(t) = &bf.entries[0].value else {
+            panic!("expected table");
+        };
+        assert_eq!(t.times, vec![1.0, 2.0, 3.0]);
+        assert_eq!(t.values, vec![10.0, 20.0, 30.0]);
+        assert_eq!(bf.entries.len(), 2);
+    }
+
+    #[test]
     fn procedure_table_has_no_rows() {
         let sif = format!(
             "{}Body Force 1\nSource = Variable Potential\nReal Procedure \"Source\" \"Source\"\nEnd\n",

@@ -88,6 +88,13 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
     if sim.get("coordinate scaling").is_some() && sim.real("coordinate scaling").is_none() {
         return Err(unsupported("Coordinate Scaling that is not a constant"));
     }
+    // The partitioned mesh is scaled by one factor; `MapCoordinates` scales
+    // each axis by its own entry of a vector.
+    if let Some(Value::Real { data, .. }) = sim.get("coordinate scaling") {
+        if data.iter().any(|&f| f != data[0]) {
+            return Err(unsupported("Coordinate Scaling with a different factor per axis"));
+        }
+    }
     for (i, p) in model.equations.iter().enumerate() {
         if p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
             return Err(unsupported(format!("Equation {}: Element (p-, bubble, edge or DG elements)", i + 1)));

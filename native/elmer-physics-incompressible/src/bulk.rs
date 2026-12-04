@@ -89,6 +89,9 @@ pub struct IncompressibleBulkInput<'a> {
     /// The nodal fields of a `glen` model with a temperature-dependent rate
     /// factor.
     pub glen_fields: Option<GlenFields<'a>>,
+    /// The nodal fields of a `ke` / `k-epsilon` model
+    /// ([`ViscosityModel::Turbulent`]).
+    pub ke_fields: Option<KeFields<'a>>,
     /// The body force's `Boussinesq` buoyancy.
     pub boussinesq: Option<Boussinesq<'a>>,
 }
@@ -131,6 +134,40 @@ pub enum ViscosityModel {
     /// of the `Relative Temperature`, `E` the `Glen Enhancement Factor`
     /// ([`GlenFields`]).
     Glen(GlenParams),
+    /// `ke` / `k-epsilon` (`TurbulentViscosityVec`, MaterialModels.F90):
+    /// `mu0 + Cmu rho K^2 / eps`, or with `KE Model = v2-f` `mu0 + Cmu rho V2
+    /// max(K / eps, CT sqrt(mu0 / rho / eps))`, `eps` at least 1e-10 and the
+    /// fields interpolated from [`KeFields`]; no Newton term.
+    Turbulent(KeParams),
+}
+
+/// The constants of the k-epsilon viscosity: `KE Cmu` and, for `KE Model =
+/// v2-f`, `V2-F CT`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct KeParams {
+    pub cmu: f64,
+    pub v2f_ct: Option<f64>,
+}
+
+/// The nodal `Kinetic Energy`, `Kinetic Dissipation` and (v2-f) `V2` of the
+/// k-epsilon viscosity.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct KeFields<'a> {
+    pub kinetic_energy: &'a [f64],
+    pub dissipation: &'a [f64],
+    pub v2: Option<&'a [f64]>,
+}
+
+impl KeParams {
+    /// The viscosity at a point: `mu0` the `Viscosity`, `rho` the density,
+    /// `k`, `e` and `v2` the interpolated fields (`e` not yet floored).
+    pub fn at(&self, mu0: f64, rho: f64, k: f64, e: f64, v2: f64) -> f64 {
+        let e = e.max(1.0e-10);
+        match self.v2f_ct {
+            Some(ct) => mu0 + self.cmu * rho * v2 * (k / e).max(ct * (mu0 / rho / e).sqrt()),
+            None => mu0 + self.cmu * rho * (k * k) / e,
+        }
+    }
 }
 
 /// The scalar parameters of the `glen` model.
@@ -191,6 +228,7 @@ impl ViscosityModel {
     /// writes it.
     pub fn derivative(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
+            ViscosityModel::Turbulent(_) => 0.0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).1,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -229,6 +267,8 @@ impl ViscosityModel {
     /// rate `ss`.
     pub fn viscosity(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
+            // The fields are needed: see `KeParams::at`.
+            ViscosityModel::Turbulent(_) => mu0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).0,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -595,6 +635,13 @@ pub fn incompressible_bulk_local_full(
         }
     }
 
+    if let Some(kf) = inp.ke_fields {
+        check_len("kinetic energy", n, kf.kinetic_energy.len())?;
+        check_len("kinetic dissipation", n, kf.dissipation.len())?;
+        if let Some(v2) = kf.v2 {
+            check_len("v2", n, v2.len())?;
+        }
+    }
     let mut mu = at_points(inp.viscosity, &bas, nf, ngp);
     // ViscDerVec, for the Newton linearization; ss for Save Viscosity.
     let mut mu_der = vec![0.0; ngp];
@@ -612,6 +659,16 @@ pub fn incompressible_bulk_local_full(
                 }
             }
             ss_at[t] = 0.5 * ss;
+            if let ViscosityModel::Turbulent(kp) = model {
+                let Some(kf) = inp.ke_fields else {
+                    return Err(IncompressibleError::Unsupported("a k-epsilon viscosity without its fields".into()));
+                };
+                // InterpVar: MATMUL(BasisVec(1:ngp,1:n), values).
+                let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
+                let v2 = kf.v2.map_or(0.0, at);
+                mu[t] = kp.at(mu[t], rho, at(kf.kinetic_energy), at(kf.dissipation), v2);
+                continue;
+            }
             if let ViscosityModel::Glen(g) = model {
                 let (temp, ehf) = match inp.glen_fields {
                     Some(gf) => (

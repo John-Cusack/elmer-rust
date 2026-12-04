@@ -14,7 +14,8 @@ use crate::boundary::{
 };
 use crate::bulk::{
     incompressible_bulk_local_full, lcondensate, lcondensate_bdf1, pin_pressure, Boussinesq, HMode, ViscositySums,
-    Compressibility, CompressModel, GlenFields, GlenParams, IncompressibleBulkInput, PressureStab, ViscosityModel,
+    Compressibility, CompressModel, GlenFields, GlenParams, IncompressibleBulkInput, KeFields, KeParams, PressureStab,
+    ViscosityModel,
 };
 use crate::error::IncompressibleError;
 
@@ -520,9 +521,9 @@ fn check_body(mat: Option<&ParamMap>, _bf: Option<&ParamMap>) -> Result<(), Solv
         }
         if let Some(v) = m.string("viscosity model") {
             let v = elmer_core::normalize_key(v);
-            if !["power law", "carreau", "cross", "powell eyring", "glen"].contains(&v.as_str()) {
+            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon"].contains(&v.as_str()) {
                 return Err(unsupported(format!(
-                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen)"
+                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke)"
                 )));
             }
             // Fatal in the pristine solver ("Parameter > Basis < is required").
@@ -608,6 +609,16 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             difference: c("viscosity difference")?,
             transition: c("viscosity transition")?,
         },
+        // TurbulentViscosityVec: `KE Cmu` and `V2-F CT` are ListGetConstReal.
+        "ke" | "k-epsilon" => {
+            let v2f = m.string("ke model").is_some_and(|s| elmer_core::normalize_key(s) == "v2-f");
+            let cmu = ctx.creal(m, "ke cmu")?.unwrap_or(if v2f { 0.22 } else { 0.09 });
+            let v2f_ct = match v2f {
+                true => Some(ctx.creal(m, "v2-f ct")?.unwrap_or(6.0)),
+                false => None,
+            };
+            ViscosityModel::Turbulent(KeParams { cmu, v2f_ct })
+        }
         "glen" => {
             if m.get("glen enhancement factor function").is_some() {
                 return Err(SolverError::fatal(CALLER, "No Glen function API yet!"));
@@ -644,6 +655,29 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
 
 /// `ListGetElementReal` of a keyword constant over the element (zero when
 /// absent).
+/// A variable of `TurbulentViscosityVec`'s `InterpVar` at the element's
+/// nodes (`Values(Perm(NodeIndexes))`).
+fn ke_nodal(ctx: &SolverCtx<'_>, name: &str, e: ElemId) -> Result<Vec<f64>, SolverError> {
+    const FROM: &str = "TurbulentViscosityVec";
+    let v = ctx.component(name).ok_or_else(|| SolverError::fatal(FROM, format!("Variable not defined: {name}")))?;
+    ctx.mesh
+        .element(e)
+        .nodes
+        .iter()
+        .map(|&k| {
+            let slot = match v.perm {
+                Some(p) => p.get(k as usize).copied().unwrap_or(NO_DOF),
+                None => k,
+            };
+            if slot == NO_DOF {
+                Err(SolverError::fatal(FROM, format!("element {} has a node outside {name}", e.0)))
+            } else {
+                Ok(v.get(slot as usize))
+            }
+        })
+        .collect()
+}
+
 fn element_constant(ctx: &SolverCtx<'_>, p: &ParamMap, key: &str, e: ElemId) -> Result<f64, SolverError> {
     let v = ctx.real_at_nodes(p, key, e)?.unwrap_or_else(|| vec![0.0]);
     if v.iter().any(|&x| x != v[0]) {
@@ -1047,6 +1081,18 @@ impl Solver for IncompressibleNsSolver {
                     }
                     _ => None,
                 };
+                // The k-epsilon fields (InterpVar: Values(Perm(NodeIndexes))).
+                let ke_fields = match &viscosity_model {
+                    Some(ViscosityModel::Turbulent(kp)) => {
+                        let at = |name: &str| ke_nodal(ctx, name, e).map(|v| reorder(v, el.nodes, nodes));
+                        let v2 = match kp.v2f_ct {
+                            Some(_) => Some(at("v2")?),
+                            None => None,
+                        };
+                        Some((at("kinetic energy")?, at("kinetic dissipation")?, v2))
+                    }
+                    _ => None,
+                };
                 if viscosity_model.is_some() && linear_assembly {
                     return Err(unsupported("Linear Equation with a non-newtonian Viscosity Model"));
                 }
@@ -1167,6 +1213,11 @@ impl Solver for IncompressibleNsSolver {
                     glen_fields: glen_fields
                         .as_ref()
                         .map(|(t, ehf)| GlenFields { relative_temperature: t, enhancement: ehf }),
+                    ke_fields: ke_fields.as_ref().map(|(k, d, v2)| KeFields {
+                        kinetic_energy: k,
+                        dissipation: d,
+                        v2: v2.as_deref(),
+                    }),
                     compress: compress.as_ref().map(|(temperature, model, prev)| Compressibility {
                         temperature,
                         model: *model,

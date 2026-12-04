@@ -12,7 +12,8 @@
 //! A rotating frame (`Angular Velocity`) adds its centrifugal force and
 //! Coriolis term. Bubbles, P2/P1, VMS, compressible models, porous drag,
 //! Lorentz and potential forces, anisotropic and non-newtonian viscosity are
-//! not ported; the solver refuses cases that ask for them.
+//! not ported; the solver refuses cases that ask for them. Of the latter the
+//! power law and the k-epsilon viscosity (`ke`, `k-epsilon`) are.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
@@ -70,6 +71,9 @@ pub struct FlowBulkInput<'a> {
     /// `Viscosity Model = power law` (EffectiveViscosity,
     /// MaterialModels.F90), `None` for a Newtonian viscosity.
     pub power_law: Option<PowerLaw<'a>>,
+    /// `Viscosity Model = ke` (or `k-epsilon`): the turbulent viscosity of
+    /// `TurbulentViscosityVec` (MaterialModels.F90), `None` otherwise.
+    pub ke: Option<KeViscosity<'a>>,
     /// Legacy bubbles (`Stabilization Method = bubbles`): `2n` basis
     /// functions, the nodal ones times the element bubble (ElementInfo's
     /// `EvalBubbleBasis`), on the `GaussPoints2` rule, without
@@ -100,6 +104,20 @@ pub struct PowerLaw<'a> {
     pub critical: Option<&'a [f64]>,
     /// `Nominal Shear Rate` (c4).
     pub nominal: Option<&'a [f64]>,
+}
+
+/// The nodal fields and constants of the k-epsilon viscosity `mu + Cmu rho
+/// K^2 / eps` (`KE Model = v2-f`: `mu + Cmu rho V2 max(K/eps, CT
+/// sqrt(mu/rho/eps))`), `eps` at least 1e-10, of `TurbulentViscosityVec`.
+#[derive(Clone, Copy)]
+pub struct KeViscosity<'a> {
+    /// `Kinetic Energy` and `Kinetic Dissipation` at the element nodes.
+    pub kinetic_energy: &'a [f64],
+    pub dissipation: &'a [f64],
+    /// `V2` at the nodes and `V2-F CT` for `KE Model = v2-f`.
+    pub v2f: Option<(&'a [f64], f64)>,
+    /// `KE Cmu`.
+    pub cmu: f64,
 }
 
 fn check_len(what: &'static str, expected: usize, got: usize) -> Result<(), FlowError> {
@@ -133,6 +151,16 @@ pub fn flow_bulk_local(
         return Err(FlowError::Unsupported(format!("coordinate dimension {dim}")));
     }
 
+    if let Some(ke) = &inp.ke {
+        check_len("kinetic energy", n, ke.kinetic_energy.len())?;
+        check_len("kinetic dissipation", n, ke.dissipation.len())?;
+        if let Some((v2, _)) = ke.v2f {
+            check_len("v2", n, v2.len())?;
+        }
+        if inp.power_law.is_some() {
+            return Err(FlowError::Unsupported("both a power-law and a k-epsilon viscosity".into()));
+        }
+    }
     if inp.bubbles && inp.power_law.is_some() {
         return Err(FlowError::Unsupported("a power-law viscosity with legacy bubbles".into()));
     }
@@ -217,6 +245,9 @@ pub fn flow_bulk_local(
                     grad[i][j] += inp.velocity[k][i] * dphi[k][j];
                 }
             }
+        }
+        if let Some(ke) = &inp.ke {
+            mu = ke_viscosity(ke, phi, mu, rho);
         }
         if let Some(pl) = inp.power_law {
             let muder = power_law(&pl, phi, &grad, &mut mu);
@@ -516,6 +547,22 @@ pub(crate) fn bubble_basis(etype: ElementType, phi: &[f64], dphi: &[[f64; 3]]) -
         db.push(g);
     }
     Ok((b, db))
+}
+
+/// `EffectiveViscosity` for `ke` / `k-epsilon` (`TurbulentViscosityVec`
+/// with one point): `visc` the interpolated `Viscosity`, `rho` the density
+/// at the point; the fields interpolated as `MATMUL(Basis, values)`.
+fn ke_viscosity(ke: &KeViscosity<'_>, phi: &[f64], visc: f64, rho: f64) -> f64 {
+    let at_ip = |v: &[f64]| (0..phi.len()).fold(0.0, |acc, k| acc + phi[k] * v[k]);
+    let k = at_ip(ke.kinetic_energy);
+    let e = at_ip(ke.dissipation).max(1.0e-10);
+    match ke.v2f {
+        Some((v2, ct)) => {
+            let v2 = at_ip(v2);
+            visc + ke.cmu * rho * v2 * (k / e).max(ct * (visc / rho / e).sqrt())
+        }
+        None => visc + ke.cmu * rho * (k * k) / e,
+    }
 }
 
 /// `EffectiveViscosity` for `power law` in cartesian coordinates: replaces
