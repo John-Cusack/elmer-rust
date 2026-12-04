@@ -696,7 +696,10 @@ impl Solver for SaveLine {
             prev = Some(r.pos);
             text.push_str(&line_row_text(&r.labels, &r.values));
         }
-        if !text.is_empty() {
+        // OpenLineFile prefixes the output directory to SideFile, which the
+        // names file quotes: only when this partition wrote rows.
+        let opened = !text.is_empty();
+        if opened {
             append_text(&path, &text, visited > 0 || plan.file_append)
                 .map_err(|e| SolverError::fatal(CALLER, format!("Problems saving {data_display}: {e}")))?;
         }
@@ -718,8 +721,9 @@ impl Solver for SaveLine {
                 timestep: transient,
                 skip_boundary_info: plan.skip_boundary_info,
             };
-            let names_path = format!("{display}.names");
-            std::fs::write(&names_path, line_names_text(&meta, &display, counts, lc, &names))
+            let side_file = if opened { display.as_str() } else { display.rsplit('/').next().unwrap_or(&display) };
+            let names_path = format!("{side_file}.names");
+            std::fs::write(&names_path, line_names_text(&meta, side_file, counts, lc, &names))
                 .map_err(|e| SolverError::fatal(CALLER, format!("Could not save {names_path}: {e}")))?;
         }
         if plan.norm_index > 0 {
