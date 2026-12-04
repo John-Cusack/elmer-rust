@@ -91,6 +91,41 @@ fn angular_frequency(ctx: &SolverCtx<'_>, solver: &ParamMap) -> Result<Option<f6
     Ok(None)
 }
 
+/// `ChangeToHarmonicSystem(Solver)` (SolveCore.F90:4811) with `Harmonic
+/// Mode Real`: `A = A - omega**2 M` on the real system, then
+/// EnforceDirichletConditions again; the solve stays real.
+pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    const CALLER: &str = "ChangeToHarmonicSystem";
+    let p = ctx.params().clone();
+    if p.logical("harmonic mode real") != Some(true) {
+        return Err(SolverError::Unsupported("Harmonic Mode other than Harmonic Mode Real".into()));
+    }
+    if ctx.comm.size() > 1 {
+        return Err(SolverError::Unsupported("Harmonic Mode Real in parallel".into()));
+    }
+    ctx.info(CALLER, "Changing the real transient system to harmonic one!", 6);
+    let omega = angular_frequency(ctx, &p)?
+        .ok_or_else(|| SolverError::fatal(CALLER, "> Frequency < must be given for harmonic analysis."))?;
+    let frequency = omega / (2.0 * std::f64::consts::PI);
+    ctx.info(CALLER, &format!("Frequency value: {}", crate::fortran_fmt::es(frequency, 12, 3)), 5);
+    let omega = 2.0 * std::f64::consts::PI * frequency;
+    crate::results::add_result(&mut ctx.sim.model.simulation, "res: frequency", frequency);
+    ctx.info(CALLER, "Enforcing harmonic system to be real valued", 8);
+    let fixed = ctx.dirichlet_values()?;
+    let ix = ctx.slot;
+    let sim = &mut *ctx.sim;
+    let slot = &mut sim.slots[ix];
+    let sys = slot.system.as_mut().ok_or_else(|| SolverError::fatal(CALLER, "no assembled system"))?;
+    let mass = sys.mass.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "Harmonic system requires mass!"))?;
+    let w2 = omega * omega;
+    for (v, m) in sys.matrix.values.iter_mut().zip(&mass.values) {
+        *v -= w2 * m;
+    }
+    let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
+    Ok(())
+}
+
 pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
     if comm.size() > 1 {

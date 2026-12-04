@@ -750,8 +750,11 @@ impl<'a> SolverCtx<'a> {
         if self.params().logical("cutfem") == Some(true) {
             self.cutfem_start()?;
         }
-        if self.params().logical("harmonic mode") == Some(true) && self.params().logical("eigen analysis") != Some(true) {
-            return Err(SolverError::Unsupported("Harmonic Mode outside an eigen analysis".into()));
+        if self.params().logical("harmonic mode") == Some(true)
+            && self.params().logical("eigen analysis") != Some(true)
+            && self.params().logical("harmonic mode real") != Some(true)
+        {
+            return Err(SolverError::Unsupported("Harmonic Mode outside an eigen analysis (other than Harmonic Mode Real)".into()));
         }
         let eq = self.params().string("equation").unwrap_or_default().to_string();
         self.info("DefaultStart", &format!("Starting solver: {eq}"), 10);
@@ -836,7 +839,8 @@ impl<'a> SolverCtx<'a> {
                 values: vec![0.0; n * n],
                 diag: Some((0..n).map(|i| i * n + i).collect()),
             };
-            let global_mass = slot.params.logical("use global mass matrix") == Some(true);
+            let global_mass = slot.params.logical("use global mass matrix") == Some(true)
+                || slot.params.logical("harmonic mode") == Some(true);
             let mass = (slot.nof_eigen > 0 || global_mass).then(|| matrix.clone());
             let damp = (slot.time_order >= 2).then(|| matrix.clone());
             slot.system = Some(LinearSystem { matrix, rhs: vec![0.0; n], mass, damp });
@@ -866,7 +870,8 @@ impl<'a> SolverCtx<'a> {
             let n = matrix.nrows;
             // `Matrix % MassValues` of an eigen solver, or of a solver with
             // `Use Global Mass Matrix`, on the same pattern.
-            let global_mass = slot.params.logical("use global mass matrix") == Some(true);
+            let global_mass = slot.params.logical("use global mass matrix") == Some(true)
+                || slot.params.logical("harmonic mode") == Some(true);
             let mass = (slot.nof_eigen > 0 || global_mass).then(|| matrix.clone());
             slot.system = Some(LinearSystem { matrix, rhs: vec![0.0; n], mass, damp: None });
         }
@@ -2500,6 +2505,11 @@ impl<'a> SolverCtx<'a> {
         // SolveSystem's harmonic branch (SolveCore.F90:1408).
         if crate::harmonic::active(self) {
             return crate::harmonic::solve(self);
+        }
+        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535): only `Harmonic
+        // Mode Real` reaches here (DefaultStart refuses the complex one).
+        if self.params().logical("harmonic mode") == Some(true) {
+            crate::harmonic::harmonic_mode_real(self)?;
         }
         self.solve_system()
     }
