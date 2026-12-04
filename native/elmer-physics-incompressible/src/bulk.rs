@@ -1168,23 +1168,24 @@ pub fn lcondensate(local: &mut LocalSystem, nd: usize, nb: usize, dim: usize) ->
     let (c, b) = condensed_rows(nd, nb, dim);
     let (nc, nbb) = (c.len(), b.len());
     let k = |i: usize, j: usize| local.stiff[i * m + j];
-    let inv = invert((0..nbb * nbb).map(|x| k(b[x / nbb], b[x % nbb])).collect(), nbb)?;
-    // Klb Kbb^-1, then the Schur complement on the retained rows.
-    let mut klb_inv = vec![0.0; nc * nbb];
-    for (r, &ci) in c.iter().enumerate() {
-        for q in 0..nbb {
-            klb_inv[r * nbb + q] = (0..nbb).map(|p| k(ci, b[p]) * inv[p * nbb + q]).sum();
+    let inv = invert_kbb(local, &b)?;
+    let kbb = |i: usize, j: usize| inv[i + j * nbb];
+    // The MATMULs nest as written, each an inlined sum from the first
+    // term: F(cdofs) - MATMUL(Klb, MATMUL(Kbb, Fb)) and
+    // K(cdofs,cdofs) - MATMUL(Klb, MATMUL(Kbb, Kbl)).
+    let kfb: Vec<f64> = (0..nbb).map(|i| (0..nbb).fold(0.0, |s, l| s + kbb(i, l) * local.force[b[l]])).collect();
+    let mut kkbl = vec![0.0; nbb * nc];
+    for i in 0..nbb {
+        for (s, &cj) in c.iter().enumerate() {
+            kkbl[i * nc + s] = (0..nbb).fold(0.0, |acc, l| acc + kbb(i, l) * k(b[l], cj));
         }
     }
-    let fb: Vec<f64> = b.iter().map(|&i| local.force[i]).collect();
     let mut stiff = vec![0.0; nc * nc];
     let mut force = vec![0.0; nc];
     for (r, &ci) in c.iter().enumerate() {
-        let row = &klb_inv[r * nbb..(r + 1) * nbb];
-        force[r] = local.force[ci] - row.iter().zip(&fb).map(|(x, f)| x * f).sum::<f64>();
+        force[r] = local.force[ci] - (0..nbb).fold(0.0, |acc, l| acc + k(ci, b[l]) * kfb[l]);
         for (s, &cj) in c.iter().enumerate() {
-            let kbl: f64 = row.iter().zip(&b).map(|(x, &bi)| x * k(bi, cj)).sum();
-            stiff[r * nc + s] = k(ci, cj) - kbl;
+            stiff[r * nc + s] = k(ci, cj) - (0..nbb).fold(0.0, |acc, l| acc + k(ci, b[l]) * kkbl[l * nc + s]);
         }
     }
     local.n = nc;
@@ -1203,42 +1204,19 @@ fn condensed_rows(nd: usize, nb: usize, dim: usize) -> (Vec<usize>, Vec<usize>) 
     (c, b)
 }
 
-/// `a^-1` (`n x n`, row-major) by Gauss-Jordan with partial pivoting
-/// (`InvertMatrix`).
-fn invert(mut a: Vec<f64>, nbb: usize) -> Result<Vec<f64>, IncompressibleError> {
-    let mut inv = vec![0.0; nbb * nbb];
-    for i in 0..nbb {
-        inv[i * nbb + i] = 1.0;
-    }
-    for col in 0..nbb {
-        let piv = (col..nbb)
-            .max_by(|&x, &y| a[x * nbb + col].abs().total_cmp(&a[y * nbb + col].abs()))
-            .expect("non-empty");
-        if a[piv * nbb + col] == 0.0 {
-            return Err(IncompressibleError::Unsupported("a singular bubble block (LCondensate)".into()));
-        }
-        for j in 0..nbb {
-            a.swap(col * nbb + j, piv * nbb + j);
-            inv.swap(col * nbb + j, piv * nbb + j);
-        }
-        let d = a[col * nbb + col];
-        for j in 0..nbb {
-            a[col * nbb + j] /= d;
-            inv[col * nbb + j] /= d;
-        }
-        for r in 0..nbb {
-            if r != col {
-                let f = a[r * nbb + col];
-                if f != 0.0 {
-                    for j in 0..nbb {
-                        a[r * nbb + j] -= f * a[col * nbb + j];
-                        inv[r * nbb + j] -= f * inv[col * nbb + j];
-                    }
-                }
-            }
+/// `Kbb = K(Bdofs,Bdofs)` replaced by its inverse (`InvertMatrix`, its
+/// `LUDecomp` included), column-major.
+fn invert_kbb(local: &LocalSystem, b: &[usize]) -> Result<Vec<f64>, IncompressibleError> {
+    let (m, nbb) = (local.n, b.len());
+    let mut a = vec![0.0; nbb * nbb];
+    for (j, &bj) in b.iter().enumerate() {
+        for (i, &bi) in b.iter().enumerate() {
+            a[i + j * nbb] = local.stiff[bi * m + bj];
         }
     }
-    Ok(inv)
+    elmer_fe::invert_matrix(&mut a, nbb)
+        .ok_or_else(|| IncompressibleError::Unsupported("a singular bubble block (LCondensate)".into()))?;
+    Ok(a)
 }
 
 /// LCondensate of a transient run (`xprev`, `x` and the element's bubble
@@ -1276,19 +1254,20 @@ pub fn lcondensate_bdf1(
         xlprev[i] = x;
     }
     for i in 0..m {
-        let mx: f64 = (0..m).map(|j| mass[i * m + j] * xlprev[j]).sum();
+        let mx = (0..m).fold(0.0, |acc, j| acc + mass[i * m + j] * xlprev[j]);
         local.force[i] += mx / dt;
         for j in 0..m {
             local.stiff[i * m + j] += mass[i * m + j] / dt;
         }
     }
     let nbb = b.len();
-    let inv = invert((0..nbb * nbb).map(|x| local.stiff[b[x / nbb] * m + b[x % nbb]]).collect(), nbb)?;
+    let inv = invert_kbb(local, &b)?;
+    // MATMUL(Kbb, Fb - MATMUL(Kbl, xl)).
     let r: Vec<f64> = b
         .iter()
-        .map(|&bi| local.force[bi] - c.iter().zip(xl).map(|(&cj, x)| local.stiff[bi * m + cj] * x).sum::<f64>())
+        .map(|&bi| local.force[bi] - c.iter().zip(xl).fold(0.0, |acc, (&cj, x)| acc + local.stiff[bi * m + cj] * x))
         .collect();
-    let cur = (0..nbb).map(|p| (0..nbb).map(|q| inv[p * nbb + q] * r[q]).sum()).collect();
+    let cur = (0..nbb).map(|p| (0..nbb).fold(0.0, |acc, q| acc + inv[p + q * nbb] * r[q])).collect();
     lcondensate(local, nd, nb, dim)?;
     Ok(cur)
 }
