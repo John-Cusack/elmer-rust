@@ -1,0 +1,16 @@
+Metadata for SaveLine file: ./sides.dat
+Elmer version: 9.0
+File started at: 2026/12/04 13:11:55
+Number of data nodes for each step
+  bc nodes: 3
+  polyline nodes: 0
+  circle nodes: 0
+  isocurve nodes: 0
+Data on different columns
+  1: Call count
+  2: Boundary condition
+  3: Node index
+  4: coordinate 1
+  5: coordinate 2
+  6: coordinate 3
+  7: temperature

@@ -140,13 +140,13 @@ impl Communicator for TwoPartitions {
 fn mpi_runs_need_parallel_reduce_and_reducible_operators() {
     let mut c = Case::bare(mesh(), mesh_model());
     c.field("Temperature", 1, |x| vec![x[0]]);
-    // Per-partition files (a Filename without Parallel Reduce) and SaveLine
-    // stay refused.
+    // Per-partition files (a Filename without Parallel Reduce) and
+    // SaveLine's gathering to one partition (Parallel Reduce) stay refused.
     let mut f = with_oper("max");
     f.insert("Filename", st("scalars.dat"));
     let a = c.hook("SaveScalars", f).unwrap();
-    let b = c.hook("SaveLine", sec(&[("Variable 1", st("temperature"))])).unwrap();
-    for (ix, why) in [(a, "Parallel Reduce"), (b, "MPI")] {
+    let b = c.hook("SaveLine", sec(&[("Variable 1", st("temperature")), ("Parallel Reduce", yes())])).unwrap();
+    for (ix, why) in [(a, "Parallel Reduce"), (b, "Parallel Reduce")] {
         match c.visit_with(ix, &TwoPartitions) {
             Err(SolverError::Unsupported(m)) => assert!(m.contains(why), "{m}"),
             other => panic!("{other:?}"),
