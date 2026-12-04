@@ -11,8 +11,9 @@
 //! (Body Force), and on boundaries `Outflow Boundary` / `Plane Wave BC`
 //! (the damping `1/(rho c)`) and `Source Acceleration`.
 //!
-//! `WaveSolver_Init` makes the time derivative order two. Refused: the
-//! harmonic and eigen modes (`DefaultUpdateMass`/`Damp`) and bubbles.
+//! `WaveSolver_Init` makes the time derivative order two. An eigen analysis
+//! passes the mass and damping to `DefaultUpdateMass`/`DefaultUpdateDamp`.
+//! Refused: the harmonic mode and bubbles.
 
 use elmer_core::{ElemId, ElementBasis, LocalSystem, ParamMap, Params, Quadrature, Value, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
@@ -87,6 +88,33 @@ fn grad_dot(d: &[[f64; 3]], p: usize, q: usize) -> f64 {
     s
 }
 
+/// `Default2ndOrderTime` in a transient run, `DefaultUpdateMass` and
+/// `DefaultUpdateDamp` in an eigen analysis; the local mass and damping are
+/// then dropped so `DefaultUpdateEquations` adds only the stiffness and
+/// force.
+fn update_time_or_mass(
+    ctx: &mut SolverCtx<'_>,
+    local: &mut LocalSystem,
+    e: ElemId,
+    dt: f64,
+    transient: bool,
+    eigen: bool,
+) -> Result<(), SolverError> {
+    if transient {
+        ctx.default_second_order_time(local, e, dt)?;
+    } else if eigen {
+        if let Some(m) = &local.mass {
+            ctx.default_update_mass(m, e)?;
+        }
+        if let Some(d) = &local.damp {
+            ctx.default_update_damp(d, e)?;
+        }
+    }
+    local.mass = None;
+    local.damp = None;
+    Ok(())
+}
+
 impl Solver for WaveSolver {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         // WaveSolver_Init: `ListAddInteger( SolverParams, 'Time derivative order', 2 )`.
@@ -98,11 +126,14 @@ impl Solver for WaveSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         ctx.info(CALLER, "Solving the compressional pressure wave", 4);
         let p = ctx.params();
-        let need_mass = ctx.nof_eigen() > 0 && flag(p, "eigen analysis")
-            || flag(p, "harmonic mode")
-            || flag(p, "harmonic analysis");
-        if need_mass {
-            return Err(unsupported("WaveSolver harmonic or eigen mode", "DefaultUpdateMass/Damp are not ported here"));
+        if flag(p, "harmonic mode") || flag(p, "harmonic analysis") {
+            return Err(unsupported("WaveSolver harmonic mode", "the harmonic solve of the damped system is not ported here"));
+        }
+        // `NeedMass` of an eigen analysis: `DefaultUpdateMass` and
+        // `DefaultUpdateDamp` instead of `Default2ndOrderTime`.
+        let eigen = ctx.nof_eigen() > 0 && flag(p, "eigen analysis");
+        if eigen {
+            ctx.info(CALLER, "We have a harmonic or eigenmode system", 4);
         }
         if flag(p, "bubbles") {
             return Err(unsupported("Solver keyword \"Bubbles\"", "bubble condensation is not ported"));
@@ -177,11 +208,7 @@ impl Solver for WaveSolver {
                         }
                     }
                 }
-                if transient {
-                    ctx.default_second_order_time(&mut local, e, dt)?;
-                }
-                local.mass = None;
-                local.damp = None;
+                update_time_or_mass(ctx, &mut local, e, dt, transient, eigen)?;
                 ctx.default_update(&local, e)?;
             }
             ctx.default_finish_bulk_assembly()?;
@@ -245,11 +272,7 @@ impl Solver for WaveSolver {
                         }
                     }
                 }
-                if transient {
-                    ctx.default_second_order_time(&mut local, e, dt)?;
-                }
-                local.mass = None;
-                local.damp = None;
+                update_time_or_mass(ctx, &mut local, e, dt, transient, eigen)?;
                 ctx.default_update(&local, e)?;
             }
             ctx.default_finish_boundary_assembly()?;
