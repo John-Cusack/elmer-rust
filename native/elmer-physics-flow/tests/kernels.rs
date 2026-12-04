@@ -40,6 +40,7 @@ fn input<'a>(
     let stab = StabParams { hk, mk };
     FlowBulkInput {
         power_law: None,
+        ke: None,
         bubbles: false,
         porous: None,
         potential: None,
@@ -132,6 +133,43 @@ fn newton_residual_equals_picard_residual_at_the_iterate() {
         let scale = rp.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for (a, b) in rn.iter().zip(&rp) {
             assert!((a - b).abs() < 1e-12 * scale, "{etype}: {a} vs {b}");
+        }
+    }
+}
+
+/// `Viscosity Model = ke` with uniform `K` and `eps`: the element sees the
+/// constant viscosity `mu + Cmu rho K^2 / eps` (v2-f: `mu + Cmu rho V2
+/// max(K / eps, CT sqrt(mu / rho / eps))`).
+#[test]
+fn ke_viscosity_is_the_turbulent_constant() {
+    let xyz = quad();
+    let velocity = vec![[0.3, -0.1, 0.0], [0.5, 0.2, 0.0], [0.1, 0.4, 0.0], [-0.2, 0.1, 0.0]];
+    let load = vec![[0.0; 4]; 4];
+    let props = vec![1.5; 4];
+    let (k, e, v2) = (vec![0.8; 4], vec![0.05; 4], vec![0.3; 4]);
+    for v2f in [None, Some(6.0)] {
+        let cmu = if v2f.is_some() { 0.22 } else { 0.09 };
+        let mut inp = input(404, &xyz, &velocity, &load, &props, true, false, 0.0);
+        inp.ke = Some(elmer_physics_flow::KeViscosity {
+            kinetic_energy: &k,
+            dissipation: &e,
+            v2f: v2f.map(|ct| (v2.as_slice(), ct)),
+            cmu,
+        });
+        let mut out = LocalSystem::zeros(0);
+        flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &inp, &mut out).unwrap();
+
+        let mu_t = match v2f {
+            Some(ct) => 1.5 + cmu * 1.5 * 0.3 * (0.8f64 / 0.05).max(ct * (1.5f64 / 1.5 / 0.05).sqrt()),
+            None => 1.5 + cmu * 1.5 * 0.8 * 0.8 / 0.05,
+        };
+        let mu = vec![mu_t; 4];
+        let mut want = LocalSystem::zeros(0);
+        let mut plain = input(404, &xyz, &velocity, &load, &props, true, false, 0.0);
+        plain.viscosity = &mu;
+        flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &plain, &mut want).unwrap();
+        for (a, b) in out.stiff.iter().zip(&want.stiff) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "v2f {v2f:?}: {a} vs {b}");
         }
     }
 }

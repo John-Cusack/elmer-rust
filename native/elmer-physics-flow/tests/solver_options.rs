@@ -40,8 +40,8 @@ fn refuses_unported_options() {
     gas.insert("Compressibility Model", st("Perfect Gas"));
     assert_unsupported(stokes(std::slice::from_ref(&it), gas, vec![]), "compressibility");
     assert_unsupported(
-        stokes(std::slice::from_ref(&it), water(), vec![("Wall Law", Value::Logical(true))]),
-        "wall law",
+        stokes(std::slice::from_ref(&it), water(), vec![("VMS Wall", Value::Logical(true))]),
+        "vms wall",
     );
     let mut nn = water();
     nn.insert("Viscosity Model", st("carreau"));

@@ -121,11 +121,32 @@ pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, Stri
 
 /// [`load`], as a mesh the run can move to (`SwapMesh`).
 pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView + Send + Sync>, String> {
-    let scale = match simulation.get("coordinate scaling") {
-        None => 1.0,
-        Some(_) => simulation.real("coordinate scaling").ok_or("Coordinate Scaling is not a constant")?,
+    // `Coordinate Scaling` (LoadMesh2): a vector scales coordinate i by
+    // `Wrk(j,1)`, `j = MIN(i, SIZE(Wrk,1))`, for the mesh's dimensions.
+    let (scale, per_axis) = match simulation.get("coordinate scaling") {
+        None => (1.0, None),
+        Some(Value::Real { data, .. }) if data.len() > 1 => (1.0, Some(data.clone())),
+        Some(_) => (simulation.real("coordinate scaling").ok_or("Coordinate Scaling is not a constant")?, None),
     };
     let mut mesh = FileMesh::read(dir, 3, scale)?;
+    if let Some(wrk) = per_axis {
+        // Mesh % MeshDim: the largest element dimension.
+        let dim = mesh.elems[..mesh.n_bulk]
+            .iter()
+            .map(|e| match e.etype.family() {
+                1 => 0,
+                2 => 1,
+                3 | 4 => 2,
+                _ => 3,
+            })
+            .max()
+            .unwrap_or(0);
+        for c in &mut mesh.coords {
+            for (i, x) in c.iter_mut().enumerate().take(dim) {
+                *x *= wrk[i.min(wrk.len() - 1)];
+            }
+        }
+    }
     // `MapCoordinates` (MeshLoad.F90:558): `Coordinate Mapping` permutes
     // the coordinate arrays.
     if let Some(Value::Integer(m)) = simulation.get("coordinate mapping") {
@@ -179,4 +200,26 @@ pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView
         return Err(format!("element type {t} is not an elmer-fe Lagrange type"));
     }
     Ok(Box::new(mesh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Coordinate Scaling(3) = 2 1 0` on a 2-D mesh scales x by 2 and
+    /// leaves y (and z, beyond the mesh dimension) alone.
+    #[test]
+    fn coordinate_scaling_vector_scales_each_axis() {
+        let dir = std::env::temp_dir().join(format!("elmer-run-scaling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mesh.header"), "4 1 0\n1\n404 1\n").unwrap();
+        std::fs::write(dir.join("mesh.nodes"), "1 -1 0 0 0\n2 -1 1 0 0\n3 -1 1 2 0.5\n4 -1 0 2 0\n").unwrap();
+        std::fs::write(dir.join("mesh.elements"), "1 1 404 1 2 3 4\n").unwrap();
+        std::fs::write(dir.join("mesh.boundary"), "").unwrap();
+        let mut sim = ParamMap::new();
+        sim.insert("Coordinate Scaling", Value::Real { rows: 3, cols: 1, data: vec![2.0, 1.0, 0.0] });
+        let mesh = load(&dir, &sim).unwrap();
+        assert_eq!(mesh.coord(2), [2.0, 2.0, 0.5]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
