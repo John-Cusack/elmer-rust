@@ -7,7 +7,7 @@ mod support;
 use std::io::ErrorKind;
 
 use elmer_core::{ElemId, ElementRef, ElementType, FieldKind, MeshView, ParamMap, Value};
-use elmer_vtu::{render_pvtu, render_vtu, GeometryIds, VtuOptions};
+use elmer_vtu::{render_pvtu, render_vtu, GeometryIds, MaskHits, VtuOptions};
 use support::*;
 
 /// Two triangles (bodies 1 and 2) and one boundary line on node 2-3 (tag 7).
@@ -186,7 +186,7 @@ fn vector_complement_fills_nodes_the_field_lacks() {
 fn unsupported_keywords_and_dg_fields_are_refused_not_approximated() {
     let f = TestFields::new(vec![]);
     let mut p = ParamMap::new();
-    p.insert("Mask Name", Value::Str("m".into()));
+    p.insert("Mask Condition", Value::Str("m".into()));
     let o = VtuOptions::from_params(&p);
     let e = render_vtu(&mesh(), &f, &o, None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported);
@@ -198,6 +198,24 @@ fn unsupported_keywords_and_dg_fields_are_refused_not_approximated() {
     let o = ascii_opts(&["d"]);
     let e = render_vtu(&mesh(), &TestFields::new(vec![dg]), &o, None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported);
+}
+
+#[test]
+fn mask_name_keeps_the_elements_of_the_bodies_and_bcs_it_hits() {
+    // `3D Mask Name` wins on this mesh of dimension 3 (`2D Mask Name` is
+    // not read): body 2 and the boundary (BC 7).
+    let mut o = ascii_opts(&[]);
+    o.mask_names = [Some("m".into()), Some("none".into()), Some("m2".into())];
+    o.mask_hits = vec![
+        MaskHits { name: "m".into(), body: vec![true, true], bc: vec![] },
+        MaskHits { name: "m2".into(), body: vec![false, true], bc: vec![false; 6].into_iter().chain([true]).collect() },
+    ];
+    let a = parse_vtu(text(&o, &mesh(), &TestFields::new(vec![]), None).as_bytes());
+    // Nodes 0, 1, 2 and 3 (body 2 has 0, 2, 3; the line 1, 2), two cells.
+    assert_eq!(a.array("Cells", Some("connectivity")).ints, vec![0, 2, 3, 1, 2]);
+    // Without the hits for the name in use the writer refuses.
+    o.mask_hits.pop();
+    assert_eq!(render_vtu(&mesh(), &TestFields::new(vec![]), &o, None).unwrap_err().kind(), ErrorKind::InvalidInput);
 }
 
 #[test]

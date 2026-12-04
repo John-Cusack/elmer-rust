@@ -16,7 +16,7 @@ use elmer_solver::{
     variable::{Snapshot, VarHandle, VarId, VariableStore},
     Model, Simulation, Solver, SolverCtx, SolverError,
 };
-use elmer_vtu::{post_file_solver, FileIndexer, GeometryIds, VtuNaming, VtuOptions};
+use elmer_vtu::{post_file_solver, FileIndexer, GeometryIds, MaskHits, VtuNaming, VtuOptions};
 
 /// One VTU output section, checked and with its directory resolved.
 #[derive(Clone, Debug)]
@@ -163,6 +163,7 @@ pub fn prepare_vtu_output(
         if opts.save_geometry_ids || opts.part_collection {
             opts = opts.with_geometry(geometry(model));
         }
+        opts.mask_hits = mask_hits(model, &opts.mask_names);
         let dir = match params
             .string("output directory")
             .or_else(|| model.simulation.string("output directory"))
@@ -192,6 +193,32 @@ fn geometry(model: &Model) -> GeometryIds {
         body_names: names(&model.bodies),
         bc_names: names(&model.boundary_conditions),
     }
+}
+
+/// What each `Mask Name` selects (GenerateSaveMask, SaveUtils.F90:494-512):
+/// a body whose body force, else whose equation, has the keyword true; a
+/// boundary condition that has it true.
+fn mask_hits(model: &Model, names: &[Option<String>; 3]) -> Vec<MaskHits> {
+    let mut out: Vec<MaskHits> = Vec::new();
+    for name in names.iter().flatten() {
+        if out.iter().any(|h| &h.name == name) {
+            continue;
+        }
+        let linked = |body: &ParamMap, link: &str, sections: &[ParamMap]| {
+            body.integer(link)
+                .and_then(|k| usize::try_from(k).ok()?.checked_sub(1))
+                .and_then(|k| sections.get(k))
+                .is_some_and(|s| s.logical(name) == Some(true))
+        };
+        let body = model
+            .bodies
+            .iter()
+            .map(|b| linked(b, "body force", &model.body_forces) || linked(b, "equation", &model.equations))
+            .collect();
+        let bc = model.boundary_conditions.iter().map(|b| b.logical(name) == Some(true)).collect();
+        out.push(MaskHits { name: name.clone(), body, bc });
+    }
+    out
 }
 
 /// The mesh as Fortran's writers see it after `MapBodiesAndBCs`
