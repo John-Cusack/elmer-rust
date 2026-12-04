@@ -521,9 +521,11 @@ fn check_body(mat: Option<&ParamMap>, _bf: Option<&ParamMap>) -> Result<(), Solv
         }
         if let Some(v) = m.string("viscosity model") {
             let v = elmer_core::normalize_key(v);
-            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon"].contains(&v.as_str()) {
+            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "spalart-allmaras"]
+                .contains(&v.as_str())
+            {
                 return Err(unsupported(format!(
-                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke)"
+                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, spalart-allmaras)"
                 )));
             }
             // Fatal in the pristine solver ("Parameter > Basis < is required").
@@ -619,6 +621,7 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             };
             ViscosityModel::Turbulent(KeParams { cmu, v2f_ct })
         }
+        "spalart-allmaras" => ViscosityModel::SpalartAllmaras,
         "glen" => {
             if m.get("glen enhancement factor function").is_some() {
                 return Err(SolverError::fatal(CALLER, "No Glen function API yet!"));
@@ -1093,6 +1096,13 @@ impl Solver for IncompressibleNsSolver {
                     }
                     _ => None,
                 };
+                // The Spalart-Allmaras `Turbulent Viscosity` (InterpVar).
+                let sa_fields = match &viscosity_model {
+                    Some(ViscosityModel::SpalartAllmaras) => {
+                        Some(ke_nodal(ctx, "turbulent viscosity", e).map(|v| reorder(v, el.nodes, nodes))?)
+                    }
+                    _ => None,
+                };
                 if viscosity_model.is_some() && linear_assembly {
                     return Err(unsupported("Linear Equation with a non-newtonian Viscosity Model"));
                 }
@@ -1218,6 +1228,7 @@ impl Solver for IncompressibleNsSolver {
                         dissipation: d,
                         v2: v2.as_deref(),
                     }),
+                    sa_fields: sa_fields.as_deref(),
                     compress: compress.as_ref().map(|(temperature, model, prev)| Compressibility {
                         temperature,
                         model: *model,

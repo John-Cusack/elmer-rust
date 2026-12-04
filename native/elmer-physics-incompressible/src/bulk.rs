@@ -92,6 +92,9 @@ pub struct IncompressibleBulkInput<'a> {
     /// The nodal fields of a `ke` / `k-epsilon` model
     /// ([`ViscosityModel::Turbulent`]).
     pub ke_fields: Option<KeFields<'a>>,
+    /// The nodal `Turbulent Viscosity` of a `spalart-allmaras` model
+    /// ([`ViscosityModel::SpalartAllmaras`]).
+    pub sa_fields: Option<&'a [f64]>,
     /// The body force's `Boussinesq` buoyancy.
     pub boussinesq: Option<Boussinesq<'a>>,
 }
@@ -139,6 +142,10 @@ pub enum ViscosityModel {
     /// max(K / eps, CT sqrt(mu0 / rho / eps))`, `eps` at least 1e-10 and the
     /// fields interpolated from [`KeFields`]; no Newton term.
     Turbulent(KeParams),
+    /// `spalart-allmaras` (`TurbulentViscosityVec`): `mu0 + T rho Xi^3 /
+    /// (Xi^3 + 7.1^3)`, `Xi = T rho / mu0`, `T` the `Turbulent Viscosity`
+    /// interpolated from `sa_fields`; no Newton term.
+    SpalartAllmaras,
 }
 
 /// The constants of the k-epsilon viscosity: `KE Cmu` and, for `KE Model =
@@ -228,7 +235,7 @@ impl ViscosityModel {
     /// writes it.
     pub fn derivative(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
-            ViscosityModel::Turbulent(_) => 0.0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras => 0.0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).1,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -268,7 +275,7 @@ impl ViscosityModel {
     pub fn viscosity(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
             // The fields are needed: see `KeParams::at`.
-            ViscosityModel::Turbulent(_) => mu0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras => mu0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).0,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -642,6 +649,9 @@ pub fn incompressible_bulk_local_full(
             check_len("v2", n, v2.len())?;
         }
     }
+    if let Some(tv) = inp.sa_fields {
+        check_len("turbulent viscosity", n, tv.len())?;
+    }
     let mut mu = at_points(inp.viscosity, &bas, nf, ngp);
     // ViscDerVec, for the Newton linearization; ss for Save Viscosity.
     let mut mu_der = vec![0.0; ngp];
@@ -667,6 +677,15 @@ pub fn incompressible_bulk_local_full(
                 let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
                 let v2 = kf.v2.map_or(0.0, at);
                 mu[t] = kp.at(mu[t], rho, at(kf.kinetic_energy), at(kf.dissipation), v2);
+                continue;
+            }
+            if let ViscosityModel::SpalartAllmaras = model {
+                let Some(tv) = inp.sa_fields else {
+                    return Err(IncompressibleError::Unsupported("a Spalart-Allmaras viscosity without its field".into()));
+                };
+                // InterpVar: MATMUL(BasisVec(1:ngp,1:n), values).
+                let tv = (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * tv[k]);
+                mu[t] = elmer_physics_flow::spalart_allmaras_viscosity(mu[t], rho, tv);
                 continue;
             }
             if let ViscosityModel::Glen(g) = model {
