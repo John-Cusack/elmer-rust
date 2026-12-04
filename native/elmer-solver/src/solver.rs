@@ -260,6 +260,15 @@ impl<'a> SolverCtx<'a> {
         self.sim.node_owned()
     }
 
+    /// Each shared node's sum over its holders (per mesh node), this rank's
+    /// own value first; nothing in a serial run. Collective.
+    pub fn nodes_sum(&self, v: &mut [f64]) -> Result<(), SolverError> {
+        match &self.sim.backends.nodes {
+            Some(n) => n.sum_shared(v),
+            None => Ok(()),
+        }
+    }
+
     /// Each shared node's least value over its holders (per mesh node);
     /// nothing in a serial run. Collective.
     pub fn nodes_min(&self, v: &mut [f64]) -> Result<(), SolverError> {
