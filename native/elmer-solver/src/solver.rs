@@ -3373,7 +3373,10 @@ pub(crate) fn solve_linear(
         if nullify {
             xc.iter_mut().for_each(|v| *v = num_complex::Complex64::new(0.0, 0.0));
         }
-        let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), &bc, &mut xc, log, comm).map(|_| true);
+        // CRS_ComplexMatrixVectorMultiply's default branch (no dense block:
+        // `A % ndeg` not an even number above 2) is Elmer's product.
+        let elmer_product = !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
+        let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true);
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
         }

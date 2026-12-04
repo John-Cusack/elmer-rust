@@ -352,16 +352,18 @@ fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
 ///
 /// The preconditioner is built from `prec` (`A % PrecValues`) instead of
 /// `a` when given.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_complex_prec(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     prec: Option<&CsrMatrix<Complex64>>,
+    elmer_product: bool,
     b: &[Complex64],
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<(), SolverError> {
-    solve_complex_op(p, a, prec, false, b, x, log, comm)
+    solve_complex_op(p, a, prec, elmer_product, b, x, log, comm)
 }
 
 /// [`solve_complex_prec`] with the iterative methods applying `a` as Elmer's
@@ -676,7 +678,7 @@ mod tests {
             p.insert("Linear System Convergence Tolerance", elmer_core::Value::real(1e-12));
             p.insert("Linear System Max Iterations", elmer_core::Value::Integer(vec![100]));
             let mut x = vec![Complex64::new(0.0, 0.0); 3];
-            solve_complex_prec(&p, &a, None, &b, &mut x, &elmer_core::NullLogger, &elmer_core::SerialComm).unwrap();
+            solve_complex_prec(&p, &a, None, false, &b, &mut x, &elmer_core::NullLogger, &elmer_core::SerialComm).unwrap();
             x
         };
         let (x2, xl) = (solve("BiCGStab2"), solve("BiCGStabl"));
