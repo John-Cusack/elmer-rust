@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use elmer_core::{ParamMap, Params};
+use elmer_core::{MeshView, ParamMap, Params};
 use elmer_dist::Exchange;
 use elmer_mesh_levels::{split_mesh_equal, topology::find_mesh_edges, Mesh, MeshLevelsError};
 use elmer_solver::SolverError;
@@ -115,8 +115,8 @@ pub type DiscontPiece = (ParMesh, Option<Vec<u32>>);
 /// of any rank, and that node's neighbours. `None` when this rank's piece
 /// is left as it is. Collective when a BC is discontinuous.
 ///
-/// Refused: a halo partitioning (`MarkHaloNodes` keeps the nodes only halo
-/// elements touch from being duplicated) and DG or p solvers, whose element
+/// On a halo partitioning the nodes only halo elements touch are not
+/// duplicated (`MarkHaloNodes`). Refused: DG or p solvers, whose element
 /// numbering the new mesh does not carry.
 pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<DiscontPiece>, SolverError> {
     const CALLER: &str = "CreateDiscontMesh";
@@ -135,11 +135,18 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
             return Err(SolverError::Unsupported("Discontinuous Boundary in parallel with DG or p element solvers".into()));
         }
     }
-    let local = if mesh.halo_elements().is_some() {
-        Err(SolverError::Unsupported("Discontinuous Boundary on a halo partitioning (MarkHaloNodes)".into()))
-    } else {
-        elmer_run::case::discont_mesh(model, mesh)
-    };
+    // MarkHaloNodes: with halo bulk elements, the nodes none of the
+    // partition's own bulk elements touch.
+    let halo_nodes = mesh.halo_elements().filter(|h| h[..mesh.n_bulk()].iter().any(|&x| x)).and_then(|h| {
+        let mut node = vec![true; mesh.n_nodes()];
+        for e in (0..mesh.n_bulk()).filter(|&e| !h[e]) {
+            for &j in &mesh.element(elmer_core::ElemId(e as u32)).nodes {
+                node[j as usize] = false;
+            }
+        }
+        node.iter().any(|&x| x).then_some(node)
+    });
+    let local = elmer_run::case::discont_mesh(model, mesh, halo_nodes.as_deref());
     // Every rank learns whether any rank failed before the collectives.
     let mut failed = [if local.is_err() { 1.0 } else { 0.0 }];
     ex.max_f64(&mut failed);
