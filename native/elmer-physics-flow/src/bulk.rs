@@ -13,7 +13,8 @@
 //! Coriolis term. Bubbles, P2/P1, VMS, compressible models, porous drag,
 //! Lorentz and potential forces, anisotropic and non-newtonian viscosity are
 //! not ported; the solver refuses cases that ask for them. Of the latter the
-//! power law and the k-epsilon viscosity (`ke`, `k-epsilon`) are.
+//! power law, the k-epsilon viscosity (`ke`, `k-epsilon`) and the
+//! Spalart-Allmaras one (`spalart-allmaras`) are.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
@@ -74,6 +75,9 @@ pub struct FlowBulkInput<'a> {
     /// `Viscosity Model = ke` (or `k-epsilon`): the turbulent viscosity of
     /// `TurbulentViscosityVec` (MaterialModels.F90), `None` otherwise.
     pub ke: Option<KeViscosity<'a>>,
+    /// `Viscosity Model = spalart-allmaras`: the nodal `Turbulent Viscosity`
+    /// of [`spalart_allmaras_viscosity`], `None` otherwise.
+    pub spalart_allmaras: Option<&'a [f64]>,
     /// Legacy bubbles (`Stabilization Method = bubbles`): `2n` basis
     /// functions, the nodal ones times the element bubble (ElementInfo's
     /// `EvalBubbleBasis`), on the `GaussPoints2` rule, without
@@ -159,6 +163,12 @@ pub fn flow_bulk_local(
         }
         if inp.power_law.is_some() {
             return Err(FlowError::Unsupported("both a power-law and a k-epsilon viscosity".into()));
+        }
+    }
+    if let Some(tv) = inp.spalart_allmaras {
+        check_len("turbulent viscosity", n, tv.len())?;
+        if inp.power_law.is_some() || inp.ke.is_some() {
+            return Err(FlowError::Unsupported("a Spalart-Allmaras viscosity with another viscosity model".into()));
         }
     }
     if inp.bubbles && inp.power_law.is_some() {
@@ -248,6 +258,11 @@ pub fn flow_bulk_local(
         }
         if let Some(ke) = &inp.ke {
             mu = ke_viscosity(ke, phi, mu, rho);
+        }
+        if let Some(tv) = inp.spalart_allmaras {
+            // InterpVar: MATMUL(Basis(1:n), values).
+            let t = (0..n).fold(0.0, |acc, k| acc + phi[k] * tv[k]);
+            mu = spalart_allmaras_viscosity(mu, rho, t);
         }
         if let Some(pl) = inp.power_law {
             let muder = power_law(&pl, phi, &grad, &mut mu);
@@ -563,6 +578,20 @@ fn ke_viscosity(ke: &KeViscosity<'_>, phi: &[f64], visc: f64, rho: f64) -> f64 {
         }
         None => visc + ke.cmu * rho * (k * k) / e,
     }
+}
+
+/// `TurbulentViscosityVec` (MaterialModels.F90) for `spalart-allmaras` at
+/// one point: `mu0 + T rho Xi^3 / (Xi^3 + 7.1^3)`, `Xi = T rho / mu0`, `T`
+/// the interpolated `Turbulent Viscosity`, `mu0` the `Viscosity` and `rho`
+/// the density there.
+pub fn spalart_allmaras_viscosity(mu0: f64, rho: f64, t: f64) -> f64 {
+    let xi = t * rho / mu0;
+    // XiVec**3: gfortran's xi*(xi*xi).
+    let xi3 = xi * (xi * xi);
+    // 7.1_dp**3, folded to the correctly rounded cube: the bits of
+    // (7.1*7.1)*7.1.
+    let cv1_3 = 7.1 * 7.1 * 7.1;
+    mu0 + t * rho * xi3 / (xi3 + cv1_3)
 }
 
 /// `EffectiveViscosity` for `power law` in cartesian coordinates: replaces

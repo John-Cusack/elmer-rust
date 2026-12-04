@@ -41,6 +41,7 @@ fn input<'a>(
     FlowBulkInput {
         power_law: None,
         ke: None,
+        spalart_allmaras: None,
         bubbles: false,
         porous: None,
         potential: None,
@@ -171,5 +172,38 @@ fn ke_viscosity_is_the_turbulent_constant() {
         for (a, b) in out.stiff.iter().zip(&want.stiff) {
             assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "v2f {v2f:?}: {a} vs {b}");
         }
+    }
+}
+
+/// `Viscosity Model = spalart-allmaras` with a uniform turbulent viscosity:
+/// the element sees the constant `mu + T rho Xi^3 / (Xi^3 + 7.1^3)`, `Xi =
+/// T rho / mu`.
+#[test]
+fn spalart_allmaras_viscosity_is_the_turbulent_constant() {
+    use elmer_physics_flow::spalart_allmaras_viscosity;
+    // 7.1_dp**3 folds to the correctly rounded cube.
+    assert_eq!(7.1f64 * 7.1 * 7.1, 357.91099999999994);
+    // Xi = 7.1: half of T rho is added.
+    assert!((spalart_allmaras_viscosity(1.0, 1.0, 7.1) - (1.0 + 7.1 * 0.5)).abs() < 1e-15);
+    assert_eq!(spalart_allmaras_viscosity(2.0, 3.0, 0.0), 2.0);
+
+    let xyz = quad();
+    let velocity = vec![[0.3, -0.1, 0.0], [0.5, 0.2, 0.0], [0.1, 0.4, 0.0], [-0.2, 0.1, 0.0]];
+    let load = vec![[0.0; 4]; 4];
+    let props = vec![1.5; 4];
+    let tv = vec![20.0; 4];
+    let mut inp = input(404, &xyz, &velocity, &load, &props, true, false, 0.0);
+    inp.spalart_allmaras = Some(&tv);
+    let mut out = LocalSystem::zeros(0);
+    flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &inp, &mut out).unwrap();
+
+    let xi = 20.0 * 1.5 / 1.5f64;
+    let mu = vec![1.5 + 20.0 * 1.5 * xi.powi(3) / (xi.powi(3) + 7.1f64.powi(3)); 4];
+    let mut want = LocalSystem::zeros(0);
+    let mut plain = input(404, &xyz, &velocity, &load, &props, true, false, 0.0);
+    plain.viscosity = &mu;
+    flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &plain, &mut want).unwrap();
+    for (a, b) in out.stiff.iter().zip(&want.stiff) {
+        assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} vs {b}");
     }
 }

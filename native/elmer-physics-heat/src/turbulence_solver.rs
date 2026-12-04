@@ -1,10 +1,18 @@
-//! The k-epsilon and V2-F turbulence solvers (fem/src/modules/
-//! TurbulenceModels): `KESolver` (KESolver.F90, `Procedure = "KESolver"
-//! "KESolver"`) and `V2F_LDM` (V2FSolver.F90, `Procedure = "V2FSolver"
-//! "V2F_LDM"`), driving the kernels of [`crate::turbulence`] the way their
-//! drivers call `LocalMatrixVec`, with KESolver's `EpsilonWall` and
-//! positivity clip, and their `_Init0` / `_Init` keywords
-//! ([`ke_solver_defaults`], [`v2f_solver_defaults`]).
+//! The k-epsilon, V2-F and Spalart-Allmaras turbulence solvers
+//! (fem/src/modules/TurbulenceModels): `KESolver` (KESolver.F90,
+//! `Procedure = "KESolver" "KESolver"`), `V2F_LDM` (V2FSolver.F90,
+//! `Procedure = "V2FSolver" "V2F_LDM"`) and `SpalartAllmaras`
+//! (Spalart-Allmaras.F90, `Procedure = "Spalart-Allmaras"
+//! "SpalartAllmaras"`), driving the kernels of [`crate::turbulence`] the way
+//! their drivers call `LocalMatrixVec`, with KESolver's `EpsilonWall` and
+//! the positivity clips, and their `_Init0` / `_Init` keywords
+//! ([`ke_solver_defaults`], [`v2f_solver_defaults`], [`sa_solver_defaults`]).
+//!
+//! SpalartAllmaras: Cartesian coordinates, the p-element bubbles of
+//! `_Init0` (as KESolver's) and its SUPG path (`Stabilize`: the `n:1`
+//! element, `Element % hK` and `StabilizationMK`), `Noslip Wall BC`.
+//! Refused: `Legacy Assembly` and the axisymmetric / cylindric branches
+//! (the `AxiSymmetric` weights of `LocalMatrixVec`, `LocalMatrixScalar`).
 //!
 //! Ported: Cartesian coordinates, `KE Model = standard` and `v2-f`, the
 //! p-element bubbles `_Init0` adds without stabilization (condensed with
@@ -22,12 +30,16 @@ use elmer_solver::{Solver, SolverCtx, SolverError};
 
 use crate::condense::{condensate_p, condensate_p_transient};
 use elmer_fe::ElementInfoVec;
-use crate::turbulence::{ke_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, V2fBulkInput};
+use crate::turbulence::{
+    ke_bulk_local_vec, sa_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput, V2fBulkInput,
+};
 
 /// `Procedure = "KESolver" "KESolver"`.
 pub const KE_PROCEDURE: (&str, &str) = ("KESolver", "KESolver");
 /// `Procedure = "V2FSolver" "V2F_LDM"`.
 pub const V2F_PROCEDURE: (&str, &str) = ("V2FSolver", "V2F_LDM");
+/// `Procedure = "Spalart-Allmaras" "SpalartAllmaras"`.
+pub const SA_PROCEDURE: (&str, &str) = ("Spalart-Allmaras", "SpalartAllmaras");
 
 fn unsupported(caller: &str, what: impl std::fmt::Display) -> SolverError {
     SolverError::Unsupported(format!("{caller}: {what}"))
@@ -124,6 +136,22 @@ pub fn v2f_solver_defaults(p: &mut ParamMap, serendipity: bool, transient: bool)
     init0(p, serendipity);
     let legacy = p.logical("bubbles").unwrap_or(true);
     init_bubbles(p, transient, legacy);
+}
+
+/// `SpalartAllmaras_Init0` and `SpalartAllmaras_Init` (Spalart-Allmaras.F90):
+/// the element (`n:1` for SUPG, else the p bubble element) and the bubble
+/// keywords: a `b:` element condenses its bubbles unless told otherwise,
+/// and in a transient run then takes at least two nonlinear iterations.
+pub fn sa_solver_defaults(p: &mut ParamMap, serendipity: bool, transient: bool) {
+    if flag(p, "legacy assembly") {
+        return;
+    }
+    init0(p, serendipity);
+    init_bubbles(p, transient, false);
+}
+
+pub fn sa_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
+    Ok(Box::new(SaSolver::default()))
 }
 
 pub fn ke_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -233,9 +261,9 @@ fn ke_model(m: Option<&ParamMap>) -> String {
     m.and_then(|m| m.string("ke model")).map_or_else(|| "standard".into(), elmer_core::normalize_key)
 }
 
-/// The checks the drivers make before assembling: the coordinate system,
-/// `Legacy Assembly`, SUPG.
-fn check_common(ctx: &SolverCtx<'_>, caller: &str) -> Result<(), SolverError> {
+/// `Legacy Assembly` and the coordinate system: the drivers port the
+/// Cartesian `LocalMatrixVec` only.
+fn check_cartesian(ctx: &SolverCtx<'_>, caller: &str) -> Result<(), SolverError> {
     if flag(ctx.params(), "legacy assembly") {
         return Err(unsupported(caller, "Legacy Assembly (the legacy solver is not ported)"));
     }
@@ -244,6 +272,13 @@ fn check_common(ctx: &SolverCtx<'_>, caller: &str) -> Result<(), SolverError> {
             return Err(unsupported(caller, format!("Coordinate System = {c} (LocalMatrixScalar / axisymmetric weights)")));
         }
     }
+    Ok(())
+}
+
+/// The checks the drivers make before assembling: the coordinate system,
+/// `Legacy Assembly`, SUPG.
+fn check_common(ctx: &SolverCtx<'_>, caller: &str) -> Result<(), SolverError> {
+    check_cartesian(ctx, caller)?;
     if stabilize_flag(ctx.params()) {
         return Err(unsupported(caller, "SUPG stabilization (Stabilize / Stabilization Method = Stabilized)"));
     }
@@ -295,7 +330,8 @@ fn check_bubble_time_integration(ctx: &SolverCtx<'_>) -> Result<(), SolverError>
 
 /// The time discretization and p-bubble condensation of `LocalMatrixVec`
 /// (`nb > 0`: `Default1stOrderTime(.., Nb=nb)` in a transient run, else
-/// `CondensateP(2*nd, 2*nb)`), then `DefaultUpdateEquations`.
+/// `CondensateP(fields*nd, fields*nb)`), then `DefaultUpdateEquations`;
+/// `fields` unknowns per basis function.
 #[allow(clippy::too_many_arguments)]
 fn finish_element(
     ctx: &mut SolverCtx<'_>,
@@ -304,6 +340,7 @@ fn finish_element(
     e: ElemId,
     nd: usize,
     nb: usize,
+    fields: usize,
     dt: f64,
     transient: bool,
     bubbles: &mut BubbleHistory,
@@ -322,15 +359,15 @@ fn finish_element(
             .and_then(|v| v.prev_values.first())
             .ok_or_else(|| SolverError::fatal(caller, "transient run without a previous timestep"))?;
         let xprev: Vec<f64> = dofs.iter().map(|&d| prev[d as usize]).collect();
-        let zero = vec![0.0; 2 * nb];
+        let zero = vec![0.0; fields * nb];
         let bprev = bubbles.prev.get(&e.0).unwrap_or(&zero);
-        let cur = condensate_p_transient(local, 2 * nd, 2 * nb, dt, &xprev, &x, bprev)?;
+        let cur = condensate_p_transient(local, fields * nd, fields * nb, dt, &xprev, &x, bprev)?;
         bubbles.cur.insert(e.0, cur);
     } else {
         if transient {
             ctx.default_first_order_time(local, e, dt)?;
         }
-        condensate_p(local, 2 * nd, 2 * nb)?;
+        condensate_p(local, fields * nd, fields * nb)?;
     }
     ctx.default_update(local, e)
 }
@@ -463,7 +500,7 @@ impl KeSolver {
             for (j, &node) in nodes.iter().enumerate() {
                 self.nodal[node as usize] = [density[j], viscosity[j], cmu];
             }
-            finish_element(ctx, KE, &mut self.local, e, fe.nd, fe.nb, dt, transient, &mut self.bubbles)?;
+            finish_element(ctx, KE, &mut self.local, e, fe.nd, fe.nb, 2, dt, transient, &mut self.bubbles)?;
         }
         Ok(clip)
     }
@@ -853,7 +890,7 @@ impl Solver for V2fSolver {
                     cnu: cnu.as_deref(),
                 };
                 v2f_bulk_local_vec(&*fe.basis, &FixedRule(fe.rule), el.etype, &xyz, &inp, &mut self.local)?;
-                finish_element(ctx, V2F, &mut self.local, e, fe.nd, fe.nb, dt, transient, &mut self.bubbles)?;
+                finish_element(ctx, V2F, &mut self.local, e, fe.nd, fe.nb, 2, dt, transient, &mut self.bubbles)?;
             }
             ctx.default_finish_bulk_assembly()?;
             ctx.default_dirichlet()?;
@@ -872,9 +909,156 @@ impl Solver for V2fSolver {
     }
 }
 
+/// `SpalartAllmaras` (Spalart-Allmaras.F90).
+pub struct SaSolver {
+    local: LocalSystem,
+    bubbles: BubbleHistory,
+}
+
+impl Default for SaSolver {
+    fn default() -> Self {
+        Self { local: LocalSystem::zeros(0), bubbles: BubbleHistory::default() }
+    }
+}
+
+const SA: &str = "SpalartAllmaras";
+
+impl SaSolver {
+    /// The bulk elements of one nonlinear iteration: `LocalMatrixVec`, the
+    /// time discretization and condensation, `DefaultUpdateEquations`.
+    fn assemble_bulk(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        let dim = ctx.mesh.dim();
+        let stabilize = stabilize_flag(ctx.params());
+        // `Element % hK` and `StabilizationMK`, which `MeshStabParams` fills
+        // at mesh load (`StabParam`).
+        let long_edge = ctx.simulation_params().logical("stabilization use longest element edge").unwrap_or(false);
+        let var = ctx.variable_name().unwrap_or_default().to_string();
+        let elems: Vec<ElemId> = ctx.active_elements().collect();
+        let mut dofs = Vec::new();
+        for e in elems {
+            ctx.element_dofs(e, &mut dofs);
+            if dofs.contains(&NO_DOF) {
+                return Err(SolverError::fatal(SA, format!("active element {} has nodes outside the system", e.0)));
+            }
+            let el = ctx.mesh.element(e);
+            let nodes = el.nodes.to_vec();
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            let fe = bulk_fe(ctx, SA, e)?;
+            let mat = ctx.body_params(e).and_then(|b| b.material);
+            let density = opt_nodal(ctx, mat, "density", e)?;
+            let viscosity = opt_nodal(ctx, mat, "viscosity", e)?;
+            let velocity = velocity_at(ctx, &nodes, dim);
+            let tmu = local_solution(ctx, &var, &nodes);
+            let dist = local_solution(ctx, "wall distance", &nodes);
+            let supg = if stabilize {
+                let (m_k, h_k) =
+                    elmer_fe::stab_param(el.etype, &xyz, dim, long_edge).map_err(|m| SolverError::fatal(SA, m.to_string()))?;
+                Some((h_k, m_k))
+            } else {
+                None
+            };
+            let inp = SaBulkInput {
+                dim,
+                nd: fe.nd,
+                nb: fe.nb,
+                want_mass: transient,
+                velocity: &velocity,
+                turbulent_viscosity: &tmu,
+                wall_distance: &dist,
+                density: density.as_deref(),
+                viscosity: viscosity.as_deref(),
+                supg,
+            };
+            sa_bulk_local_vec(&*fe.basis, &FixedRule(fe.rule), el.etype, &xyz, &inp, &mut self.local)?;
+            finish_element(ctx, SA, &mut self.local, e, fe.nd, fe.nb, 1, dt, transient, &mut self.bubbles)?;
+        }
+        Ok(())
+    }
+}
+
+impl Solver for SaSolver {
+    fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+        check_cartesian(ctx, SA)?;
+        if ctx.primary().map(|v| v.dofs) != Some(1) {
+            return Err(SolverError::fatal(SA, "the solver variable must be a scalar (the turbulent viscosity)"));
+        }
+        Ok(())
+    }
+
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        check_cartesian(ctx, SA)?;
+        // DefaultBubbleHistoryUpdate(Dofs=1).
+        if transient {
+            self.bubbles.update(ctx);
+        }
+        let iters = nonlinear_iterations(ctx);
+        noslip_zero(ctx, &["turbulent viscosity"]);
+        for iter in 1..=iters {
+            ctx.info(SA, " ", 4);
+            ctx.info(SA, " ", 4);
+            ctx.info(SA, "-------------------------------------", 4);
+            ctx.info(SA, &format!("Spalart-Allmaras iteration: {iter}"), 4);
+            ctx.info(SA, "-------------------------------------", 4);
+            ctx.default_initialize()?;
+            self.assemble_bulk(ctx, dt, transient)?;
+            // DefaultFinishAssembly, DefaultDirichletBCs.
+            ctx.default_finish_bulk_assembly()?;
+            ctx.default_finish_boundary_assembly()?;
+            ctx.default_dirichlet()?;
+            ctx.default_solve()?;
+            // The turbulent viscosity stays positive: every value the
+            // permutation reaches.
+            if let Some(var) = ctx.primary_mut() {
+                for x in var.values.iter_mut() {
+                    *x = x.max(1.0e-12);
+                }
+            }
+            if ctx.default_converged() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sa_defaults_pick_supg_or_the_condensed_bubble() {
+        // Stabilize: the equal-order nodal element, no bubble keywords.
+        let mut p = ParamMap::new();
+        p.insert("Stabilize", Value::Logical(true));
+        sa_solver_defaults(&mut p, true, true);
+        assert_eq!(p.string("element"), Some("n:1"));
+        assert_eq!(p.get("bubbles in global system"), None);
+        assert_eq!(p.integer("nonlinear system min iterations"), None);
+
+        // Neither: the serendipity bubble element, condensed.
+        let mut p = ParamMap::new();
+        sa_solver_defaults(&mut p, true, false);
+        assert_eq!(p.string("element"), Some("p:1 -tri b:1 -tetra b:1 -quad b:3 -brick b:4 -prism b:4 -pyramid b:4"));
+        assert_eq!(p.logical("bubbles in global system"), Some(false));
+        assert_eq!(p.integer("nonlinear system max iterations"), None);
+
+        // A given bubble element in a transient run: two iterations at
+        // least, an explicit maximum kept.
+        let mut p = ParamMap::new();
+        p.insert("Element", Value::Str("p:1 b:3".into()));
+        p.insert("Nonlinear System Max Iterations", Value::Integer(vec![5]));
+        sa_solver_defaults(&mut p, true, true);
+        assert_eq!(p.string("element"), Some("p:1 b:3"));
+        assert_eq!(p.logical("bubbles in global system"), Some(false));
+        assert_eq!(p.integer("nonlinear system min iterations"), Some(2));
+        assert_eq!(p.integer("nonlinear system max iterations"), Some(5));
+
+        // Legacy Assembly: untouched.
+        let mut p = ParamMap::new();
+        p.insert("Legacy Assembly", Value::Logical(true));
+        sa_solver_defaults(&mut p, true, true);
+        assert_eq!(p.get("element"), None);
+    }
 
     #[test]
     fn ke_defaults_add_the_bubble_element_and_variable() {
