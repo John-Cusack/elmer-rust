@@ -1,0 +1,7 @@
+1796367906 start load=2.06 2.33 2.57
+1796370019 fortran-omp rc=0 load=5.23 5.78 5.64
+1796373173 rust-omp-threaded rc=0 load=8.86 10.22 10.05
+1796374430 rust-omp-main rc=0 load=2.86 3.15 5.03
+1796376266 fortran-mpi rc=0 load=9.41 10.40 9.71
+1796378117 rust-mpi rc=0 load=8.75 10.39 10.90
+1796378117 done load=8.75 10.39 10.90

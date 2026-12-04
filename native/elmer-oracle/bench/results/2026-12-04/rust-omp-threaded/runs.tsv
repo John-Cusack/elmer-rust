@@ -1,0 +1,26 @@
+case	kind	mode	scale	workers	run	dofs	wall_s	elmer_real_s	max_rss_kb	tier_a
+heat3d	rust	omp	full	8	1	1030301	19.27		1015544	tier-a-pass
+heat3d	rust	omp	full	8	2	1030301	18.67		1016244	tier-a-pass
+heat3d	rust	omp	full	8	3	1030301	19.1		1016336	tier-a-pass
+heat3d	rust	omp	full	8	4	1030301	19.13		1015688	tier-a-pass
+heat3d	rust	omp	full	8	5	1030301	19.63		1015756	tier-a-pass
+elast3d	rust	omp	full	8	1	680943	40.92		1451968	tier-a-pass
+elast3d	rust	omp	full	8	2	680943	41.06		1452716	tier-a-pass
+elast3d	rust	omp	full	8	3	680943	41.65		1452516	tier-a-pass
+elast3d	rust	omp	full	8	4	680943	40.8		1451984	tier-a-pass
+elast3d	rust	omp	full	8	5	680943	41.19		1452192	tier-a-pass
+poisson2d	rust	omp	full	8	1	4004001	185.23		1997456	tier-a-pass
+poisson2d	rust	omp	full	8	2	4004001	179.06		1996636	tier-a-pass
+poisson2d	rust	omp	full	8	3	4004001	186		1996452	tier-a-pass
+poisson2d	rust	omp	full	8	4	4004001	182.2		1996992	tier-a-pass
+poisson2d	rust	omp	full	8	5	4004001	186.44		1997104	tier-a-pass
+ns2d	rust	omp	full	8	1	271803	126.24		295620	tier-a-pass
+ns2d	rust	omp	full	8	2	271803	125.72		295556	tier-a-pass
+ns2d	rust	omp	full	8	3	271803	125.44		294972	tier-a-pass
+ns2d	rust	omp	full	8	4	271803	120.76		295224	tier-a-pass
+ns2d	rust	omp	full	8	5	271803	126.05		294668	tier-a-pass
+eigen3d	rust	omp	full	8	1	89373	263.4		383916	eigen-pass
+eigen3d	rust	omp	full	8	2	89373	260.3		383376	eigen-pass
+eigen3d	rust	omp	full	8	3	89373	256		384116	eigen-pass
+eigen3d	rust	omp	full	8	4	89373	255.41		383860	eigen-pass
+eigen3d	rust	omp	full	8	5	89373	266.12		383452	eigen-pass
