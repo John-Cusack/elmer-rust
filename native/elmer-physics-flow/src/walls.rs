@@ -9,7 +9,7 @@
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
-use crate::boundary::{raw_normal, tangent_directions};
+use crate::boundary::tangent_directions;
 use crate::error::FlowError;
 
 /// von Karman constant of the Reichardt wall law (`DKAPPA`).
@@ -89,6 +89,32 @@ pub fn kewall(ut: f64, dist: f64, viscos: f64, densit: f64) -> Result<[f64; 3], 
     Ok([tk, teps, tomg])
 }
 
+/// `NormalVector(Element, Nodes, u, v, .FALSE.)` (ElementGeometry.F90) of
+/// a linear line element in 2-D, as the Fortran forms it: `dx/du` and
+/// `dy/du` as `DOT_PRODUCT(dLBasisdx, x)`, then times `1 / SQRT(dx^2 +
+/// dy^2)`, which is not always the quotient by the length (on a straight
+/// wall the tangent can be 1 - 2^-53). `crate::boundary::raw_normal`
+/// divides; the wall law needs the Fortran's bits. Other boundary
+/// elements (3-D walls) are refused.
+fn line_normal(etype: ElementType, xyz: &[[f64; 3]]) -> Result<[f64; 3], FlowError> {
+    if etype.0 != 202 {
+        return Err(FlowError::Unsupported(format!(
+            "Wall Law on boundary element type {} (NormalVector is ported for 202 line elements)",
+            etype.0
+        )));
+    }
+    // NodalFirstDerivatives of 202: -1/2, 1/2 for any u.
+    let dl = [-0.5, 0.5];
+    let dot = |a: usize| (0..2).fold(0.0, |acc, k| acc + dl[k] * xyz[k][a]);
+    let (dxdu, dydu) = (dot(0), dot(1));
+    let deta = dxdu * dxdu + dydu * dydu;
+    if deta <= 0.0 {
+        return Ok([0.0; 3]);
+    }
+    let deta = 1.0 / deta.sqrt();
+    Ok([-dydu * deta, dxdu * deta, 0.0])
+}
+
 /// What `NavierStokesWallLaw` reads for one boundary element, at its nodes.
 pub struct WallLawInput<'a> {
     pub etype: ElementType,
@@ -150,7 +176,7 @@ pub fn navier_stokes_wall_law(
         if dim > 2 {
             velo[2] = at(&|k| inp.velocity[k][2]);
         }
-        let normal = raw_normal(inp.etype, inp.xyz, qp.uvw)?;
+        let normal = line_normal(inp.etype, inp.xyz)?;
         let (mut tangent, mut tangent2) = if dim <= 2 {
             ([normal[1], -normal[0], 0.0], [0.0; 3])
         } else {
@@ -248,5 +274,17 @@ mod tests {
             assert!((r[0] + r[3] - 2.0 * rho * uf * uf).abs() < 1e-12, "{r:?}");
             assert!(r[1].abs() < 1e-15 && r[4].abs() < 1e-15 && r[2] == 0.0 && r[5] == 0.0, "{r:?}");
         }
+    }
+
+    /// NormalVector multiplies by the reciprocal of the length: on a
+    /// horizontal edge whose length `L` has `L * (1 / L) != 1`, the
+    /// normal's y component is that product, not 1.
+    #[test]
+    fn line_normal_multiplies_by_the_reciprocal_length() {
+        let l = (1..1000).map(|i| 1.0 + i as f64 / 997.0).find(|&l: &f64| (l / 2.0) * (1.0 / (l / 2.0)) != 1.0).unwrap();
+        let n = line_normal(ElementType(202), &[[0.0, 2.0, 0.0], [l, 2.0, 0.0]]).unwrap();
+        assert_eq!(n, [-0.0, (l / 2.0) * (1.0 / (l / 2.0)), 0.0]);
+        assert_ne!(n[1], 1.0);
+        assert!(line_normal(ElementType(303), &[[0.0; 3]; 3]).is_err());
     }
 }
