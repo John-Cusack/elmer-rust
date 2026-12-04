@@ -220,9 +220,11 @@ impl MortarSolver {
         self.jump.set(jump);
         let var = ctx.variable(name).ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let perm = var.perm.ok_or_else(|| SolverError::Unsupported("mortar BCs on a variable without Perm".into()))?;
+        let components = ctx.component_names();
         let target = ConstraintTarget {
             solver: ctx.params(),
             name,
+            components: &components,
             dofs: var.dofs,
             dim: self.coord_dim,
             perm,

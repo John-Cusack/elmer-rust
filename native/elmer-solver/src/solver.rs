@@ -196,6 +196,12 @@ impl<'a> SolverCtx<'a> {
         Some(&self.sim.vars.by_id(id).name)
     }
 
+    /// `ComponentName(Solver % Variable, i)` in dof order: the declared
+    /// component names or `"<name> i"`; empty for a scalar or no variable.
+    pub fn component_names(&self) -> Vec<String> {
+        self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
+    }
+
     pub fn primary(&self) -> Option<FieldRef<'_>> {
         let id = self.sim.slots[self.slot].variable?;
         Some(self.sim.vars.by_id(id).field_ref())

@@ -37,6 +37,10 @@ pub struct ConstraintTarget<'a> {
     /// The variable name (`Solver % Variable % Name`), for the per-component
     /// keywords such as `Mortar BC Temperature`.
     pub name: &'a str,
+    /// `ComponentName(Solver % Variable, i)` in dof order: the declared
+    /// component names (`velocity 1`, `velocity 2`, `pressure` of `Flow
+    /// Solution[Velocity:2 Pressure:1]`); `"<name> i"` where absent.
+    pub components: &'a [String],
     pub dofs: usize,
     /// `CoordinateSystemDimension()`: a field of `dim` (or, under `Apply
     /// Contact BCs`, `dim + 1`) components is a vector field.
@@ -183,15 +187,20 @@ pub fn generate_constraint_matrix(
         );
         // ActiveComponents: `Mortar BC <component>` (the variable name for
         // a scalar).
+        let key = |c: usize| {
+            if cdofs > 1 {
+                match t.components.get(c) {
+                    Some(n) => format!("mortar bc {n}"),
+                    None => format!("mortar bc {} {}", t.name, c + 1),
+                }
+            } else {
+                format!("mortar bc {}", t.name)
+            }
+        };
         let mut comp_active = vec![true; cdofs];
         let (mut some_set, mut some_skip, mut all_defined) = (false, false, true);
         for (c, a) in comp_active.iter_mut().enumerate() {
-            let key = if cdofs > 1 {
-                format!("mortar bc {} {}", t.name, c + 1)
-            } else {
-                format!("mortar bc {}", t.name)
-            };
-            match bc.logical(&key) {
+            match bc.logical(&key(c)) {
                 Some(v) => {
                     *a = v;
                     if v {
@@ -210,8 +219,7 @@ pub fn generate_constraint_matrix(
                 )));
             }
             for (c, a) in comp_active.iter_mut().enumerate() {
-                let key = format!("mortar bc {} {}", t.name, c + 1);
-                if bc.logical(&key).is_none() {
+                if bc.logical(&key(c)).is_none() {
                     *a = false;
                 }
             }
@@ -542,7 +550,7 @@ mod tests {
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1, 2, 3];
-        let t = ConstraintTarget { solver: &solver, name: "displacement", dofs: 2, dim: 2, perm: &perm, n_rows: 8 };
+        let t = ConstraintTarget { solver: &solver, name: "displacement", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 8 };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         // Row 0: node 0, x; row 1: node 1, y.
@@ -551,5 +559,42 @@ mod tests {
         assert_eq!(c.values, vec![0.5, 0.25, 0.75, 0.25, 0.5, 0.75]);
         // wsum is the slave weight: 0.75 per row.
         assert_eq!(c.rhs, vec![0.75 * 1.0, 0.75 * 4.0]);
+    }
+
+    /// `Mortar BC <component>` reads `ComponentName`: with `Mortar BC
+    /// Velocity 1/2` set on `Flow Solution[Velocity:2 Pressure:1]`, the
+    /// unspecified pressure gets no rows (ProjectorUtils.F90 "Unspecified
+    /// components will not be set").
+    #[test]
+    fn declared_component_names_select_the_components() {
+        let p = Projector {
+            rows: vec![0, 2],
+            cols: vec![0, 1],
+            values: vec![1.0, -1.0],
+            inv_perm: vec![0],
+            projector_bc: 1,
+            galerkin: true,
+            slave_scale: 1.0,
+            master_scale: -1.0,
+            mortar_perm: false,
+            rhs: None,
+            diag: None,
+            active: None,
+        };
+        let solver = ParamMap::new();
+        let mut bc = ParamMap::new();
+        bc.insert("Mortar BC Velocity 1", Value::Logical(true));
+        bc.insert("Mortar BC Velocity 2", Value::Logical(true));
+        let bcs: Vec<&dyn Params> = vec![&bc];
+        let perm: Vec<u32> = vec![0, 1];
+        let names = ["velocity 1", "velocity 2", "pressure"].map(String::from);
+        let rows = |components: &[String]| {
+            let t = ConstraintTarget { solver: &solver, name: "flow solution", components, dofs: 3, dim: 2, perm: &perm, n_rows: 6 };
+            generate_constraint_matrix(&bcs, &[Some(p.clone())], &t, &NullLogger).unwrap().unwrap().n_rows()
+        };
+        assert_eq!(rows(&names), 2);
+        // Without the declared names the keys are `Mortar BC Flow Solution
+        // <i>`, none of them set: every component is constrained.
+        assert_eq!(rows(&[]), 3);
     }
 }

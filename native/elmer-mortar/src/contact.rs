@@ -446,9 +446,11 @@ impl elmer_solver::ContactBackend for MortarContact {
         let name = ctx.variable_name().ok_or_else(|| fatal("solver has no variable"))?;
         let f = ctx.primary().ok_or_else(|| fatal("solver has no variable"))?;
         let perm = f.perm.ok_or_else(|| fatal("solver variable has no permutation"))?;
+        let components = ctx.component_names();
         let target = ConstraintTarget {
             solver: ctx.params(),
             name,
+            components: &components,
             dofs: f.dofs,
             dim: self.coord_dim,
             perm,
