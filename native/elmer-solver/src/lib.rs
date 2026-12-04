@@ -33,6 +33,7 @@ pub use nt::{boundary_normal, tangent_directions};
 mod amg;
 mod constraint_modes;
 mod constraints;
+mod curve;
 mod eigen;
 mod harmonic;
 mod control;

@@ -2296,6 +2296,7 @@ impl<'a> SolverCtx<'a> {
         self.passive_values(&mut fixed)?;
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
+        self.curve_rows()?;
         self.lumped_rows()?;
         self.friction_boundaries()?;
         let sim = &mut *self.sim;
