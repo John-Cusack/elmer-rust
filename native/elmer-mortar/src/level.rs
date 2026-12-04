@@ -471,6 +471,9 @@ pub struct LevelOptions<'a> {
     pub do_nodes: bool,
     /// `DoEdges`: the solver's edge dofs, when they are projected.
     pub edges: Option<crate::projector::EdgeEnv<'a>>,
+    /// In a parallel run, the parent mesh's elements of other partitions:
+    /// only the slave elements of the partition's own give rows.
+    pub halo: Option<&'a [bool]>,
 }
 
 /// `LevelProjector( BMesh1, BMesh2, .FALSE., .FALSE., .FALSE., 1, DoNodes,
@@ -530,9 +533,13 @@ pub fn level_projector(
 
     // NodePerm: slave nodes, less those on the master side.
     let mut node_perm = vec![0usize; o.n_nodes];
+    let foreign = |e: usize| o.halo.is_some_and(|h| h[b1.parent(e).0 as usize]);
     for e in 0..b1.n_bulk() {
         if !o.do_nodes {
             break;
+        }
+        if foreign(e) {
+            continue;
         }
         for &n in b1.element(ElemId(e as u32)).nodes {
             node_perm[b1.inv_perm[n as usize] as usize] = 1;
@@ -587,7 +594,7 @@ pub fn level_projector(
             return Err(MortarError::Unsupported("Level Projector Eliminate Edges Greedy".into()));
         }
         edge_perm = vec![0usize; ed.n_edges];
-        for e in 0..b1.n_bulk() {
+        for e in (0..b1.n_bulk()).filter(|&e| !foreign(e)) {
             for &k in b1.element_edges(e) {
                 edge_perm[k as usize] = 1;
             }
