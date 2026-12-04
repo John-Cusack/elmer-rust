@@ -26,12 +26,16 @@ use elmer_solver::SolverError;
 use crate::backend::{dist_err, scaling_of};
 use crate::context::RankContext;
 
+/// One neighbour's interface block: its rank, complex row pointers, owned
+/// complex columns and entries.
+type IfBlock = (usize, Vec<usize>, Vec<u32>, Vec<Complex64>);
+
 /// `SParCMatrixVector`'s view of a split interleaved matrix.
 struct ComplexSplit {
     inside: CsrMatrix<Complex64>,
     /// Per row owner: complex rows (`row_ptr`), owned complex columns and
     /// the entries `CMPLX(Values(k), -Values(k+1))` of each block's odd rows.
-    blocks: Vec<(usize, Vec<usize>, Vec<u32>, Vec<Complex64>)>,
+    blocks: Vec<IfBlock>,
     /// Owned real positions the partial sums from each neighbour land on.
     recv: Vec<(usize, Vec<u32>)>,
 }
@@ -87,7 +91,7 @@ impl ComplexSplit {
                 for j in 0..rp.len() - 1 {
                     let mut a = Complex64::new(0.0, 0.0);
                     for k in rp[j]..rp[j + 1] {
-                        a = a + vv[k] * u[cc[k] as usize];
+                        a += vv[k] * u[cc[k] as usize];
                     }
                     part.push(a.re);
                     part.push(a.im);
@@ -124,7 +128,7 @@ impl LinearOperator<Complex64> for ComplexOperator<'_> {
     }
 
     fn ncols(&self) -> usize {
-        self.split.inside.nrows
+        self.split.inside.ncols
     }
 
     fn apply(&self, x: &[Complex64], y: &mut [Complex64]) {
