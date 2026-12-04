@@ -1,5 +1,5 @@
 //! `<var> Plane` of `SetDirichletBoundaries` (BoundaryConditionUtils.F90:
-//! 1505-1595, `SetRigidRows` 1883-1960): a boundary of a vector field kept
+//! 1509-1599, `SetRigidRows` 1883-1980): a boundary of a vector field kept
 //! plane. `dim` base nodes of the boundary span it (`FindExtremumNodes`,
 //! MeshBasics.F90:3281); every other node of it is tied to them, each
 //! component a fixed linear combination of the base nodes' by the node's
