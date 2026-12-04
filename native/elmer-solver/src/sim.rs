@@ -739,7 +739,7 @@ impl Simulation {
     /// halo bulk elements whose body has the solver: the elements
     /// `InitialPermutation` numbers (it tests the equation, not
     /// `PartIndex`), in mesh order.
-    pub(crate) fn active_with_halo(&self, slot: &SolverSlot, mesh: &dyn MeshView) -> Vec<ElemId> {
+    pub fn active_with_halo(&self, slot: &SolverSlot, mesh: &dyn MeshView) -> Vec<ElemId> {
         let Some(h) = self.halo.as_ref() else { return slot.active.clone() };
         let mut v = slot.active.clone();
         v.extend((0..mesh.n_bulk() as u32).map(ElemId).filter(|e| {
