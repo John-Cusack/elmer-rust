@@ -34,7 +34,7 @@ use crate::block_lin_elast;
 use crate::bentonite;
 use crate::edge_element_test;
 use crate::edge_fe_interpolation;
-use crate::hooks::{PoissonBoundary, PoissonBulk};
+use crate::hooks::{BlockPoissonBulk, PoissonBoundary, PoissonBulk};
 use crate::hrot;
 use crate::levelset;
 use crate::l2nd_derivatives;
@@ -354,6 +354,7 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("SlaveSolverSlotsScan", "CountSolver2", "CountSolver", Hook::Solver(count_solver::factory)),
     ("AdvReactDG_P", "AdvReactDG_P", "AdvectionReactionSolver", Hook::Solver(adv_react_dg_p::factory)),
     ("BlockLinElast1", "BlockLinElast", "BulkAssembly", Hook::Assembly(|| Box::new(block_lin_elast::BlockLinElastBulk))),
+    ("BlockPoisson3", "BlockPoissonAssembly", "BulkAssembly", Hook::Assembly(|| Box::new(BlockPoissonBulk::default()))),
     ("SD_BlockLinElast1", "BlockLinElast", "BulkAssembly", Hook::Assembly(|| Box::new(block_lin_elast::BlockLinElastBulk))),
     // One `BenchmarkShell.F90` in all five shell cases.
     ("p-FEM_two_solvers", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),

@@ -136,6 +136,49 @@ impl ElementAssembly for PoissonBulk {
     }
 }
 
+/// `BlockPoisson3`'s `BlockPoissonAssembly.f90` `BulkAssembly`: the
+/// arithmetic of [`PoissonBulk`] with the block's own coefficients,
+/// `Conductivity ij`, `Reaction ij` and, on the diagonal only, `Source i`
+/// (zero off it), block `(i, j)` being the solver's `Block Matrix Row` /
+/// `Column`.
+#[derive(Default)]
+pub struct BlockPoissonBulk(PoissonAssembly);
+
+impl ElementAssembly for BlockPoissonBulk {
+    fn assemble(
+        &mut self,
+        ctx: &SolverCtx<'_>,
+        e: ElemId,
+        _dt: f64,
+        _transient: bool,
+        local: &mut LocalSystem,
+    ) -> Result<(), SolverError> {
+        let p = ctx.params();
+        let (i, j) = (p.integer("block matrix row").unwrap_or(0), p.integer("block matrix column").unwrap_or(0));
+        // WRITE(str,'(A,I1,I1)'): one digit each.
+        if !(0..=9).contains(&i) || !(0..=9).contains(&j) {
+            return Err(SolverError::Unsupported("BlockPoissonAssembly: a block index past 9".into()));
+        }
+        let el = ctx.mesh.element(e);
+        let xyz = element_nodes(ctx.mesh, e);
+        let material = ctx.body_params(e).and_then(|b| b.material);
+        let cond = real(ctx, material, &format!("conductivity {i}{j}"), e)?;
+        let reaction = real(ctx, material, &format!("reaction {i}{j}"), e)?;
+        let source = if i == j { real(ctx, material, &format!("source {i}"), e)? } else { None };
+        let props = BulkProps { conductivity: cond.as_deref(), source: source.as_deref(), reaction: reaction.as_deref() };
+        self.0
+            .bulk(
+                Element { etype: el.etype, nodes: &xyz },
+                props,
+                &lagrange_basis(ctx)?,
+                &ElmerQuadrature,
+                ctx.log,
+                local,
+            )
+            .map_err(|err| SolverError::fatal("PoissonBulkAssembly", err.to_string()))
+    }
+}
+
 /// `PoissonAssembly.f90`'s `BoundaryAssembly`: `Flux`, `Coefficient` and
 /// `External` of the element's boundary condition (`GetBC`).
 #[derive(Default)]
