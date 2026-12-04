@@ -63,6 +63,8 @@ impl SolverCtx<'_> {
         // DefUtils.F90:6290: a linear solver with limits of its own (MPRGP)
         // gets the limit values instead.
         if p.logical("linear system limiter") == Some(true) {
+            let id = self.sim.slots[self.slot].variable.ok_or_else(|| SolverError::fatal(CALLER, "solver has no variable"))?;
+            self.contact_load_variable(id)?;
             self.populate_limiter_values()?;
             return Ok(Vec::new());
         }
@@ -102,30 +104,7 @@ impl SolverCtx<'_> {
         // CalculateLoads(Solver, Solver % Matrix, Var % Values, ...): A x - b
         // of the system as it is now, into `<var> Contact Load`, which has
         // the variable's dofs (and their components `<load> k`).
-        let load_name = normalize_key(&format!("{name} contact load"));
-        let load_id = match self.sim.vars.id(&load_name) {
-            Some(l) => l,
-            None => {
-                // Made with the variable (AddEquationBasics): its own
-                // permutation and size, before any CutFEM swap.
-                let (perm, len) = match self.cutfem_original() {
-                    Some((perm, len)) => (perm, len),
-                    None => {
-                        let v = self.sim.vars.by_id(id);
-                        (v.perm.clone(), v.values.len())
-                    }
-                };
-                let output = self.sim.vars.by_id(id).output;
-                let mut lv = Variable::new(&load_name, elmer_core::FieldKind::Nodal, dofs, perm, vec![0.0; len]);
-                lv.output = output;
-                if dofs > 1 {
-                    let comps: Vec<String> = (1..=dofs).map(|k| format!("{load_name} {k}")).collect();
-                    self.sim.vars.add_with_components(lv, &comps)?
-                } else {
-                    self.sim.vars.add(lv)?
-                }
-            }
-        };
+        let load_id = self.contact_load_variable(id)?;
         let temp = {
             let sys = self.sim.slots[self.slot].system.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "no system"))?;
             let x = &self.sim.vars.by_id(id).values;
@@ -267,6 +246,40 @@ impl SolverCtx<'_> {
             self.sim.slots[self.slot].limiter = Some(state);
         }
         Ok(fixed)
+    }
+
+    /// `<var> Contact Load`, made as AddEquationBasics makes it for `Apply
+    /// Limiter` (MainUtils.F90:2436): zero, with the variable's dofs,
+    /// permutation and output flag (here at its first use).
+    fn contact_load_variable(&mut self, id: crate::variable::VarId) -> Result<crate::variable::VarId, SolverError> {
+        let (name, dofs) = {
+            let v = self.sim.vars.by_id(id);
+            (v.name.clone(), v.dofs)
+        };
+        let load_name = normalize_key(&format!("{name} contact load"));
+        Ok(match self.sim.vars.id(&load_name) {
+            Some(l) => l,
+            None => {
+                // Made with the variable (AddEquationBasics): its own
+                // permutation and size, before any CutFEM swap.
+                let (perm, len) = match self.cutfem_original() {
+                    Some((perm, len)) => (perm, len),
+                    None => {
+                        let v = self.sim.vars.by_id(id);
+                        (v.perm.clone(), v.values.len())
+                    }
+                };
+                let output = self.sim.vars.by_id(id).output;
+                let mut lv = Variable::new(&load_name, elmer_core::FieldKind::Nodal, dofs, perm, vec![0.0; len]);
+                lv.output = output;
+                if dofs > 1 {
+                    let comps: Vec<String> = (1..=dofs).map(|k| format!("{load_name} {k}")).collect();
+                    self.sim.vars.add_with_components(lv, &comps)?
+                } else {
+                    self.sim.vars.add(lv)?
+                }
+            }
+        })
     }
 
     /// `PopulateLimiterValues(Solver)` (SolverBasics.F90:1169): for each
