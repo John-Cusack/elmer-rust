@@ -15,10 +15,18 @@
 //! c`, the 1sttime and 2ndtime `Source`) queues the write with
 //! [`LiveModel::assign`]; the solver that evaluated it applies the queue
 //! ([`crate::SolverCtx::apply_assignments`]).
+//!
+//! The Simulation section's constant reals are published with the fields,
+//! for a function that reads `ListGetConstReal(Model % Simulation, ...)`
+//! (a `res:` result another solver left). One that adds a result
+//! (`ListAddConstReal(Model % Simulation, ...)`) queues it with
+//! [`LiveModel::add_result`]; the simulation adds the queue to the section
+//! after the timestep size is evaluated and after every solver visit.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use elmer_core::MeshView;
+use elmer_core::{normalize_key, MeshView, ParamMap, Value};
 use elmer_expr::FieldLookup;
 
 use crate::variable::VariableStore;
@@ -30,6 +38,11 @@ pub struct LiveModel {
     vars: RwLock<VariableStore>,
     /// Whole-field writes queued by user functions, in call order.
     assigned: Mutex<Vec<(String, f64)>>,
+    /// The Simulation section's constant real scalars as last published,
+    /// with the results added since.
+    simulation: RwLock<BTreeMap<String, f64>>,
+    /// `res:` results added by user functions, in call order.
+    results: Mutex<Vec<(String, f64)>>,
 }
 
 impl LiveModel {
@@ -38,7 +51,57 @@ impl LiveModel {
             coords: (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect(),
             vars: RwLock::new(vars.values_snapshot()),
             assigned: Mutex::new(Vec::new()),
+            simulation: RwLock::new(BTreeMap::new()),
+            results: Mutex::new(Vec::new()),
         }
+    }
+
+    /// `ListGetConstReal(Model % Simulation, key, Found)` of a constant
+    /// real keyword (a `res:` result, say) as last published, or as a user
+    /// function added it since; `None` when the section has no such value.
+    pub fn simulation_real(&self, key: &str) -> Option<f64> {
+        self.simulation
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&normalize_key(key))
+            .copied()
+    }
+
+    /// Queues `ListAddConstReal(Model % Simulation, key, value)` for the
+    /// simulation to apply ([`crate::results::add_result`]); later reads
+    /// through [`simulation_real`](Self::simulation_real) see it at once.
+    pub fn add_result(&self, key: &str, value: f64) {
+        let k = normalize_key(key);
+        self.simulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(k.clone(), value);
+        self.results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((k, value));
+    }
+
+    /// The queued results, oldest first, leaving the queue empty.
+    pub(crate) fn take_results(&self) -> Vec<(String, f64)> {
+        std::mem::take(&mut *self.results.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Copies the Simulation section's constant real scalars; the results
+    /// still queued stay on top.
+    pub(crate) fn publish_simulation(&self, simulation: &ParamMap) {
+        let mut reals: BTreeMap<String, f64> = simulation
+            .0
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Value::Real { rows: 1, cols: 1, data } => data.first().map(|x| (k.clone(), *x)),
+                _ => None,
+            })
+            .collect();
+        for (k, v) in self.results.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            reals.insert(k.clone(), *v);
+        }
+        *self.simulation.write().unwrap_or_else(PoisonError::into_inner) = reals;
     }
 
     /// Queues `var % Values = value` and `var % PrevValues(:,:) = value`

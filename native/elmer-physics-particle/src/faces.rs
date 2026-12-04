@@ -2,6 +2,13 @@
 //! particle march uses it, and the robust segment tests of ParticleUtils.F90
 //! (`SegmentElementIntersection2`, `SegmentElementInside`) on top of
 //! `LineFaceIntersection2` (ElementGeometry.F90).
+//!
+//! Quadratic elements (306, 408, 409) have quadratic edges (203: the two
+//! corners, then the midside node), but the march only uses their corners:
+//! `LineFaceIntersection2` intersects with the straight line through the
+//! edge's first two nodes (`ElementCode / 100` corners), and the robust
+//! march's element centre and bounding box take all the element's nodes
+//! (`GetElementNOFNodes`), as [`element_nodes`] gives them.
 
 use std::collections::HashMap;
 
@@ -9,11 +16,13 @@ use elmer_core::{ElemId, MeshView};
 
 pub(crate) type V3 = [f64; 3];
 
-/// One edge: its two nodes in the order of the first element that met it,
-/// and its bulk parents (1-based element indexes, 0 for none).
+/// One edge: its two corner nodes in the order of the first element that
+/// met it, the midside node of a quadratic edge, and its bulk parents
+/// (1-based element indexes, 0 for none).
 #[derive(Clone, Debug)]
 pub(crate) struct Face {
     pub nodes: [u32; 2],
+    pub mid: Option<u32>,
     pub left: usize,
     pub right: usize,
 }
@@ -25,10 +34,12 @@ pub(crate) struct Faces {
 }
 
 impl Faces {
-    /// `FindMeshEdges2D`: element `k`'s edge `i` joins its nodes `i` and
-    /// `i + 1` (cyclically); an edge keeps the node order of the first
-    /// element with it, its `Left` is the first bulk element and its `Right`
-    /// the second. Bulk elements must be linear triangles or quadrilaterals.
+    /// `FindMeshEdges2D`: element `k`'s edge `i` joins its corners `i` and
+    /// `i + 1` (cyclically), with the midside node `corners + i` of a
+    /// quadratic element; an edge keeps the node order of the first element
+    /// with it, its `Left` is the first bulk element and its `Right` the
+    /// second. Bulk elements must be linear or quadratic triangles or
+    /// quadrilaterals (303, 306, 404, 408, 409).
     pub fn build(mesh: &dyn MeshView) -> Result<Faces, String> {
         let nb = mesh.n_bulk();
         let mut faces: Vec<Face> = Vec::new();
@@ -36,10 +47,12 @@ impl Faces {
         let mut of_element = Vec::with_capacity(nb);
         for t in 0..nb {
             let el = mesh.element(ElemId(t as u32));
-            let n = match el.etype.0 {
-                303 => 3,
-                404 => 4,
-                c => return Err(format!("bulk element type {c} (303 and 404 only)")),
+            let (n, quadratic) = match el.etype.0 {
+                303 => (3, false),
+                306 => (3, true),
+                404 => (4, false),
+                408 | 409 => (4, true),
+                c => return Err(format!("bulk element type {c} (303, 306, 404, 408 and 409 only)")),
             };
             let mut idx = Vec::with_capacity(n);
             for k in 0..n {
@@ -49,6 +62,7 @@ impl Faces {
                 let f = *hash.entry(key).or_insert_with(|| {
                     faces.push(Face {
                         nodes: [a, b],
+                        mid: quadratic.then(|| el.nodes[n + k]),
                         left: 0,
                         right: 0,
                     });
@@ -69,14 +83,16 @@ impl Faces {
 
 /// `AssignConstraints` (FindMeshEdges, MeshBasics.F90): the boundary
 /// element whose constraint each face takes, found among the faces of its
-/// first parent (left, else right) by its nodes; a later boundary element
-/// on the same face wins. Only two-node boundary elements match a face.
+/// first parent (left, else right) by its nodes (every node of the
+/// boundary element among the edge's, the midside node included); a later
+/// boundary element on the same face wins. Only line boundary elements
+/// (202, 203) match a face.
 pub(crate) fn boundary_of_faces(mesh: &dyn MeshView, faces: &Faces) -> Vec<Option<ElemId>> {
     let nb = mesh.n_bulk();
     let mut out = vec![None; faces.faces.len()];
     for t in nb..nb + mesh.n_boundary() {
         let el = mesh.element(ElemId(t as u32));
-        if el.etype.0 != 202 {
+        if el.etype.0 != 202 && el.etype.0 != 203 {
             continue;
         }
         let Some(parent) = el.parents.iter().flatten().next() else {
@@ -86,10 +102,10 @@ pub(crate) fn boundary_of_faces(mesh: &dyn MeshView, faces: &Faces) -> Vec<Optio
             continue;
         };
         for &f in of {
-            let fnodes = faces.faces[f].nodes;
+            let fc = &faces.faces[f];
             let mut found = 0;
             for k in el.nodes {
-                for l in fnodes {
+                for l in fc.nodes.into_iter().chain(fc.mid) {
                     if *k == l {
                         found += 1;
                     }
@@ -302,6 +318,88 @@ mod tests {
         let l = line_face_intersection2(face, [0.5, 0.5, 0.0], [1.5, 0.5, 0.0]).unwrap();
         assert!((l - 0.5).abs() < 1e-15);
         assert!(line_face_intersection2(face, [0.5, 0.0, 0.0], [0.5, 1.0, 0.0]).is_none());
+    }
+
+    /// The two squares as serendipity quadrilaterals (408), with a
+    /// quadratic boundary line (203) on the right side, given end first.
+    struct TwoQuads8;
+
+    const NODES8: [[f64; 3]; 13] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [0.5, 0.0, 0.0],
+        [1.0, 0.5, 0.0],
+        [0.5, 1.0, 0.0],
+        [0.0, 0.5, 0.0],
+        [1.5, 0.0, 0.0],
+        [2.0, 0.5, 0.0],
+        [1.5, 1.0, 0.0],
+    ];
+    const ELEMS8: [[u32; 8]; 2] = [[0, 1, 4, 3, 6, 7, 8, 9], [1, 2, 5, 4, 10, 11, 12, 7]];
+    const BOUNDARY8: [u32; 3] = [5, 2, 11];
+
+    impl MeshView for TwoQuads8 {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn n_nodes(&self) -> usize {
+            13
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            NODES8[node as usize]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            1
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            if e.0 == 2 {
+                return ElementRef {
+                    etype: ElementType(203),
+                    nodes: &BOUNDARY8,
+                    tag: 1,
+                    parents: [Some(ElemId(1)), None],
+                };
+            }
+            ElementRef {
+                etype: ElementType(408),
+                nodes: &ELEMS8[e.0 as usize],
+                tag: 1,
+                parents: [None, None],
+            }
+        }
+    }
+
+    /// Quadratic elements give the same edges as their corners, each with
+    /// its midside node; a 203 boundary line matches its edge.
+    #[test]
+    fn quadratic_quads_use_their_corners() {
+        let f = Faces::build(&TwoQuads8).unwrap();
+        let l = Faces::build(&TwoQuads).unwrap();
+        assert_eq!(f.faces.len(), 7);
+        assert_eq!(f.of_element, l.of_element);
+        for (a, b) in f.faces.iter().zip(&l.faces) {
+            assert_eq!((a.nodes, a.left, a.right), (b.nodes, b.left, b.right));
+        }
+        let shared = f.of_element[0][1];
+        assert_eq!(f.faces[shared].mid, Some(7));
+        let right = f.of_element[1][1];
+        assert_eq!(f.faces[right].nodes, [2, 5]);
+        let b = boundary_of_faces(&TwoQuads8, &f);
+        assert_eq!(b[right], Some(ElemId(2)));
+        assert_eq!(b.iter().flatten().count(), 1);
+        // The centre and the box of the march take all eight nodes.
+        assert!(segment_element_inside(&TwoQuads8, &f, 2, [1.5, 0.25, 0.0]));
+        assert!(!segment_element_inside(&TwoQuads8, &f, 1, [1.5, 0.25, 0.0]));
+        let (face, lambda) = segment_element_intersection2(&TwoQuads8, &f, 1, [0.5, 0.5, 0.0], [1.5, 0.5, 0.0]);
+        assert_eq!(face, Some(shared));
+        assert!((lambda - 0.5).abs() < 1e-15);
     }
 
     #[test]

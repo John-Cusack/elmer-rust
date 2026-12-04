@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use elmer_core::{MeshView, ParamMap};
+use elmer_core::{ElemId, MeshView, ParamMap, Params};
 use elmer_expr::{Udf, UdfRegistry};
 use elmer_solver::solver::procedure_of;
 use elmer_solver::{ElementAssembly, Model, Simulation, SolverFactory, SolverRegistry};
@@ -36,6 +36,7 @@ use crate::edge_element_test;
 use crate::edge_fe_interpolation;
 use crate::hooks::{PoissonBoundary, PoissonBulk};
 use crate::hrot;
+use crate::levelset;
 use crate::l2nd_derivatives;
 use crate::model_pde_handle;
 use crate::model_pde_splitted;
@@ -91,6 +92,12 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("KeywordCompare3", "RealVecFunctionTests", "FunB", |m| Udf::Node(keyword_compare::node_x_plus_y(m))),
     ("KeywordCompare3", "RealVecFunctionTests", "FunC", |_| Udf::Node(Arc::new(|_, x| x[0].powi(2) + x[1].powi(2)))),
     ("AdvDiffFCT", "InitDist", "InitDist", |m| Udf::Node(init_dist_fn(m))),
+    // `levelset1/InitSquare.f90` and `LevelsetFallingDrop/DropStuff.F90`'s
+    // initial level-set functions; `FrameVelo` reads and adds `res:`
+    // results through the live model.
+    ("levelset1", "InitSquare", "InitSquare", |m| Udf::Node(levelset::init_square_fn(m))),
+    ("LevelsetFallingDrop", "DropStuff", "InitCircle", |m| Udf::Node(levelset::init_circle_fn(m))),
+    ("LevelsetFallingDrop", "DropStuff", "FrameVelo", |m| Udf::Node(levelset::frame_velo_fn(m))),
     // `Source.F90` of the 2D mixed Poisson tests: zero, and the source of
     // the manufactured `u = 16 (x - x^2)(y - y^2)`.
     ("MixedPoisson2D", "Source", "SourceFun", |_| Udf::Node(Arc::new(|_, _| 0.0))),
@@ -164,13 +171,69 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
     ("RigidMeshMapperCatenary", "CatenaryCurve", "CatenaryCurve", |m, r| {
         Udf::Node(catenary::function(m, Arc::new(catenary::read(r))))
     }),
+    // `ParticleAdvectorZalesak/Zalesak.f90`: `Zalesak Lx` / `Zalesak Ly`.
+    ("ParticleAdvectorZalesak", "Zalesak", "InitZalesak", |m, r| {
+        let size = Arc::new(levelset::zalesak_size(&*m, r));
+        Udf::Node(levelset::init_zalesak_fn(m, size))
+    }),
+    ("ParticleAdvectorZalesak", "Zalesak", "RotateVeloX", |m, r| {
+        let size = Arc::new(levelset::zalesak_size(&*m, r));
+        Udf::Node(levelset::rotate_velo_fn(m, size, true))
+    }),
+    ("ParticleAdvectorZalesak", "Zalesak", "RotateVeloY", |m, r| {
+        let size = Arc::new(levelset::zalesak_size(&*m, r));
+        Udf::Node(levelset::rotate_velo_fn(m, size, false))
+    }),
 ];
+
+/// Fixtures that read the model's sections through `Model %
+/// CurrentElement` (its body's material): `(case, library, entry,
+/// builder)`, the builder given the simulation and its mesh.
+type ModelBuild = fn(&Simulation, &dyn MeshView) -> Udf;
+
+const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
+    // `levelset2/MyStuff.f90` and `LevelsetFallingDrop/DropStuff.F90`: the
+    // same `Viscosity`.
+    ("levelset2", "MyStuff", "Viscosity", viscosity_fixture),
+    ("LevelsetFallingDrop", "DropStuff", "Viscosity", viscosity_fixture),
+];
+
+/// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
+/// Viscosity` and `Levelset Bandwidth` (`ListGetConstReal`, 0 when
+/// missing) and the material of each element's body.
+fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView) -> Udf {
+    let model = &sim.model;
+    let materials = model
+        .materials
+        .iter()
+        .map(|m| {
+            Some(levelset::Step {
+                inside: m.real("inside viscosity").unwrap_or(0.0),
+                outside: m.real("outside viscosity").unwrap_or(0.0),
+                bandwidth: m.real("levelset bandwidth").unwrap_or(0.0),
+            })
+        })
+        .collect();
+    let nb = mesh.n_bulk();
+    let element_material = (0..nb + mesh.n_boundary())
+        .map(|t| {
+            let tag = mesh.element(ElemId(t as u32)).tag;
+            let body = if t < nb { model.body_of_tag(tag)? } else { model.boundary_body(tag)? };
+            let mat = model.bodies.get(body - 1)?.integer("material")?;
+            (mat >= 1).then(|| mat as usize - 1)
+        })
+        .collect();
+    Udf::Node(levelset::viscosity_fn(materials, element_material))
+}
 
 /// The `(library, entry)` pairs ported for `case`, empty when none are.
 pub fn procedures(case: &str) -> Vec<(&'static str, &'static str)> {
     let case = source_case(case);
     let plain = FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2));
-    plain.chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2))).collect()
+    plain
+        .chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
+        .chain(MODEL_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
+        .collect()
 }
 
 /// A new instance of the fixture `case` uses for `Procedure "library" "entry"`,
@@ -220,6 +283,11 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
             sim.backends.udfs.register_fortran(lib, entry, udf);
             n += 1;
         }
+    }
+    for (_, lib, entry, build) in MODEL_FIXTURES.iter().filter(|f| f.0 == c) {
+        let udf = build(sim, mesh);
+        sim.backends.udfs.register_fortran(lib, entry, udf);
+        n += 1;
     }
     n
 }

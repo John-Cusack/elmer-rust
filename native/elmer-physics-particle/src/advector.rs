@@ -22,7 +22,7 @@
 //! Elemental`, release schedules, initialisation masks, `Particle Speed
 //! Constant`, `Source Time Correction`, unisotropic Courant numbers, a
 //! constant step set by `Timestep Distance` or `Timestep Courant Number`,
-//! `Particle Tangent` and `Particle Interact` boundaries, dummy arguments of
+//! `Particle Interact` boundaries, dummy arguments of
 //! the path integral sources, `Interface Nodes`, 3-D meshes and more than
 //! one partition. `ParticleInformation` and `ParticleStatusCount` only print
 //! and are not ported.
@@ -465,10 +465,8 @@ impl Solver for ParticleAdvector {
         }
         let model = &ctx.sim.model;
         for bc in &model.boundary_conditions {
-            for k in ["particle tangent", "particle interact"] {
-                if flag(bc, k) {
-                    return Err(unsupported(&format!("the boundary condition {k}")));
-                }
+            if flag(bc, "particle interact") {
+                return Err(unsupported("the boundary condition particle interact"));
             }
         }
         let fixed = model
@@ -569,13 +567,20 @@ impl ParticleAdvector {
         let faces = Faces::build(ctx.mesh).map_err(|m| unsupported(&m))?;
         self.face_bcs = boundary_of_faces(ctx.mesh, &faces)
             .into_iter()
-            .map(|b| match b.and_then(|e| ctx.bc_params(e)) {
-                Some(bc) if flag(bc, "particle outlet") => FaceBc::Outlet,
-                Some(bc) if flag(bc, "particle wall") => FaceBc::Wall,
-                Some(bc) if flag(bc, "particle reflect") => FaceBc::Reflect,
-                _ => FaceBc::None,
+            .map(|b| {
+                Ok(match b.and_then(|e| Some((e, ctx.bc_params(e)?))) {
+                    Some((_, bc)) if flag(bc, "particle outlet") => FaceBc::Outlet,
+                    Some((_, bc)) if flag(bc, "particle wall") => FaceBc::Wall,
+                    Some((_, bc)) if flag(bc, "particle reflect") => FaceBc::Reflect,
+                    // The normal of the boundary line, turned away from its
+                    // parent as the face's `NormalVector( ..., Check=.TRUE. )`.
+                    Some((e, bc)) if flag(bc, "particle tangent") => {
+                        FaceBc::Tangent(elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [0.0, 0.0])?)
+                    }
+                    _ => FaceBc::None,
+                })
             })
-            .collect();
+            .collect::<Result<_, SolverError>>()?;
         self.faces = Some(faces);
         self.dt_sign = 1.0;
         Ok(())
