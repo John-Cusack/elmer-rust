@@ -23,7 +23,7 @@
 //!
 //! Serial only, linear elements only.
 
-use elmer_assembly::{create_system, PermOptions};
+use elmer_assembly::{build_perm_with_ndeg, create_matrix, PermOptions};
 use elmer_core::{CsrMatrix, ElemId, ElementType, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::metric::MetricStatus;
 use elmer_fe::quadrature::gauss_points;
@@ -124,7 +124,10 @@ fn normal(code: u16, x: &[[f64; 3]]) -> Result<[f64; 3], MagnetoError> {
 
 impl Jfix {
     /// Phase 1 for the active bulk elements `active` of the solver section `sp`.
-    pub(crate) fn setup(case: &Case, sp: &ParamMap, active: &[usize]) -> Result<Self, MagnetoError> {
+    /// `ndeg` is the size of the AV variable's `Perm` (nodes and edges),
+    /// which `JfixPotentialSolver` gives its own `Perm`: `CreateMatrix`
+    /// then keeps the element order even when every node is used.
+    pub(crate) fn setup(case: &Case, sp: &ParamMap, active: &[usize], ndeg: usize) -> Result<Self, MagnetoError> {
         let ns = namespace(sp);
         for k in REFUSED {
             if matches!(ns.get(k), Some(v) if *v != Value::Logical(false)) {
@@ -144,9 +147,10 @@ impl Jfix {
             optimize_bandwidth: true,
             use_optimized_always: ns.logical("optimize bandwidth use always").unwrap_or(false),
         };
-        let sys = create_system(mesh, &|e: ElemId| is_active.get(e.0 as usize).copied().unwrap_or(false), opts, 1);
-        let perm = sys.perm.perm;
-        let mut a = sys.matrix;
+        let act = |e: ElemId| is_active.get(e.0 as usize).copied().unwrap_or(false);
+        let (p, _) = build_perm_with_ndeg(mesh, &act, opts, ndeg);
+        let mut a = create_matrix(mesh, &act, &p, 1);
+        let perm = p.perm;
         let n = a.nrows;
 
         // `JfixBulkAssembly`: the nodal Laplacian.
