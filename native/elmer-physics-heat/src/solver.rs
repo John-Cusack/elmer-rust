@@ -13,7 +13,7 @@ use elmer_core::{
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::condense::{condensate_p, condensate_p_transient};
-use crate::info_vec::ElementInfoVec;
+use elmer_fe::ElementInfoVec;
 use crate::material::{
     Conductivity, HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, Stabilization,
 };
