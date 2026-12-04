@@ -79,3 +79,26 @@ fn post_file_and_scalars_file_hacks_see_existing_solvers() {
     elmer_sif::complete::complete_run(&mut run, "contract.sif").unwrap();
     assert_eq!(run.solvers.len(), 3, "a non-VTU ResultOutputSolver gets the VTU one added");
 }
+
+/// `CompleteModelKeywords`: a mortar slave hands its normal-tangential and
+/// normals keywords to the master boundary condition it names.
+#[test]
+fn mortar_slave_keywords_reach_the_master_bc() {
+    let mut run = parse_body(
+        "Header\n  Mesh DB \".\" \"m\"\nEnd\nBoundary Condition 1\n  Mortar BC = 2\n  Normal-Tangential Velocity = True\n  Rotational Normals = Logical True\n  Velocity 1 = 0.0\nEnd\n\
+         Boundary Condition 2\n  Name = \"master\"\nEnd\n\
+         Boundary Condition 3\n  Contact BC = 9\n  Mass Consistent Normals = True\nEnd\n",
+    );
+    elmer_sif::complete::complete_run(&mut run, "contract.sif").unwrap();
+    let bc = |id: u32| run.bcs.iter().find(|b| b.id == id).unwrap();
+    let logical = |id: u32, k: &str| match bc(id).get(k).map(|e| &e.value) {
+        Some(elmer_sif::Value::Logical(b)) => Some(*b),
+        _ => None,
+    };
+    assert_eq!(logical(2, "normal-tangential velocity"), Some(true));
+    assert_eq!(logical(2, "rotational normals"), Some(true));
+    assert!(bc(2).get("velocity 1").is_none());
+    assert!(bc(2).get("mortar bc").is_none());
+    // A master number past the last boundary condition is skipped.
+    assert!(run.bcs.iter().filter(|b| b.get("mass consistent normals").is_some()).count() == 1);
+}
