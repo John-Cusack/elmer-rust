@@ -89,6 +89,16 @@ pub trait SolverDofs: Send + Sync {
     fn n_edges(&self) -> usize {
         0
     }
+    /// `Element % FaceIndexes` of element `e` (0-based global faces, in
+    /// Elmer's face order) with each face's `NodeIndexes`; `None` when the
+    /// mesh has no faces or the element none.
+    fn element_faces(&self, _e: ElemId) -> Option<Vec<(u32, Vec<u32>)>> {
+        None
+    }
+    /// `Mesh % NumberOfFaces` (0 without faces).
+    fn n_faces(&self) -> usize {
+        0
+    }
     /// `Find_Face(Mesh, Parent, Element)` of boundary element `e`, parent
     /// `Left` else `Right`: the mesh face's `NodeIndexes` and its 0-based
     /// global `EdgeIndexes`. `None` when the mesh has no faces.
