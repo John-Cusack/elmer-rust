@@ -323,21 +323,8 @@ impl Solver for WhitneyAv {
         if !self.harmonic {
             slot.params.insert("Norm Permutation", Value::Integer(vec![n_nodes as i32 + 1]));
         }
-        // `VariableAddVector(..., 'Jfix', 1, fixpot, Perm)` at the first
-        // solve, then its values.
         if let Some((jperm, jvalues)) = jfix {
-            match ctx.sim.vars.id("jfix") {
-                Some(j) => {
-                    let v = ctx.sim.vars.by_id_mut(j);
-                    v.values = jvalues;
-                    v.values_changed = true;
-                }
-                None => {
-                    let perm: Arc<[u32]> = jperm.into();
-                    let v = elmer_solver::Variable::new("Jfix", elmer_core::FieldKind::Nodal, 1, Some(perm), jvalues);
-                    ctx.sim.vars.add_with_components(v, &[])?;
-                }
-            }
+            store_jfix(ctx, jperm, jvalues)?;
         }
         debug_assert!(node_slot.iter().all(|&s| s == NO_DOF || (s as usize) < n_nodal));
         ctx.nonlinear_change()?;
@@ -392,4 +379,22 @@ fn material_magnetization(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]
         }
     }
     Ok(out)
+}
+
+/// `VariableAddVector(..., 'Jfix', 1, fixpot, Perm)` at the first solve,
+/// then its values.
+pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, perm: Vec<u32>, values: Vec<f64>) -> Result<(), SolverError> {
+    match ctx.sim.vars.id("jfix") {
+        Some(j) => {
+            let v = ctx.sim.vars.by_id_mut(j);
+            v.values = values;
+            v.values_changed = true;
+        }
+        None => {
+            let perm: Arc<[u32]> = perm.into();
+            let v = elmer_solver::Variable::new("Jfix", elmer_core::FieldKind::Nodal, 1, Some(perm), values);
+            ctx.sim.vars.add_with_components(v, &[])?;
+        }
+    }
+    Ok(())
 }
