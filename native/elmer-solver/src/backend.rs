@@ -407,6 +407,22 @@ pub type IterativeMatrixFactory =
 pub type DirectFactory = fn(&ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError>;
 pub type PrecondFactory =
     fn(&ParamMap, &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f64> + Send>, SolverError>;
+/// A `Linear System Complex` solve across the ranks of a partitioned run
+/// (`ParallelIter` of a complex matrix). It takes the section, this rank's
+/// interleaved real matrix (`(re, -im)` in row `2i`), its `PrecValues` (same
+/// pattern) when the solver has any, the matrix's `ndeg`, the rhs and the
+/// solution (local dofs, interleaved) and whether to start from zero. It
+/// scales, solves and back-scales as `SolveLinearSystem` does.
+pub type ComplexParallelSolve = fn(
+    &ParamMap,
+    &mut CsrMatrix<f64>,
+    Option<&[f64]>,
+    usize,
+    &mut [f64],
+    &mut [f64],
+    bool,
+    &dyn elmer_core::Logger,
+) -> Result<bool, SolverError>;
 
 /// Linear-system dispatch by keyword. Keys are normalised method names:
 /// `Linear System Iterative Method` (`bicgstab`, `cg`, `gmres`, ...),
@@ -420,6 +436,7 @@ pub struct LinearSolverRegistry {
     iterative_default: Option<IterativeFactory>,
     direct: BTreeMap<String, DirectFactory>,
     precond: BTreeMap<String, PrecondFactory>,
+    complex_parallel: Option<ComplexParallelSolve>,
 }
 
 /// Preconditioners IterSolve knows (IterSolve.F90:1074-1093) that are not
@@ -465,6 +482,16 @@ impl LinearSolverRegistry {
 
     pub fn register_precond(&mut self, name: &str, f: PrecondFactory) {
         self.precond.insert(normalize_key(name), f);
+    }
+
+    /// The partitioned run's complex solve; without one a complex system in
+    /// parallel is refused.
+    pub fn set_complex_parallel(&mut self, f: ComplexParallelSolve) {
+        self.complex_parallel = Some(f);
+    }
+
+    pub fn complex_parallel(&self) -> Option<ComplexParallelSolve> {
+        self.complex_parallel
     }
 
     /// Picks the solver the section asks for. `Linear System Solver` is

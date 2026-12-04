@@ -3345,11 +3345,13 @@ pub(crate) fn solve_linear(
     let complex = p.logical("linear system complex") == Some(true)
         && p.logical("linear system skip complex") != Some(true);
     // The complex solves below are rank-local: in parallel each partition
-    // would solve its own piece alone. elmer-mpi-run refuses a section that
-    // sets `Linear System Complex`; this catches a solver that sets it in its
-    // `_Init` (HelmholtzSolve).
+    // would solve its own piece alone. A partitioned run supplies its own
+    // complex solve (`ParallelIter`); without one the system is refused.
     if complex && comm.size() > 1 {
-        return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
+        let Some(solve) = linear.complex_parallel() else {
+            return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
+        };
+        return solve(p, matrix, block.prec_values, block.ndeg, b, x, nullify, log);
     }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
@@ -3407,9 +3409,13 @@ pub(crate) fn solve_linear(
         if nullify {
             xc.iter_mut().for_each(|v| *v = num_complex::Complex64::new(0.0, 0.0));
         }
-        // CRS_ComplexMatrixVectorMultiply's default branch (no dense block:
-        // `A % ndeg` not an even number above 2) is Elmer's product.
-        let elmer_product = !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
+        // IterSolver's complex product: CRS_BlockComplexMatrixVectorMultiply
+        // on the block view (`Linear System Block CRS`, on by default), which
+        // is CRS_ComplexMatrixVectorMultiply's default branch bit for bit
+        // whatever `A % ndeg` is. Without the view that routine takes a dense
+        // block branch for an even `ndeg` above 2, which is not ported.
+        let block_crs = p.logical("linear system block crs") != Some(false);
+        let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
         let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true);
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));

@@ -426,38 +426,55 @@ fn solve_complex_op(
             Ok(())
         }
         "iterative" => {
-            let m = p
-                .string("linear system iterative method")
-                .map(normalize_key)
-                .unwrap_or_else(|| "bicgstab".into());
-            let mut solver: Box<dyn IterativeSolver<Complex64>> = match m.as_str() {
-                // IterSolve.F90:753: "The complex BiCGStab2 does not convince,
-                // use BiCGStabl instead" (its `BiCGstabl polynomial degree`,
-                // 2 by default).
-                "bicgstabl" | "bicgstab2" | "gcr" | "idrs" => {
-                    let cfg = IterMethodsConfig::from_params(p)?;
-                    match m.as_str() {
-                        "bicgstabl" | "bicgstab2" => Box::new(BiCgStabL::<Complex64>::new(&cfg)),
-                        "gcr" => Box::new(Gcr::<Complex64>::new(&cfg)),
-                        _ => Box::new(Idrs::<Complex64>::new(&cfg)),
-                    }
-                }
-                "jacobi" | "richardson" | "sgs" => {
-                    return Err(SolverError::Unsupported(format!("complex iterative method {m}")))
-                }
-                _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
-            };
-            // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
-            let precond = complex_precond(p, prec.unwrap_or(a), log)?;
             if elmer_product {
-                solver.solve(&crate::matvec::ElmerComplexMatvec(a), &*precond, b, x, comm)?;
+                solve_complex_iterative(p, &crate::matvec::ElmerComplexMatvec(a), prec.unwrap_or(a), b, x, log, comm)
             } else {
-                solver.solve(a, &*precond, b, x, comm)?;
+                solve_complex_iterative(p, a, prec.unwrap_or(a), b, x, log, comm)
             }
-            Ok(())
         }
         other => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
     }
+}
+
+/// IterSolve's complex Krylov solve of `op x = b`, preconditioned by the
+/// section's preconditioner built from `prec_src` (`A % PrecValues` when
+/// present, else the matrix). The inner products reduce through `comm`, so
+/// a partitioned run passes its split operator on owned dofs
+/// (`SParCMatrixVector`, `SParCDotProd`, `SParCNorm`).
+pub fn solve_complex_iterative(
+    p: &ParamMap,
+    op: &dyn elmer_core::LinearOperator<Complex64>,
+    prec_src: &CsrMatrix<Complex64>,
+    b: &[Complex64],
+    x: &mut [Complex64],
+    log: &dyn elmer_core::Logger,
+    comm: &dyn Communicator,
+) -> Result<(), SolverError> {
+    let m = p
+        .string("linear system iterative method")
+        .map(normalize_key)
+        .unwrap_or_else(|| "bicgstab".into());
+    let mut solver: Box<dyn IterativeSolver<Complex64>> = match m.as_str() {
+        // IterSolve.F90:753: "The complex BiCGStab2 does not convince,
+        // use BiCGStabl instead" (its `BiCGstabl polynomial degree`,
+        // 2 by default).
+        "bicgstabl" | "bicgstab2" | "gcr" | "idrs" => {
+            let cfg = IterMethodsConfig::from_params(p)?;
+            match m.as_str() {
+                "bicgstabl" | "bicgstab2" => Box::new(BiCgStabL::<Complex64>::new(&cfg)),
+                "gcr" => Box::new(Gcr::<Complex64>::new(&cfg)),
+                _ => Box::new(Idrs::<Complex64>::new(&cfg)),
+            }
+        }
+        "jacobi" | "richardson" | "sgs" => {
+            return Err(SolverError::Unsupported(format!("complex iterative method {m}")))
+        }
+        _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
+    };
+    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
+    let precond = complex_precond(p, prec_src, log)?;
+    solver.solve(op, &*precond, b, x, comm)?;
+    Ok(())
 }
 
 fn complex_precond(
@@ -512,7 +529,7 @@ fn complex_precond(
 /// `(re, -im)` of each complex entry, CRSMatrix.F90's complex routines):
 /// entry `(i, j)` is `A(2i, 2j) - i A(2i, 2j+1)`; the vectors pair
 /// `(v(2i), v(2i+1))`.
-pub(crate) fn to_complex(a: &CsrMatrix<f64>) -> Result<CsrMatrix<Complex64>, SolverError> {
+pub fn to_complex(a: &CsrMatrix<f64>) -> Result<CsrMatrix<Complex64>, SolverError> {
     if !a.nrows.is_multiple_of(2) {
         return Err(SolverError::fatal("SolveLinearSystem", "complex system with an odd number of rows"));
     }
@@ -589,7 +606,7 @@ pub(crate) fn to_interleaved(c: &CsrMatrix<Complex64>) -> CsrMatrix<f64> {
     a
 }
 
-pub(crate) fn pair_up(v: &[f64]) -> Vec<Complex64> {
+pub fn pair_up(v: &[f64]) -> Vec<Complex64> {
     v.as_chunks::<2>().0.iter().map(|&[re, im]| Complex64::new(re, im)).collect()
 }
 

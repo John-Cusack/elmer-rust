@@ -15,12 +15,20 @@ pub(crate) fn dot<T: IterScalar>(comm: &dyn Communicator, x: &[T], y: &[T]) -> T
     T::from_parts(buf[0], buf[1])
 }
 
-/// Euclidean norm (`dnrm2` / `dznrm2`).
+/// Euclidean norm (`dnrm2` / `dznrm2`). In parallel `SParNorm` /
+/// `SParCNorm`: the local sum of the squared components, then the global
+/// sum.
 pub(crate) fn nrm2<T: IterScalar>(comm: &dyn Communicator, x: &[T]) -> f64 {
     let mut s = 0.0;
-    for v in x {
-        let a = v.abs();
-        s += a * a;
+    if comm.size() > 1 {
+        for v in x {
+            s = s + v.re() * v.re() + v.im() * v.im();
+        }
+    } else {
+        for v in x {
+            let a = v.abs();
+            s += a * a;
+        }
     }
     let mut buf = [s];
     comm.sum_f64(&mut buf);
