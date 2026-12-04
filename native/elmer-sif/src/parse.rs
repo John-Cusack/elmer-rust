@@ -592,8 +592,10 @@ impl Parser {
                 }
                 "logical" => {
                     self.check_keyword(section, name, KwType::Logical, &chunk_tok, free_names)?;
-                    let v = rest_starts_with(&rest, "true") || rest.starts_with('1');
-                    let f = rest_starts_with(&rest, "false") || rest.starts_with('0');
+                    // SEQL(str, 'true'): a plain prefix, so "trues" reads as true.
+                    let seql = |w: &str| rest.get(..w.len()).is_some_and(|p| p.eq_ignore_ascii_case(w));
+                    let v = seql("true") || rest.starts_with('1');
+                    let f = seql("false") || rest.starts_with('0');
                     if !v && !f {
                         return Err(self.err(
                             &chunk_tok,
@@ -1187,6 +1189,21 @@ mod tests {
         // And so are `Simulation 1` and `Constants 1`.
         assert_eq!(r.runs[0].simulation.as_ref().map(|s| s.entries.len()), Some(1));
         assert_eq!(r.runs[0].constants.as_ref().map(|s| s.entries.len()), Some(1));
+    }
+
+    #[test]
+    fn logical_values_are_a_prefix_match() {
+        // SEQL(str, 'true'): BlockPoisson3 has `Additive Namespaces = Logical Trues`.
+        let sif = format!(
+            "{}Simulation\nAdditive Namespaces = Logical Trues\nMy Flag = Logical Falsely\nOther Flag = Logical 1x\nEnd\n",
+            "Header\nMesh DB \".\" \"m\"\nEnd\n"
+        );
+        let r = parse_text(&sif).unwrap().sif;
+        let e = &r.runs[0].simulation.as_ref().unwrap().entries;
+        let vals: Vec<_> = e.iter().map(|x| x.value.clone()).collect();
+        assert!(matches!(vals[..], [Value::Logical(true), Value::Logical(false), Value::Logical(true)]));
+        let bad = format!("{}Simulation\nAdditive Namespaces = Logical yes\nEnd\n", header());
+        assert!(parse_text(&bad).is_err());
     }
 
     #[test]
