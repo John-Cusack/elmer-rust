@@ -121,32 +121,14 @@ pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, Stri
 
 /// [`load`], as a mesh the run can move to (`SwapMesh`).
 pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView + Send + Sync>, String> {
-    // `Coordinate Scaling` (LoadMesh2): a vector scales coordinate i by
-    // `Wrk(j,1)`, `j = MIN(i, SIZE(Wrk,1))`, for the mesh's dimensions.
+    // `Coordinate Scaling`: a constant scales at read; a vector is applied
+    // after the mapping below, as `MapCoordinates` does.
     let (scale, per_axis) = match simulation.get("coordinate scaling") {
         None => (1.0, None),
         Some(Value::Real { data, .. }) if data.len() > 1 => (1.0, Some(data.clone())),
         Some(_) => (simulation.real("coordinate scaling").ok_or("Coordinate Scaling is not a constant")?, None),
     };
     let mut mesh = FileMesh::read(dir, 3, scale)?;
-    if let Some(wrk) = per_axis {
-        // Mesh % MeshDim: the largest element dimension.
-        let dim = mesh.elems[..mesh.n_bulk]
-            .iter()
-            .map(|e| match e.etype.family() {
-                1 => 0,
-                2 => 1,
-                3 | 4 => 2,
-                _ => 3,
-            })
-            .max()
-            .unwrap_or(0);
-        for c in &mut mesh.coords {
-            for (i, x) in c.iter_mut().enumerate().take(dim) {
-                *x *= wrk[i.min(wrk.len() - 1)];
-            }
-        }
-    }
     // `MapCoordinates` (MeshLoad.F90:558): `Coordinate Mapping` permutes
     // the coordinate arrays.
     if let Some(Value::Integer(m)) = simulation.get("coordinate mapping") {
@@ -162,6 +144,30 @@ pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView
             for c in &mut mesh.coords {
                 let o = *c;
                 *c = [o[m[0] as usize - 1], o[m[1] as usize - 1], o[m[2] as usize - 1]];
+            }
+        }
+    }
+    // `MapCoordinates` (MeshLoad.F90:620) with a vector `Coordinate
+    // Scaling`: after the mapping, `SetMeshDimension`'s `MaxDim` (the last
+    // axis along which the nodes are not all equal); `CoordScale(i) =
+    // Wrk(MIN(i, SIZE(Wrk)))` for `i <= MaxDim`, else 1; x is scaled
+    // always, y when `MaxDim > 1`, z when `MaxDim > 2`.
+    if let Some(wrk) = per_axis {
+        let max_dim = match mesh.coords.first() {
+            Some(&c0) => (0..3).rev().find(|&i| mesh.coords.iter().any(|c| c[i] != c0[i])).map_or(0, |i| i + 1),
+            None => 0,
+        };
+        let mut cs = [1.0; 3];
+        for (i, f) in cs.iter_mut().enumerate().take(max_dim) {
+            *f = wrk[i.min(wrk.len() - 1)];
+        }
+        for c in &mut mesh.coords {
+            c[0] *= cs[0];
+            if max_dim > 1 {
+                c[1] *= cs[1];
+            }
+            if max_dim > 2 {
+                c[2] *= cs[2];
             }
         }
     }
@@ -206,20 +212,24 @@ pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView
 mod tests {
     use super::*;
 
-    /// `Coordinate Scaling(3) = 2 1 0` on a 2-D mesh scales x by 2 and
-    /// leaves y (and z, beyond the mesh dimension) alone.
+    /// `Coordinate Scaling(3) = 2 1 0` scales x by 2 and y by 1; z, the
+    /// same at every node, is beyond `MaxDim` and stays. With a varying z
+    /// it is scaled (by 0).
     #[test]
     fn coordinate_scaling_vector_scales_each_axis() {
         let dir = std::env::temp_dir().join(format!("elmer-run-scaling-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mesh.header"), "4 1 0\n1\n404 1\n").unwrap();
-        std::fs::write(dir.join("mesh.nodes"), "1 -1 0 0 0\n2 -1 1 0 0\n3 -1 1 2 0.5\n4 -1 0 2 0\n").unwrap();
+        std::fs::write(dir.join("mesh.nodes"), "1 -1 0 0 0.5\n2 -1 1 0 0.5\n3 -1 1 2 0.5\n4 -1 0 2 0.5\n").unwrap();
         std::fs::write(dir.join("mesh.elements"), "1 1 404 1 2 3 4\n").unwrap();
         std::fs::write(dir.join("mesh.boundary"), "").unwrap();
         let mut sim = ParamMap::new();
         sim.insert("Coordinate Scaling", Value::Real { rows: 3, cols: 1, data: vec![2.0, 1.0, 0.0] });
         let mesh = load(&dir, &sim).unwrap();
         assert_eq!(mesh.coord(2), [2.0, 2.0, 0.5]);
+        std::fs::write(dir.join("mesh.nodes"), "1 -1 0 0 0\n2 -1 1 0 0\n3 -1 1 2 0.5\n4 -1 0 2 0\n").unwrap();
+        let mesh = load(&dir, &sim).unwrap();
+        assert_eq!(mesh.coord(2), [2.0, 2.0, 0.0]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
