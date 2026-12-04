@@ -116,6 +116,11 @@ impl MeshView for FileMesh {
 /// `elmer-run`'s `MeshLoader`: the mesh DB in `dir` with `Coordinate
 /// Scaling` applied, refusing element types `elmer-fe` does not define.
 pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, String> {
+    load_shared(dir, simulation).map(|m| m as Box<dyn MeshView>)
+}
+
+/// [`load`], as a mesh the run can move to (`SwapMesh`).
+pub fn load_shared(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView + Send + Sync>, String> {
     let scale = match simulation.get("coordinate scaling") {
         None => 1.0,
         Some(_) => simulation.real("coordinate scaling").ok_or("Coordinate Scaling is not a constant")?,

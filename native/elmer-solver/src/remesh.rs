@@ -100,7 +100,7 @@ pub type MeshWriterFactory =
 
 /// Reads an Elmer mesh directory the way the runner reads its first mesh
 /// (`LoadMesh2` of `External_ReMesh`).
-pub type MeshLoader = Box<dyn FnMut(&std::path::Path) -> Result<Box<dyn MeshView>, SolverError>>;
+pub type MeshLoader = Box<dyn FnMut(&std::path::Path) -> Result<Box<dyn MeshView + Send + Sync>, SolverError>>;
 
 /// The run's adaptive-mesh state.
 #[derive(Default)]
@@ -166,15 +166,16 @@ impl Simulation {
         self.adaptive.pending.is_some()
     }
 
-    /// Checks that the run can move to another mesh at all.
-    fn check_swappable(&self, comm: &dyn Communicator) -> Result<(), SolverError> {
+    /// Checks that the run can move to another mesh at all; a transient or
+    /// scanning run only without interpolation (its fields start afresh).
+    fn check_swappable(&self, interpolate: bool, comm: &dyn Communicator) -> Result<(), SolverError> {
         if !self.meshes.is_empty() {
             return Err(unsupported("solver-specific meshes"));
         }
         if comm.size() > 1 {
             return Err(unsupported("more than one partition"));
         }
-        if self.is_transient() || self.is_scanning() {
+        if interpolate && (self.is_transient() || self.is_scanning()) {
             return Err(unsupported("a transient or scanning run"));
         }
         // Periodic assembly is refused by the runner, which installs it.
@@ -208,31 +209,40 @@ impl Simulation {
     /// projector). Variables only the old mesh had get the identity
     /// permutation, as RefineMesh's `VariableAdd` without a `Perm` gives
     /// them; their norm (and the solvers') is that of the interpolated
-    /// values, as RefineMesh sets it.
+    /// values, as RefineMesh sets it. Without `interpolate` (SwapMesh of a
+    /// run that is not transient) the slots' fields start from zero on the
+    /// new mesh and the old mesh's other fields are dropped with it.
     pub fn swap_mesh(
         &mut self,
         old: &dyn MeshView,
         new: &dyn MeshView,
+        interpolate: bool,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
-        self.check_swappable(comm)?;
-        let opts = InterpOptions::from_params(&self.model.simulation, None);
-        let loc = Locator::new(old, opts)
-            .map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?;
-        let fe = self
-            .backends
-            .fe
-            .as_ref()
-            .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
-        let extras = Extras {
-            body_mask: None,
-            new_mask_perm: None,
-            old_dg: None,
-            new_dg: None,
+        self.check_swappable(interpolate, comm)?;
+        let projector = if interpolate {
+            let opts = InterpOptions::from_params(&self.model.simulation, None);
+            let loc = Locator::new(old, opts)
+                .map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?;
+            let fe = self
+                .backends
+                .fe
+                .as_ref()
+                .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
+            let extras = Extras {
+                body_mask: None,
+                new_mask_perm: None,
+                old_dg: None,
+                new_dg: None,
+            };
+            Some(
+                build_projector(&loc, new, fe.basis.as_ref(), &extras, log)
+                    .map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?,
+            )
+        } else {
+            None
         };
-        let projector = build_projector(&loc, new, fe.basis.as_ref(), &extras, log)
-            .map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?;
 
         // The new store keeps the globals; the slots rebuild their fields.
         let old_vars = std::mem::replace(&mut self.vars, VariableStore::new());
@@ -294,6 +304,10 @@ impl Simulation {
                 }
             }
         }
+        let Some(projector) = projector else {
+            self.adaptive.pending_var = None;
+            return Ok(());
+        };
         // Every old nodal field onto the new mesh, component by component.
         let n_new = new.n_nodes();
         let transfer = std::mem::take(&mut self.adaptive.transfer);
