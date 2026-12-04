@@ -79,6 +79,10 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     if !harmonic && transient {
         params.insert("Use Global Mass Matrix", Value::Logical(true));
     }
+    // `ListAddNewString(SolverParams, 'Variable', 'AV')`.
+    if !harmonic && params.get("variable").is_none() {
+        params.insert("Variable", Value::Str("AV".into()));
+    }
     if params.get("element").is_some() {
         return;
     }
