@@ -17,7 +17,7 @@
 //! * the preconditioner factors the inside block (`PrecValues` when the
 //!   solver has them), as in serial.
 
-use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap};
+use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap, Params};
 use elmer_dist::{rhs_round_trip, scaling_round_trip, DistCsr, DofLayout, Exchange};
 use elmer_solver::elmer_eigen::Complex64;
 use elmer_solver::linsys::{pair_up, solve_complex_iterative, to_complex};
