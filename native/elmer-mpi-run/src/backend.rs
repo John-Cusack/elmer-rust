@@ -254,6 +254,7 @@ pub fn linear_registry() -> LinearSolverRegistry {
     for k in 0..=9 {
         r.register_precond(&format!("ilu{k}"), unused_precond);
     }
+    r.set_complex_parallel(crate::complex::complex_solve);
     r
 }
 

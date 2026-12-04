@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod complex;
 pub mod context;
 pub mod edges;
 pub mod eigen;

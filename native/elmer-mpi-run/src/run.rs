@@ -117,7 +117,7 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
             return Err(unsupported(format!("Solver {id}: Element (bubble, edge or DG elements)")));
         }
-        for key in ["linear system complex", "coupled solver", "block solver", "monolithic slave"] {
+        for key in ["coupled solver", "block solver", "monolithic slave"] {
             if p.logical(key) == Some(true) {
                 return Err(unsupported(format!("Solver {id}: {key} in parallel")));
             }

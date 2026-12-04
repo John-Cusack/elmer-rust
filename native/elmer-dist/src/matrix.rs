@@ -256,6 +256,19 @@ impl DistCsr {
         self.inside.nrows
     }
 
+    /// The interface blocks, in the order [`matvec`](Self::matvec) sends
+    /// them: `(row owner, row_ptr, owned columns, values)`, the rows in the
+    /// order the owner adds them up.
+    pub fn interface_blocks(&self) -> impl Iterator<Item = (usize, &[usize], &[u32], &[f64])> + '_ {
+        self.send_if.iter().map(|b| (b.rank, &b.row_ptr[..], &b.cols[..], &b.vals[..]))
+    }
+
+    /// `(rank, owned positions)`: where each neighbour's partial sums land,
+    /// in the order [`matvec`](Self::matvec) receives and adds them.
+    pub fn interface_positions(&self) -> &[(usize, Vec<u32>)] {
+        &self.recv_if
+    }
+
     /// Ranks this one sends interface partial sums to and receives them from.
     pub fn neighbours(&self) -> (Vec<usize>, Vec<usize>) {
         (
