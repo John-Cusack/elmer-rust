@@ -311,6 +311,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_particle::PROCEDURE) {
             elmer_physics_particle::solver_defaults(params);
         }
+        // `ParticleAdvector_Init`: the AdvectorData export, Time Order 0,
+        // the pseudo variable and No Matrix.
+        if is(params, elmer_physics_particle::ADVECTOR_PROCEDURE) {
+            elmer_physics_particle::advector_defaults(params);
+        }
         // `MixedPoisson_Init0`: the face element, the global bubbles and the
         // exported potential and flux.
         if is(params, elmer_pdofs::mixed_poisson::PROCEDURE) {

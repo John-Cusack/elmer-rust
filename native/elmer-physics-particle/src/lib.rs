@@ -19,12 +19,17 @@
 //! solver), 3-D meshes and more than one partition. `ParticleStatistics`
 //! and `ParticleInformation` only write Info lines and are not ported.
 //!
+//! `ParticleAdvector` (ParticleAdvector.F90, module `advector`) traces a
+//! particle per node, DG node or Gauss point backwards through the
+//! velocity field and writes the advected fields.
+//!
 //! `ParticleOutputSolver` (SaveGridData.F90) writes the particles as VTK
 //! XML vertices, raw appended binary, without fields.
 #![forbid(unsafe_code)]
 // The ports keep the Fortran's loops and status tests.
 #![allow(clippy::needless_range_loop, clippy::manual_range_contains)]
 
+mod advector;
 mod faces;
 mod output;
 mod particles;
@@ -33,4 +38,11 @@ mod solver;
 pub use output::{
     output_factory, register_output, ParticleOutput, MESH_DIRECTORY_KEY, OUTPUT_PROCEDURE,
 };
-pub use solver::{factory, register, solver_defaults, ParticleDynamics, PROCEDURE};
+pub use advector::{advector_defaults, advector_factory, ParticleAdvector, ADVECTOR_PROCEDURE};
+pub use solver::{factory, solver_defaults, ParticleDynamics, PROCEDURE};
+
+/// Registers `ParticleDynamics` and `ParticleAdvector`.
+pub fn register(registry: &mut elmer_solver::SolverRegistry) {
+    solver::register(registry);
+    advector::register(registry);
+}

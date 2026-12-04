@@ -36,16 +36,16 @@ pub fn solver_defaults(p: &mut ParamMap) {
     }
 }
 
-fn unsupported(what: &str) -> SolverError {
+pub(crate) fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("ParticleDynamics: {what}"))
 }
 
-fn flag(p: &ParamMap, k: &str) -> bool {
+pub(crate) fn flag(p: &ParamMap, k: &str) -> bool {
     p.logical(k).unwrap_or(false)
 }
 
 /// An integer keyword that MATC may have left as a real.
-fn int_of(p: &ParamMap, k: &str) -> Option<i64> {
+pub(crate) fn int_of(p: &ParamMap, k: &str) -> Option<i64> {
     match p.get(k)? {
         Value::Integer(v) => v.first().map(|&x| x as i64),
         Value::Real { data, .. } => data.first().map(|&x| x.round() as i64),
@@ -183,7 +183,7 @@ pub struct ParticleDynamics {
 
 /// `ParticleElementInfo`: the basis (and its gradient) of bulk element `e1`
 /// at the global point `coord`, `None` when the point is not in it.
-fn particle_element_info(
+pub(crate) fn particle_element_info(
     ctx: &SolverCtx<'_>,
     e1: usize,
     coord: V3,
@@ -204,7 +204,7 @@ fn particle_element_info(
     Ok(Some(basis_at(ctx, e1, &x, probe.uvw)?))
 }
 
-fn basis_at(
+pub(crate) fn basis_at(
     ctx: &SolverCtx<'_>,
     e1: usize,
     x: &[V3],
@@ -225,7 +225,7 @@ fn basis_at(
 }
 
 /// `SUM( Basis(1:n) * f(1:n) )`.
-fn sum_basis(b: &[f64], f: &[f64]) -> f64 {
+pub(crate) fn sum_basis(b: &[f64], f: &[f64]) -> f64 {
     let mut s = 0.0;
     for (x, y) in b.iter().zip(f) {
         s += x * y;
@@ -235,7 +235,7 @@ fn sum_basis(b: &[f64], f: &[f64]) -> f64 {
 
 /// The nodal values of a mesh variable at `nodes` (`Var % Perm` when it has
 /// one), `None` where a node has no dof.
-fn nodal(var: &Variable, nodes: &[u32], dofs: usize, k: usize) -> Option<Vec<f64>> {
+pub(crate) fn nodal(var: &Variable, nodes: &[u32], dofs: usize, k: usize) -> Option<Vec<f64>> {
     nodes
         .iter()
         .map(|&n| {
@@ -501,13 +501,13 @@ impl ParticleDynamics {
             eps: p.real("particle hit tolerance").unwrap_or(1.0e-8),
         };
         let faces = self.faces.as_ref().expect("set up on the first visit");
-        locate_particles(
-            ctx.mesh,
-            faces,
-            &mp,
-            &mut self.particles,
-            flag(p, "particle accurate always"),
-        );
+        let opts = Locate {
+            accurate_always: flag(p, "particle accurate always"),
+            accurate_at_face: false,
+            dt_var: None,
+            bcs: &[],
+        };
+        locate_particles(ctx.mesh, faces, &mp, &mut self.particles, &opts);
     }
 
     /// `SetParticlePreliminaries`: the mesh bounding box and its edges.
