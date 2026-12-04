@@ -338,7 +338,12 @@ fn register_p_matrices(
             let el = mesh.element(e);
             let n = el.nodes.len();
             d.element_slots(e, &mut slots);
-            let emap = edge_map_2d(el.etype.0).ok_or_else(|| unsupported(format!("p elements of type {} in a partitioned run", el.etype.0)))?;
+            // Only the edge and bubble dofs need the element's edges.
+            let emap = if slots.len() > n {
+                edge_map_2d(el.etype.0).ok_or_else(|| unsupported(format!("p elements of type {} with edge, face or bubble dofs in a partitioned run", el.etype.0)))?
+            } else {
+                &[]
+            };
             for (j, &s) in slots.iter().enumerate() {
                 if s == NO_DOF {
                     continue;
@@ -539,9 +544,14 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let comm: &dyn Communicator = &*ctx.ex;
     let any_p = model.solvers.iter().any(|p| !runs_never(p) && p_solver(p).is_some());
     let mut p_edges = std::collections::HashMap::new();
-    if np > 1 && (any_p || model.solvers.iter().any(|p| p.logical("discontinuous galerkin") == Some(true))) {
+    let any_dg = model.solvers.iter().any(|p| p.logical("discontinuous galerkin") == Some(true));
+    // Linear p elements (`Element = "p:1"`) have only the nodal dofs, so a
+    // 3D mesh needs neither SParEdgeNumbering's nor SParFaceNumbering's
+    // global numbers; register_p_matrices refuses an element with more.
+    let linear_p = !any_dg && model.solvers.iter().filter(|p| !runs_never(p)).filter_map(|p| p_solver(p)).all(|d| d == 1);
+    if np > 1 && (any_p || any_dg) && !(mesh.dim() != 2 && linear_p) {
         if mesh.dim() != 2 {
-            return Err(unsupported("Discontinuous Galerkin or p elements on a partitioned 3D mesh (SParFaceNumbering)"));
+            return Err(unsupported("Discontinuous Galerkin or p elements above p:1 on a partitioned 3D mesh (SParFaceNumbering)"));
         }
         let edges = elmer_solver::dg_edges(&mesh)?;
         let (keys, holders) = crate::edges::edge_numbers_with_holders(&*ctx.ex, &mesh, &edges).map_err(SolverError::Unsupported)?;
