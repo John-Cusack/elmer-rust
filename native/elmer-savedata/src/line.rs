@@ -15,9 +15,10 @@
 //! tabulated and written sorted by their position along the lines, after
 //! the others. `Show Norm Index` sums one column into the solver's norm.
 //! Without divisions a single line in 2-D is intersected with the mesh
-//! edges instead (nodal fields only). More such lines, 3-D face
-//! intersections, circles, isocurves, axis lines, heat flux columns and
-//! `Intersect Edge` / `Intersect Coordinate` are refused.
+//! edges instead (nodal fields only), each point at SavePolyLines' SAVEd
+//! `linepos` (see [`SaveLine::linepos`]). 3-D face intersections, circles,
+//! isocurves, axis lines, heat flux columns and `Intersect Edge` /
+//! `Intersect Coordinate` are refused.
 
 use elmer_assembly::{rcm_order, ListMatrix};
 use elmer_core::{normalize_key, ElemId, Params};
@@ -53,6 +54,12 @@ pub struct SaveLine {
     plan: LinePlan,
     meta: fn() -> NamesMeta,
     line: Option<LineNodes>,
+    /// SavePolyLines' `linepos` (`REAL(KIND=dp) :: linepos = 0`, so SAVEd):
+    /// without divisions in 2-D GlobalToLocalCoords leaves it alone and
+    /// each point adds `2*(Line-1)`, so it accumulates over the points, the
+    /// lines and the visits. 0 along the first line of the first visit;
+    /// a point past 0 is tabulated.
+    linepos: f64,
 }
 
 impl SaveLine {
@@ -61,6 +68,7 @@ impl SaveLine {
             plan,
             meta,
             line: None,
+            linepos: 0.0,
         }
     }
 
@@ -636,13 +644,14 @@ fn edge_crossing(l0: [f64; 3], l1: [f64; 3], p0: [f64; 3], p1: [f64; 3], eps: f6
 /// order, and the fields interpolated there with the edge's basis. A point
 /// at a node (`1 - MAXVAL(Basis) < 1e-3`) is saved once per line. Labels
 /// `MaxBoundary` (0 before the first line: no BC has the Save Mask) plus
-/// the line, and the node nearest the point. The plan allows one line, so
-/// the position (`linepos`) is 0 and the rows are written as visited.
+/// the line, and the node nearest the point. The position is the SAVEd
+/// `linepos` plus `2*(Line-1)` at each point.
 fn polyline_edge_rows(
     ctx: &SolverCtx<'_>,
     plan: &LinePlan,
     cols: &[Column<'_>],
     label: &dyn Fn(usize, usize) -> Vec<i64>,
+    linepos: &mut f64,
 ) -> Result<(Vec<PolyRow>, usize), SolverError> {
     if ctx.mesh.dim() != 2 {
         return Err(SolverError::Unsupported(format!(
@@ -746,8 +755,20 @@ fn polyline_edge_rows(
                     None => 0.0,
                 });
             }
-            rows.push(PolyRow { pos: 0.0, labels: label(max_boundary, node), values });
+            *linepos += (2 * (line - 1)) as f64;
+            rows.push(PolyRow { pos: *linepos, labels: label(max_boundary, node), values });
         }
+    }
+    // Points of the first line share the position once it is past 0 (a
+    // later visit): CloseLineFile then keeps or skips tied rows by SortR's
+    // order of equal keys, compared in its descending array but written
+    // ascending.
+    let mut pos: Vec<f64> = rows.iter().map(|r| r.pos).filter(|&p| p > 0.0).collect();
+    pos.sort_by(f64::total_cmp);
+    if pos.windows(2).any(|w| (w[1] - w[0]).abs() < f64::EPSILON) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: polyline points without Polyline Divisions at tied positions (the first line past the first visit)"
+        )));
     }
     Ok((rows, count))
 }
@@ -905,7 +926,21 @@ impl Solver for SaveLine {
         let (mut rows, poly_count) = if plan.polylines.is_empty() {
             (Vec::new(), 0)
         } else if plan.divisions.is_empty() {
-            polyline_edge_rows(ctx, &plan, &cols, &label)?
+            // `linepos` is SavePolyLines' own: every SaveLine section in the
+            // run shares it.
+            let others = ctx.sim.model.solvers.iter().enumerate().any(|(i, s)| {
+                i + 1 != ctx.solver_id()
+                    && s.get("polyline coordinates").is_some()
+                    && elmer_solver::solver::procedure_of(s).is_some_and(|(l, e)| {
+                        normalize_key(&l) == "savedata" && normalize_key(&e) == "saveline"
+                    })
+            });
+            if others {
+                return Err(SolverError::Unsupported(format!(
+                    "{CALLER}: polylines without Polyline Divisions with another SaveLine section's polylines (the shared SAVEd linepos)"
+                )));
+            }
+            polyline_edge_rows(ctx, &plan, &cols, &label, &mut self.linepos)?
         } else {
             polyline_rows(ctx, &plan, &cols, &label)?
         };

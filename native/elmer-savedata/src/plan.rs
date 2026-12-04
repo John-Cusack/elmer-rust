@@ -427,19 +427,9 @@ impl LinePlan {
             Some(_) => return Err(unsupported(format!("{H}: Polyline Divisions must be integers"))),
             None => Vec::new(),
         };
-        if !polylines.is_empty() {
-            // Without divisions the position of a point is SavePolyLines'
-            // SAVEd `linepos`, `linepos + 2*(Line-1)` at each point: 0 all
-            // along a single line, and the line is written as it is visited.
-            // More lines would accumulate it (and tabulate and sort them).
-            if divisions.is_empty() && polylines.len() > 1 {
-                return Err(unsupported(format!(
-                    "{H}: more than one polyline without Polyline Divisions (the SAVEd linepos ordering)"
-                )));
-            }
-            if !divisions.is_empty() && divisions.len() < polylines.len() {
-                return Err(SolverError::fatal(H, "Polyline divisions size too small!"));
-            }
+        // Checked only with divisions given (and so lines).
+        if !divisions.is_empty() && divisions.len() < polylines.len() {
+            return Err(SolverError::fatal(H, "Polyline divisions size too small!"));
         }
         Ok(LinePlan {
             polylines,
