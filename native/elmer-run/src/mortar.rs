@@ -50,6 +50,7 @@ pub fn wrap(
 ) -> Result<(), SolverError> {
     for slot in &mut sim.slots {
         let params = &sim.model.solvers[slot.id - 1];
+        eprintln!("DBG wrap slot {} applies {}", slot.id, applies(params));
         if skip(params) || !applies(params) && !lagrange_periodic(params, &sim.model.boundary_conditions) {
             continue;
         }
@@ -305,6 +306,7 @@ impl Solver for MortarSolver {
         };
         if !self.ready || self.jump.get() || regenerate {
             let c = self.constraint_matrix(ctx)?;
+            eprintln!("DBG mortar rows {:?}", c.as_ref().map(|c| (c.matrix.nrows, c.matrix.values.len())));
             ctx.set_constraint_matrix(c);
             self.ready = true;
         }
