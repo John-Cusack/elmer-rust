@@ -21,8 +21,9 @@
 //! into the `schur` child solver (`CreateChildSolver`) and named by `Block
 //! Matrix Schur Variable`.
 //!
-//! Turbulent viscosity, cylindric coordinates,
-//! friction and wall-law boundaries are refused, not approximated.
+//! The `ke`, `spalart-allmaras` and `sst k-omega` turbulent viscosities and
+//! the `Wall Law` boundary are ported; cylindric coordinates and the
+//! friction laws are refused, not approximated.
 #![forbid(unsafe_code)]
 
 pub mod boundary;
@@ -32,7 +33,7 @@ pub mod solver;
 
 pub use boundary::{
     incompressible_boundary_local, incompressible_boundary_local_sums, incompressible_boundary_local_with,
-    IncompressibleBoundaryInput, SlipSums,
+    incompressible_wall_law, IncompressibleBoundaryInput, SlipSums, WallLawInput,
 };
 pub use bulk::{
     incompressible_bulk_local, incompressible_bulk_local_full, incompressible_bulk_local_sums, incompressible_bulk_local_with, lcondensate,

@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Port of glibc's libmvec (sysdeps/x86_64/fpu/multiarch/svml_d_pow2_core_sse4.S
-// and its __svml_dpow_data tables, Intel SVML), LGPL-2.1-or-later.
-//! glibc libmvec's two-lane `pow`, `_ZGVbN2vv_pow`, as its SSE4.1 variant
-//! (`svml_d_pow2_core_sse4.S`, Intel SVML) evaluates each lane, with its
-//! `__svml_dpow_data` tables.
+// and svml_d_tanh2_core_sse4.S, with their __svml_dpow_data and
+// __svml_dtanh_data tables, Intel SVML), LGPL-2.1-or-later.
+//! glibc libmvec's two-lane `pow` and `tanh`, `_ZGVbN2vv_pow` and
+//! `_ZGVbN2v_tanh`, as their SSE4.1 variants (`svml_d_pow2_core_sse4.S`,
+//! `svml_d_tanh2_core_sse4.S`, Intel SVML) evaluate each lane, with their
+//! tables.
 //!
-//! gfortran reaches it through `math-vector-fortran.h`, which declares
-//! `pow` SIMD-able: at `-O3` (the release build) a loop over the
+//! gfortran reaches them through `math-vector-fortran.h`, which declares
+//! `pow` and `tanh` SIMD-able: at `-O3` (the release build) a loop over the
 //! integration points such as Spalart-Allmaras.F90's
-//! `fwVec(1:ngp) = gVec(1:ngp) * (...)**(1._dp/6._dp)` is vectorized two
-//! points at a time, each pair through this routine, and an odd last point
-//! through the scalar `pow` (the epilogue). The SVML result is not the
-//! scalar one: in a sample of arguments, one result in five differs by an ulp.
+//! `fwVec(1:ngp) = gVec(1:ngp) * (...)**(1._dp/6._dp)` or SSTKomega.F90's
+//! `F1Vec(1:ngp) = TANH( F1Vec(1:ngp)**4 )` is vectorized two points at a
+//! time, each pair through the vector routine, and an odd last point
+//! through the scalar one (the epilogue). The SVML result is not the
+//! scalar one: in a sample of arguments, one result in five differs by an
+//! ulp.
 //!
-//! The lanes are independent, so [`svml_pow`] is one lane. Its log2 is a
+//! The lanes are independent, so [`svml_pow`] and [`svml_tanh`] are one
+//! lane each.
+//!
+//! `pow`: its log2 is a
 //! table step on the leading 11 mantissa bits (`LOG_RCP`, `LOG_TAB`) and a
 //! degree-6 polynomial, carried as a two-part sum; `y*log2(x)` is split
 //! into a multiple of 1/128 and a remainder; the power is `2^n` times a
@@ -22,10 +29,16 @@
 //! `x` not a positive normal number, `|y|` of 2^1017 or more, or
 //! `|y*log2(x)|` of about 1000 or more takes the scalar `pow`, as the
 //! routine's fallback (`call *pow@GOT`) does.
+//!
+//! `tanh`: `|x|` picks one of 60 intervals by its exponent and leading
+//! mantissa bits, and the result is a degree-10 polynomial in `|x|`
+//! shifted by the interval's centre (`TANH_TAB`), the sign put back; no
+//! FMA either. A lane whose `|x|` is 2^1023 or more, infinite or NaN takes
+//! the scalar `tanh`.
 
 /// `pow` over the points of a vectorized loop: `x[t]**y[t]` for each pair
 /// of points through [`svml_pow`], a last odd point through scalar `pow`.
-pub(crate) fn pow_vec_loop(x: &[f64], y: &[f64]) -> Vec<f64> {
+pub fn pow_vec_loop(x: &[f64], y: &[f64]) -> Vec<f64> {
     let n = x.len();
     (0..n)
         .map(|t| {
@@ -54,7 +67,7 @@ fn split(x: f64) -> f64 {
 }
 
 /// One lane of `_ZGVbN2vv_pow`: `x**y`.
-pub(crate) fn svml_pow(x: f64, y: f64) -> f64 {
+pub fn svml_pow(x: f64, y: f64) -> f64 {
     let hx = hi(x);
     // Table index: the top 10 mantissa bits, rounded; k: the exponent,
     // one more when the mantissa is past ~1.5 (LOG_TAB takes one off).
@@ -114,6 +127,43 @@ pub(crate) fn svml_pow(x: f64, y: f64) -> f64 {
     let rs = r * sc;
     // 2^r ~ 1 + r*(ln2 + r*q).
     sc + (r * q + d(0x3fe6_2e42_fefa_39ef)) * rs
+}
+
+/// `tanh` over the points of a vectorized loop: each pair of points
+/// through [`svml_tanh`], a last odd point through scalar `tanh`.
+pub fn tanh_vec_loop(x: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    (0..n)
+        .map(|t| if t + 1 == n && n % 2 == 1 { x[t].tanh() } else { svml_tanh(x[t]) })
+        .collect()
+}
+
+/// One lane of `_ZGVbN2v_tanh`: `tanh(x)`.
+pub fn svml_tanh(x: f64) -> f64 {
+    let bits = x.to_bits();
+    // The high word of |x| without its low 17 bits.
+    let hx = (hi(x) & 0x7ffe_0000) as i32;
+    if hx > 0x7fe0_0000 {
+        return x.tanh();
+    }
+    // The interval: 0 below 2^-4, then 16 per binade (the leading 4
+    // mantissa bits), the last (59) from 2^4.6 on, where tanh rounds to 1.
+    let t = hx.wrapping_sub(0x3fbe_0000);
+    let t = if t > 0x0076_0000 {
+        0x0076_0000
+    } else if t > 0 {
+        t
+    } else {
+        0
+    };
+    let c = &TANH_TAB[(t as u32 >> 17) as usize];
+    let r = d(bits & 0x7fff_ffff_ffff_ffff) + d(c[11]);
+    let mut p = d(c[10]);
+    for k in (1..10).rev() {
+        p = p * r + d(c[k]);
+    }
+    let y = r * p + d(c[0]);
+    d(y.to_bits() | (bits & 0x8000_0000_0000_0000))
 }
 
 /// `log2(e) / (1 + j/1024)` to a short mantissa, for the mantissa's table
@@ -936,6 +986,314 @@ static EXP_TAB: [u64; 128] = [
     0x3fff50765b6e4540, 0x3fff7bfdad9cbe14, 0x3fffa7c1819e90d8, 0x3fffd3c22b8f71f1,
 ];
 
+/// The 60 intervals of `tanh`: the constant term, the coefficients of
+/// degree 1 to 10 and the shift (minus the interval's centre)
+/// (`__svml_dtanh_data`, the words at offsets 8 to 0x60 of each 128-byte
+/// entry).
+#[rustfmt::skip]
+static TANH_TAB: [[u64; 12]; 60] = [
+    [
+        0x0000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbd19_7dea_d796_68d3, 0xbfd5_5555_5553_af3c,
+        0xbe05_2f7c_ca13_4846, 0x3fc1_1111_5638_49d6, 0xbeb0_3862_3673_ffb2, 0xbfab_9f68_5e64_022e,
+        0xbf2a_54e2_b28f_2207, 0x3f97_cfb9_328a_230e, 0xbf75_ca6d_6172_3e02, 0x0000_0000_0000_0000,
+    ],
+    [
+        0x3fc0_e697_3998_da48, 0x3fef_712e_b25c_0888, 0xbfc0_9b29_6f7c_1ea9, 0xbfd3_dd77_541e_dda7,
+        0x3fb5_8ffc_f430_9615, 0x3fbd_3abe_845d_cf49, 0xbfa7_91df_538c_37fa, 0xbfa4_f872_f69c_d6e8,
+        0x3f97_72e4_9ef6_412b, 0x3f8c_bc08_0739_3909, 0xbf85_f06a_30f9_3319, 0xbfc1_0000_0000_0000,
+    ],
+    [
+        0x3fc2_dc96_8e6e_0d62, 0x3fef_4e1e_606d_96df, 0xbfc2_73bd_7099_4ab9, 0xbfd3_82b5_4827_0d2c,
+        0x3fb7_cd2d_582a_6b29, 0x3fbc_1278_cccb_f0db, 0xbfa9_c7f5_115b_86a1, 0xbfa3_71c2_1baf_618e,
+        0x3f99_5894_3f68_417e, 0x3f89_30d5_cffd_4152, 0xbf87_5cf7_add3_1b76, 0xbfc3_0000_0000_0000,
+    ],
+    [
+        0x3fc4_d047_8361_8c71, 0x3fef_2765_af97_a4b3, 0xbfc4_4365_4205_fea5, 0xbfd3_1f2e_208a_5b97,
+        0x3fb9_f235_bd33_9878, 0x3fba_d0b0_dfcc_a141, 0xbfab_d1b9_600e_608e, 0xbfa1_cebe_af07_db58,
+        0x3f9a_fc9f_b1d8_efd2, 0x3f85_7344_4f1a_b502, 0xbf88_74fb_c8f2_4406, 0xbfc5_0000_0000_0000,
+    ],
+    [
+        0x3fc6_c170_259e_21f7, 0x3fee_fd17_479f_7c65, 0xbfc6_0953_0fe4_df8d, 0xbfd2_b346_5d71_b4de,
+        0x3fbb_fd2d_34ac_509b, 0x3fb9_778c_3c16_a0fe, 0xbfad_ac4d_9e63_c665, 0xbfa0_139c_cad0_2d60,
+        0x3f9c_5bf4_3ba6_f19d, 0x3f81_90b7_0335_0341, 0xbf89_3660_6782_858a, 0xbfc7_0000_0000_0000,
+    ],
+    [
+        0x3fc8_afd7_b974_fabb, 0x3fee_cf47_624a_5d03, 0xbfc7_c4c2_cb4f_de4d, 0xbfd2_3f69_cb2c_1f9d,
+        0x3fbd_ec57_03a0_3814, 0x3fb8_0950_03d0_cf15, 0xbfaf_554b_47b1_0cbb, 0xbf9c_8974_3fe7_bc1b,
+        0x3f9d_7472_5b74_6e7c, 0x3f7b_2d8a_fb70_b88c, 0xbf89_a0a2_883e_f6cb, 0xbfc9_0000_0000_0000,
+    ],
+    [
+        0x3fca_9b46_d2dd_c5e3, 0x3fee_9e0b_b72a_01a1, 0xbfc9_74fa_d10c_5330, 0xbfd1_c40a_ccba_4044,
+        0x3fbf_be24_e298_7853, 0x3fb6_885b_4345_e47f, 0xbfb0_6563_d567_0584, 0xbf98_cd1d_620d_f6e2,
+        0x3f9e_44ef_3e84_4d21, 0x3f73_25fa_0148_caae, 0xbf89_b4c8_556c_2d92, 0xbfcb_0000_0000_0000,
+    ],
+    [
+        0x3fcc_8387_6ca9_8e15, 0x3fee_697b_662d_07cd, 0xbfcb_194c_7ed7_6acf, 0xbfd1_41a1_9e41_9762,
+        0x3fc0_b89c_64bc_7b98, 0x3fb4_f721_150b_bfc5, 0xbfb1_05aa_fab8_7898, 0xbf94_fb3b_3124_8c01,
+        0x3f9e_cd31_e588_709c, 0x3f66_4a91_a335_c105, 0xbf89_754e_32e1_e26e, 0xbfcd_0000_0000_0000,
+    ],
+    [
+        0x3fce_6864_fe55_a3d0, 0x3fee_31ae_e116_b82b, 0xbfcc_b114_b69e_808b, 0xbfd0_b8ab_913b_a99d,
+        0x3fc1_8233_22be_d48a, 0x3fb3_5822_b792_9893, 0xbfb1_8b03_cc78_d2da, 0xbf91_1ccc_3c8d_5e5d,
+        0x3f9f_0dec_2d99_b12f, 0x3f4a_2839_8b4e_bd98, 0xbf88_e60c_b2fa_b9a4, 0xbfcf_0000_0000_0000,
+    ],
+    [
+        0x3fd0_9c74_4f53_9be4, 0x3fed_d823_b040_0d42, 0xbfce_fbf7_ff30_5fcc, 0xbfcf_c01d_c4f2_4a41,
+        0x3fc2_91a2_c26d_5548, 0x3fb0_d562_e672_d188, 0xbfb2_201e_cc11_9e06, 0xbf86_95d5_0f77_8d31,
+        0x3f9e_ec8c_fbc0_31a0, 0xbf60_30f0_a4d3_660a, 0xbf87_8452_88a4_aef5, 0xbfd1_0000_0000_0000,
+    ],
+    [
+        0x3fd2_75f7_e1cf_7f63, 0x3fed_5665_8f74_c9cc, 0xbfd0_ecc0_45eb_d596, 0xbfcd_5a4b_de17_9180,
+        0x3fc3_c000_47d3_4767, 0x3faa_c7ce_84fd_609f, 0xbfb2_8894_8d2e_8b43, 0xbf6d_6605_aad5_a1c0,
+        0x3f9d_db07_9084_8e97, 0xbf75_fde2_91ba_d5b4, 0xbf84_cea5_c52e_0a78, 0xbfd3_0000_0000_0000,
+    ],
+    [
+        0x3fd4_4706_5003_6407, 0x3fec_c9a6_9dfd_dd48, 0xbfd2_3ded_3a37_a09f, 0xbfca_d302_395d_51c1,
+        0x3fc4_a8fe_3f30_9c22, 0x3fa3_d161_188a_a436, 0xbfb2_88cf_e549_4e98, 0x3f6c_7903_eed8_d334,
+        0x3f9b_e023_cdfb_02f6, 0xbf80_f829_6f2c_3a95, 0xbf81_52df_4790_049b, 0xbfd5_0000_0000_0000,
+    ],
+    [
+        0x3fd6_0ef7_1205_02a9, 0x3fec_32d9_51e5_6e6f, 0xbfd3_7025_5fc0_04f8, 0xbfc8_32f0_ebc6_bb41,
+        0x3fc5_4c99_a0ff_432f, 0x3f99_dac0_cc28_3c18, 0xbfb2_27b3_896a_026d, 0x3f84_6633_64e1_fb19,
+        0x3f99_22d7_0de0_7c57, 0xbf85_c4a4_eb6f_86bc, 0xbf7a_ab61_214f_fe17, 0xbfd7_0000_0000_0000,
+    ],
+    [
+        0x3fd7_cd31_15fc_0f16, 0x3feb_92f9_6ccc_2c5b, 0xbfd4_8273_2013_5092, 0xbfc5_82b1_5550_168a,
+        0x3fc5_ac3b_9a2e_4c31, 0x3f88_fa59_9fca_dafb, 0xbfb1_6ec8_f5ca_169e, 0x3f90_140e_fc74_8bbe,
+        0x3f95_cfc4_9c1a_28dc, 0xbf89_46ed_8b1b_f454, 0xbf72_39e5_5c1d_d50f, 0xbfd9_0000_0000_0000,
+    ],
+    [
+        0x3fd9_812b_3b03_f0a5, 0x3fea_eb08_c3c0_e84d, 0xbfd5_7446_b1bc_46cf, 0xbfc2_ca9a_bc04_44ad,
+        0x3fc5_ca95_f946_0d18, 0xbf2c_2daa_35dd_05c3, 0xbfb0_69a5_16ee_b75d, 0x3f95_1271_6416_fdc7,
+        0x3f92_1630_cb13_19a3, 0xbf8b_76da_2ec9_9526, 0xbf63_a974_74a1_61e4, 0xbfdb_0000_0000_0000,
+    ],
+    [
+        0x3fdb_2a6c_993b_829d, 0x3fea_3c0c_1fba_328c, 0xbfd6_4572_12f7_8de0, 0xbfc0_129b_da38_0a66,
+        0x3fc5_ab77_f388_fbde, 0xbf88_22f3_a6ca_db7c, 0xbfae_4a87_6370_a4bd, 0x3f99_1a89_bc3b_7710,
+        0x3f8c_4a43_2820_4d4b, 0xbf8c_5f92_1d01_ec0b, 0xbf3e_e844_c5b7_9fb8, 0xbfdd_0000_0000_0000,
+    ],
+    [
+        0x3fdc_c88c_9902_cf45, 0x3fe9_8708_4516_2d1d, 0xbfd6_f623_58f7_3da8, 0xbfba_c434_5d67_5fe1,
+        0x3fc5_539d_a828_7019, 0xbf96_e3e0_dc04_a09f, 0xbfab_5ec7_147c_207d, 0x3f9c_2416_6ffa_7a58,
+        0x3f84_51b9_0781_9844, 0xbf8c_1c6d_1919_1fcb, 0x3f54_7372_df72_e35a, 0xbfdf_0000_0000_0000,
+    ],
+    [
+        0x3fdf_2021_1a36_475d, 0x3fe8_6e67_e6b8_0ac2, 0xbfd7_c37c_5547_4d9b, 0xbfb2_ebf1_5f3c_b036,
+        0x3fc4_718c_8ef6_e3aa, 0xbfa2_77f8_394e_9b07, 0xbfa6_8031_2ab2_07e3, 0x3f9e_dc9a_8b57_e286,
+        0x3f71_b8c5_e648_eaf6, 0xbf89_db21_8356_730c, 0x3f6b_0572_8e6e_bc8e, 0xbfe1_0000_0000_0000,
+    ],
+    [
+        0x3fe1_0af4_7e0b_f610, 0x3fe6_ec58_79f8_7eee, 0xbfd8_6ad0_01bf_e200, 0xbfa2_3904_5b66_1385,
+        0x3fc2_b457_2d9c_c147, 0xbfa9_9f4f_0174_0705, 0xbf9f_449c_484f_4879, 0x3f9f_5f42_169d_7dde,
+        0xbf61_11b1_ba63_2a97, 0xbf84_725f_be5b_6e61, 0x3f74_38a2_986c_fa9c, 0xbfe3_0000_0000_0000,
+    ],
+    [
+        0x3fe2_6d76_f732_33c7, 0x3fe5_6363_b5b9_3937, 0xbfd8_a224_4b27_297e, 0xbf52_ca2f_101e_ef63,
+        0x3fc0_81bc_3422_43ad, 0xbfae_38db_4a93_2344, 0xbf91_f814_d4ae_90c6, 0x3f9d_056a_e193_c4f3,
+        0xbf7b_d0b5_02d8_f3a0, 0xbf7b_763f_7bb8_ae2f, 0x3f76_036f_42d9_ab69, 0xbfe5_0000_0000_0000,
+    ],
+    [
+        0x3fe3_b75f_8bcb_742d, 0x3fe3_da23_bc12_369f, 0xbfd8_768f_f4b4_6416, 0x3f9d_67cb_8ad9_cb1a,
+        0x3fbc_168c_b782_7df4, 0xbfb0_3a2b_83c9_272e, 0xbf78_9feb_5952_97dc, 0x3f98_bd01_b4c3_35e7,
+        0xbf83_badc_303d_6535, 0xbf6c_54e7_a1c1_e3f3, 0x3f74_0839_4b7e_f3e7, 0xbfe7_0000_0000_0000,
+    ],
+    [
+        0x3fe4_e8d8_95b0_10dc, 0x3fe2_5652_faaf_8a73, 0xbfd7_f6c3_a57c_444b, 0x3fab_7866_e3f9_9ebe,
+        0x3fb6_fa1d_f47c_cd40, 0xbfb0_5508_d374_1b8e, 0x3f6c_3efd_f7bb_279c, 0x3f93_72ba_dd6d_3e27,
+        0xbf86_0fd5_ae65_f3da, 0xbf47_266f_fb07_e628, 0x3f6f_9763_992c_2a05, 0xbfe9_0000_0000_0000,
+    ],
+    [
+        0x3fe6_0260_9aae_7c22, 0x3fe0_dcba_fe19_1c7f, 0xbfd7_3202_8428_a9fb, 0x3fb2_d923_89be_065b,
+        0x3fb1_f6a9_c8c4_9993, 0xbfaf_47c0_b50b_56ee, 0x3f85_a8ed_d135_6223, 0x3f8b_e05c_5cd1_b4fa,
+        0xbf85_a0ef_e455_2f76, 0x3f55_9f2a_6a35_6194, 0x3f65_76f5_e989_208d, 0xbfeb_0000_0000_0000,
+    ],
+    [
+        0x3fe7_04bb_1b7f_cb81, 0x3fde_e264_aad6_c40c, 0xbfd6_3749_3ce6_59f1, 0x3fb6_be3a_3dee_6f4a,
+        0x3faa_85eb_6470_ac0f, 0xbfac_c014_6ea4_858d, 0x3f8f_8fb6_83cd_dac5, 0x3f81_9515_dee2_cb91,
+        0xbf83_4e45_e6af_9ea1, 0x3f65_250f_197c_a56d, 0x3f57_a766_026d_036c, 0xbfed_0000_0000_0000,
+    ],
+    [
+        0x3fe7_f0e1_a4cd_846e, 0x3fdc_2d4c_c872_dc09, 0xbfd5_14a9_9f92_ed53, 0x3fb9_846a_6cf2_f337,
+        0x3fa2_0896_939a_b161, 0xbfa9_7e80_1f31_ee0d, 0x3f92_a11f_47b8_2085, 0x3f71_7d70_fe28_9c34,
+        0xbf7f_dcf1_d3f6_ce2d, 0x3f69_f607_e81a_f6b6, 0x3f3f_925c_80d0_f889, 0xbfef_0000_0000_0000,
+    ],
+    [
+        0x3fe9_2bfb_370d_9b71, 0x3fd8_6616_0e45_4111, 0xbfd3_3149_f380_1dba, 0x3fbb_db6d_4c94_9899,
+        0x3f8d_6ab2_a74b_9343, 0xbfa4_04d1_047c_5d72, 0x3f93_c47d_9acc_d919, 0xbf41_b755_642c_ff1b,
+        0xbf74_b530_1aa1_e788, 0x3f69_a84c_5b2a_3e68, 0xbf3c_f478_3032_8c11, 0xbff1_0000_0000_0000,
+    ],
+    [
+        0x3fea_8dbc_bc31_897a, 0x3fd3_ee73_0537_c8ea, 0xbfd0_8a05_ad27_ce32, 0x3fbc_5255_406f_84b6,
+        0xbf77_2fa2_f633_aa5e, 0xbf99_dd8e_4c47_3fc4, 0x3f91_83c9_35b6_495d, 0xbf70_471a_3a59_1480,
+        0xbf60_3ddd_4deb_b9a4, 0x3f62_591e_44d3_c17f, 0xbf4c_195d_3a9b_1ab4, 0xbff3_0000_0000_0000,
+    ],
+    [
+        0x3feb_ad50_a4a6_8bc1, 0x3fd0_1fba_72ce_e1a5, 0xbfcb_e432_f647_c4d6, 0x3fba_bf92_b6e5_ac73,
+        0xbf92_2983_aa24_e217, 0xbf8c_7221_4c14_e23a, 0x3f8a_cb4d_1f38_8e8b, 0xbf74_0ef8_b4a2_ee3b,
+        0xbf0e_a9f3_0c8d_c900, 0x3f53_cc40_d187_13ae, 0xbf48_48b8_6029_cba1, 0xbff5_0000_0000_0000,
+    ],
+    [
+        0x3fec_950a_3340_c8bf, 0x3fc9_e1df_fd38_5423, 0xbfc7_1e2f_f88e_ba23, 0x3fb8_0aeb_d07a_b5ba,
+        0xbf98_404e_27ea_e6ed, 0xbf77_2da5_20b5_006e, 0x3f82_4c92_68af_9423, 0xbf72_2ae7_6d20_6ae3,
+        0x3f4b_807f_5629_8d5e, 0x3f3d_7102_7df9_5d2a, 0xbf3e_bd17_6767_55fb, 0xbff7_0000_0000_0000,
+    ],
+    [
+        0x3fed_4e6f_4642_86b0, 0x3fc4_a458_42b7_de1e, 0xbfc2_e788_5afd_d3d0, 0x3fb4_dd6d_d51d_3feb,
+        0xbf9a_05d3_adab_489c, 0xbf34_59b6_43b4_995c, 0x3f76_6b30_745f_2e3a, 0xbf6c_2c89_1e55_5bdf,
+        0x3f51_94f3_0d6c_576d, 0x3ef4_dbb4_3c31_32a2, 0xbf2e_45eb_ab3c_15a0, 0xbff9_0000_0000_0000,
+    ],
+    [
+        0x3fed_e1eb_5937_518f, 0x3fc0_6129_c7c8_ebb1, 0xbfbe_9763_0410_64e1, 0x3fb1_a5b9_f911_3928,
+        0xbf99_2145_039f_9afe, 0x3f66_cb11_6ea4_9c89, 0x3f67_f972_fdf3_0001, 0xbf63_a7b5_975f_02f3,
+        0x3f4f_de7b_8777_f4c8, 0xbf25_9188_7662_6ba4, 0xbf14_9512_3c99_1f00, 0xbffb_0000_0000_0000,
+    ],
+    [
+        0x3fee_56b6_f3ef_abfc, 0x3fb9_e3ef_d94b_b9fc, 0xbfb8_8bd9_760f_eca7, 0x3fad_48a0_350b_3acf,
+        0xbf96_cc6a_5110_f129, 0x3f71_9346_8717_0384, 0x3f54_07ba_f73b_3df9, 0xbf59_1b62_6c06_46dd,
+        0x3f48_b0e1_dd28_3558, 0xbf2b_3222_9284_0d2b, 0xbe99_e406_1120_c741, 0xbffd_0000_0000_0000,
+    ],
+    [
+        0x3fee_b2df_edd5_ec93, 0x3fb4_65a2_05cf_b638, 0xbfb3_914b_f68d_39ff, 0x3fa7_f21a_08c5_c734,
+        0xbf93_da95_60ea_9960, 0x3f73_953f_ec62_820e, 0x3f27_49d5_e127_3e3c, 0xbf4d_46b0_b498_ce5a,
+        0x3f41_53d6_80e1_f4c4, 0xbf28_4770_14ec_a6a2, 0x3eff_ac54_e07c_eb4b, 0xbfff_0000_0000_0000,
+    ],
+    [
+        0x3fef_1994_df72_4fc8, 0x3fac_65b1_bc0c_9d58, 0xbfab_9937_bda7_47c8, 0x3fa1_5b42_d9ef_931c,
+        0xbf8e_acd8_e850_7a3c, 0x3f72_63a1_5721_c682, 0xbf42_a032_acdc_3b32, 0xbf34_31e7_9b5a_d185,
+        0x3f31_b516_67c7_df5e, 0xbf1f_8709_5792_50ad, 0x3f01_ed8e_d1bf_9595, 0xc001_0000_0000_0000,
+    ],
+    [
+        0x3fef_7377_6b2a_a2db, 0x3fa1_6a7f_c4d7_b900, 0xbfa1_1e03_803a_d621, 0x3f96_0959_1597_297f,
+        0xbf84_7e74_ed9b_bb0c, 0x3f6b_ff77_1725_cd65, 0xbf49_1d1f_f73c_18fa, 0x3ef5_3ee4_67b5_1dc5,
+        0x3f16_0135_be0d_94a0, 0xbf0b_32cb_1d27_6a40, 0x3ef4_daf7_0c12_d555, 0xc003_0000_0000_0000,
+    ],
+    [
+        0x3fef_aa79_34b7_5ebd, 0x3f95_4520_0830_a42c, 0xbf95_0c46_d285_f6bc, 0x3f8b_79f5_bfc6_513f,
+        0xbf7a_50ad_ad77_7898, 0x3f63_3a19_be82_55e3, 0xbf44_e609_bc25_57b7, 0x3f1a_fcba_d60e_aacd,
+        0x3ee8_0476_ac34_a8ef, 0xbef2_78e2_3de4_63e9, 0x3ee2_09fa_f377_264d, 0xc005_0000_0000_0000,
+    ],
+    [
+        0x3fef_cc04_cdbc_dc4b, 0x3f89_e87d_088d_269a, 0xbf89_be67_2101_2b80, 0x3f80_f1c1_3e8d_39d3,
+        0xbf70_82db_c960_2757, 0x3f59_0be9_bd4e_0a11, 0xbf3d_cc2b_ef6d_0283, 0x3f1a_0806_5c4a_8e85,
+        0xbee5_2811_7d04_10f3, 0xbed0_be73_a44f_f565, 0x3ec9_b0c1_1e34_2e38, 0xc007_0000_0000_0000,
+    ],
+    [
+        0x3fef_e06e_b068_8212, 0x3f7f_81bd_8876_224d, 0xbf7f_62a8_c699_a963, 0x3f74_c31e_2b2a_6a28,
+        0xbf64_70d5_37f1_6227, 0x3f4f_aeef_61c8_9673, 0xbf33_c5e8_0b34_9783, 0x3f13_8f3d_3103_7a6b,
+        0xbeeb_3c78_0996_ffe3, 0x3e9d_0c75_bc8b_fefc, 0x3eac_3865_2277_64d4, 0xc009_0000_0000_0000,
+    ],
+    [
+        0x3fef_ecd6_b7ea_3128, 0x3f73_238b_7861_37fe, 0xbf73_1815_acea_072e, 0x3f69_56f0_816d_5aee,
+        0xbf59_1a16_286c_4885, 0x3f43_b3e3_a00c_6096, 0xbf29_441b_2a56_dec7, 0x3f0a_99c3_a2e8_57b6,
+        0xbee6_1cb0_34dd_c151, 0x3eb7_92bb_c76d_6107, 0x3e76_1472_362a_16f0, 0xc00b_0000_0000_0000,
+    ],
+    [
+        0x3fef_f45f_6d36_133a, 0x3f67_3cec_0930_32de, 0xbf67_347a_7cd8_44d5, 0x3f5e_da25_5303_55db,
+        0xbf4e_ad3b_babc_1ba9, 0x3f38_42e6_1cd3_5432, 0xbf1f_9ab7_fd1a_3ddd, 0x3f01_36c1_54ea_3ded,
+        0xbedf_1280_7f72_1e66, 0x3eb5_b536_87ad_5112, 0xbe80_1e90_fbfe_d147, 0xc00d_0000_0000_0000,
+    ],
+    [
+        0x3fef_f8f2_1cda_aa62, 0x3f5c_3470_6288_13f2, 0xbf5c_2e38_ac6f_f8d2, 0x3f52_c132_3462_6f43,
+        0xbf42_b0a4_7df4_7bb4, 0x3f2d_b288_9e32_fbfd, 0xbf13_85fb_d54c_5a55, 0x3ef5_afa8_12c6_984e,
+        0xbed4_7097_c188_a03c, 0x3eaf_f2b9_82f7_ee8c, 0xbe82_8ec5_b57d_424d, 0xc00f_0000_0000_0000,
+    ],
+    [
+        0x3fef_fcaa_c3f2_0e65, 0x3f4a_a87c_f664_754c, 0xbf4a_a5b6_2919_e224, 0x3f41_c01b_53b0_b312,
+        0xbf31_b8b5_4d09_1751, 0x3f1c_4313_0595_4ecc, 0xbf02_b7de_ad0d_44e6, 0x3ee5_1c6e_ff10_9ea9,
+        0xbec4_8cfb_0807_2d17, 0x3ea1_585e_c59c_ae34, 0xbe78_832b_af95_0ba9, 0xc011_0000_0000_0000,
+    ],
+    [
+        0x3fef_fec6_1279_a3a4, 0x3f33_9e78_281a_00ea, 0xbf33_9db7_b072_ad62, 0x3f2a_259e_658e_f4e4,
+        0xbf1a_219c_312b_10ba, 0x3f04_e146_b4f5_f4b7, 0xbeeb_c5f1_3708_8210, 0x3ecf_9673_6e30_0b00,
+        0xbeaf_4874_840b_91eb, 0x3e8b_6ab2_b5c8_fd3f, 0xbe65_0bcc_e62f_d2b7, 0xc013_0000_0000_0000,
+    ],
+    [
+        0x3fef_ff8c_81c6_dc33, 0x3f1c_df5a_2e4d_7c69, 0xbf1c_def1_f9be_63be, 0x3f13_3ec1_0c83_aaa0,
+        0xbf03_3dab_325f_aacb, 0x3eee_c598_fa98_bad8, 0xbed4_7f1a_15ba_368e, 0x3eb7_61fb_e7d2_01c1,
+        0xbe97_4cd7_5a43_bf6b, 0x3e74_b029_65bb_f8dc, 0xbe50_4ef4_e389_2a66, 0xc015_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffd5_8301_4825, 0x3f05_3e71_416c_43ca, 0xbf05_3e55_0c7c_8cc9, 0x3efc_52d0_d90d_4843,
+        0xbeec_523a_6adb_e142, 0x3ed6_a73e_22d8_44b3, 0xbebe_31d1_0f23_acd0, 0x3ea1_3e14_264d_eab2,
+        0xbe81_385a_bb98_edcc, 0x3e5e_b916_4593_e0b6, 0xbe38_7218_cfe7_772e, 0xc017_0000_0000_0000,
+    ],
+    [
+        0x3fef_fff0_5e8d_3191, 0x3eef_42dd_fa52_b575, 0xbeef_42ce_b542_12aa, 0x3ee4_d720_1cbc_b853,
+        0xbed4_d6f7_64b6_6c37, 0x3ec0_abb8_06eb_de71, 0xbea6_399c_f854_f876, 0x3e89_64b9_1728_d7c9,
+        0xbe69_61a0_5284_44d6, 0x3e46_ae3b_0814_ee00, 0xbe22_1b81_94da_cd16, 0xc019_0000_0000_0000,
+    ],
+    [
+        0x3fef_fffa_3ff2_2708, 0x3ed7_0035_52d5_3503, 0xbed7_0031_30c1_ab92, 0x3ece_aae1_3b69_9c45,
+        0xbebe_aacb_305f_3d07, 0x3ea8_887f_5f9c_87ef, 0xbe90_5ad0_8df8_454f, 0x3e72_b068_300b_703f,
+        0xbe52_af92_1a71_c058, 0x3e30_b53e_aa35_300d, 0xbe0a_b60c_dad7_e22e, 0xc01b_0000_0000_0000,
+    ],
+    [
+        0x3fef_fffd_e276_0a41, 0x3ec0_ec4f_1ec2_7e55, 0xbec0_ec4e_005e_6eac, 0x3eb6_9065_04bc_4610,
+        0xbea6_905f_0d52_c8b5, 0x3e92_0d0f_5cce_152b, 0xbe78_1150_5b10_e753, 0x3e5b_811e_e4f9_b8ee,
+        0xbe3b_80ab_c067_e840, 0x3e18_98e3_94e0_9335, 0xbdf3_abb5_ba71_1db7, 0xc01d_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_38c7_6668, 0x3ea8_e712_e56e_1188, 0xbea8_e712_4a65_0791, 0x3ea0_9a0b_62d8_ef94,
+        0xbe90_9a09_c56c_2107, 0x3e7a_900a_90a5_4a6e, 0xbe61_b555_7bb4_49b6, 0x3e44_3cc7_4732_cdca,
+        0xbe24_3ca8_aa8d_6e54, 0x3e02_19c3_41e0_d1b4, 0xbddc_f49a_1095_0f13, 0xc01f_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_d38c_39f0, 0x3e86_39e2_f894_93bb, 0xbe86_39e2_d9b2_9562, 0x3e7d_a283_6a1f_706e,
+        0xbe6d_a282_c673_3dae, 0x3e57_b53a_2788_51fd, 0xbe3f_9c4a_7253_6e22, 0x3e22_0e81_fbe1_9cdd,
+        0xbe02_0e88_75ad_a8d8, 0x3de0_7634_3283_84fc, 0xbdba_5407_8e3c_351f, 0xc021_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_f9fb_ea40, 0x3e58_1056_fac2_8c46, 0xbe58_1056_f63a_4351, 0x3e50_0ae4_9533_790a,
+        0xbe40_0ae4_89ac_ba90, 0x3e29_ab0d_59a1_967b, 0xbe11_1cb3_2d6e_ef2b, 0x3df3_8cba_df39_6908,
+        0xbdd3_8cc7_b92c_ecd3, 0x3db1_d2bb_e270_5032, 0xbd8c_8199_294e_6380, 0xc023_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ff2f_9279, 0x3e2a_0db0_d052_b148, 0xbe2a_0db0_cfa6_ab71, 0x3e21_5e75_d53a_3105,
+        0xbe11_5e75_d40a_a47f, 0x3dfb_ca5c_dc12_ed1c, 0xbde2_86e8_5704_fc22, 0x3dc5_2a89_2535_4517,
+        0xbda5_2a97_ea3f_5f4a, 0x3d83_4c01_1a2a_c0f7, 0xbd5e_dd05_bdcb_3a62, 0xc025_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffe3_cad8, 0x3dfc_3527_e43c_565f, 0xbdfc_3527_e420_f415, 0x3df2_ce1a_8d80_6dad,
+        0xbde2_ce1a_8ddf_690a, 0x3dce_1698_32d8_bd68, 0xbdb4_0f0f_e853_da5b, 0x3d96_ea8d_930d_31a1,
+        0xbd76_ea9d_b0d0_9839, 0x3d54_e474_fd43_03a1, 0xbd30_b526_ca2b_228a, 0xc027_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_fffc_2eb9, 0x3dce_8a37_a480_16c2, 0xbdce_8a37_a479_b7d4, 0x3dc4_5c25_0cfa_9c16,
+        0xbdb4_5c25_0d9f_8467, 0x3da0_49bb_33cb_d4e9, 0xbd85_b7a4_07c4_22c1, 0x3d68_cf9c_ed2b_3fd5,
+        0xbd48_cfae_64c3_52b3, 0x3d26_9eae_0869_0d52, 0xbd02_16cb_eaff_f5aa, 0xc029_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffff_7bbd, 0x3da0_8852_9889_b316, 0xbda0_8852_9887_f4c4, 0x3d96_0b18_bf1d_f711,
+        0xbd86_0b18_bfd9_9a48, 0x3d71_a27e_7ca6_4143, 0xbd57_8353_0ea7_6d91, 0x3d3a_dcc7_5cbd_2a03,
+        0xbd1a_dcda_46be_5f17, 0x3cf8_7d77_650b_e5b8, 0xbcd3_95ae_6e74_c6d2, 0xc02b_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffff_ee19, 0x3d71_e642_bb00_8f95, 0xbd71_e642_bafe_ec54, 0x3d67_ddae_4164_7741,
+        0xbd57_ddae_4230_f34b, 0x3d43_17c3_3fae_2536, 0xbd29_7504_0d3e_26b9, 0x3d0d_155d_cd0f_0afb,
+        0xbced_1572_4783_2b20, 0x3cca_83d7_0f60_7c28, 0xbca5_3439_52c1_e19e, 0xc02d_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffff_fd93, 0x3d43_6121_e264_0d76, 0xbd43_6121_e262_50ea, 0x3d39_d6d7_ca25_9186,
+        0xbd29_d6d7_cb03_27ce, 0x3d14_abe4_dc31_244a, 0xbcfb_8fdb_82ab_6bb7, 0x3cdf_7cf7_5749_1b60,
+        0xbcbf_7d0d_8336_40fb, 0x3c9c_b512_f6bd_c754, 0xbc76_f50a_b1b0_e9ba, 0xc02f_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffff_ffe1, 0x3cfe_e002_88b9_9c26, 0xbcfe_e002_7d06_0ee2, 0x3cf4_954a_a231_48a2,
+        0xbce4_954b_5dad_3010, 0x3cd0_7883_dd87_93bd, 0xbcb5_f5f4_bb87_adcf, 0x3c98_f1a9_0509_7685,
+        0xbc78_f2d5_8500_7222, 0x3c58_a37c_c508_2b5f, 0xbc33_ae79_17f9_4d17, 0xc031_0000_0000_0000,
+    ],
+    [
+        0x3fef_ffff_ffff_fffe, 0x3cb7_2071_400e_6275, 0xbcb7_2071_400a_9f37, 0x3cae_d5ec_39a7_7629,
+        0xbc9e_d5ec_3b53_0600, 0x3c88_ab2b_fed1_59de, 0xbc70_721d_1220_b3fc, 0x3c52_c960_4972_1fb8,
+        0xbc32_c971_2157_35dc, 0x3c11_2ef6_58ab_41a9, 0xbbeb_7b59_8c6a_d3de, 0xc032_87e0_c98f_84e5,
+    ],
+    [
+        0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+        0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+        0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    ],
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1344,44 @@ mod tests {
         assert_eq!(v[1].to_bits(), 0x3ff1e002f4c9df05);
         assert_eq!(v[2].to_bits(), x[2].powf(y[2]).to_bits());
         assert_ne!(v[2].to_bits(), v[0].to_bits());
+    }
+
+    /// Cases where libmvec's `_ZGVbN2v_tanh` (glibc 2.39, SSE4.1) and the
+    /// scalar `tanh` round apart, the expected bits taken from the former
+    /// (which `svml_tanh` matched on 4e6 sampled arguments).
+    #[test]
+    fn tanh_rounds_as_libmvec() {
+        let cases: [(u64, u64); 8] = [
+            (0xc02f469d9048a3bd, 0xbfeffffffffffe28),
+            (0x3ffd08a20bdb18ef, 0x3fee5875156b7619),
+            (0x40029b355eb798f5, 0x3fef651152de8be7),
+            (0xc02fdc7be3232b9e, 0xbfeffffffffffef9),
+            (0x3ff169d6f02ff0dd, 0x3fe97b0e1acbf98e),
+            (0xc01772547a022c8c, 0xbfefffde03c11251),
+            (0x3fc509ec0ec27683, 0x3fc4d9f049b75925),
+            (0x3ff877abc59aa463, 0x3fed2119648d58bf),
+        ];
+        for (x, want) in cases {
+            assert_eq!(svml_tanh(h(x)).to_bits(), want, "tanh({:e})", h(x));
+            assert_ne!(h(x).tanh().to_bits(), want);
+        }
+        // Signed zero, huge and non-finite lanes.
+        assert_eq!(svml_tanh(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(svml_tanh(0.0).to_bits(), 0);
+        assert_eq!(svml_tanh(40.0), 1.0);
+        assert_eq!(svml_tanh(f64::NEG_INFINITY), -1.0);
+        assert_eq!(svml_tanh(-1.0e308), -1.0);
+        assert!(svml_tanh(f64::NAN).is_nan());
+        assert_eq!(svml_tanh(5.0e-324), 5.0e-324);
+    }
+
+    /// Pairs through the vector routine, an odd last point through `tanh`.
+    #[test]
+    fn tanh_odd_last_point_is_scalar() {
+        let x = [h(0x3ff169d6f02ff0dd); 3];
+        let v = tanh_vec_loop(&x);
+        assert_eq!(v[0].to_bits(), 0x3fe97b0e1acbf98e);
+        assert_eq!(v[1].to_bits(), 0x3fe97b0e1acbf98e);
+        assert_eq!(v[2].to_bits(), x[2].tanh().to_bits());
     }
 }

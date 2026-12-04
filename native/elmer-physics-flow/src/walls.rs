@@ -96,7 +96,7 @@ pub fn kewall(ut: f64, dist: f64, viscos: f64, densit: f64) -> Result<[f64; 3], 
 /// wall the tangent can be 1 - 2^-53). `crate::boundary::raw_normal`
 /// divides; the wall law needs the Fortran's bits. Other boundary
 /// elements (3-D walls) are refused.
-fn line_normal(etype: ElementType, xyz: &[[f64; 3]]) -> Result<[f64; 3], FlowError> {
+pub fn line_normal(etype: ElementType, xyz: &[[f64; 3]]) -> Result<[f64; 3], FlowError> {
     if etype.0 != 202 {
         return Err(FlowError::Unsupported(format!(
             "Wall Law on boundary element type {} (NormalVector is ported for 202 line elements)",

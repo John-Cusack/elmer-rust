@@ -11,7 +11,7 @@ use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
 use crate::walls::{navier_stokes_wall_law, WallLawInput};
-use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw};
+use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
 use crate::cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
@@ -194,14 +194,14 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
         if m.get("viscosity model").is_some() {
             match m.string("viscosity model").map(elmer_core::normalize_key).as_deref() {
                 Some("power law") => {}
-                Some("ke") | Some("k-epsilon") | Some("spalart-allmaras") => {
+                Some("ke") | Some("k-epsilon") | Some("spalart-allmaras") | Some("sst k-omega") => {
                     if m.get("viscosity temp exp").is_some() {
                         return Err(unsupported("Viscosity Temp Exp with a turbulence model viscosity"));
                     }
                 }
                 _ => {
                     return Err(unsupported(
-                        "Viscosity Model other than power law, ke and spalart-allmaras (non-newtonian, other turbulence models or anisotropic viscosity)",
+                        "Viscosity Model other than power law, ke, spalart-allmaras and sst k-omega (non-newtonian, other turbulence models or anisotropic viscosity)",
                     ))
                 }
             }
@@ -812,7 +812,8 @@ impl Solver for FlowSolver {
                 let model = mat.and_then(|m| m.string("viscosity model")).map(elmer_core::normalize_key);
                 let turbulent = nonnewtonian && matches!(model.as_deref(), Some("ke") | Some("k-epsilon"));
                 let spalart = nonnewtonian && model.as_deref() == Some("spalart-allmaras");
-                let power_law = nonnewtonian && !turbulent && !spalart;
+                let sst = nonnewtonian && model.as_deref() == Some("sst k-omega");
+                let power_law = nonnewtonian && !turbulent && !spalart && !sst;
                 let ke = if turbulent {
                     if cyl {
                         return Err(unsupported("Viscosity Model = ke in Cylindric Symmetric coordinates"));
@@ -833,6 +834,19 @@ impl Solver for FlowSolver {
                         return Err(unsupported("Viscosity Model = spalart-allmaras on p elements"));
                     }
                     Some(turbulent_nodal(ctx, e, "turbulent viscosity")?)
+                } else {
+                    None
+                };
+                // TurbulentViscosityVec's K, omega and wall distance at the nodes.
+                let sst_fields = if sst {
+                    if cyl {
+                        return Err(unsupported("Viscosity Model = sst k-omega in Cylindric Symmetric coordinates"));
+                    }
+                    if pe.is_some() {
+                        return Err(unsupported("Viscosity Model = sst k-omega on p elements"));
+                    }
+                    let at = |name: &str| turbulent_nodal(ctx, e, name);
+                    Some([at("kinetic energy")?, at("kinetic dissipation")?, at("wall distance")?])
                 } else {
                     None
                 };
@@ -965,6 +979,7 @@ impl Solver for FlowSolver {
                         cmu: f.cmu,
                     }),
                     spalart_allmaras: sa_tv.as_deref(),
+                    sst: sst_fields.as_ref().map(|[k, w, d]| SstViscosity { kinetic_energy: k, dissipation: w, wall_distance: d }),
                 };
                 match &pe {
                     None if bubbles => {

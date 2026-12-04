@@ -10,7 +10,8 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{
-    incompressible_boundary_local, incompressible_boundary_local_sums, IncompressibleBoundaryInput, SlipSums,
+    incompressible_boundary_local, incompressible_boundary_local_sums, incompressible_wall_law, IncompressibleBoundaryInput,
+    SlipSums, WallLawInput,
 };
 use crate::bulk::{
     incompressible_bulk_local_full, lcondensate, lcondensate_bdf1, pin_pressure, Boussinesq, HMode, ViscositySums,
@@ -521,11 +522,11 @@ fn check_body(mat: Option<&ParamMap>, _bf: Option<&ParamMap>) -> Result<(), Solv
         }
         if let Some(v) = m.string("viscosity model") {
             let v = elmer_core::normalize_key(v);
-            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "spalart-allmaras"]
+            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "spalart-allmaras", "sst k-omega"]
                 .contains(&v.as_str())
             {
                 return Err(unsupported(format!(
-                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, spalart-allmaras)"
+                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, spalart-allmaras, sst k-omega)"
                 )));
             }
             // Fatal in the pristine solver ("Parameter > Basis < is required").
@@ -622,6 +623,7 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             ViscosityModel::Turbulent(KeParams { cmu, v2f_ct })
         }
         "spalart-allmaras" => ViscosityModel::SpalartAllmaras,
+        "sst k-omega" => ViscosityModel::Sst,
         "glen" => {
             if m.get("glen enhancement factor function").is_some() {
                 return Err(SolverError::fatal(CALLER, "No Glen function API yet!"));
@@ -691,10 +693,26 @@ fn element_constant(ctx: &SolverCtx<'_>, p: &ParamMap, key: &str, e: ElemId) -> 
 
 /// Boundary options this crate does not port.
 fn check_bc(bc: &ParamMap, var_name: &str) -> Result<(), SolverError> {
+    // LocalBoundaryMatrix's Wall Law is ported as the tests reach it: no
+    // slip coefficient (which would switch it off), no linear velocity and
+    // the normal velocity removed, in Cartesian components.
     if flag(bc, "wall law") {
-        return Err(unsupported("wall law"));
+        for (prefix, what) in [
+            ("slip coefficient", "Slip Coefficient"),
+            ("friction linear velocity", "Friction Linear Velocity"),
+            ("weertman linear velocity", "Weertman Linear Velocity"),
+        ] {
+            if has_prefix(bc, prefix) {
+                return Err(unsupported(format!("Wall Law with {what}")));
+            }
+        }
+        if flag(bc, "friction normal velocity zero") {
+            return Err(unsupported("Wall Law with Friction Normal Velocity Zero"));
+        }
+        if flag(bc, "normal-tangential velocity") || flag(bc, &format!("normal-tangential {var_name}")) {
+            return Err(unsupported("Wall Law in normal-tangential coordinates"));
+        }
     }
-    let _ = var_name;
     for (prefix, what) in [
         ("normal slip coefficient", "Normal Slip Coefficient"),
         ("friction coefficient", "Friction Coefficient"),
@@ -728,6 +746,70 @@ fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
 fn newton_active(ctx: &SolverCtx<'_>) -> bool {
     let id = ctx.solver_id();
     ctx.sim.slots.iter().find(|s| s.id == id).is_some_and(|s| s.state.newton_active)
+}
+
+/// A boundary element of a `Wall Law` BC: its node order (the p element's
+/// for p dofs) and its dofs.
+struct WallBoundary<'a> {
+    e: ElemId,
+    nodes: &'a [u32],
+    dofs: &'a [u32],
+    nsdofs: usize,
+    dim: usize,
+}
+
+/// `LocalBoundaryMatrix`'s `Wall Law` (IncompressibleNS.F90) added to
+/// `local`, which holds the element's other boundary terms: the velocity of
+/// the current iterate at the nodes, the parent's `Density` and `Viscosity`
+/// (`ListGetElementRealParent`, the left parent else the right) and the
+/// `Boundary Layer Thickness`, all element constants.
+fn wall_law_local(
+    ctx: &SolverCtx<'_>,
+    basis: &dyn ElementBasis,
+    quad: &dyn Quadrature,
+    w: &WallBoundary<'_>,
+    local: &mut LocalSystem,
+) -> Result<(), SolverError> {
+    let e = w.e;
+    // ConsistentNormalVector reads a `Normal Vector` variable; without one
+    // the normal is NormalVector's.
+    let normal_name = ctx.params().string("normal vector name").unwrap_or("normal vector").to_string();
+    if ctx.component(&normal_name).is_some() {
+        return Err(unsupported("Wall Law with a Normal Vector variable (ConsistentNormalVector)"));
+    }
+    let el = ctx.mesh.element(e);
+    let parent = el.parents.into_iter().flatten().next().ok_or_else(|| unsupported("Wall Law on a boundary with no parent"))?;
+    let mat = ctx
+        .body_params(parent)
+        .and_then(|b| b.material)
+        .ok_or_else(|| unsupported("Wall Law on a boundary whose parent has no material"))?;
+    let bc = ctx.bc_params(e).expect("boundary_elements filters on BC");
+    let constant = |p: &ParamMap, key: &str, what: &str| -> Result<f64, SolverError> {
+        if p.get(key).is_none() {
+            return Err(unsupported(format!("Wall Law without {what}")));
+        }
+        element_constant(ctx, p, key, e)
+    };
+    let density = constant(mat, "density", "the parent's Density")?;
+    let viscosity = constant(mat, "viscosity", "the parent's Viscosity")?;
+    let thickness = constant(bc, "boundary layer thickness", "Boundary Layer Thickness")?;
+    let n = el.nodes.len();
+    let values = ctx.primary().expect("checked in init").values;
+    let velocity: Vec<[f64; 3]> = (0..n)
+        .map(|k| std::array::from_fn(|i| if i < w.dim { values[w.dofs[k * w.nsdofs + i] as usize] } else { 0.0 }))
+        .collect();
+    let xyz = node_xyz(ctx.mesh, w.nodes);
+    let inp = WallLawInput { etype: el.etype, xyz: &xyz, dim: w.dim, velocity: &velocity, density, viscosity, thickness };
+    let nd = w.dofs.len() / w.nsdofs;
+    match ctx.solver_dofs() {
+        Some(d) => {
+            let pb = d.element_basis(e).map_err(|m| SolverError::fatal("ElementInfo", m))?;
+            let rule = d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?;
+            incompressible_wall_law(&*pb, &rule, nd, &inp, local)?;
+        }
+        None => incompressible_wall_law(basis, &quad.gauss_points(el.etype, None), nd, &inp, local)?,
+    }
+    Ok(())
 }
 
 /// Parent whose centre orients a boundary normal (`CheckNormalDirection`):
@@ -1105,6 +1187,15 @@ impl Solver for IncompressibleNsSolver {
                     }
                     _ => None,
                 };
+                // The SST k-omega `Kinetic Energy`, `Kinetic Dissipation`
+                // and `Wall distance` (InterpVar).
+                let sst_fields = match &viscosity_model {
+                    Some(ViscosityModel::Sst) => {
+                        let at = |name: &str| ke_nodal(ctx, name, e).map(|v| reorder(v, el.nodes, nodes));
+                        Some([at("kinetic energy")?, at("kinetic dissipation")?, at("wall distance")?])
+                    }
+                    _ => None,
+                };
                 if viscosity_model.is_some() && linear_assembly {
                     return Err(unsupported("Linear Equation with a non-newtonian Viscosity Model"));
                 }
@@ -1231,6 +1322,7 @@ impl Solver for IncompressibleNsSolver {
                         v2: v2.as_deref(),
                     }),
                     sa_fields: sa_fields.as_deref(),
+                    sst_fields: sst_fields.as_ref().map(|[k, w, d]| [&k[..], &w[..], &d[..]]),
                     compress: compress.as_ref().map(|(temperature, model, prev)| Compressibility {
                         temperature,
                         model: *model,
@@ -1337,7 +1429,9 @@ impl Solver for IncompressibleNsSolver {
                 let keyed = ["surface traction", "external pressure", "normal surface traction", "slip coefficient"]
                     .into_iter()
                     .any(given);
-                if !(save_slip && keyed)
+                let wall_law = bc.is_some_and(|b| flag(b, "wall law"));
+                if !wall_law
+                    && !(save_slip && keyed)
                     && !any(&ext)
                     && !traction.iter().any(|t| any(t))
                     && !slip.iter().any(|s| any(s))
@@ -1400,6 +1494,16 @@ impl Solver for IncompressibleNsSolver {
                             }
                         }
                     }
+                }
+                if wall_law {
+                    if save_slip {
+                        return Err(unsupported("Wall Law with Save Slip (the slip coefficient sums)"));
+                    }
+                    if axisymmetric {
+                        return Err(unsupported("Wall Law in Axi Symmetric coordinates"));
+                    }
+                    let wall = WallBoundary { e, nodes, dofs: &dofs, nsdofs, dim };
+                    wall_law_local(ctx, basis, quad, &wall, &mut self.local)?;
                 }
                 ctx.default_update(&self.local, e)?;
             }

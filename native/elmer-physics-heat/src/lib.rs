@@ -36,9 +36,10 @@
 //! `Convection = Computed` and `Compressibility Model` wait for the solve, so
 //! a solver with `Exec Solver = Never` passes setup as it does in Elmer.
 //!
-//! The k-epsilon, V2-F and Spalart-Allmaras turbulence solvers (`KESolver`,
-//! `V2F_LDM`, `SpalartAllmaras`, fem/src/modules/TurbulenceModels) live here
-//! too, in [`KeSolver`], [`V2fSolver`] and [`SaSolver`]: their vectorised
+//! The k-epsilon, V2-F, Spalart-Allmaras and SST k-omega turbulence solvers
+//! (`KESolver`, `V2F_LDM`, `SpalartAllmaras`, `SSTKomega`,
+//! fem/src/modules/TurbulenceModels) live here too, in [`KeSolver`],
+//! [`V2fSolver`], [`SaSolver`] and [`SstSolver`]: their vectorised
 //! assembly shares `LinearForms` and `CondensateP` with HeatSolveVec. So
 //! does the `Wall Distance` they read, `DistanceSolver1`
 //! (DistanceSolve.F90, [`DistanceSolver1`]).
@@ -53,7 +54,6 @@ mod distance;
 mod error;
 mod legacy;
 mod legacy_compose;
-mod libmvec;
 mod linear_forms;
 mod material;
 mod preflight;
@@ -77,9 +77,10 @@ pub use material::{
 pub use preflight::{check_supported, HeatSections, PROCEDURE};
 pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, HeatSolver};
 pub use turbulence::{
-    ke_bulk_local_vec, sa_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput, V2fBulkInput,
+    ke_bulk_local_vec, sa_bulk_local_vec, sst_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput,
+    SstBulkInput, V2fBulkInput,
 };
 pub use turbulence_solver::{
-    ke_solver_defaults, sa_solver_defaults, v2f_solver_defaults, KeSolver, SaSolver, V2fSolver, KE_PROCEDURE,
-    SA_PROCEDURE, V2F_PROCEDURE,
+    ke_solver_defaults, sa_solver_defaults, sst_solver_defaults, v2f_solver_defaults, KeSolver, SaSolver,
+    SstSolver, V2fSolver, KE_PROCEDURE, SA_PROCEDURE, SST_PROCEDURE, V2F_PROCEDURE,
 };

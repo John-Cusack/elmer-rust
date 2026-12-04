@@ -39,8 +39,8 @@ pub fn install_fe(provider: FeProvider) -> bool {
 }
 
 /// Registers `("HeatSolve", "HeatSolver")`, `("KESolver", "KESolver")`,
-/// `("V2FSolver", "V2F_LDM")`, `("Spalart-Allmaras", "SpalartAllmaras")`
-/// and `("DistanceSolve", "DistanceSolver1")`.
+/// `("V2FSolver", "V2F_LDM")`, `("Spalart-Allmaras", "SpalartAllmaras")`,
+/// `("SSTKomega", "SSTKomega")` and `("DistanceSolve", "DistanceSolver1")`.
 pub fn register(registry: &mut SolverRegistry) {
     registry.register(PROCEDURE.0, PROCEDURE.1, factory);
     let (lib, entry) = crate::KE_PROCEDURE;
@@ -49,6 +49,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(lib, entry, crate::turbulence_solver::v2f_factory);
     let (lib, entry) = crate::SA_PROCEDURE;
     registry.register(lib, entry, crate::turbulence_solver::sa_factory);
+    let (lib, entry) = crate::SST_PROCEDURE;
+    registry.register(lib, entry, crate::turbulence_solver::sst_factory);
     let (lib, entry) = crate::DISTANCE1_PROCEDURE;
     registry.register(lib, entry, crate::distance::distance1_factory);
 }

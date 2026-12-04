@@ -1,12 +1,13 @@
-//! Element kernels of the k-epsilon, V2-F and Spalart-Allmaras turbulence
-//! solvers (fem/src/modules/TurbulenceModels): `LocalMatrixVec` of
-//! KESolver.F90 (`KESolverLocalForms`) and of V2FSolver.F90
-//! (`V2FSolverLocalForms`), Cartesian coordinates, without SUPG; and of
-//! Spalart-Allmaras.F90 (`SpalartAllmarasLocalForms`), one field, Cartesian,
-//! with its optional SUPG block.
+//! Element kernels of the k-epsilon, V2-F, Spalart-Allmaras and SST
+//! k-omega turbulence solvers (fem/src/modules/TurbulenceModels):
+//! `LocalMatrixVec` of KESolver.F90 (`KESolverLocalForms`) and of
+//! V2FSolver.F90 (`V2FSolverLocalForms`), Cartesian coordinates, without
+//! SUPG; of Spalart-Allmaras.F90 (`SpalartAllmarasLocalForms`), one field,
+//! Cartesian, with its optional SUPG block; and of SSTKomega.F90
+//! (`SSTKOmegaLocalForms`), Cartesian, with its optional SUPG block.
 //!
-//! The first two solve two interleaved fields per basis function: K and epsilon,
-//! or V2 and F (odd local rows the first, even rows the second, as the
+//! The others solve two interleaved fields per basis function: K and epsilon,
+//! V2 and F, or K and omega (odd local rows the first, even rows the second, as the
 //! Fortran's `STIFF(1:2*ntot-1:2, ..)`). Each block is built with the forms
 //! of `LinearForms.F90` (see `linear_forms`) in the order the Fortran calls
 //! them, then the blocks are interleaved. The basis is evaluated at every
@@ -15,7 +16,8 @@
 //!
 //! Spalart-Allmaras's `fw` takes its `**(1/6)` as the release (-O3) build
 //! does in that vectorized point loop: pairs of points through libmvec's
-//! `pow` ([`crate::libmvec`]), an odd last point through scalar `pow`.
+//! `pow` ([`elmer_fe::libmvec`]), an odd last point through scalar `pow`;
+//! SSTKomega's blending functions F1 and F2 take their `TANH` the same way.
 //!
 //! Solution fields are interpolated with the first `n` (nodal) functions,
 //! as `MATMUL(BasisVec(1:ngp,1:n), Nodal(1:n))`. Material keywords are taken
@@ -30,7 +32,7 @@ use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 
 use crate::bulk::reset;
 use crate::error::HeatError;
-use crate::libmvec::pow_vec_loop;
+use elmer_fe::libmvec::{pow_vec_loop, tanh_vec_loop};
 use crate::linear_forms::{grad_u_dot_grad_u, grad_u_dot_u, u_dot_f, u_dot_v};
 
 /// `ElementInfoVec` at the points of `GaussPointsAdapt`: `Basis(t,p)`,
@@ -666,6 +668,247 @@ pub fn sa_bulk_local_vec(
     Ok(())
 }
 
+/// What SSTKomega.F90's `LocalMatrixVec` reads for one bulk element, at its
+/// `n` nodes. A missing material keyword is `None`.
+#[derive(Clone, Copy)]
+pub struct SstBulkInput<'a> {
+    /// `CoordinateSystemDimension()`.
+    pub dim: usize,
+    /// `GetElementNOFDOFs` and `GetElementNOFBDOFs`: the basis has `nd + nb`
+    /// functions, the bubbles last.
+    pub nd: usize,
+    pub nb: usize,
+    /// A transient run: also build the mass matrix (and SUPG's
+    /// streamline-weighted mass).
+    pub want_mass: bool,
+    /// `Velocity 1..dim` of the flow solution.
+    pub velocity: &'a [[f64; 3]],
+    /// `Kinetic Energy`, `Kinetic Dissipation` (omega), `Wall Distance` and
+    /// `Pressure`.
+    pub kinetic_energy: &'a [f64],
+    pub dissipation: &'a [f64],
+    pub wall_distance: &'a [f64],
+    pub pressure: &'a [f64],
+    pub density: Option<&'a [f64]>,
+    pub viscosity: Option<&'a [f64]>,
+    /// `Specific Heat Ratio` and `Reference Pressure` (`GetCReal`, zero
+    /// when missing).
+    pub specific_heat_ratio: f64,
+    pub reference_pressure: f64,
+    /// SUPG (`GetStabilizeFlag`): `Element % hK` and `Element %
+    /// StabilizationMK`.
+    pub supg: Option<(f64, f64)>,
+}
+
+/// SSTKomega.F90's `LocalMatrixVec` (`SSTKOmegaLocalForms`) before the time
+/// discretization and the condensation: the `2 (nd + nb)` local system, K on
+/// the odd rows, omega on the even ones, two uncoupled blocks (omega's with
+/// the cross-diffusion folded into its convection velocity), Cartesian
+/// coordinates, with the optional SUPG block. The buoyancy term is zero
+/// there (a uniform density) and `Turbulent Prandtl Number` / `Dissipation
+/// buoyancy coefficient` are read but not used.
+///
+/// The blending functions' `TANH` over the points: the release build
+/// vectorizes both loops, so pairs of points take libmvec's `tanh`
+/// ([`tanh_vec_loop`]).
+pub fn sst_bulk_local_vec(
+    basis: &dyn ElementBasis,
+    quad: &dyn Quadrature,
+    etype: ElementType,
+    xyz: &[[f64; 3]],
+    inp: &SstBulkInput<'_>,
+    out: &mut LocalSystem,
+) -> Result<(), HeatError> {
+    let n = xyz.len();
+    let dim = inp.dim;
+    let ntot = inp.nd + inp.nb;
+    check("velocity", n, inp.velocity.len())?;
+    check("kinetic energy", n, inp.kinetic_energy.len())?;
+    check("kinetic dissipation", n, inp.dissipation.len())?;
+    check("wall distance", n, inp.wall_distance.len())?;
+    check("pressure", n, inp.pressure.len())?;
+    check_opt("density", n, inp.density)?;
+    check_opt("viscosity", n, inp.viscosity)?;
+    if !(1..=3).contains(&dim) || ntot < n {
+        return Err(HeatError::Invalid(format!("SSTKomega: dim {dim}, {ntot} functions on {n} nodes")));
+    }
+    let pts = Points::eval(basis, quad, etype, xyz, ntot, dim)?;
+    let ngp = pts.ngp;
+    let (bas, dbas, w) = (&pts.bas, &pts.dbas, &pts.w);
+
+    let rho = pts.keyword(inp.density, 0.0);
+    let mu = pts.keyword(inp.viscosity, 0.0);
+
+    let (velo, dvdx) = pts.velocity(inp.velocity, dim);
+    let kv = pts.field(inp.kinetic_energy);
+    let ov = pts.field(inp.dissipation);
+    let mut grad_k = vec![[0.0; 3]; ngp];
+    let mut grad_o = vec![[0.0; 3]; ngp];
+    for i in 0..dim {
+        for (t, g) in pts.grad(inp.kinetic_energy, i).into_iter().enumerate() {
+            grad_k[t][i] = g;
+        }
+        for (t, g) in pts.grad(inp.dissipation, i).into_iter().enumerate() {
+            grad_o[t][i] = g;
+        }
+    }
+    let dist: Vec<f64> = pts.field(inp.wall_distance).into_iter().map(|d| d.max(1.0e-10)).collect();
+    let pv = pts.field(inp.pressure);
+
+    // The vorticity measure, SUM(Strain*dVelodx), div(Velo) and the
+    // cross-diffusion CD: sums from zero, i outer, k inner.
+    let mut vort_m = vec![0.0; ngp];
+    let mut sdg = vec![0.0; ngp];
+    let mut div = vec![0.0; ngp];
+    let mut cd = vec![0.0; ngp];
+    let mut f1 = vec![0.0; ngp];
+    let mut f2 = vec![0.0; ngp];
+    for t in 0..ngp {
+        let g = &dvdx[t];
+        // StrainMeasureVec is computed there but not used further.
+        let mut strain = [[0.0; 3]; 3];
+        let mut v = 0.0;
+        for i in 0..dim {
+            for k in 0..dim {
+                strain[i][k] = 0.5 * (g[i][k] + g[k][i]);
+                let vo = 0.5 * (g[i][k] - g[k][i]);
+                v += vo * vo;
+            }
+        }
+        vort_m[t] = (2.0 * v).sqrt();
+        for i in 0..dim {
+            for j in 0..dim {
+                sdg[t] += strain[i][j] * g[i][j];
+            }
+        }
+        for i in 0..dim {
+            div[t] += g[i][i];
+        }
+        for i in 0..dim {
+            cd[t] += grad_k[t][i] * grad_o[t][i];
+        }
+        cd[t] = (2.0 * rho[t] / 1.168 / ov[t] * cd[t]).max(1.0e-10);
+
+        let d2 = dist[t] * dist[t];
+        let sk = kv[t].sqrt();
+        let lam = 500.0 * mu[t] / rho[t] / ov[t] / d2;
+        let a = sk / 0.09 / ov[t] / dist[t];
+        let a = a.max(lam);
+        let a = a.min(4.0 * rho[t] / 1.168 * kv[t] / cd[t] / d2);
+        // F1Vec**4: gfortran's (x*x)*(x*x).
+        let a2 = a * a;
+        f1[t] = a2 * a2;
+        let b = (2.0 * sk / 0.09 / ov[t] / dist[t]).max(lam);
+        f2[t] = b * b;
+    }
+    // TANH over the points, each statement a vectorized loop.
+    let f1 = tanh_vec_loop(&f1);
+    let f2 = tanh_vec_loop(&f2);
+
+    let mut react_k = vec![0.0; ngp];
+    let mut react_o = vec![0.0; ngp];
+    let mut load_k = vec![0.0; ngp];
+    let mut load_o = vec![0.0; ngp];
+    let mut effmu1 = vec![0.0; ngp];
+    let mut effmu2 = vec![0.0; ngp];
+    let mut eff_velo = vec![[0.0; 3]; ngp];
+    for t in 0..ngp {
+        let (f1, f2) = (f1[t], f2[t]);
+        let beta = 0.075 * f1 + 0.0828 * (1.0 - f1);
+        let sigma_k = 1.176 * f1 + 1.0 * (1.0 - f1);
+        let sigma_o = 2.000 * f1 + 1.1680 * (1.0 - f1);
+        let r_gamma = (5.0 / 9.0) * f1 + 0.44 * (1.0 - f1);
+        let tmu = 0.31 * rho[t] * kv[t] / (0.31 * ov[t]).max(vort_m[t] * f2);
+        effmu1[t] = mu[t] + tmu / sigma_k;
+        effmu2[t] = mu[t] + tmu / sigma_o;
+        let sound = (pv[t] + inp.reference_pressure) * inp.specific_heat_ratio / rho[t];
+        let mach = if sound > 0.0 { kv[t] / sound } else { 0.0 };
+        let prod_k = 2.0 * tmu * sdg[t] - (2.0 / 3.0) * rho[t] * kv[t] * div[t] - 2.0 * rho[t] * 0.09 * kv[t] * ov[t] * mach;
+        let prod_o = 2.0 * rho[t] * sdg[t] - (2.0 / 3.0) * rho[t] * ov[t] * div[t];
+        react_k[t] = rho[t] * 0.09 * ov[t];
+        react_o[t] = rho[t] * beta * ov[t];
+        load_k[t] = prod_k;
+        load_o[t] = r_gamma * prod_o;
+        for i in 0..dim {
+            eff_velo[t][i] = velo[t][i] - 2.0 * (1.0 - f1) / 1.168 * grad_k[t][i] / ov[t];
+        }
+    }
+
+    let nn = ntot * ntot;
+    let (mut mass_k, mut stiff_k, mut force_k) = (vec![0.0; nn], vec![0.0; nn], vec![0.0; ntot]);
+    let (mut mass_o, mut stiff_o, mut force_o) = (vec![0.0; nn], vec![0.0; nn], vec![0.0; ntot]);
+
+    if inp.want_mass {
+        u_dot_v(ngp, ntot, bas, bas, w, &mut mass_k, Some(&rho));
+    }
+    u_dot_v(ngp, ntot, bas, bas, w, &mut stiff_k, Some(&react_k));
+    grad_u_dot_grad_u(ngp, ntot, dim, dbas, w, &mut stiff_k, &effmu1);
+    grad_u_dot_u(ngp, ntot, dim, dbas, bas, w, &mut stiff_k, &rho, &velo);
+    u_dot_f(ngp, ntot, bas, w, &load_k, &mut force_k);
+
+    if inp.want_mass {
+        u_dot_v(ngp, ntot, bas, bas, w, &mut mass_o, Some(&rho));
+    }
+    u_dot_v(ngp, ntot, bas, bas, w, &mut stiff_o, Some(&react_o));
+    grad_u_dot_grad_u(ngp, ntot, dim, dbas, w, &mut stiff_o, &effmu2);
+    grad_u_dot_u(ngp, ntot, dim, dbas, bas, w, &mut stiff_o, &rho, &eff_velo);
+    u_dot_f(ngp, ntot, bas, w, &load_o, &mut force_o);
+
+    // SUPG: each equation streamline-weighted by its own convection
+    // velocity, Franca's tau from its own effective viscosity.
+    if let Some((h_k, m_k)) = inp.supg {
+        // Convection velocity, effective viscosity, load; stiffness, force, mass.
+        type Block<'b> = (&'b [[f64; 3]], &'b [f64], &'b [f64], &'b mut Vec<f64>, &'b mut Vec<f64>, &'b mut Vec<f64>);
+        let blocks: [Block<'_>; 2] = [
+            (&velo, &effmu1, &load_k, &mut stiff_k, &mut force_k, &mut mass_k),
+            (&eff_velo, &effmu2, &load_o, &mut stiff_o, &mut force_o, &mut mass_o),
+        ];
+        for (a, effmu, load, stiff, force, mass) in blocks {
+            let mut stream = vec![0.0; ngp * ntot];
+            for i in 0..dim {
+                for p in 0..ntot {
+                    for t in 0..ngp {
+                        stream[t * ntot + p] += rho[t] * a[t][i] * dbas[(i * ngp + t) * ntot + p];
+                    }
+                }
+            }
+            let tau: Vec<f64> = (0..ngp)
+                .map(|t| {
+                    let mut s = 0.0;
+                    for i in 0..dim {
+                        s += a[t][i] * a[t][i];
+                    }
+                    let vnorm = s.sqrt();
+                    if vnorm > 0.0 && effmu[t] != 0.0 {
+                        let tau = (m_k * h_k * rho[t] * vnorm / (2.0 * effmu[t].abs())).min(1.0);
+                        h_k * tau / (2.0 * rho[t] * vnorm)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let tw: Vec<f64> = (0..ngp).map(|t| tau[t] * w[t]).collect();
+            u_dot_v(ngp, ntot, &stream, &stream, &tw, stiff, None);
+            u_dot_f(ngp, ntot, &stream, &tw, load, force);
+            if inp.want_mass {
+                let tw: Vec<f64> = (0..ngp).map(|t| tau[t] * rho[t] * w[t]).collect();
+                u_dot_v(ngp, ntot, &stream, bas, &tw, mass, None);
+            }
+        }
+    }
+
+    reset(out, 2 * ntot, inp.want_mass);
+    interleave(ntot, [(&stiff_k, 0, 0), (&stiff_o, 1, 1), (&[], 0, 1), (&[], 1, 0)], &mut out.stiff);
+    if let Some(m) = out.mass.as_mut() {
+        interleave(ntot, [(&mass_k, 0, 0), (&mass_o, 1, 1), (&[], 0, 1), (&[], 1, 0)], m);
+    }
+    for i in 0..ntot {
+        out.force[2 * i] = force_k[i];
+        out.force[2 * i + 1] = force_o[i];
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,6 +1324,155 @@ mod tests {
         sa_bulk_local_vec(&basis, &q, ElementType(404), &xyz, &supg, &mut b).unwrap();
         assert_eq!(a.stiff, b.stiff);
         assert_eq!(a.force, b.force);
+    }
+
+    /// Nodal fields of an SST k-omega element: velocity, K, omega, wall
+    /// distance, pressure, density, viscosity.
+    struct SstFields {
+        v: Vec<[f64; 3]>,
+        k: Vec<f64>,
+        o: Vec<f64>,
+        d: Vec<f64>,
+        p: Vec<f64>,
+        rho: Vec<f64>,
+        mu: Vec<f64>,
+    }
+
+    /// Near-wall fields of an SST k-omega run.
+    fn sst_fields() -> SstFields {
+        SstFields {
+            v: vec![[0.31, 0.012, 0.0], [0.47, -0.02, 0.0], [0.22, 0.031, 0.0], [0.05, 0.004, 0.0]],
+            k: vec![1.0e-4, 1.6e-4, 0.7e-4, 1.2e-4],
+            o: vec![4.6, 3.1, 5.9, 4.0],
+            d: vec![0.05, 0.065, 0.045, 0.058],
+            p: vec![0.01, -0.02, 0.005, 0.0],
+            rho: vec![1.0; 4],
+            mu: vec![1.0 / 43000.0; 4],
+        }
+    }
+
+    fn sst_input(n: usize, f: &SstFields) -> SstBulkInput<'_> {
+        SstBulkInput {
+            dim: 2,
+            nd: n,
+            nb: 0,
+            want_mass: false,
+            velocity: &f.v[..n],
+            kinetic_energy: &f.k[..n],
+            dissipation: &f.o[..n],
+            wall_distance: &f.d[..n],
+            pressure: &f.p[..n],
+            density: Some(&f.rho[..n]),
+            viscosity: Some(&f.mu[..n]),
+            specific_heat_ratio: 0.0,
+            reference_pressure: 0.0,
+            supg: None,
+        }
+    }
+
+    /// The bits of an SST local system's K block, omega block, K force
+    /// and omega force; the blocks coupling them are zero.
+    fn sst_blocks(out: &LocalSystem, nt: usize) -> [Vec<u64>; 4] {
+        let m = 2 * nt;
+        let mut b: [Vec<u64>; 4] = Default::default();
+        for i in 0..nt {
+            for j in 0..nt {
+                b[0].push(out.stiff[2 * i * m + 2 * j].to_bits());
+                b[1].push(out.stiff[(2 * i + 1) * m + 2 * j + 1].to_bits());
+                assert_eq!(out.stiff[2 * i * m + 2 * j + 1], 0.0);
+                assert_eq!(out.stiff[(2 * i + 1) * m + 2 * j], 0.0);
+            }
+            b[2].push(out.force[2 * i].to_bits());
+            b[3].push(out.force[2 * i + 1].to_bits());
+        }
+        b
+    }
+
+    /// SSTKomega's LocalMatrixVec bit for bit against its arithmetic as
+    /// gfortran 13 -O3 compiles it (LinearForms.F90, the reference BLAS,
+    /// F1's and F2's TANH loops vectorized through libmvec): a quadrilateral
+    /// (two pairs of points), and a triangle with SUPG (a pair and a last
+    /// scalar point). Scalar `tanh` at every point moves entries.
+    #[test]
+    fn sst_matches_the_release_build() {
+        let f = sst_fields();
+        let basis = ElementInfoVec { cdim: 2 };
+        let q = elmer_fe::ElmerQuadrature;
+
+        let quad = [[2.05, 0.05, 0.0], [2.31, 0.05, 0.0], [2.33, 0.12, 0.0], [2.04, 0.13, 0.0]];
+        let inp = sst_input(4, &f);
+        let mut out = LocalSystem::zeros(0);
+        sst_bulk_local_vec(&basis, &q, ElementType(404), &quad, &inp, &mut out).unwrap();
+        // The K block, the omega block (row-major), K's force, omega's.
+        let want: [&[u64]; 4] = [
+            &[
+                0xBF6AE5F7F877FBC1, 0x3F70C85B6899D070, 0x3F5E40A16B20E59C, 0xBF45CC2198E6A8A5,
+                0xBF707D6DFF0BD1A9, 0x3F7445756E9AD067, 0x3F63389FB9CDAD4B, 0xBF571647E7C33541,
+                0xBF5F46BA85E84E36, 0x3F559A6F773F6BDD, 0x3F72FBD514CB943A, 0xBF5E72B503BB79DD,
+                0xBF5AEFD2BD5BE8CE, 0x3F5600CB12A3BCF5, 0x3F68D9819A4724EA, 0xBF430B70B0504C00,
+            ],
+            &[
+                0xBF6BEE51FB317C3A, 0x3F708ABBFD8A1E43, 0x3F5DD894968B815F, 0xBF479BD78D0C81C8,
+                0xBF70BA0AA44D2172, 0x3F73D0D9912036C9, 0x3F62DB1A0763C980, 0xBF577C95F09BF26E,
+                0xBF5FBE9348E417D0, 0x3F54A322581D2B57, 0x3F72745C57BF63A8, 0xBF5F7E7B8AD70BAD,
+                0xBF5BDE6B92AA69B6, 0x3F5588C92D6C5E86, 0x3F6853BBF45DE4DF, 0xBF473CD34335B492,
+            ],
+            &[0x3EA3C61504CDB4FA, 0x3EA164BC8A742BDC, 0x3EA1AD7F181B264C, 0x3EA3C8FAE20D121D],
+            &[0x3F9BB5645B4EB6CF, 0x3F9C6DEC201E14B2, 0x3F9B1C0A1B54599F, 0x3F9ADCDA9A921D4E],
+        ];
+        assert_eq!(sst_blocks(&out, 4), want.map(|w| w.to_vec()));
+
+        let tri = [[2.05, 0.05, 0.0], [2.31, 0.05, 0.0], [2.12, 0.14, 0.0]];
+        let inp = SstBulkInput { supg: Some((0.0844, 1.0 / 3.0)), ..sst_input(3, &f) };
+        sst_bulk_local_vec(&basis, &q, ElementType(303), &tri, &inp, &mut out).unwrap();
+        let want: [&[u64]; 4] = [
+            &[
+                0xBF5B2B43CD97FED8, 0x3F661050245EBCC2, 0x3F426A4DCC46EB21, 0xBF7F591C1D1C305B, 0x3F81858AA00B6885,
+                0x3F42751721BC15E4, 0xBF73BDCC6BC42AD5, 0x3F7444A45DB4465C, 0x3F59ED9AB2C49346,
+            ],
+            &[
+                0xBF5D1649197D5237, 0x3F65A1C0A1CCE4F6, 0x3F40DDBC5070E738, 0xBF7F91831D005E1C, 0x3F81551E4E2D7636,
+                0x3F410A16954E0761, 0xBF73F46ECD912801, 0x3F741192AEF1FB71, 0x3F57D7B6E2FC4C74,
+            ],
+            &[0x3E6159E6E7CAD0C5, 0x3E858BDC393849EB, 0x3E6B8FBD25088029],
+            &[0x3F475A15078962A2, 0x3F64D429D645056C, 0x3F511ABC41498B87],
+        ];
+        assert_eq!(sst_blocks(&out, 3), want.map(|w| w.to_vec()));
+    }
+
+    /// The two SST blocks are uncoupled and, at rest with uniform fields,
+    /// K's is a diffusion-reaction block: rho 0.09 omega on the mass matrix.
+    #[test]
+    fn sst_blocks_at_rest() {
+        let xyz = square();
+        let f = SstFields {
+            v: vec![[0.0; 3]; 4],
+            k: vec![2.0e-3; 4],
+            o: vec![3.0; 4],
+            d: vec![0.4; 4],
+            p: vec![0.0; 4],
+            rho: vec![1.2; 4],
+            mu: vec![1.0e-3; 4],
+        };
+        let inp = SstBulkInput { want_mass: true, ..sst_input(4, &f) };
+        let mut out = LocalSystem::zeros(0);
+        sst_bulk_local_vec(&ElementInfoVec { cdim: 2 }, &elmer_fe::ElmerQuadrature, ElementType(404), &xyz, &inp, &mut out)
+            .unwrap();
+        assert_eq!(out.n, 8);
+        let a = |i: usize, j: usize| out.stiff[i * 8 + j];
+        for p in 0..4 {
+            assert_eq!(out.force[2 * p], 0.0);
+            assert_eq!(out.force[2 * p + 1], 0.0);
+            for q in 0..4 {
+                assert_eq!(a(2 * p, 2 * q + 1), 0.0);
+                assert_eq!(a(2 * p + 1, 2 * q), 0.0);
+                assert!((a(2 * p, 2 * q) - a(2 * q, 2 * p)).abs() < 1e-15);
+            }
+            let s: f64 = (0..4).map(|q| a(2 * p, 2 * q)).sum();
+            assert!((s - 0.25 * 1.2 * 0.09 * 3.0).abs() < 1e-14, "{s}");
+            let m: f64 = (0..4).map(|q| out.mass.as_ref().unwrap()[(2 * p + 1) * 8 + 2 * q + 1]).sum();
+            assert!((m - 0.25 * 1.2).abs() < 1e-14, "{m}");
+        }
     }
 
     /// V2FSolver's LocalMatrixVec against its legacy kernel.
