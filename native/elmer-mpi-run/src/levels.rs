@@ -48,16 +48,38 @@ pub fn splits(simulation: &ParamMap) -> Result<usize, SolverError> {
     Ok(levels as usize - 1)
 }
 
-/// `CylinderFit`'s reductions over the ranks.
-struct RankReduce<'a>(&'a dyn Exchange);
+/// FollowCurvedBoundary's collectives over the ranks, for the partition
+/// whose nodes have the global ids `gids` and the holders `parts`.
+struct RankReduce<'a> {
+    ex: &'a dyn Exchange,
+    gids: &'a [u64],
+    parts: &'a [Vec<usize>],
+}
 
 impl elmer_run::follow::FitReduce for RankReduce<'_> {
     fn max(&self, v: &mut [f64]) {
-        self.0.max_f64(v);
+        self.ex.max_f64(v);
     }
 
     fn parallel(&self) -> bool {
-        self.0.size() > 1
+        self.ex.size() > 1
+    }
+
+    fn share_tags(&self, tags: &mut [bool]) {
+        let (me, np) = (self.ex.rank(), self.ex.size());
+        let mut send = vec![Vec::new(); np];
+        for (k, _) in tags.iter().enumerate().filter(|(_, &t)| t) {
+            for &r in self.parts[k].iter().filter(|&&r| r != me) {
+                send[r].push(self.gids[k]);
+            }
+        }
+        let got = self.ex.all_to_all_u64(&send);
+        let local: HashMap<u64, usize> = self.gids.iter().enumerate().map(|(k, &g)| (g, k)).collect();
+        for g in got.iter().flatten() {
+            if let Some(&k) = local.get(g) {
+                tags[k] = true;
+            }
+        }
     }
 }
 
@@ -70,7 +92,8 @@ pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exch
         return Ok(());
     }
     let mut m = Mesh::from_view(&*mesh);
-    elmer_run::follow::follow_curved_boundary_with(&mut m, model, &RankReduce(ex))?;
+    let r = RankReduce { ex, gids: mesh.node_gids(), parts: mesh.node_parts() };
+    elmer_run::follow::follow_curved_boundary_with(&mut m, model, &r)?;
     mesh.coords_mut().copy_from_slice(&m.coords);
     Ok(())
 }

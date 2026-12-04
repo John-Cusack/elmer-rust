@@ -40,14 +40,17 @@ use elmer_solver::{Model, SolverError};
 
 const CALLER: &str = "FollowCurvedBoundary";
 
-/// The reductions `CylinderFit` makes over the partitions (`BCMode` with
-/// `ParEnv % PEs > 1`): `MPI_MAX` of each entry. [`Serial`] for one
-/// partition.
+/// The collective steps of FollowCurvedBoundary over the partitions: the
+/// reductions of `CylinderFit` (`BCMode` with `ParEnv % PEs > 1`) and the
+/// node tags of `SetCurvedBoundary`. [`Serial`] for one partition.
 pub trait FitReduce {
     /// `MPI_ALLREDUCE(..., MPI_MAX)` of `v`, in place.
     fn max(&self, v: &mut [f64]);
     /// More than one partition (`ParEnv % PEs > 1`).
     fn parallel(&self) -> bool;
+    /// `CommunicateParallelSystemTag(ParallelInfo, LTag = tags)`: a node
+    /// tagged on any partition that holds it is tagged on every one.
+    fn share_tags(&self, tags: &mut [bool]);
 }
 
 /// One partition: no reductions.
@@ -59,6 +62,8 @@ impl FitReduce for Serial {
     fn parallel(&self) -> bool {
         false
     }
+
+    fn share_tags(&self, _tags: &mut [bool]) {}
 }
 
 fn reduce_max(r: &dyn FitReduce, x: f64) -> f64 {
@@ -491,6 +496,8 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn Fi
             ([c[0], c[1]], rad)
         }
     };
+    // SetCurvedBoundary's DoneNode: the BC's nodes on any partition.
+    r.share_tags(&mut active);
     for (j, p) in mesh.coords.iter_mut().enumerate() {
         if !active[j] {
             continue;
@@ -547,6 +554,8 @@ fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn 
             (c, rad)
         }
     };
+    // SetCurvedBoundary's DoneNode: the BC's nodes on any partition.
+    r.share_tags(&mut active);
     let (t1, t2) = tangent_directions(nrm);
     for (j, p) in mesh.coords.iter_mut().enumerate() {
         if !active[j] {
