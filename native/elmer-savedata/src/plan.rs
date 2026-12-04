@@ -355,7 +355,7 @@ pub struct LinePlan {
     pub(crate) skip_boundary_info: bool,
     /// `Save Mask`, normalised.
     pub(crate) mask: String,
-    pub(crate) optimize_order: bool,
+    pub(crate) optimize_order: Option<bool>,
     /// `Variable 1`, `Variable 2`, .. in order.
     pub(crate) variables: Vec<String>,
     /// `Polyline Coordinates`: start and end of each line, `x, y, z` (`z`
@@ -444,7 +444,7 @@ impl LinePlan {
             line_marker: p.integer("line marker").unwrap_or(0),
             skip_boundary_info: logical_true(p, "skip boundary info"),
             mask: p.string("save mask").map_or_else(|| "save line".into(), clean_name),
-            optimize_order: p.logical("optimize node ordering").unwrap_or(true),
+            optimize_order: p.logical("optimize node ordering"),
             variables,
         })
     }

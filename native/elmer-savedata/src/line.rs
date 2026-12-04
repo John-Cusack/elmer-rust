@@ -195,7 +195,9 @@ fn find_line(ctx: &SolverCtx<'_>, plan: &LinePlan) -> Result<LineNodes, SolverEr
         .map(ElemId)
         .filter(|&e| ctx.bc_params(e).is_some_and(|bc| bc.logical(&plan.mask) == Some(true)))
         .collect();
-    if hit.is_empty() {
+    let parallel = ctx.comm.size() > 1;
+    // In parallel every rank takes part in the exchange below.
+    if hit.is_empty() && !parallel {
         return Ok(LineNodes::default());
     }
 
@@ -212,7 +214,35 @@ fn find_line(ctx: &SolverCtx<'_>, plan: &LinePlan) -> Result<LineNodes, SolverEr
         }
     }
 
-    if plan.optimize_order {
+    // MakePermUsingMask with ParallelComm: a shared node another
+    // partition numbered is appended, by the least such neighbour rank and
+    // then in that neighbour's node order. Each holder offers
+    // -(rank * 2^32 + local index) for the nodes it numbered, so the
+    // greatest offer is the first one Fortran receives.
+    if parallel {
+        const NONE: f64 = f64::MIN;
+        let parts = ctx.sim.node_parts();
+        let shared = |i: usize| parts.is_some_and(|p| p[i].len() > 1);
+        let me = ctx.comm.rank() as f64 * 4_294_967_296.0;
+        let mut offer: Vec<f64> = (0..n_all)
+            .map(|i| if perm[i] > 0 && shared(i) { -(me + i as f64) } else { NONE })
+            .collect();
+        ctx.nodes_max(&mut offer)?;
+        let mut new: Vec<(f64, usize)> = (0..n_all)
+            .filter(|&i| perm[i] == 0 && offer[i] > NONE)
+            .map(|i| (-offer[i], i))
+            .collect();
+        new.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, i) in new {
+            k += 1;
+            perm[i] = k;
+        }
+    }
+    if k == 0 {
+        return Ok(LineNodes::default());
+    }
+
+    if plan.optimize_order.unwrap_or(!parallel) {
         // The first node of the numbering becomes the corner with the least
         // x + y + z.
         let mut best = (f64::MAX, 0usize);
@@ -254,7 +284,12 @@ fn find_line(ctx: &SolverCtx<'_>, plan: &LinePlan) -> Result<LineNodes, SolverEr
     // Fortran, only elements whose nodes are all on the line count, and the
     // keyword has to be present on the BC (its value is not looked at).
     let mut bc_of = vec![0usize; k];
+    // In parallel only the partition's own elements (`PartIndex == myPE`).
+    let halo = ctx.sim.halo_elements();
     for e in (nb..nb + nbound).map(ElemId) {
+        if halo.is_some_and(|h| h[e.0 as usize]) {
+            continue;
+        }
         let nodes = ctx.mesh.element(e).nodes;
         if nodes.iter().any(|&n| perm[n as usize] == 0) {
             continue;
@@ -503,8 +538,18 @@ impl Solver for SaveLine {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
-        if ctx.comm.size() > 1 {
-            return Err(SolverError::Unsupported("SaveLine: MPI reductions".into()));
+        let parallel = ctx.comm.size() > 1;
+        if parallel {
+            let p = &self.plan;
+            if p.section.logical("parallel reduce") == Some(true) {
+                return Err(SolverError::Unsupported("SaveLine: Parallel Reduce".into()));
+            }
+            if !p.polylines.is_empty() {
+                return Err(SolverError::Unsupported("SaveLine: polylines in a partitioned run".into()));
+            }
+            if p.section.logical("calculate weights") == Some(true) {
+                return Err(SolverError::Unsupported("SaveLine: Calculate Weights in a partitioned run".into()));
+            }
         }
         // SaveLine.F90:262: the default list, on the first visit only.
         let first = ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited == 0);
@@ -579,6 +624,13 @@ impl Solver for SaveLine {
         };
 
         let (display, path) = split_output_path(ctx, plan.section.string("output directory"), &plan.filename, visited == 0)?;
+        // OpenLineFile: each partition writes its own `<file>.<rank>`.
+        let (data_display, path) = if parallel {
+            let d = format!("{display}.{}", ctx.comm.rank());
+            (d.clone(), std::path::PathBuf::from(d))
+        } else {
+            (display.clone(), path)
+        };
 
         // The boundary-line nodes read a field at the node itself; DG and
         // elemental fields there are not ported.
@@ -592,8 +644,11 @@ impl Solver for SaveLine {
         }
         let mut text = String::new();
         let mut found_nan = 0usize;
+        // WriteFieldsAtElement's ParNode: in parallel the label is the node's
+        // global number.
+        let gids = ctx.sim.node_gids().filter(|_| parallel);
         for (idx, &node) in line.nodes.iter().enumerate() {
-            let labels = label(line.bc[idx], node + 1);
+            let labels = label(line.bc[idx], gids.map_or(node + 1, |g| g[node] as usize));
             let mut values = Vec::with_capacity(n_results);
             values.extend(ctx.mesh.coord(node as u32));
             for c in &cols {
@@ -643,10 +698,11 @@ impl Solver for SaveLine {
         }
         if !text.is_empty() {
             append_text(&path, &text, visited > 0 || plan.file_append)
-                .map_err(|e| SolverError::fatal(CALLER, format!("Problems saving {display}: {e}")))?;
+                .map_err(|e| SolverError::fatal(CALLER, format!("Problems saving {data_display}: {e}")))?;
         }
 
-        if visited == 0 {
+        // SaveVariableNames: in parallel the first partition only.
+        if visited == 0 && ctx.comm.rank() == 0 {
             let mut meta = (self.meta)();
             meta.simulation_comment = ctx.simulation_params().string("comment").map(str::to_string);
             meta.comment = plan.section.string("comment").map(str::to_string);
@@ -667,7 +723,10 @@ impl Solver for SaveLine {
                 .map_err(|e| SolverError::fatal(CALLER, format!("Could not save {names_path}: {e}")))?;
         }
         if plan.norm_index > 0 {
-            set_norm(ctx, norm);
+            // ParallelReduction(Norm): the partitions' sum.
+            let mut n = [norm];
+            ctx.comm.sum_f64(&mut n);
+            set_norm(ctx, n[0]);
         }
         if found_nan > 0 {
             ctx.warn(CALLER, &format!("Replaced {found_nan} NaN entries with -1"));
