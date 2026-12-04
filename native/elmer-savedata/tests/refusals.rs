@@ -80,7 +80,7 @@ fn keywords_that_are_not_implemented_are_refused_by_name() {
 #[test]
 fn saveline_modes_other_than_existing_boundaries_are_refused() {
     for (key, value) in [
-        ("Polyline Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0] }),
+        ("Polyline Coordinates", Value::Real { rows: 4, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0] }),
         ("Circle Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0] }),
         ("Save Isocurves", yes()),
         ("Save Axis", yes()),
@@ -259,13 +259,13 @@ fn parallel_reduce_sums_the_counts() {
     }
 }
 
-/// Polylines are kept only with `Polyline Divisions`; with them the points
-/// along the line are located and interpolated, and `Show Norm Index` sums
-/// a column into the solver's norm.
+/// Without `Polyline Divisions` only one polyline is kept; with them the
+/// points along the line are located and interpolated, and `Show Norm
+/// Index` sums a column into the solver's norm.
 #[test]
 fn polyline_points_interpolate_and_feed_the_norm() {
     let mut s = sec(&[("Variable 1", st("temperature"))]);
-    s.insert("Polyline Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0] });
+    s.insert("Polyline Coordinates", Value::Real { rows: 4, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0] });
     assert!(refused("SaveLine", s.clone()).contains("Polyline Divisions"));
 
     let mut c = Case::bare(mesh(), mesh_model());
@@ -300,4 +300,48 @@ fn polyline_points_interpolate_and_feed_the_norm() {
     assert!(rows[9].starts_with("1 1 6 "), "{}", rows[9]);
     let norm = c.sim.vars.get("line_var").unwrap().conv.norm;
     assert!((norm - 21.5).abs() < 1e-12, "{norm}");
+}
+
+/// Without `Polyline Divisions` the line is intersected with `Mesh %
+/// Edges` in FindMeshEdges2D's order (1-2, 2-5, 5-4, 4-1, 2-3, 3-6, 6-5):
+/// y = 0.5 crosses 2-5, 4-1 and 3-6, at their middles, and misses the
+/// horizontal edges. Each row is labelled with the line's MaxBoundary (1)
+/// and the edge's first node (the basis ties), and written as visited.
+#[test]
+fn polyline_without_divisions_crosses_the_mesh_edges() {
+    let model = Model {
+        bodies: vec![sec(&[("Target Bodies", ints(&[1]))]), sec(&[("Target Bodies", ints(&[2]))])],
+        ..Model::default()
+    };
+    let mut c = Case::bare(mesh(), model);
+    c.field("Temperature", 1, |x| vec![x[0] + 2.0 * x[1]]);
+    let out = PathBuf::from(format!("polyedge-test-{}.dat", std::process::id()));
+    let ix = c
+        .hook(
+            "SaveLine",
+            sec(&[
+                ("Equation", st("line")),
+                ("Filename", st(out.to_str().unwrap())),
+                ("Variable 1", st("temperature")),
+                ("Polyline Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.5, 3.0, 0.5] }),
+                ("Show Norm Index", ints(&[7])),
+            ]),
+        )
+        .unwrap();
+    c.visit(ix, false).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(format!("{}.names", out.display()));
+    let rows: Vec<Vec<f64>> = text.lines().map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![1.0, 1.0, 2.0, 1.0, 0.5, 0.0, 2.0],
+            vec![1.0, 1.0, 4.0, 0.0, 0.5, 0.0, 1.0],
+            vec![1.0, 1.0, 3.0, 3.0, 0.5, 0.0, 4.0],
+        ],
+        "{text}"
+    );
+    let norm = c.sim.vars.get("line_var").unwrap().conv.norm;
+    assert_eq!(norm, 7.0);
 }

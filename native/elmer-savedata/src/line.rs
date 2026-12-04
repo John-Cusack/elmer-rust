@@ -14,9 +14,10 @@
 //! `PointInElement` and the fields are interpolated there. Those rows are
 //! tabulated and written sorted by their position along the lines, after
 //! the others. `Show Norm Index` sums one column into the solver's norm.
-//! Polylines without divisions (edge intersections), circles, isocurves,
-//! axis lines, heat flux columns and intersections with element edges are
-//! refused when the solver is built.
+//! Without divisions a single line in 2-D is intersected with the mesh
+//! edges instead (nodal fields only). More such lines, 3-D face
+//! intersections, circles, isocurves, axis lines, heat flux columns and
+//! `Intersect Edge` / `Intersect Coordinate` are refused.
 
 use elmer_assembly::{rcm_order, ListMatrix};
 use elmer_core::{normalize_key, ElemId, Params};
@@ -515,6 +516,242 @@ fn polyline_rows(
     Ok((rows, count))
 }
 
+/// `LUDecomp` then `InvertMatrix` (LinearAlgebra.F90) on a column-major
+/// `n x n` matrix, as `elmer_fe::lu` ports them (elmer-fe is not a
+/// dependency of this crate). `None` when a pivot is zero
+/// (`Fatal('InvertMatrix')`).
+#[allow(clippy::needless_range_loop)]
+fn invert_matrix(a: &mut [f64], n: usize) -> Option<()> {
+    let ix = |i: usize, j: usize| i + j * n;
+    let mut pivot = vec![0usize; n];
+    // LUDecomp: column pivoting, the diagonal replaced by its reciprocal.
+    for i in 0..n {
+        let mut j = i;
+        for k in i + 1..n {
+            if a[ix(i, k)].abs() > a[ix(i, j)].abs() {
+                j = k;
+            }
+        }
+        if a[ix(i, j)].abs() == 0.0 {
+            return None;
+        }
+        pivot[i] = j;
+        if j != i {
+            for k in 0..=i {
+                a.swap(ix(k, j), ix(k, i));
+            }
+        }
+        for k in i + 1..n {
+            a[ix(i, k)] /= a[ix(i, i)];
+        }
+        for k in i + 1..n {
+            if j != i {
+                a.swap(ix(k, i), ix(k, j));
+            }
+            for l in i + 1..n {
+                a[ix(k, l)] -= a[ix(k, i)] * a[ix(i, l)];
+            }
+        }
+    }
+    pivot[n - 1] = n - 1;
+    for i in 0..n {
+        if a[ix(i, i)].abs() == 0.0 {
+            return None;
+        }
+        a[ix(i, i)] = 1.0 / a[ix(i, i)];
+    }
+    // INV(U)
+    for i in (0..n.saturating_sub(1)).rev() {
+        for j in (i + 1..n).rev() {
+            let mut s = -a[ix(i, j)];
+            for k in i + 1..j {
+                s -= a[ix(i, k)] * a[ix(k, j)];
+            }
+            a[ix(i, j)] = s;
+        }
+    }
+    // INV(L)
+    for i in (0..n.saturating_sub(1)).rev() {
+        for j in (i + 1..n).rev() {
+            let mut s = 0.0;
+            for k in i + 1..=j {
+                s -= a[ix(j, k)] * a[ix(k, i)];
+            }
+            a[ix(j, i)] = a[ix(i, i)] * s;
+        }
+    }
+    // A = INV(AP)
+    for i in 0..n {
+        for j in 0..n {
+            let mut s = 0.0;
+            for k in i.max(j)..n {
+                if k != i {
+                    s += a[ix(i, k)] * a[ix(k, j)];
+                } else {
+                    s += a[ix(k, j)];
+                }
+            }
+            a[ix(i, j)] = s;
+        }
+    }
+    // A = INV(A) (at last)
+    for i in (0..n).rev() {
+        if pivot[i] != i {
+            for j in 0..n {
+                a.swap(ix(i, j), ix(pivot[i], j));
+            }
+        }
+    }
+    Some(())
+}
+
+/// `GlobalToLocalCoords` (SaveLine.F90) in 2-D: where the line `(l0, l1)`
+/// crosses the edge `(p0, p1)`, as the edge's local coordinate `u`; `None`
+/// when they are (almost) parallel or do not cross.
+fn edge_crossing(l0: [f64; 3], l1: [f64; 3], p0: [f64; 3], p1: [f64; 3], eps: f64) -> Result<Option<f64>, SolverError> {
+    let eps2 = f64::MIN_POSITIVE.sqrt();
+    // A(i,j) column-major.
+    let mut a = [l1[0] - l0[0], l1[1] - l0[1], p0[0] - p1[0], p0[1] - p1[1]];
+    let det = a[0] * a[3] - a[2] * a[1];
+    let abs = (0.0 + a[0].abs() + a[2].abs()) * (0.0 + a[1].abs() + a[3].abs());
+    if det.abs() <= eps * abs + eps2 {
+        return Ok(None);
+    }
+    let b = [p0[0] - l0[0], p0[1] - l0[1]];
+    if invert_matrix(&mut a, 2).is_none() {
+        return Err(SolverError::fatal("InvertMatrix", "inversion needs successful LU-decomposition"));
+    }
+    // MATMUL(A(1:2,1:2), B(1:2)).
+    let c = [0.0 + a[0] * b[0] + a[2] * b[1], 0.0 + a[1] * b[0] + a[3] * b[1]];
+    // `ANY(C < 0) .OR. ANY(C > 1)`: a NaN passes.
+    #[allow(clippy::manual_range_contains)]
+    if c.iter().any(|&x| x < 0.0 || x > 1.0) {
+        return Ok(None);
+    }
+    Ok(Some(-1.0 + 2.0 * c[1]))
+}
+
+/// `SavePolyLines` without `Polyline Divisions` in 2-D (SaveLine.F90:1806):
+/// the line is intersected with each edge of `Mesh % Edges`, in their
+/// order, and the fields interpolated there with the edge's basis. A point
+/// at a node (`1 - MAXVAL(Basis) < 1e-3`) is saved once per line. Labels
+/// `MaxBoundary` (0 before the first line: no BC has the Save Mask) plus
+/// the line, and the node nearest the point. The plan allows one line, so
+/// the position (`linepos`) is 0 and the rows are written as visited.
+fn polyline_edge_rows(
+    ctx: &SolverCtx<'_>,
+    plan: &LinePlan,
+    cols: &[Column<'_>],
+    label: &dyn Fn(usize, usize) -> Vec<i64>,
+) -> Result<(Vec<PolyRow>, usize), SolverError> {
+    if ctx.mesh.dim() != 2 {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: polylines without Polyline Divisions in 3-D (face intersections)"
+        )));
+    }
+    if ctx.sim.model.boundary_conditions.iter().any(|b| b.get(&plan.mask).is_some()) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: polylines without Polyline Divisions together with Save Mask boundaries (MaxBoundary)"
+        )));
+    }
+    for c in cols {
+        if c.view.elemental || c.view.dg || c.view.n_perm() > ctx.mesh.n_nodes() {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: edge-intersection values of the non-nodal field '{}'",
+                c.name
+            )));
+        }
+        // A field of a p-element solver (`pElem` on the edge): its edge
+        // has the solver's edge dofs after the nodes. Without any, the p
+        // line basis 0.5*(1 -+ u) has the nodal basis's bits and the value
+        // is the nodal one; with them it is refused.
+        let owner = c.view.perm.and_then(|cp| {
+            (0..ctx.sim.slots.len()).find_map(|ix| {
+                let d = ctx.sim.slot_dofs(ix)?;
+                let v = ctx.sim.slots[ix].variable?;
+                let vp = ctx.sim.vars.by_id(v).perm.as_deref()?;
+                std::ptr::eq(vp, cp).then_some(d)
+            })
+        });
+        if let Some(d) = owner {
+            let mut slots = Vec::new();
+            for e in (0..ctx.mesh.n_bulk() as u32).map(ElemId) {
+                d.element_slots(e, &mut slots);
+                if slots.len() > d.element_nodes(e).len() + d.element_bdofs(e) {
+                    return Err(SolverError::Unsupported(format!(
+                        "{CALLER}: edge-intersection values of the p field '{}' with edge dofs",
+                        c.name
+                    )));
+                }
+            }
+        }
+    }
+    // FindMeshEdges2D: the bulk elements' edges in first-visit order.
+    for e in 0..ctx.mesh.n_bulk() as u32 {
+        let el = ctx.mesh.element(ElemId(e));
+        if !matches!(el.etype.0, 303 | 404) {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: edge intersections on element type {} (only linear triangles and quadrilaterals)",
+                el.etype.0
+            )));
+        }
+    }
+    let edges = elmer_solver::dg_edges(ctx.mesh)?;
+    let shape = Shape::get(202).ok_or_else(|| SolverError::fatal(CALLER, "no 202 element"))?;
+    let mut rows = Vec::new();
+    let mut count = 0usize;
+    let mut basis = [0.0; 2];
+    for (li, &(a, b)) in plan.polylines.iter().enumerate() {
+        let line = li + 1;
+        let (l0, l1) = ([a[0], a[1], 0.0], [b[0], b[1], 0.0]);
+        let max_boundary = line;
+        let mut tag = vec![false; ctx.mesh.n_nodes() + 1];
+        for (_, _, nodes) in &edges {
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| {
+                let c = ctx.mesh.coord(k);
+                [c[0], c[1], 0.0]
+            }).collect();
+            let Some(u) = edge_crossing(l0, l1, xyz[0], xyz[1], plan.det_epsilon)? else {
+                continue;
+            };
+            shape.basis([u, 0.0, 0.0], &mut basis);
+            let maxind = if basis[0] < basis[1] { 1 } else { 0 };
+            let node = nodes[maxind] as usize + 1;
+            if 1.0 - basis[0].max(basis[1]) < 1.0e-3 {
+                if tag[node] {
+                    continue;
+                }
+                tag[node] = true;
+            }
+            count += 1;
+            // EvaluateVariableAtGivenPoint over the edge's nodes.
+            let mut values = Vec::with_capacity(3 + cols.len());
+            for d in 0..3 {
+                let mut acc = 0.0;
+                for k in 0..2 {
+                    acc += basis[k] * ctx.mesh.coord(nodes[k])[d];
+                }
+                values.push(acc);
+            }
+            for c in cols {
+                let slots: Option<Vec<usize>> = nodes.iter().map(|&k| c.view.slot(k as usize)).collect();
+                values.push(match slots {
+                    Some(sl) => {
+                        let mut acc = 0.0;
+                        for k in 0..2 {
+                            acc += basis[k] * c.view.at(sl[k], 0);
+                        }
+                        acc
+                    }
+                    None => 0.0,
+                });
+            }
+            rows.push(PolyRow { pos: 0.0, labels: label(max_boundary, node), values });
+        }
+    }
+    Ok((rows, count))
+}
+
 impl Solver for SaveLine {
     /// `SaveLine_init`: `Show Norm Index` gets the norm variable
     /// `<Equation>_var` unless the section names a `Variable`.
@@ -667,6 +904,8 @@ impl Solver for SaveLine {
         // are tabulated and written sorted by position (CloseLineFile).
         let (mut rows, poly_count) = if plan.polylines.is_empty() {
             (Vec::new(), 0)
+        } else if plan.divisions.is_empty() {
+            polyline_edge_rows(ctx, &plan, &cols, &label)?
         } else {
             polyline_rows(ctx, &plan, &cols, &label)?
         };
@@ -740,6 +979,33 @@ impl Solver for SaveLine {
         }
         ctx.info(CALLER, "All done", 3);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::{edge_crossing, invert_matrix};
+
+    #[test]
+    fn invert_matrix_inverts_with_pivoting() {
+        // [[0 2] [1 3]] column-major; its inverse is [[-1.5 1] [0.5 0]].
+        let mut a = [0.0, 1.0, 2.0, 3.0];
+        invert_matrix(&mut a, 2).unwrap();
+        assert_eq!(a, [-1.5, 0.5, 1.0, 0.0]);
+        assert!(invert_matrix(&mut [0.0; 4], 2).is_none());
+    }
+
+    /// A vertical line through x = 0.25 crosses the edge (0,0)-(1,0) at
+    /// u = -0.5; parallel and missed edges give nothing.
+    #[test]
+    fn crossing_of_a_line_and_an_edge() {
+        let (l0, l1) = ([0.25, -1.0, 0.0], [0.25, 1.0, 0.0]);
+        let eps = f64::from(1.0e-6f32);
+        assert_eq!(edge_crossing(l0, l1, [0.0; 3], [1.0, 0.0, 0.0], eps).unwrap(), Some(-0.5));
+        assert_eq!(edge_crossing(l0, l1, [1.0, 0.0, 0.0], [0.0; 3], eps).unwrap(), Some(0.5));
+        assert_eq!(edge_crossing(l0, l1, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], eps).unwrap(), None);
+        assert_eq!(edge_crossing(l0, l1, [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], eps).unwrap(), None);
+        assert_eq!(edge_crossing(l0, l1, [0.0, 2.0, 0.0], [1.0, 2.0, 0.0], eps).unwrap(), None);
     }
 }
 
