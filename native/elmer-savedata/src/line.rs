@@ -27,7 +27,7 @@ use elmer_solver::{tangent_directions, Solver, SolverCtx, SolverError, Variable}
 
 use crate::plan::LinePlan;
 use crate::scalars::{set_variable_norm, split_output_path};
-use crate::view::{component_name, resolve, Resolved, VarView};
+use crate::view::{component_name, resolve_line, Resolved, VarView};
 
 const CALLER: &str = "SaveLine";
 
@@ -137,7 +137,7 @@ pub(crate) fn default_variables(store: &elmer_solver::VariableStore, dim: usize)
 fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>>, SolverError> {
     let mut cols = Vec::new();
     for (i, name) in plan.variables.iter().enumerate() {
-        match resolve(&ctx.sim.vars, name)? {
+        match resolve_line(&ctx.sim.vars, name)? {
             None => {
                 ctx.warn("VariableGetN", &format!("Variable given but not found: {name}"));
                 break;
@@ -167,7 +167,7 @@ fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>
             Some(Resolved::Components { count, .. }) => {
                 for k in 1..=count {
                     let alias = component_name(name, k);
-                    let Some(Resolved::Field(v)) = resolve(&ctx.sim.vars, &alias)? else {
+                    let Some(Resolved::Field(v)) = resolve_line(&ctx.sim.vars, &alias)? else {
                         return Err(SolverError::fatal(CALLER, format!("component {alias} vanished")));
                     };
                     cols.push(Column { name: alias, view: v });
@@ -315,7 +315,13 @@ fn polyline_rows(
                 (std::ptr::eq(vp, cp)).then_some(d)
             })
         });
-        if c.view.elemental || c.view.dg || (owner.is_none() && c.view.n_perm() > ctx.mesh.n_nodes()) {
+        if owner.is_some() && (c.view.elemental || c.view.dg) {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: polyline values of the DG or elemental field '{}' of a p-element solver",
+                c.name
+            )));
+        }
+        if !c.view.elemental && !c.view.dg && owner.is_none() && c.view.n_perm() > ctx.mesh.n_nodes() {
             return Err(SolverError::Unsupported(format!(
                 "{CALLER}: polyline values of the non-nodal field '{}'",
                 c.name
@@ -323,6 +329,17 @@ fn polyline_rows(
         }
         psolver.push(owner);
     }
+    // `PickDGIndexes` of a DG field (`Element % DGIndexes`).
+    let dg = if cols.iter().any(|c| c.view.dg) {
+        Some(
+            ctx.sim
+                .dg_indexes
+                .as_ref()
+                .ok_or_else(|| SolverError::fatal(CALLER, "a DG field without the mesh's DG indexes"))?,
+        )
+    } else {
+        None
+    };
     let mut pslots = Vec::new();
     let mut peval = elmer_core::BasisEval::default();
     let mut rows = Vec::new();
@@ -432,7 +449,19 @@ fn polyline_rows(
                         values.push(acc);
                         continue;
                     }
-                    let slots: Option<Vec<usize>> = el.nodes.iter().map(|&k| c.view.slot(k as usize)).collect();
+                    // An elemental field: the element's own value
+                    // (`Var % Perm(Element % ElementIndex)`), 0 without one.
+                    if c.view.elemental {
+                        values.push(c.view.slot(e.0 as usize).map_or(0.0, |s| c.view.at(s, 0)));
+                        continue;
+                    }
+                    // A DG field: over the element's DG indexes.
+                    let slots: Option<Vec<usize>> = match dg.filter(|_| c.view.dg) {
+                        Some(ix) => ix.index.get(e.0 as usize).and_then(|ix| {
+                            ix.iter().map(|&d| if d == elmer_core::NO_DOF { None } else { c.view.slot(d as usize) }).collect()
+                        }),
+                        None => el.nodes.iter().map(|&k| c.view.slot(k as usize)).collect(),
+                    };
                     values.push(match slots {
                         Some(sl) => {
                             let mut acc = 0.0;
@@ -551,6 +580,16 @@ impl Solver for SaveLine {
 
         let (display, path) = split_output_path(ctx, plan.section.string("output directory"), &plan.filename, visited == 0)?;
 
+        // The boundary-line nodes read a field at the node itself; DG and
+        // elemental fields there are not ported.
+        if !line.nodes.is_empty() {
+            if let Some(c) = cols.iter().find(|c| c.view.dg || c.view.elemental) {
+                return Err(SolverError::Unsupported(format!(
+                    "{CALLER}: values of the DG or elemental field '{}' on boundary lines",
+                    c.name
+                )));
+            }
+        }
         let mut text = String::new();
         let mut found_nan = 0usize;
         for (idx, &node) in line.nodes.iter().enumerate() {
