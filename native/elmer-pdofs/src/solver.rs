@@ -86,6 +86,18 @@ impl SolverDofs for PSetup {
         self.mesh.edges.len()
     }
 
+    fn element_faces(&self, e: ElemId) -> Option<Vec<(u32, Vec<u32>)>> {
+        let el = self.mesh.elements.get(e.0 as usize)?;
+        if el.faces.is_empty() {
+            return None;
+        }
+        Some(el.faces.iter().map(|&f| (f, self.mesh.faces[f as usize].nodes.clone())).collect())
+    }
+
+    fn n_faces(&self) -> usize {
+        self.mesh.n_faces
+    }
+
     fn boundary_face(&self, e: ElemId) -> Option<(Vec<u32>, Vec<u32>)> {
         let m = &self.mesh;
         let el = m.elements.get(e.0 as usize)?;

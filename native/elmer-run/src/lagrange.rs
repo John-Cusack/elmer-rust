@@ -14,8 +14,10 @@
 //!   through the same swapper with the p definitions of the first p solver;
 //!   only their nodal values are known, so they are bilinear (linear) maps.
 //!
-//! Only 2D meshes (triangles and quadrilaterals, boundary lines) and nodal
-//! p fields of a p solver are supported.
+//! Only 2D meshes (triangles and quadrilaterals, boundary lines), 3D meshes
+//! of hexahedra up to degree 3 (boundary quadrilaterals and triangles), and
+//! nodal p fields of a p solver are supported. In 3D the face points come
+//! from the global faces (`BrickFaceOrdering`, `LagrangeQuadFacePermutation`).
 
 use std::sync::Arc;
 
@@ -90,13 +92,163 @@ fn quad_points(k: usize) -> Vec<(f64, f64)> {
     p
 }
 
-/// `LagrangeDOFCount`: (points per edge, interior points) of a 2D family.
-fn dof_count(family: u16, lag_n: usize) -> (usize, usize) {
+/// `LagrangeDOFCount`: (points per edge, per face, interior points) of a
+/// family; 0 for the families not ported.
+fn dof_count(family: u16, lag_n: usize) -> (usize, usize, usize) {
     let m = lag_n - 1;
     match family {
-        3 => (m, m * m.saturating_sub(1) / 2),
-        _ => (m, m * m),
+        2 => (0, 0, m),
+        3 => (m, 0, m * m.saturating_sub(1) / 2),
+        4 => (m, 0, m * m),
+        8 => (m, m * m, m * m * m),
+        _ => (0, 0, 0),
     }
+}
+
+/// `GetBrickEdgeMap` (PElementMaps.F90), 0-based.
+const BRICK_EDGES: [(usize, usize); 12] =
+    [(0, 1), (1, 2), (3, 2), (0, 3), (4, 5), (5, 6), (7, 6), (4, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+/// `VTKBrickFaceMap`, 0-based: VTK's faces -x, +x, -y, +y, -z, +z.
+const VTK_BRICK_FACES: [[usize; 4]; 6] =
+    [[0, 3, 7, 4], [1, 2, 6, 5], [0, 1, 5, 4], [3, 2, 6, 7], [0, 1, 2, 3], [4, 5, 6, 7]];
+/// `BrickFaceOrdering`, 0-based: Elmer's face of each VTK face.
+const BRICK_FACE_ORDERING: [usize; 6] = [5, 3, 2, 4, 0, 1];
+/// The largest degree on hexahedra: `ElementType` codes count at most 99
+/// nodes, so degree 4 (125 points, code 8125) is not representable.
+const MAX_BRICK_DEGREE: usize = 3;
+
+/// The `k`th brick edge in the Lagrange order: from degree 3 on, VTK
+/// cell 72 lists edges 11 and 12 the other way round from cell 29.
+fn brick_edge(k: usize, lag_n: usize) -> usize {
+    match k {
+        10 if lag_n > 2 => 11,
+        11 if lag_n > 2 => 10,
+        _ => k,
+    }
+}
+
+/// `VTKBrickU/V/W(k, :)`: corners, edge points, the face interiors mapped
+/// from the quadrilateral's interior points, then the interior: the
+/// centre at degree 2, else layers of the quadrilateral's interior at the
+/// line's interior heights.
+fn brick_points(k: usize) -> Vec<[f64; 3]> {
+    let corners: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let mut p = corners.to_vec();
+    for e in 0..12 {
+        let (a, b) = BRICK_EDGES[brick_edge(e, k)];
+        let mut r = [0.0; 3];
+        for c in 0..3 {
+            r[c] = corners[b][c] - corners[a][c];
+        }
+        let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        for x in r.iter_mut() {
+            *x /= len;
+        }
+        let delta = 2.0 / k as f64;
+        let mut t = corners[a];
+        for _ in 1..k {
+            for c in 0..3 {
+                t[c] += delta * r[c];
+            }
+            p.push(t);
+        }
+    }
+    let quad = quad_points(k);
+    let inner = &quad[4 * k..];
+    for face in VTK_BRICK_FACES {
+        for &(u, v) in inner {
+            // `QuadNodalPBasis` at (u, v) over the face's corners.
+            let n = [
+                (1.0 - u) * (1.0 - v) / 4.0,
+                (1.0 + u) * (1.0 - v) / 4.0,
+                (1.0 + u) * (1.0 + v) / 4.0,
+                (1.0 - u) * (1.0 + v) / 4.0,
+            ];
+            let mut x = [0.0; 3];
+            for t in 0..4 {
+                for c in 0..3 {
+                    x[c] += n[t] * corners[face[t]][c];
+                }
+            }
+            p.push(x);
+        }
+    }
+    if k == 2 {
+        p.push([0.0, 0.0, 0.0]);
+    } else {
+        // `VTKLineU(k, 2 + i)`.
+        let delta = 2.0 / k as f64;
+        let mut w = -1.0;
+        for _ in 1..k {
+            w += delta;
+            for &(u, v) in inner {
+                p.push([u, v, w]);
+            }
+        }
+    }
+    p
+}
+
+/// `LagrangeQuadFacePermutation`: the 1-based order in which a face's
+/// `(p-1)^2` interior points are listed for the face corners `f`.
+fn quad_face_perm(f: [u32; 4], p: usize) -> Vec<usize> {
+    if p == 2 {
+        return vec![1];
+    }
+    let q = p - 1;
+    let n = q * q;
+    let min = (0..4).min_by_key(|&i| f[i]).unwrap_or(0);
+    let mut perm = vec![0; n];
+    for i in 1..=q {
+        let i0 = (i - 1) * q;
+        for j in 1..=q {
+            perm[i0 + j - 1] = match min {
+                0 if f[3] < f[1] => i + (j - 1) * q,
+                0 => i0 + j,
+                1 if f[2] < f[0] => p - i + (j - 1) * q,
+                1 => i0 + p - j,
+                2 if f[3] < f[1] => n + 1 - (i0 + j),
+                2 => n + 1 - i - (j - 1) * q,
+                _ if f[0] < f[2] => n - p + 1 + i - (j - 1) * q,
+                _ => n - i * q + j,
+            };
+        }
+    }
+    perm
+}
+
+/// `LagrangeTriFacePermutation`: as [`quad_face_perm`] for a triangular
+/// face (degrees 3 and 4).
+fn tri_face_perm(f: [u32; 3], p: usize) -> Result<Vec<usize>, SolverError> {
+    Ok(match p {
+        3 => vec![1],
+        4 => {
+            let min = (0..3).min_by_key(|&i| f[i]).unwrap_or(0);
+            match min {
+                0 if f[2] < f[1] => vec![1, 3, 2],
+                0 => vec![1, 2, 3],
+                1 if f[2] < f[0] => vec![2, 3, 1],
+                1 => vec![2, 1, 3],
+                _ if f[0] < f[1] => vec![3, 1, 2],
+                _ => vec![3, 2, 1],
+            }
+        }
+        _ => {
+            return Err(SolverError::fatal(
+                "LagrangeTriFacePermutation",
+                "For triangular faces Lagrange Element Degree < 5 supported currently",
+            ))
+        }
+    })
 }
 
 /// The Lagrange points of the bulk mesh.
@@ -163,6 +315,7 @@ struct Layout {
     n_points: usize,
     tri: Vec<(f64, f64)>,
     quad: Vec<(f64, f64)>,
+    brick: Vec<[f64; 3]>,
 }
 
 fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<Layout, SolverError> {
@@ -170,19 +323,43 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
         return Err(SolverError::fatal("HierarchicPToLagrange", "Lagrange Element Degree exceeds the supported maximum"));
     }
     let nb = mesh.n_bulk();
-    let (mut nedge_max, mut nelem_max) = (0, 0);
+    let dim = mesh.dim();
+    let (mut nedge_max, mut nface_max, mut nelem_max) = (0, 0, 0);
     for e in 0..nb {
         let fam = mesh.element(ElemId(e as u32)).etype.0 / 100;
-        if !(fam == 3 || fam == 4) || mesh.dim() != 2 {
-            return Err(unsupported("elements other than 2D triangles and quadrilaterals"));
+        let ok = match dim {
+            2 => fam == 3 || fam == 4,
+            3 => fam == 8,
+            _ => false,
+        };
+        if !ok {
+            return Err(unsupported("elements other than 2D triangles and quadrilaterals or 3D hexahedra"));
         }
-        let (ne, ni) = dof_count(fam, lag_n);
+        if fam == 8 && lag_n > MAX_BRICK_DEGREE {
+            return Err(unsupported("a degree above 3 on hexahedra (more than 99 points per cell)"));
+        }
+        let (ne, nf, ni) = dof_count(fam, lag_n);
         nedge_max = nedge_max.max(ne);
+        nface_max = nface_max.max(nf);
         nelem_max = nelem_max.max(ni);
     }
     let n_nodes = mesh.n_nodes();
     let edges_active = (0..nb).any(|e| pdofs.element_edges(ElemId(e as u32)).is_some());
+    let faces_active = pdofs.n_faces() > 0;
     let n_edges = pdofs.n_edges();
+    let n_faces = pdofs.n_faces();
+    // `Indexes(l)` of edge `(g, [e1, e2])` traversed from local corner `a`
+    // to `b` of `nodes`: its `nedge` points, reversed when the orientations
+    // do not match.
+    let edge_points = |ix: &mut Vec<usize>, nodes: &[u32], (a, b): (usize, usize), (g, [e1, e2]): (u32, [u32; 2]), nedge: usize| {
+        let matches = if e2 < e1 { e1 == nodes[b] } else { e1 == nodes[a] };
+        let at = |j: usize| n_nodes + nedge_max * g as usize + j;
+        if matches {
+            ix.extend((1..=nedge).map(at));
+        } else {
+            ix.extend((1..=nedge).rev().map(at));
+        }
+    };
     let mut global = Vec::with_capacity(nb);
     for e in 0..nb {
         let el = mesh.element(ElemId(e as u32));
@@ -191,21 +368,31 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
         // 1-based indexes, as the Fortran.
         let mut ix: Vec<usize> = el.nodes[..nc].iter().map(|&n| n as usize + 1).collect();
         let mut n0 = n_nodes;
-        let (nedge, nelem) = dof_count(fam, lag_n);
+        let (nedge, _, nelem) = dof_count(fam, lag_n);
         if edges_active {
             let edges = pdofs.element_edges(ElemId(e as u32)).ok_or_else(|| unsupported("an element without edges"))?;
-            let map: &[(usize, usize)] = if fam == 3 { &TRI_EDGES } else { &QUAD_EDGES };
-            for (i, &(a, b)) in map.iter().enumerate() {
-                let (g, [e1, e2]) = edges[i];
-                let matches = if e2 < e1 { e1 == el.nodes[b] } else { e1 == el.nodes[a] };
-                let at = |j: usize| n0 + nedge_max * g as usize + j;
-                if matches {
-                    ix.extend((1..=nedge).map(at));
-                } else {
-                    ix.extend((1..=nedge).rev().map(at));
-                }
+            let map: &[(usize, usize)] = match fam {
+                3 => &TRI_EDGES,
+                4 => &QUAD_EDGES,
+                _ => &BRICK_EDGES,
+            };
+            for i in 0..map.len() {
+                let f = if fam == 8 { brick_edge(i, lag_n) } else { i };
+                edge_points(&mut ix, el.nodes, map[f], edges[f], nedge);
             }
             n0 += n_edges * nedge_max;
+        }
+        if faces_active {
+            if fam == 8 {
+                let faces = pdofs.element_faces(ElemId(e as u32)).ok_or_else(|| unsupported("an element without faces"))?;
+                let (_, _, nface) = dof_count(4, lag_n);
+                for (i, vtk) in VTK_BRICK_FACES.iter().enumerate() {
+                    let g = faces[BRICK_FACE_ORDERING[i]].0 as usize;
+                    let perm = quad_face_perm(vtk.map(|t| el.nodes[t]), lag_n);
+                    ix.extend(perm[..nface].iter().map(|&j| n0 + nface_max * g + j));
+                }
+            }
+            n0 += n_faces * nface_max;
         }
         ix.extend((1..=nelem).map(|j| n0 + nelem_max * e + j));
         global.push(ix);
@@ -223,32 +410,72 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
             *d = m;
         }
     }
-    // Boundary lines (`ElemDim == 1` with `BoundaryInfo`): the corners, then
-    // the parent's edge points (`Find_Edge`) in the line's direction. The
-    // nodes are in the p order (`AssignLocalNumber`).
     for e in nb..nb + mesh.n_boundary() {
-        let el = mesh.element(ElemId(e as u32));
-        if el.etype.0 / 100 != 2 {
-            return Err(unsupported("boundary elements other than lines"));
-        }
-        let nodes = pdofs.element_nodes(ElemId(e as u32));
-        let mut ix: Vec<usize> = nodes[..2].iter().map(|&n| n as usize + 1).collect();
-        if edges_active {
-            if let Some(parent) = el.parents[0].or(el.parents[1]) {
-                let edges = pdofs.element_edges(parent).ok_or_else(|| unsupported("a parent without edges"))?;
-                let (g, [e1, e2]) = *edges
-                    .iter()
-                    .find(|(_, en)| (en[0] == nodes[0] && en[1] == nodes[1]) || (en[0] == nodes[1] && en[1] == nodes[0]))
-                    .ok_or_else(|| SolverError::fatal(CALLER, "boundary line is not an edge of its parent"))?;
-                let matches = if e2 < e1 { e1 == nodes[1] } else { e1 == nodes[0] };
-                let nedge = lag_n - 1;
-                let at = |j: usize| n_nodes + nedge_max * g as usize + j;
-                if matches {
-                    ix.extend((1..=nedge).map(at));
-                } else {
-                    ix.extend((1..=nedge).rev().map(at));
+        let id = ElemId(e as u32);
+        let el = mesh.element(id);
+        let fam = el.etype.0 / 100;
+        // The nodes are in the p order (`AssignLocalNumber`).
+        let nodes = pdofs.element_nodes(id);
+        let mut ix: Vec<usize> = Vec::new();
+        match fam {
+            // Boundary lines (`ElemDim == 1` with `BoundaryInfo`): the
+            // corners, then the parent's edge points (`Find_Edge`) in the
+            // line's direction.
+            2 => {
+                ix.extend(nodes[..2].iter().map(|&n| n as usize + 1));
+                if edges_active {
+                    if let Some(parent) = el.parents[0].or(el.parents[1]) {
+                        let edges = pdofs.element_edges(parent).ok_or_else(|| unsupported("a parent without edges"))?;
+                        let edge = *edges
+                            .iter()
+                            .find(|(_, en)| (en[0] == nodes[0] && en[1] == nodes[1]) || (en[0] == nodes[1] && en[1] == nodes[0]))
+                            .ok_or_else(|| SolverError::fatal(CALLER, "boundary line is not an edge of its parent"))?;
+                        edge_points(&mut ix, &nodes, (0, 1), edge, lag_n - 1);
+                    }
                 }
             }
+            // Boundary faces of a 3D mesh: the corners, the points of the
+            // element's own edges, then those of the parent's face
+            // (`Find_Face`), permuted to the element's corners.
+            3 | 4 if dim == 3 => {
+                let nc = fam as usize;
+                ix.extend(nodes[..nc].iter().map(|&n| n as usize + 1));
+                let mut n0 = n_nodes;
+                if edges_active {
+                    let edges = pdofs.element_edges(id).ok_or_else(|| unsupported("a boundary face without edges"))?;
+                    let map: &[(usize, usize)] = if fam == 3 { &TRI_EDGES } else { &QUAD_EDGES };
+                    let (nedge, _, _) = dof_count(fam, lag_n);
+                    for (i, &ab) in map.iter().enumerate() {
+                        edge_points(&mut ix, &nodes, ab, edges[i], nedge);
+                    }
+                    n0 += n_edges * nedge_max;
+                }
+                let parent = el.parents[0].or(el.parents[1]);
+                if let (true, Some(parent)) = (faces_active, parent) {
+                    let mut want = nodes[..nc].to_vec();
+                    want.sort_unstable();
+                    let faces = pdofs.element_faces(parent).ok_or_else(|| unsupported("a parent without faces"))?;
+                    let g = faces
+                        .iter()
+                        .find(|(_, fnodes)| {
+                            let mut have = fnodes[..fnodes.len().min(nc)].to_vec();
+                            have.sort_unstable();
+                            have == want
+                        })
+                        .ok_or_else(|| SolverError::fatal(CALLER, "boundary face is not a face of its parent"))?
+                        .0 as usize;
+                    let (_, _, nelem) = dof_count(fam, lag_n);
+                    if nelem >= 1 {
+                        let perm = if fam == 4 {
+                            quad_face_perm([nodes[0], nodes[1], nodes[2], nodes[3]], lag_n)
+                        } else {
+                            tri_face_perm([nodes[0], nodes[1], nodes[2]], lag_n)?
+                        };
+                        ix.extend(perm[..nelem].iter().map(|&j| n0 + nface_max * g + j));
+                    }
+                }
+            }
+            _ => return Err(unsupported("boundary elements other than lines (2D) or faces (3D)")),
         }
         global.push(ix);
     }
@@ -263,7 +490,8 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
                 .collect()
         })
         .collect::<Result<Vec<Vec<u32>>, _>>()?;
-    Ok(Layout { lag_n, elems, n_points: m as usize, tri: triangle_points(lag_n), quad: quad_points(lag_n) })
+    let brick = if dim == 3 { brick_points(lag_n) } else { Vec::new() };
+    Ok(Layout { lag_n, elems, n_points: m as usize, tri: triangle_points(lag_n), quad: quad_points(lag_n), brick })
 }
 
 /// Where the p solution of one field lives.
@@ -288,7 +516,11 @@ fn swap(mesh: &dyn MeshView, lay: &Layout, src: &Source<'_>, dofs: usize) -> Res
         let id = ElemId(e as u32);
         let el = mesh.element(id);
         let nc = (el.etype.0 / 100) as usize;
-        let pts = if nc == 3 { &lay.tri } else { &lay.quad };
+        let pts: Vec<[f64; 3]> = match nc {
+            3 => lay.tri.iter().map(|&(u, v)| [u, v, 0.0]).collect(),
+            4 => lay.quad.iter().map(|&(u, v)| [u, v, 0.0]).collect(),
+            _ => lay.brick.clone(),
+        };
         let mut lsol = vec![0.0; dofs * pts.len()];
         let dofs_of = match src {
             Source::NotP { perm } => {
@@ -333,8 +565,8 @@ fn swap(mesh: &dyn MeshView, lay: &Layout, src: &Source<'_>, dofs: usize) -> Res
                 let basis = d.element_basis(id).map_err(|err| SolverError::fatal(CALLER, err))?;
                 let nodes = d.element_nodes(id);
                 let xyz: Vec<[f64; 3]> = nodes.iter().map(|&n| mesh.coord(n)).collect();
-                for (t, &(u, v)) in pts.iter().enumerate() {
-                    basis.eval(el.etype, &xyz, [u, v, 0.0], &mut eval).map_err(|err| SolverError::fatal(CALLER, err))?;
+                for (t, &uvw) in pts.iter().enumerate() {
+                    basis.eval(el.etype, &xyz, uvw, &mut eval).map_err(|err| SolverError::fatal(CALLER, err))?;
                     let nd = eval.basis.len();
                     if psol.len() < dofs * nd {
                         psol.resize(dofs * nd, 0.0);
@@ -457,15 +689,51 @@ mod tests {
         for k in 1..=MAX_DEGREE {
             assert_eq!(triangle_points(k).len(), (k + 1) * (k + 2) / 2, "triangle {k}");
             assert_eq!(quad_points(k).len(), (k + 1) * (k + 1), "quad {k}");
-            let (ne, ni) = dof_count(3, k);
+            let (ne, _, ni) = dof_count(3, k);
             assert_eq!(3 + 3 * ne + ni, (k + 1) * (k + 2) / 2);
-            let (ne, ni) = dof_count(4, k);
+            let (ne, _, ni) = dof_count(4, k);
             assert_eq!(4 + 4 * ne + ni, (k + 1) * (k + 1));
+            let (ne, nf, ni) = dof_count(8, k);
+            assert_eq!(brick_points(k).len(), 8 + 12 * ne + 6 * nf + ni, "brick {k}");
+            assert_eq!(brick_points(k).len(), (k + 1).pow(3));
         }
         // Degree 3's interior point is the centroid; degree 4's interior is
         // the degree-1 corners scaled by 1/4 and lifted by sqrt(3)/4.
         assert_eq!(triangle_points(3)[9], (0.0, 3.0f64.sqrt() / 3.0));
         let t4 = triangle_points(4);
         assert_eq!(t4[12], (-0.25, 3.0f64.sqrt() / 4.0));
+    }
+
+    /// VTK's triquadratic hexahedron (cell 29): edge midpoints in Elmer's
+    /// edge order, the face centres -x, +x, -y, +y, -z, +z, the centre.
+    #[test]
+    fn degree_two_brick_is_vtk_cell_29() {
+        let p = brick_points(2);
+        assert_eq!(p[8], [0.0, -1.0, -1.0]);
+        assert_eq!(p[10], [0.0, 1.0, -1.0]);
+        assert_eq!(p[18], [1.0, 1.0, 0.0]);
+        assert_eq!(p[19], [-1.0, 1.0, 0.0]);
+        assert_eq!(p[20], [-1.0, 0.0, 0.0]);
+        assert_eq!(p[23], [0.0, 1.0, 0.0]);
+        assert_eq!(p[25], [0.0, 0.0, 1.0]);
+        assert_eq!(p[26], [0.0, 0.0, 0.0]);
+        // Degree 3 (cell 72) swaps the last two vertical edges.
+        let p = brick_points(3);
+        assert_eq!(p[8 + 2 * 10][..2], [-1.0, 1.0]);
+        assert_eq!(p[8 + 2 * 11][..2], [1.0, 1.0]);
+    }
+
+    /// `LagrangeQuadFacePermutation` gives a permutation for every corner
+    /// order.
+    #[test]
+    fn face_permutations_are_permutations() {
+        for p in 2..=4 {
+            let n = (p - 1) * (p - 1);
+            for f in [[1, 2, 3, 4], [2, 1, 4, 3], [3, 4, 1, 2], [4, 3, 2, 1], [1, 4, 3, 2], [2, 3, 4, 1], [3, 2, 1, 4], [4, 1, 2, 3]] {
+                let mut q = quad_face_perm(f, p);
+                q.sort_unstable();
+                assert_eq!(q, (1..=n).collect::<Vec<_>>(), "{f:?} {p}");
+            }
+        }
     }
 }
