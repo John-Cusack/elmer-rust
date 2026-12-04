@@ -135,6 +135,20 @@ fn run_child(cfg: &Config, dir: &Path, sif: &str, recipe: &Recipe, static_only: 
     }
 }
 
+/// How long a partitioned run may go on after a rank printed a refusal.
+const REFUSED_GRACE: Duration = Duration::from_secs(20);
+
+/// The reasons of `elmer-mpi-run: refused: ...` lines.
+fn refusal_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter_map(|l| l.split_once("refused: ").map(|(_, r)| r.trim())).collect()
+}
+
+/// [`refusal_lines`] of the stderr file so far.
+fn stderr_refusals(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    refusal_lines(&text).into_iter().map(str::to_string).collect()
+}
+
 /// `mpirun -np N elmer-mpi-run sif` in `dir`, waiting up to the timeout.
 /// Rank 0 writes `TEST.PASSED_N`; the exit codes are `elmer-cli`'s (0
 /// solved, 78 refused with `elmer-mpi-run: refused: ...` lines on stderr).
@@ -175,23 +189,48 @@ fn run_mpi(cfg: &Config, mpi_run: &Path, dir: &Path, sif: &str, np: u32, recipe:
         Err(e) => return fail(format!("spawn mpirun: {e}")),
     };
     let start = Instant::now();
+    // A refusal that is not collective (one rank refuses, the others wait
+    // in MPI for it) leaves the job running until the timeout. Once a
+    // `refused:` line is on stderr the job gets `REFUSED_GRACE` to exit;
+    // after that, or at the timeout, the ranks are killed and the case is
+    // refused with those reasons.
+    let mut refused_at: Option<Instant> = None;
+    let mut polled = start;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) if start.elapsed() > cfg.timeout => {
-                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
-                let _ = child.wait();
-                let mut r = fail(format!("timeout after {}s", cfg.timeout.as_secs()));
-                r.blockers.push("crash: timeout".to_string());
-                return r;
+            Ok(None) => {
+                if refused_at.is_none() && polled.elapsed() >= Duration::from_secs(1) {
+                    polled = Instant::now();
+                    if !stderr_refusals(&err_path).is_empty() {
+                        refused_at = Some(polled);
+                    }
+                }
+                let hung = refused_at.is_some_and(|t| t.elapsed() > REFUSED_GRACE);
+                if hung || start.elapsed() > cfg.timeout {
+                    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+                    let _ = child.wait();
+                    let refusals = stderr_refusals(&err_path);
+                    if !refusals.is_empty() {
+                        return ChildReport {
+                            verdict: Verdict::Refused,
+                            detail: format!("{} (ranks killed {}s after the refusal)", refusals.join("; "), REFUSED_GRACE.as_secs()),
+                            blockers: refusals.iter().map(|m| analyze::from_refusal(m)).collect(),
+                            libs: vec![],
+                        };
+                    }
+                    let mut r = fail(format!("timeout after {}s", cfg.timeout.as_secs()));
+                    r.blockers.push("crash: timeout".to_string());
+                    return r;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return fail(format!("wait: {e}")),
         }
     };
     let stdout = fs::read_to_string(&out_path).unwrap_or_default();
     let stderr = fs::read_to_string(&err_path).unwrap_or_default();
-    let refusals: Vec<&str> = stderr.lines().filter_map(|l| l.split_once("refused: ").map(|(_, r)| r.trim())).collect();
+    let refusals = refusal_lines(&stderr);
     let passed = fs::read_to_string(&passed).ok().map(|s| s.trim().to_string());
     let mut r = ChildReport { verdict: Verdict::Error, detail: String::new(), blockers: vec![], libs: vec![] };
     match (status.code(), passed.as_deref()) {
@@ -373,6 +412,14 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reasons of the `refused:` lines, whatever else stderr holds.
+    #[test]
+    fn refusal_lines_take_the_reasons() {
+        let err = "noise\nelmer-mpi-run: refused: anti axial projector (x)\n[rank 3] spin\nelmer-mpi-run: refused: b\n";
+        assert_eq!(refusal_lines(err), vec!["anti axial projector (x)", "b"]);
+        assert!(refusal_lines("mpirun exit 1\n").is_empty());
+    }
 
     #[test]
     fn comparison_lines_take_each_solvers_norms() {
