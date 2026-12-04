@@ -67,6 +67,43 @@ impl Faces {
     }
 }
 
+/// `AssignConstraints` (FindMeshEdges, MeshBasics.F90): the boundary
+/// element whose constraint each face takes, found among the faces of its
+/// first parent (left, else right) by its nodes; a later boundary element
+/// on the same face wins. Only two-node boundary elements match a face.
+pub(crate) fn boundary_of_faces(mesh: &dyn MeshView, faces: &Faces) -> Vec<Option<ElemId>> {
+    let nb = mesh.n_bulk();
+    let mut out = vec![None; faces.faces.len()];
+    for t in nb..nb + mesh.n_boundary() {
+        let el = mesh.element(ElemId(t as u32));
+        if el.etype.0 != 202 {
+            continue;
+        }
+        let Some(parent) = el.parents.iter().flatten().next() else {
+            continue;
+        };
+        let Some(of) = faces.of_element.get(parent.0 as usize) else {
+            continue;
+        };
+        for &f in of {
+            let fnodes = faces.faces[f].nodes;
+            let mut found = 0;
+            for k in el.nodes {
+                for l in fnodes {
+                    if *k == l {
+                        found += 1;
+                    }
+                }
+            }
+            if found == el.nodes.len() {
+                out[f] = Some(ElemId(t as u32));
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The node coordinates of bulk element `e1` (1-based).
 pub(crate) fn element_nodes(mesh: &dyn MeshView, e1: usize) -> Vec<V3> {
     mesh.element(ElemId((e1 - 1) as u32))
