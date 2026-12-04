@@ -351,6 +351,24 @@ pub(crate) fn set_boundaries(ctx: &mut SolverCtx<'_>, fixed: &mut BTreeMap<u32, 
             }
         }
     }
+    // CommunicateParallelSystemTag(A % ParallelInfo, Itag =
+    // ConstraintModesIndeces, ParOper = 2): a shared dof takes the greatest
+    // index of the ranks that have it, so a boundary node is a mode dof on
+    // a rank without an element of its boundary too.
+    if ctx.comm.size() > 1 {
+        let nn = ctx.mesh.n_nodes();
+        let slot_of = |n: usize| perm.get(n).copied().filter(|&s| s != elmer_core::NO_DOF);
+        for c in 0..dofs {
+            let mut v: Vec<f64> =
+                (0..nn).map(|n| slot_of(n).map_or(f64::NEG_INFINITY, |s| f64::from(index[dofs * s as usize + c]))).collect();
+            ctx.nodes_max(&mut v)?;
+            for (n, &x) in v.iter().enumerate() {
+                if let Some(s) = slot_of(n) {
+                    index[dofs * s as usize + c] = x as i32;
+                }
+            }
+        }
+    }
     // The p dofs (perm entries past the nodes) are shifted by
     // `2*(NoModes+1)` below zero: held at zero in every mode, apart from
     // the nodal mode dofs (BoundaryConditionUtils.F90:3047).

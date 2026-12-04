@@ -70,7 +70,7 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
     let sim = &model.simulation;
     // The solver sections go to the Simulation as given; the parallel
     // switches are applied once the variables exist (`prepare_slot`).
-    crate::levels::splits(sim, &model.boundary_conditions)?;
+    crate::levels::splits(sim)?;
     if !model.distributed.is_empty() {
         return Err(unsupported("-distribute keywords in parallel (the entity weights' reduction)"));
     }
@@ -291,7 +291,8 @@ fn p_solver(p: &ParamMap) -> Option<usize> {
 /// `DOFs*(maxnode+maxedofs*(GElementIndex(edge)-1)+j-1)+m`, the first of
 /// the edge's `EdgeNeighbourList`; the global bubbles
 /// `DOFs*(maxnode+maxedge*maxedofs+maxbdofs*(GElementIndex-1)+l-1)+j`, this
-/// rank's (Elmer's 1-based numbers less one). 2D meshes (no faces).
+/// rank's (Elmer's 1-based numbers less one). 2D meshes (no faces), or
+/// 3D ones whose p elements have only the nodal dofs.
 fn register_p_matrices(
     sim: &mut Simulation,
     mesh: &ParMesh,
@@ -333,23 +334,35 @@ fn register_p_matrices(
                 owner[row] = o;
             }
         };
+        // The nodal dofs through the permutation, whose first entries are
+        // the mesh nodes': a p tetrahedron's element slots follow its
+        // ConvertToACTetra order, not its node list.
+        let perm = sim.slots[ix].perm.clone().ok_or_else(|| SolverError::fatal("MatrixParallelInfoDefault", "a p-element solver without a permutation"))?;
+        for (node, &s) in perm.iter().enumerate().take(node_gid.len()) {
+            if s == NO_DOF {
+                continue;
+            }
+            for k in 0..dofs {
+                set(s as usize * dofs as usize + k as usize, dofs * (node_gid[node] - 1) + k, node_owner[node]);
+            }
+        }
         for t in 0..mesh.n_bulk() {
             let e = ElemId(t as u32);
             let el = mesh.element(e);
             let n = el.nodes.len();
             d.element_slots(e, &mut slots);
-            let emap = edge_map_2d(el.etype.0).ok_or_else(|| unsupported(format!("p elements of type {} in a partitioned run", el.etype.0)))?;
+            // Only the edge and bubble dofs need the element's edges.
+            let emap = if slots.len() > n {
+                edge_map_2d(el.etype.0).ok_or_else(|| unsupported(format!("p elements of type {} with edge, face or bubble dofs in a partitioned run", el.etype.0)))?
+            } else {
+                &[]
+            };
             for (j, &s) in slots.iter().enumerate() {
-                if s == NO_DOF {
+                if s == NO_DOF || j < n {
                     continue;
                 }
                 let base = s as usize * dofs as usize;
-                if j < n {
-                    let node = el.nodes[j] as usize;
-                    for k in 0..dofs {
-                        set(base + k as usize, dofs * (node_gid[node] - 1) + k, node_owner[node]);
-                    }
-                } else if j < n + emap.len() * edofs as usize {
+                if j < n + emap.len() * edofs as usize {
                     let (l, jj) = ((j - n) / edofs as usize, (j - n) as u64 % edofs);
                     let [a0, b0] = emap[l];
                     let (ga, gb) = (node_gid[el.nodes[a0] as usize], node_gid[el.nodes[b0] as usize]);
@@ -519,8 +532,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
         solver_meshes.push((name.to_string(), m));
     }
-    for _ in 0..crate::levels::splits(&model.simulation, &model.boundary_conditions)? {
+    // LoadMesh2 and each SplitMeshEqual follow the curved boundaries.
+    crate::levels::follow(&mut mesh, &mut model, &*ex)?;
+    for _ in 0..crate::levels::splits(&model.simulation)? {
         mesh = crate::levels::split(&mesh, &*ex)?;
+        crate::levels::follow(&mut mesh, &mut model, &*ex)?;
     }
     // LoadMesh (MeshLoad.F90:221): RadiationParallelMeshDistribute.
     let radiating = |tag: i32| {
@@ -536,9 +552,14 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let comm: &dyn Communicator = &*ctx.ex;
     let any_p = model.solvers.iter().any(|p| !runs_never(p) && p_solver(p).is_some());
     let mut p_edges = std::collections::HashMap::new();
-    if np > 1 && (any_p || model.solvers.iter().any(|p| p.logical("discontinuous galerkin") == Some(true))) {
+    let any_dg = model.solvers.iter().any(|p| p.logical("discontinuous galerkin") == Some(true));
+    // Linear p elements (`Element = "p:1"`) have only the nodal dofs, so a
+    // 3D mesh needs neither SParEdgeNumbering's nor SParFaceNumbering's
+    // global numbers; register_p_matrices refuses an element with more.
+    let linear_p = !any_dg && model.solvers.iter().filter(|p| !runs_never(p)).filter_map(p_solver).all(|d| d == 1);
+    if np > 1 && (any_p || any_dg) && !(mesh.dim() != 2 && linear_p) {
         if mesh.dim() != 2 {
-            return Err(unsupported("Discontinuous Galerkin or p elements on a partitioned 3D mesh (SParFaceNumbering)"));
+            return Err(unsupported("Discontinuous Galerkin or p elements above p:1 on a partitioned 3D mesh (SParFaceNumbering)"));
         }
         let edges = elmer_solver::dg_edges(&mesh)?;
         let (keys, holders) = crate::edges::edge_numbers_with_holders(&*ctx.ex, &mesh, &edges).map_err(SolverError::Unsupported)?;

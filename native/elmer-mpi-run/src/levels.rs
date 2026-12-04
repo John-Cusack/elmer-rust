@@ -32,7 +32,7 @@ fn levels_err(e: MeshLevelsError) -> SolverError {
 
 /// The `Mesh Levels` keywords `elmer_mesh_levels::mesh_levels` refuses,
 /// checked before any rank splits. Returns the number of splits.
-pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverError> {
+pub fn splits(simulation: &ParamMap) -> Result<usize, SolverError> {
     let levels = simulation.integer("mesh levels").unwrap_or(1);
     if levels <= 1 {
         return Ok(0);
@@ -45,10 +45,64 @@ pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverEr
     if simulation.logical("mesh keep grading") == Some(true) {
         return Err(SolverError::Unsupported("Mesh Keep Grading".into()));
     }
-    if bcs.iter().any(|bc| bc.0.keys().any(|k| k.starts_with("follow"))) {
-        return Err(SolverError::Unsupported("Follow * Boundary with Mesh Levels".into()));
-    }
     Ok(levels as usize - 1)
+}
+
+/// FollowCurvedBoundary's collectives over the ranks, for the partition
+/// whose nodes have the global ids `gids` and the holders `parts`.
+struct RankReduce<'a> {
+    ex: &'a dyn Exchange,
+    gids: &'a [u64],
+    parts: &'a [Vec<usize>],
+}
+
+impl elmer_run::follow::FitReduce for RankReduce<'_> {
+    fn max(&self, v: &mut [f64]) {
+        self.ex.max_f64(v);
+    }
+
+    fn parallel(&self) -> bool {
+        self.ex.size() > 1
+    }
+
+    fn share_tags(&self, tags: &mut [bool]) {
+        let (me, np) = (self.ex.rank(), self.ex.size());
+        let mut send = vec![Vec::new(); np];
+        for (k, _) in tags.iter().enumerate().filter(|(_, &t)| t) {
+            for &r in self.parts[k].iter().filter(|&&r| r != me) {
+                send[r].push(self.gids[k]);
+            }
+        }
+        let got = self.ex.all_to_all_u64(&send);
+        let local: HashMap<u64, usize> = self.gids.iter().enumerate().map(|(k, &g)| (g, k)).collect();
+        for g in got.iter().flatten() {
+            if let Some(&k) = local.get(g) {
+                tags[k] = true;
+            }
+        }
+    }
+}
+
+/// `FollowCurvedBoundary` of this rank's partition: LoadMesh2 calls it on
+/// the loaded piece and SplitMeshEqual after each split, the circle fits
+/// reduced over the ranks so that every rank fits the boundary's circle.
+/// The p tetrahedra are first put in their `ConvertToACTetra` order, as
+/// LoadMesh2 and SplitMeshEqual leave them, which fixes the edges the next
+/// split numbers (as the serial run's `follow_levels`). Collective when a
+/// BC has a `Follow` keyword.
+pub fn follow(mesh: &mut ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<(), SolverError> {
+    if !elmer_run::follow::any_follow(&model.boundary_conditions) {
+        return Ok(());
+    }
+    let mut m = Mesh::from_view(&*mesh);
+    elmer_run::follow::ac_tetra(&mut m, model)?;
+    let r = RankReduce { ex, gids: mesh.node_gids(), parts: mesh.node_parts() };
+    elmer_run::follow::follow_curved_boundary_with(&mut m, model, &r)?;
+    mesh.coords_mut().copy_from_slice(&m.coords);
+    for (e, el) in m.elements.iter().enumerate() {
+        mesh.element_nodes_mut(e).copy_from_slice(&el.nodes);
+    }
+    Ok(())
 }
 
 /// The old nodes each new node of `split_mesh_equal(old)` averages, in the
