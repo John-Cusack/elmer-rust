@@ -56,6 +56,7 @@ mod matvec;
 mod monolithic;
 mod multigrid;
 pub mod model;
+pub mod node_mover;
 pub mod norm;
 mod normalize;
 pub mod reference;

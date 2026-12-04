@@ -36,7 +36,46 @@ pub fn complete_run(run: &mut Model, sif_path: &str) -> Result<(), String> {
         });
     }
     check_obsolete_transmittivity(run)?;
+    copy_to_master_bcs(run);
     Ok(())
+}
+
+/// `CompleteModelKeywords` (ModelDescription.F90:3640-3666): a boundary
+/// condition with `Mortar BC = j` (else `Contact BC = j`) hands its
+/// `Mass Consistent Normals`, `Rotational Normals`, `Normal-Tangential
+/// Displacement` and `Normal-Tangential Velocity` to boundary condition `j`
+/// (`ListCompareAndCopy`: the entry as given, replacing one of that name).
+fn copy_to_master_bcs(run: &mut Model) {
+    const KEYS: [&str; 4] = [
+        "mass consistent normals",
+        "rotational normals",
+        "normal-tangential displacement",
+        "normal-tangential velocity",
+    ];
+    let first_int = |s: &crate::model::Section, key: &str| -> i64 {
+        match s.get(key).map(|e| &e.value) {
+            Some(Value::IntArray { values }) => values.first().map_or(0, |&v| v as i64),
+            Some(Value::RealArray { values, .. }) => values.first().map_or(0, |&v| v as i64),
+            _ => 0,
+        }
+    };
+    let mut order: Vec<usize> = (0..run.bcs.len()).collect();
+    order.sort_by_key(|&i| run.bcs[i].id);
+    for i in order {
+        let mut j = first_int(&run.bcs[i], "mortar bc");
+        if j == 0 {
+            j = first_int(&run.bcs[i], "contact bc");
+        }
+        if j <= 0 {
+            continue;
+        }
+        let Some(target) = run.bcs.iter().position(|b| b.id as i64 == j) else { continue };
+        for key in KEYS {
+            if let Some(e) = run.bcs[i].entries.iter().find(|e| e.name == key).cloned() {
+                run.bcs[target].set(e);
+            }
+        }
+    }
 }
 
 

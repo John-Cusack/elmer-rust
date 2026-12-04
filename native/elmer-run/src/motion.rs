@@ -40,12 +40,16 @@ impl<'a> MovableMesh<'a> {
         // And DefaultInitialize's for mortar contact.
         let c = self.coords.clone();
         let contact: elmer_mortar::contact::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        // And DefaultInitialize's `Displace Mesh At Init` for the n-t normals.
+        let c = self.coords.clone();
+        let init: elmer_solver::node_mover::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
         MotionGuard(
             motion::install(Some(coords)),
             free_surface::install_node_mover(Some(mover)),
             elmer_physics_elastic::motion::install_node_mover(Some(elastic)),
             elmer_physics_shell::motion::install_node_mover(Some(shell)),
             elmer_mortar::contact::install_node_mover(Some(contact)),
+            elmer_solver::node_mover::install_node_mover(Some(init)),
         )
     }
 }
@@ -75,6 +79,8 @@ impl OwnedMovableMesh {
         elmer_physics_elastic::motion::switch_node_mover(Some(Arc::new(move |x: &[[f64; 3]]| c.set_coords(x))));
         let c = self.coords.clone();
         elmer_physics_shell::motion::install_node_mover(Some(Arc::new(move |x: &[[f64; 3]]| c.set_coords(x))));
+        let c = self.coords.clone();
+        elmer_solver::node_mover::install_node_mover(Some(Arc::new(move |x: &[[f64; 3]]| c.set_coords(x))));
     }
 }
 
@@ -115,6 +121,7 @@ pub struct MotionGuard(
     Option<elmer_physics_elastic::motion::NodeMover>,
     Option<elmer_physics_shell::motion::NodeMover>,
     Option<elmer_mortar::contact::NodeMover>,
+    Option<elmer_solver::node_mover::NodeMover>,
 );
 
 impl Drop for MotionGuard {
@@ -124,6 +131,7 @@ impl Drop for MotionGuard {
         elmer_physics_elastic::motion::install_node_mover(self.2.take());
         elmer_physics_shell::motion::install_node_mover(self.3.take());
         elmer_mortar::contact::install_node_mover(self.4.take());
+        elmer_solver::node_mover::install_node_mover(self.5.take());
     }
 }
 

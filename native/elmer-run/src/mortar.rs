@@ -220,9 +220,11 @@ impl MortarSolver {
         self.jump.set(jump);
         let var = ctx.variable(name).ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let perm = var.perm.ok_or_else(|| SolverError::Unsupported("mortar BCs on a variable without Perm".into()))?;
+        let components = ctx.component_names();
         let target = ConstraintTarget {
             solver: ctx.params(),
             name,
+            components: &components,
             dofs: var.dofs,
             dim: self.coord_dim,
             perm,
@@ -250,7 +252,26 @@ impl Solver for MortarSolver {
         if !self.ready {
             self.inner.init(ctx)?;
         }
-        if !self.ready || self.jump.get() {
+        // SolverActivate (MainUtils.F90:5473-5476) regenerates the projectors
+        // at each activation, a moving mesh's included, unless `Mortar BCs
+        // Fixed`; GenerateProjectors keeps a `Mortar BC Static` boundary's.
+        let regenerate = if ctx.params().logical("mortar bcs fixed") == Some(true) {
+            false
+        } else {
+            let mortar: Vec<bool> = ctx
+                .sim
+                .model
+                .boundary_conditions
+                .iter()
+                .filter(|bc| bc.get("mortar bc").is_some())
+                .map(|bc| bc.logical("mortar bc static") == Some(true))
+                .collect();
+            if mortar.iter().any(|&s| s) && !mortar.iter().all(|&s| s) {
+                return Err(SolverError::Unsupported("Mortar BC Static on only some of the mortar boundaries".into()));
+            }
+            !mortar.iter().all(|&s| s)
+        };
+        if !self.ready || self.jump.get() || regenerate {
             let c = self.constraint_matrix(ctx)?;
             ctx.set_constraint_matrix(c);
             self.ready = true;

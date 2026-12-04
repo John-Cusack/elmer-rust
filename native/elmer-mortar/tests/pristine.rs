@@ -95,6 +95,7 @@ fn check_kind(name: &str, kind: Kind) {
         let t = ConstraintTarget {
             solver,
             name,
+            components: &[],
             dofs,
             dim: mesh.dim(),
             perm: &perm.perm,

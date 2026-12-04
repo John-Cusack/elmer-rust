@@ -13,7 +13,7 @@
 //! - [`NtSystem::back_rotate`]: `BackRotateNTSystem` after the solve.
 //!
 //! Refused, not approximated: conditional n-t boundaries (`<name>
-//! Condition`), `Rotational Normals`, `Mass Consistent Normals`, a given
+//! Condition`), a given
 //! `Normals` variable, `Normal-Tangential Priority`, `Use p Normals`,
 //! normal-tangential systems on mortar or contact boundaries in 3D (the
 //! left-hand tangent system), and periodic projectors that are not nodal.
@@ -202,7 +202,6 @@ impl NtSystem {
         for bc in bcs.iter().filter(|b| b.logical(name) == Some(true)) {
             for (key, what) in [
                 (format!("{name} condition"), "conditional normal-tangential boundaries"),
-                ("rotational normals".to_string(), "Rotational Normals"),
                 ("normal-tangential priority".to_string(), "Normal-Tangential Priority"),
             ] {
                 if bc.get(&key).is_some() {
@@ -216,7 +215,12 @@ impl NtSystem {
         if model.solvers.iter().any(|s| s.logical("use p normals") == Some(true)) {
             return Err(unsupported("Use p Normals"));
         }
-        if model.simulation.logical("use cylinder system").is_some() || model.simulation.logical("use lhs system") == Some(true) {
+        // BoundaryConditionUtils.F90:4168-4250: both only orient the second
+        // tangent, which a 2D system does not have.
+        if dim == 3
+            && (model.simulation.logical("use cylinder system").is_some()
+                || model.simulation.logical("use lhs system") == Some(true))
+        {
             return Err(unsupported("Use Cylinder System / Use Lhs System"));
         }
         let nb = mesh.n_bulk();
@@ -236,7 +240,15 @@ impl NtSystem {
             if !active(bc) {
                 continue;
             }
+            let rotational = bc.logical("rotational normals") == Some(true);
             for &n in el.nodes {
+                // Rotational normals avoid the origin.
+                if rotational {
+                    let x = mesh.coord(n);
+                    if (x[0] * x[0] + x[1] * x[1]).sqrt() < f64::EPSILON {
+                        continue;
+                    }
+                }
                 if reorder[n as usize] == 0 {
                     count += 1;
                     reorder[n as usize] = count;
@@ -261,7 +273,25 @@ impl NtSystem {
             // `Mass Consistent Normals`: IntegMassConsistent
             // (BoundaryConditionUtils.F90:4374), the element normal weighted
             // by the node's basis function over the element's Gauss points.
-            let mass_consistent = bc.logical("mass consistent normals") == Some(true);
+            // `Rotational Normals`: the node's position from `Normals Origin`
+            // (default the origin) less its part along `Normals Axis`
+            // (default z), normalized; exact, so neither averaged nor
+            // touched by the periodic projectors below.
+            let rotational = bc.logical("rotational normals") == Some(true);
+            let (origin, axis) = if rotational {
+                let origin = vec3(bc, "normals origin")?.unwrap_or([0.0; 3]);
+                let axis = match vec3(bc, "normals axis")? {
+                    Some(a) => {
+                        let s = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                        a.map(|c| c / s)
+                    }
+                    None => [0.0, 0.0, 1.0],
+                };
+                (origin, axis)
+            } else {
+                ([0.0; 3], [0.0; 3])
+            };
+            let mass_consistent = !rotational && bc.logical("mass consistent normals") == Some(true);
             let ips = if mass_consistent {
                 let fe = fe.ok_or_else(|| unsupported("Mass Consistent Normals without an element basis"))?;
                 let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
@@ -283,7 +313,16 @@ impl NtSystem {
                 if k == 0 {
                     continue;
                 }
-                let nrm = if mass_consistent {
+                let nrm = if rotational {
+                    let x = mesh.coord(n);
+                    let mut nrm = [x[0] - origin[0], x[1] - origin[1], x[2] - origin[2]];
+                    let along = nrm[0] * axis[0] + nrm[1] * axis[1] + nrm[2] * axis[2];
+                    for a in 0..3 {
+                        nrm[a] -= along * axis[a];
+                    }
+                    let s = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+                    nrm.map(|c| c / s)
+                } else if mass_consistent {
                     let mut nrm = [0.0f64; 3];
                     for (s, lnrm, det_j, basis) in &ips {
                         for a in 0..3 {
@@ -496,6 +535,19 @@ impl NtSystem {
 }
 
 /// `Periodic BC Rotate` given with a nonzero angle.
+/// A constant 3-vector keyword (`Normals Origin`, `Normals Axis`); Elmer's
+/// Fatal when it has another size.
+fn vec3(bc: &ParamMap, key: &str) -> Result<Option<[f64; 3]>, SolverError> {
+    match bc.get(key) {
+        None => Ok(None),
+        Some(Value::Real { data, .. }) if data.len() == 3 => Ok(Some([data[0], data[1], data[2]])),
+        Some(Value::Real { .. }) => {
+            Err(SolverError::fatal("AverageBoundaryNormals", format!("Size of > {key} < should be 3!")))
+        }
+        Some(_) => Err(unsupported(format!("{key} other than constant reals"))),
+    }
+}
+
 fn periodic_rotate(bc: &ParamMap) -> Result<bool, SolverError> {
     match bc.get("periodic bc rotate") {
         None => Ok(false),
@@ -633,5 +685,62 @@ mod tests {
         for a in 0..3 {
             assert!((got[a] - want[a]).abs() < 1e-8, "{got:?} vs {want:?}");
         }
+    }
+
+    /// Three 202 boundary elements in the xy plane: (0,0)-(1,1)-(2,0)-(2,2).
+    struct Lines(Vec<[f64; 3]>, Vec<[u32; 2]>);
+
+    impl MeshView for Lines {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn n_nodes(&self) -> usize {
+            self.0.len()
+        }
+        fn coord(&self, n: u32) -> [f64; 3] {
+            self.0[n as usize]
+        }
+        fn n_bulk(&self) -> usize {
+            0
+        }
+        fn n_boundary(&self) -> usize {
+            self.1.len()
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            ElementRef { etype: ElementType(202), nodes: &self.1[e.0 as usize], tag: 1, parents: [None, None] }
+        }
+    }
+
+    /// `Rotational Normals`: the node at the origin is left out, the others
+    /// get their direction from `Normals Origin` across `Normals Axis`
+    /// whatever the elements' own normals.
+    #[test]
+    fn rotational_normals_point_away_from_the_origin() {
+        let mesh = Lines(
+            vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]],
+            vec![[0, 1], [1, 2], [2, 3]],
+        );
+        let run = |origin: Option<[f64; 3]>| {
+            let mut bc = ParamMap::new();
+            bc.insert("normal-tangential velocity", Value::Logical(true));
+            bc.insert("rotational normals", Value::Logical(true));
+            if let Some(o) = origin {
+                bc.insert("normals origin", Value::Real { rows: 3, cols: 1, data: o.to_vec() });
+            }
+            let model = Model { boundary_conditions: vec![bc], ..Model::default() };
+            NtSystem::build(&mesh, &model, &|_| Some(1), "normal-tangential velocity", 2, &[], None).unwrap().unwrap()
+        };
+        let close = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-15);
+        let nt = run(None);
+        assert_eq!(nt.reorder[0], 0);
+        let h = 0.5f64.sqrt();
+        let normal = |nt: &NtSystem, n: usize| nt.normals[nt.reorder[n] as usize - 1];
+        assert!(close(normal(&nt, 1), [h, h, 0.0]));
+        assert!(close(normal(&nt, 2), [1.0, 0.0, 0.0]));
+        assert!(close(normal(&nt, 3), [h, h, 0.0]));
+        let nt = run(Some([1.0, 0.0, 5.0]));
+        assert!(nt.reorder[0] == 0 && close(normal(&nt, 1), [0.0, 1.0, 0.0]));
+        let r5 = 5f64.sqrt();
+        assert!(close(normal(&nt, 3), [1.0 / r5, 2.0 / r5, 0.0]));
     }
 }

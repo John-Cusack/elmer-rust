@@ -196,6 +196,12 @@ impl<'a> SolverCtx<'a> {
         Some(&self.sim.vars.by_id(id).name)
     }
 
+    /// `ComponentName(Solver % Variable, i)` in dof order: the declared
+    /// component names or `"<name> i"`; empty for a scalar or no variable.
+    pub fn component_names(&self) -> Vec<String> {
+        self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
+    }
+
     pub fn primary(&self) -> Option<FieldRef<'_>> {
         let id = self.sim.slots[self.slot].variable?;
         Some(self.sim.vars.by_id(id).field_ref())
@@ -907,9 +913,30 @@ impl<'a> SolverCtx<'a> {
             self.sim.slots[self.slot].nt = None;
             return Ok(());
         }
-        if self.params().logical("displace mesh at init") == Some(true) {
-            return Err(SolverError::Unsupported("Displace Mesh At Init with normal-tangential boundaries".into()));
-        }
+        // DefUtils.F90:3923-3952: `Displace Mesh At Init` (StressSolve_Init's
+        // default) moves the mesh by the solution for the n-t normals, then
+        // back by subtraction; mortar contact moves it itself.
+        let displace = self.params().logical("displace mesh at init") == Some(true)
+            && self.params().logical("apply contact bcs") != Some(true);
+        let moved = if displace {
+            let v = self.sim.vars.by_id(id);
+            let (dofs, values) = (v.dofs, v.values.clone());
+            let perm = v.perm.as_deref().ok_or_else(|| SolverError::fatal("DefaultInitialize", "solver variable has no permutation"))?.to_vec();
+            match crate::node_mover::mover() {
+                Some(m) => {
+                    let base: Vec<[f64; 3]> = (0..self.mesh.n_nodes() as u32).map(|n| self.mesh.coord(n)).collect();
+                    let x = crate::node_mover::displaced(&base, &values, 1.0, &perm, dofs);
+                    m(&x);
+                    Some((m, x, values, perm, dofs))
+                }
+                None if values.iter().any(|&v| v != 0.0) => {
+                    return Err(SolverError::Unsupported("Displace Mesh At Init without the runner's node mover".into()));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let projectors = self
             .sim
             .backends
@@ -926,8 +953,11 @@ impl<'a> SolverCtx<'a> {
             self.mesh.dim(),
             &projectors,
             self.sim.backends.fe.as_ref(),
-        )?;
-        self.sim.slots[self.slot].nt = nt;
+        );
+        if let Some((m, x, values, perm, dofs)) = moved {
+            m(&crate::node_mover::displaced(&x, &values, -1.0, &perm, dofs));
+        }
+        self.sim.slots[self.slot].nt = nt?;
         Ok(())
     }
 
@@ -2706,9 +2736,6 @@ impl<'a> SolverCtx<'a> {
         if slot.nt.is_some() && eliminate {
             return Err(SolverError::Unsupported("normal-tangential systems with EliminateDirichlet".into()));
         }
-        if slot.nt.is_some() && ca.is_some() && p.logical("calculate loads") == Some(true) {
-            return Err(SolverError::Unsupported("Calculate Loads of a normal-tangential system with linear constraints".into()));
-        }
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
@@ -2740,12 +2767,6 @@ impl<'a> SolverCtx<'a> {
                 p
             };
             sim.slots[slot_ix].lin_converged = solve_linear(&sim.backends.linear, &env, p, a, b, x, bnorm, nullify, log, comm)?;
-            // SolveCore.F90:1744-1748: SolveLinearSystem back-rotates the n-t
-            // dofs of the collection solution (through the variable's perm,
-            // so only its first n entries).
-            if let (Some(nt), Some(perm)) = (nt_sys.as_ref(), var.perm.clone()) {
-                nt.back_rotate(&mut x[..n], &perm, var.dofs, mesh.dim());
-            }
             // ComputeChange over the collection solution, multipliers
             // included; then 'Picking solution from collection solution'.
             // Without NonlinValues the Fortran's x0 is the variable's own
@@ -2758,8 +2779,14 @@ impl<'a> SolverCtx<'a> {
             }
             var.values_changed = true;
             // CalculateLoads with the original matrix (BulkMatrix =
-            // StiffMatrix) on the first n entries.
+            // StiffMatrix) on the first n entries, still in n-t components;
+            // then SolveCore.F90:1744-1748: SolveLinearSystem back-rotates
+            // the collection solution (through the variable's perm, so only
+            // its first n entries) and the loads.
             sim.calculate_loads(slot_ix, n, true, mesh, log)?;
+            if let Some(nt) = nt_sys.as_ref() {
+                back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+            }
             if !skip_constraints {
                 sim.compute_change(slot_ix, false, Some(nc), true, mesh, log, comm)?;
             }
@@ -2822,18 +2849,7 @@ impl<'a> SolverCtx<'a> {
                 // default true); the change; :1763-1771 the residual.
                 sim.calculate_loads(slot_ix, n, true, mesh, log)?;
                 if let Some(nt) = nt_sys.as_ref() {
-                    let dim = mesh.dim();
-                    let var = sim.vars.by_id_mut(id);
-                    let (dofs, perm) = (var.dofs, var.perm.clone());
-                    if let Some(perm) = perm.as_deref() {
-                        nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
-                        let lname = format!("{} loads", var.name);
-                        if let Some(lv) = sim.vars.get_mut(&lname) {
-                            if let Some(lp) = lv.perm.clone() {
-                                nt.back_rotate(&mut lv.values, &lp, dofs, dim);
-                            }
-                        }
-                    }
+                    back_rotate_with_loads(sim, id, nt, n, mesh.dim());
                 }
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
                 sim.calculate_loads(slot_ix, n, false, mesh, log)?;
@@ -3469,6 +3485,21 @@ impl elmer_expr::FieldLookup for PointLookup<'_> {
     }
 }
 
+/// SolveCore.F90:1744-1748: the solution's first `n` entries and the
+/// `<var> Loads` back from n-t to Cartesian components.
+fn back_rotate_with_loads(sim: &mut Simulation, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+    let var = sim.vars.by_id_mut(id);
+    let (dofs, perm) = (var.dofs, var.perm.clone());
+    let Some(perm) = perm.as_deref() else { return };
+    nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
+    let lname = format!("{} loads", var.name);
+    if let Some(lv) = sim.vars.get_mut(&lname) {
+        if let Some(lp) = lv.perm.clone() {
+            nt.back_rotate(&mut lv.values, &lp, dofs, dim);
+        }
+    }
+}
+
 #[cfg(test)]
 mod eliminate_tests {
     use super::*;
@@ -3540,3 +3571,4 @@ mod eliminate_tests {
         }
     }
 }
+
