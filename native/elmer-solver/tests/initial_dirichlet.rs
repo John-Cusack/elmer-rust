@@ -84,3 +84,33 @@ fn boundary_values_start_the_transient() {
 fn initialize_dirichlet_conditions_false_keeps_the_initial_condition() {
     check(Some(false), include_str!("data/initdir_off_stdout.txt"));
 }
+
+/// `<var> Condition` (SetElementValues, BoundaryConditionUtils.F90:1736):
+/// a node keeps its Dirichlet value only where the condition is not
+/// negative. Steady, no source: with the `T = 1` end masked, the zero-flux
+/// end follows the `T = 3` one. `SetInitialConditions` ignores the
+/// condition, so the masked end starts at 1.
+#[test]
+fn a_negative_condition_masks_the_dirichlet_value() {
+    let mut m = model(None);
+    m.simulation = sec(&[
+        ("Coordinate System", s("cartesian 1d")),
+        ("Simulation Type", s("steady state")),
+        ("Steady State Max Iterations", i(&[1])),
+    ]);
+    m.boundary_conditions[0].insert("Temperature Condition", r(-1.0));
+    m.boundary_conditions[1].insert("Temperature Condition", r(0.0));
+    let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/1d"), 1);
+    let mut reg = SolverRegistry::new();
+    reg.register("HeatSolve", "HeatSolver", heat);
+    let mut sim = Simulation::new(m);
+    let log = Capture::default();
+    sim.setup(&mesh, &reg, &log, &SerialComm).unwrap();
+    let t = sim.vars.get("temperature").unwrap().clone();
+    assert_eq!(t.values[t.slot(0).unwrap()], 1.0);
+    sim.run(&mesh, &log, &SerialComm).unwrap();
+    let t = sim.vars.get("temperature").unwrap();
+    for n in [0, 30, 60] {
+        assert!((t.values[t.slot(n).unwrap()] - 3.0).abs() < 1e-12, "node {n}");
+    }
+}
