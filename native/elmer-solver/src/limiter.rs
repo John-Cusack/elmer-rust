@@ -21,7 +21,10 @@
 //! Refused: `Linear System Limiter`,
 //! `Apply Limiter Loads After`, the conservative and downstream options,
 //! relative tolerances, the global active/passive conditions, given
-//! initial or active sets and `Save Limiter`.
+//! initial or active sets.
+//!
+//! `Save Limiter` keeps the active sets in `<var> Contact Active`: -1 on
+//! the dofs at their lower limit, +1 at their upper one, 0 elsewhere.
 
 use std::sync::Arc;
 
@@ -53,7 +56,6 @@ impl SolverCtx<'_> {
             "limiter relative tolerance",
             "limiter global active condition",
             "limiter global passive condition",
-            "save limiter",
         ] {
             if p.get(k).is_some_and(|v| !matches!(v, elmer_core::Value::Logical(false))) {
                 return Err(SolverError::Unsupported(format!("Apply Limiter with {k}")));
@@ -244,6 +246,42 @@ impl SolverCtx<'_> {
                 self.info(CALLER, &format!("Added {added} and removed {removed} dofs in contact set"), 6);
             }
             self.sim.slots[self.slot].limiter = Some(state);
+        }
+        // SolveCore.F90:8576: `Save Limiter`, the active sets as a field of
+        // the variable's dofs and permutation, made at the first call.
+        if p.logical("save limiter") == Some(true) {
+            let save_name = normalize_key(&format!("{name} contact active"));
+            let save_id = match self.sim.vars.id(&save_name) {
+                Some(s) => s,
+                None => {
+                    self.info(CALLER, &format!("Creating field for contact: {name}"), 7);
+                    let perm = self.sim.vars.by_id(id).perm.clone();
+                    let v = Variable::new(&save_name, elmer_core::FieldKind::Nodal, dofs, perm, vec![0.0; totsize]);
+                    if dofs > 1 {
+                        let comps: Vec<String> = (1..=dofs).map(|k| format!("{save_name} {k}")).collect();
+                        self.sim.vars.add_with_components(v, &comps)?
+                    } else {
+                        self.sim.vars.add(v)?
+                    }
+                }
+            };
+            let state = self.sim.slots[self.slot].limiter.clone().unwrap_or_default();
+            let sv = self.sim.vars.by_id_mut(save_id);
+            sv.values.iter_mut().for_each(|v| *v = 0.0);
+            for (upper, mark) in [(0usize, -1.0), (1, 1.0)] {
+                let act = &state.active[upper];
+                if act.is_empty() {
+                    continue;
+                }
+                if act.len() != sv.values.len() {
+                    return Err(SolverError::fatal(CALLER, "Mismatch in size for LimitVar values!"));
+                }
+                for (v, &a) in sv.values.iter_mut().zip(act) {
+                    if a {
+                        *v = mark;
+                    }
+                }
+            }
         }
         Ok(fixed)
     }
