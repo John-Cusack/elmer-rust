@@ -113,6 +113,15 @@ impl MeshView for FileMesh {
     }
 }
 
+/// The mesh dimension (`Mesh % MaxDim`) from the bulk element families.
+fn mesh_dim(mesh: &FileMesh) -> usize {
+    match mesh.elems[..mesh.n_bulk].iter().map(|e| e.etype.family()).max() {
+        Some(1 | 2) => 1,
+        Some(3 | 4) => 2,
+        _ => 3,
+    }
+}
+
 /// `elmer-run`'s `MeshLoader`: the mesh DB in `dir` with `Coordinate
 /// Scaling` applied, refusing element types `elmer-fe` does not define.
 pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, String> {
@@ -120,7 +129,8 @@ pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, Stri
         None => 1.0,
         Some(_) => simulation.real("coordinate scaling").ok_or("Coordinate Scaling is not a constant")?,
     };
-    let mut mesh = FileMesh::read(dir, 3, scale)?;
+    // Scaled below, per dimension, after the mapping.
+    let mut mesh = FileMesh::read(dir, 3, 1.0)?;
     // `MapCoordinates` (MeshLoad.F90:558): `Coordinate Mapping` permutes
     // the coordinate arrays.
     if let Some(Value::Integer(m)) = simulation.get("coordinate mapping") {
@@ -136,6 +146,31 @@ pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, Stri
             for c in &mut mesh.coords {
                 let o = *c;
                 *c = [o[m[0] as usize - 1], o[m[1] as usize - 1], o[m[2] as usize - 1]];
+            }
+        }
+    }
+    // `MapCoordinates`' scaling (MeshLoad.F90:622-634): coordinate `i` up to
+    // the mesh dimension times `Wrk(MIN(i, SIZE(Wrk,1)), 1)`, so a scalar
+    // scales them all and a vector each its own.
+    if simulation.get("coordinate scaling").is_some() {
+        let Some(Value::Real { rows, cols, data }) = simulation.get("coordinate scaling") else {
+            return Err("Coordinate Scaling is not a constant".into());
+        };
+        if *rows == 0 || data.is_empty() {
+            return Err("Coordinate Scaling is empty".into());
+        }
+        let dim = mesh_dim(&mesh);
+        let mut f = [1.0; 3];
+        for (i, fi) in f.iter_mut().enumerate().take(dim) {
+            *fi = data[i.min(rows - 1) * cols];
+        }
+        for c in &mut mesh.coords {
+            c[0] *= f[0];
+            if dim > 1 {
+                c[1] *= f[1];
+            }
+            if dim > 2 {
+                c[2] *= f[2];
             }
         }
     }
@@ -165,11 +200,7 @@ pub fn load(dir: &Path, simulation: &ParamMap) -> Result<Box<dyn MeshView>, Stri
     }
     // The mesh dimension (Elmer's `Mesh % MaxDim`, inherited by a plain
     // "cartesian" coordinate system) from the bulk elements.
-    mesh.dim = match mesh.elems[..mesh.n_bulk].iter().map(|e| e.etype.family()).max() {
-        Some(1 | 2) => 1,
-        Some(3 | 4) => 2,
-        _ => 3,
-    };
+    mesh.dim = mesh_dim(&mesh);
     if let Some(t) = mesh.element_types().into_iter().find(|&t| elmer_fe::element_type(t).is_err()) {
         return Err(format!("element type {t} is not an elmer-fe Lagrange type"));
     }
