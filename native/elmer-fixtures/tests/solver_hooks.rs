@@ -29,10 +29,16 @@ fn cases_get_their_own_procedures_under_the_sif_names() {
     // PoissonPFEM's own `Poisson.f90`, ported in `elmer-pdofs`.
     assert_eq!(registry::hook_procedures("PoissonPFEM"), vec![("Poisson", "PoissonSolver")]);
 
-    // Same file names, different sources: not ported, so not registered.
-    for case in ["CurvedBndryPFEM", "SolverSpecificMeshes", "MixedPoisson2D"] {
-        assert_eq!(registry::register(case, &mut SolverRegistry::new()), 0, "{case}");
-    }
+    // Same file name, different sources, each its own port: CurvedBndryPFEM's
+    // p Dirichlet plugin, and SolverSpecificMeshes' PoissonPFEM source.
+    assert_eq!(registry::hook_procedures("CurvedBndryPFEM"), vec![("./Poisson", "PoissonSolver")]);
+    assert_eq!(registry::hook_procedures("SolverSpecificMeshes"), vec![("Poisson", "PoissonSolver")]);
+    // MixedPoisson2D's own Poisson.F90 is not ported: only its source
+    // function is registered, no Poisson procedure.
+    let mut reg = SolverRegistry::new();
+    registry::register("MixedPoisson2D", &mut reg);
+    assert!(reg.get("Poisson", "PoissonSolver").is_none());
+    assert!(registry::hook_procedures("MixedPoisson2D").is_empty());
 }
 
 #[test]
