@@ -661,20 +661,29 @@ fn polyline_edge_rows(
                 c.name
             )));
         }
-        let p_owned = c.view.perm.is_some_and(|cp| {
-            (0..ctx.sim.slots.len()).any(|ix| {
-                ctx.sim.slot_dofs(ix).is_some()
-                    && ctx.sim.slots[ix]
-                        .variable
-                        .and_then(|v| ctx.sim.vars.by_id(v).perm.as_deref())
-                        .is_some_and(|vp| std::ptr::eq(vp, cp))
+        // A field of a p-element solver (`pElem` on the edge): its edge
+        // has the solver's edge dofs after the nodes. Without any, the p
+        // line basis 0.5*(1 -+ u) has the nodal basis's bits and the value
+        // is the nodal one; with them it is refused.
+        let owner = c.view.perm.and_then(|cp| {
+            (0..ctx.sim.slots.len()).find_map(|ix| {
+                let d = ctx.sim.slot_dofs(ix)?;
+                let v = ctx.sim.slots[ix].variable?;
+                let vp = ctx.sim.vars.by_id(v).perm.as_deref()?;
+                std::ptr::eq(vp, cp).then_some(d)
             })
         });
-        if p_owned {
-            return Err(SolverError::Unsupported(format!(
-                "{CALLER}: edge-intersection values of the p field '{}'",
-                c.name
-            )));
+        if let Some(d) = owner {
+            let mut slots = Vec::new();
+            for e in (0..ctx.mesh.n_bulk() as u32).map(ElemId) {
+                d.element_slots(e, &mut slots);
+                if slots.len() > d.element_nodes(e).len() + d.element_bdofs(e) {
+                    return Err(SolverError::Unsupported(format!(
+                        "{CALLER}: edge-intersection values of the p field '{}' with edge dofs",
+                        c.name
+                    )));
+                }
+            }
         }
     }
     // FindMeshEdges2D: the bulk elements' edges in first-visit order.
