@@ -553,6 +553,29 @@ impl Solver for FlowSolver {
         }
         // FlowSolver_init.
         slot_params_mut(ctx).insert("time derivative order", Value::Integer(vec![1]));
+        // This Elmer's FlowSolver_init (FlowSolve.F90:68-109): whether the run
+        // condenses a velocity bubble, from `Bubbles`, `Stabilize`,
+        // `Stabilization Method` and `Element`.
+        let p = ctx.params().clone();
+        let stabilize = flag(Some(&p), "stabilize");
+        let bubbles = match p.string("stabilization method").map(elmer_core::normalize_key) {
+            None => flag(Some(&p), "bubbles") || (!stabilize && p.get("element").is_some()),
+            Some(m) => flag(Some(&p), "bubbles") || matches!(m.as_str(), "bubbles" | "pbubbles"),
+        };
+        // A `b:` element's bubbles are condensed locally, never in the
+        // global system (ListAddNew: an explicit setting wins).
+        if p.string("element").is_some_and(|e| e.contains("b:")) && p.get("bubbles in global system").is_none() {
+            slot_params_mut(ctx).insert("bubbles in global system", Value::Logical(false));
+        }
+        // A transient condensed bubble needs two solves per step.
+        if ctx.sim.is_transient() && bubbles && !stabilize {
+            let sp = slot_params_mut(ctx);
+            for k in ["nonlinear system min iterations", "nonlinear system max iterations"] {
+                if sp.get(k).is_none() {
+                    sp.insert(k, Value::Integer(vec![2]));
+                }
+            }
+        }
         Ok(())
     }
 
