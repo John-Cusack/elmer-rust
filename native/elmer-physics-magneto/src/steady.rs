@@ -175,7 +175,7 @@ pub fn solve_steady_with(
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
-    let mut fix = if jfix(case, sp) { Some(crate::jfix::Jfix::setup(case, sp, &lay.active)?) } else { None };
+    let mut fix = if jfix(case, sp) { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
 
     // Bulk assembly.
     for (k, &e) in lay.active.iter().enumerate() {
