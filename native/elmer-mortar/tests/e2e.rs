@@ -111,6 +111,7 @@ fn run(case: &str) -> Solution {
         log: &NullLogger,
         discont_perm: None,
         edges: None,
+        halo: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, &dir, 0).unwrap();
     assert!(!stop);

@@ -119,6 +119,7 @@ impl MortarSolver {
             log: &NullLogger,
             discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),
             edges,
+            halo: ctx.sim.halo_elements(),
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {

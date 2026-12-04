@@ -113,6 +113,10 @@ pub struct ProjectorEnv<'a> {
     /// The edges and faces of the mesh (`Mesh % Edges`, `Mesh % Faces`)
     /// when the solver has edge dofs; `None` for a nodal mesh.
     pub edges: Option<EdgeEnv<'a>>,
+    /// In a parallel run, which elements (bulk, then boundary) belong to
+    /// another partition (`PartIndex /= myPE`); `None` serially or without
+    /// halo elements.
+    pub halo: Option<&'a [bool]>,
 }
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
@@ -233,6 +237,7 @@ pub fn periodic_projector(
                     env.solver,
                     env.simulation,
                     env.coord_dim,
+                    env.halo,
                     env.log,
                 )?
             } else {
