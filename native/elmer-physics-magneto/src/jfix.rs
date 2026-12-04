@@ -271,6 +271,14 @@ impl Jfix {
                 }
             }
         }
+        self.add_local(nodes, &force, &vec);
+        Ok(())
+    }
+
+    /// The scatter of one element's `JFixFORCE` (into `JfixRhs`) and
+    /// `JFixVec` (into `JfixSurfaceVec`), WhitneyAVSolver.F90:1003-1010;
+    /// the Piola assembly ([`crate::piola`]) computes them at its own points.
+    pub(crate) fn add_local(&mut self, nodes: &[u32], force: &[f64], vec: &[[f64; 3]]) {
         for (i, &node) in nodes.iter().enumerate() {
             let k = self.perm[node as usize];
             if k != NO_DOF {
@@ -284,7 +292,6 @@ impl Jfix {
                 }
             }
         }
-        Ok(())
     }
 
     /// Phase 2: `JfixBCs`, the Dirichlet conditions and the solve.
@@ -420,20 +427,9 @@ impl Jfix {
         ne: usize,
     ) -> Result<Option<Vec<f64>>, MagnetoError> {
         let n = nodes.len();
-        let pot: Vec<f64> = nodes
-            .iter()
-            .map(|&i| {
-                let k = self.perm[i as usize];
-                if k == NO_DOF {
-                    0.0
-                } else {
-                    self.values[k as usize]
-                }
-            })
-            .collect();
-        if pot.iter().map(|v| v.abs()).sum::<f64>() < f64::MIN_POSITIVE {
+        let Some(pot) = self.nodal_potential(nodes) else {
             return Ok(None);
-        }
+        };
         let rule = edge_rule(code)?;
         let mut status = MetricStatus::default();
         let mut force = vec![0.0; ne];
@@ -451,5 +447,64 @@ impl Jfix {
             }
         }
         Ok(Some(force))
+    }
+
+    /// `JFixPot(1:n)` of an element's nodes (0 off the potential's
+    /// permutation); `None` when `SUM(ABS(JFixPot)) < TINY(DetJ)`, which
+    /// leaves `LocalFixMatrix` without a force.
+    pub(crate) fn nodal_potential(&self, nodes: &[u32]) -> Option<Vec<f64>> {
+        let pot: Vec<f64> = nodes
+            .iter()
+            .map(|&i| {
+                let k = self.perm[i as usize];
+                if k == NO_DOF {
+                    0.0
+                } else {
+                    self.values[k as usize]
+                }
+            })
+            .collect();
+        (pot.iter().map(|v| v.abs()).sum::<f64>() >= f64::MIN_POSITIVE).then_some(pot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Jfix {
+        Jfix {
+            // Nodes 0 and 2 in the potential's system, node 1 outside.
+            perm: vec![1, NO_DOF, 0],
+            a: CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 0, 0], col_idx: vec![], values: vec![], diag: None },
+            rhs: vec![0.0; 2],
+            // Node 2 alone on the outer surface.
+            surface_perm: vec![0, 0, 1],
+            surface_vec: vec![0.0; 3],
+            values: vec![0.0; 2],
+            ns: ParamMap::default(),
+        }
+    }
+
+    /// `JfixRhs(Perm(nodes)) += JFixFORCE`, `JfixSurfaceVec` of the surface
+    /// nodes `+= JFixVec`; a node off the permutation adds nothing.
+    #[test]
+    fn add_local_scatters_force_and_surface_vector() {
+        let mut f = fixture();
+        f.add_local(&[0, 1, 2], &[1.0, 2.0, 3.0], &[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [0.5, -0.5, 4.0]]);
+        f.add_local(&[2], &[10.0], &[[1.0, 0.0, 0.0]]);
+        assert_eq!(f.rhs, vec![13.0, 1.0]);
+        assert_eq!(f.surface_vec, vec![1.5, -0.5, 4.0]);
+    }
+
+    /// `JFixPot(1:n)` through the permutation, 0 off it, and no force at
+    /// all when it vanishes on the element.
+    #[test]
+    fn nodal_potential_is_none_where_the_potential_vanishes() {
+        let mut f = fixture();
+        assert_eq!(f.nodal_potential(&[0, 1, 2]), None);
+        f.values = vec![0.25, -2.0];
+        assert_eq!(f.nodal_potential(&[0, 1, 2]), Some(vec![-2.0, 0.0, 0.25]));
+        assert_eq!(f.nodal_potential(&[1]), None);
     }
 }

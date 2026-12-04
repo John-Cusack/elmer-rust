@@ -18,6 +18,13 @@
 //! (`VectorElementEdgeDOFs` / `SolveLocalFaceDOFs`); only zero `{e}` values
 //! are ported, for which both give zero. `ConstrainUnused` follows.
 //!
+//! `Fix Input Current Density` (by default, in steady state, whether a body
+//! force gives a `Current Density`): `LocalMatrix` adds `(L, grad v)` and
+//! `L v` of each point to the fixing potential's sources ([`crate::jfix`]),
+//! which is solved after `DefaultFinishBulkAssembly`; `LocalFixMatrix` then
+//! adds `(-grad Jfix, eta)` of the Piola functions at the same points.
+//! Serial, with one nonlinear iteration.
+//!
 //! Bricks only: the 8-node one, and the 27-node one whose geometry and
 //! nodal (scalar potential) basis are its own 27-node functions.
 //!
@@ -86,6 +93,18 @@ const BC_TERMS: &[&str] = &[
     "layer thickness",
 ];
 
+/// `Fix Input Current Density`; without it, whether any body force gives a
+/// `Current Density`, in steady state only (WhitneyAVSolver.F90:627-631).
+fn jfix_on(ctx: &SolverCtx<'_>, sp: &ParamMap) -> bool {
+    let model = &ctx.sim.model;
+    let transient = model
+        .simulation
+        .string("simulation type")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("transient"));
+    sp.logical("fix input current density")
+        .unwrap_or_else(|| !transient && model.body_forces.iter().any(|bf| has_prefix(bf, "current density")))
+}
+
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     for k in crate::steady::REFUSED_SOLVER_KEYS {
         if matches!(*k, "use piola transform" | "quadratic approximation") {
@@ -120,11 +139,15 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         Some("direct") | Some("block") => return Err(unsupported("a direct or block linear solver")),
         _ => {}
     }
-    let fix = sp
-        .logical("fix input current density")
-        .unwrap_or_else(|| model.body_forces.iter().any(|bf| has_prefix(bf, "current density")));
-    if fix {
-        return Err(unsupported("Fix Input Current Density (JFixPotentialSolver)"));
+    if jfix_on(ctx, sp) {
+        if ctx.comm.size() > 1 {
+            return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) in parallel"));
+        }
+        // The later nonlinear iterations reuse the potential in the source
+        // (`L - grad JFixPot`, WhitneyAVSolver.F90:2268): not ported.
+        if sp.integer("nonlinear system max iterations").is_some_and(|i| i > 1) {
+            return Err(unsupported("Fix Input Current Density with more than one nonlinear iteration"));
+        }
     }
     if !model.components.is_empty() {
         return Err(unsupported("Component sections (coils)"));
@@ -283,6 +306,7 @@ fn local_matrix(
     nd: usize,
     degree: u8,
     transient: bool,
+    fix: Option<&mut crate::jfix::Jfix>,
 ) -> Result<(Local, usize, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let code = el.etype.0;
@@ -310,6 +334,9 @@ fn local_matrix(
     let mut loc = Local::new(nd);
     let mut mass = transient.then(|| vec![0.0; nd * nd]);
     let mut np = usize::MAX;
+    // `JFixFORCE` and `JFixVec` while the fixing potential is unsolved
+    // (WhitneyAVSolver.F90:2258-2265).
+    let mut jforce = fix.is_some().then(|| (vec![0.0; n], vec![[0.0; 3]; n]));
     for t in 0..rule.len() {
         let uvw = [rule.u[t], rule.v[t], rule.w[t]];
         let (ev, basis, dbasis) = edge_info(el.etype, &xyz, &gindex, uvw, degree)?;
@@ -319,11 +346,65 @@ fn local_matrix(
             _ => return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", ev.dofs))),
         };
         add_bulk_point(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co);
+        if let Some((force, vec)) = jforce.as_mut() {
+            let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
+            for i in 0..n {
+                let d = dbasis[i];
+                force[i] += (l[0] * d[0] + l[1] * d[1] + l[2] * d[2]) * ev.det * rule.s[t];
+                for c in 0..3 {
+                    vec[i][c] += l[c] * basis[i] * ev.det * rule.s[t];
+                }
+            }
+        }
         if let Some(m) = mass.as_mut() {
             crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co);
         }
     }
+    if let (Some(f), Some((force, vec))) = (fix, jforce) {
+        f.add_local(el.nodes, &force, &vec);
+    }
     Ok((loc, np, mass))
+}
+
+/// `LocalFixMatrix` (WhitneyAVSolver.F90:2636): `(-grad Jfix, eta_i)` of the
+/// element's `nd - np` edge-type functions at the bulk rule's points, added
+/// to the right-hand side (`DefaultUpdateForce`).
+fn add_fix_force(
+    ctx: &mut SolverCtx<'_>,
+    fix: &crate::jfix::Jfix,
+    e: ElemId,
+    np: usize,
+    degree: u8,
+    slots: &[u32],
+) -> Result<(), SolverError> {
+    let el = ctx.mesh.element(e);
+    let Some(pot) = fix.nodal_potential(el.nodes) else {
+        return Ok(());
+    };
+    let n = el.nodes.len();
+    let etype = el.etype;
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+    let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
+    let rule = rule(etype.0, degree)?;
+    let mut force = vec![0.0; slots.len() - np];
+    for t in 0..rule.len() {
+        let (ev, _, dbasis) = edge_info(etype, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], degree)?;
+        let mut l = [0.0; 3];
+        for (c, lc) in l.iter_mut().enumerate() {
+            for i in 0..n {
+                *lc += -pot[i] * dbasis[i][c];
+            }
+        }
+        for (i, f) in force.iter_mut().enumerate() {
+            let w = ev.edge[i];
+            *f += (l[0] * w[0] + l[1] * w[1] + l[2] * w[2]) * ev.det * rule.s[t];
+        }
+    }
+    let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
+    for (i, v) in force.iter().enumerate() {
+        sys.rhs[slots[np + i] as usize] += v;
+    }
+    Ok(())
 }
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
@@ -507,13 +588,24 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
     let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
     let mut slots = Vec::new();
     let mut nodal = std::collections::HashMap::new();
+    // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634): its own
+    // nodal permutation, sized like the AV variable's.
+    let mut fix = if jfix_on(ctx, &sp) {
+        let case = crate::case::Case::from_view(ctx.mesh, &ctx.sim.model);
+        let ndeg = ctx.primary().and_then(|v| v.perm.map(|p| p.len())).unwrap_or(n_nodes + 1);
+        let act: Vec<usize> = active.iter().map(|e| e.0 as usize).collect();
+        let f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg).map_err(magneto)?;
+        Some((f, case))
+    } else {
+        None
+    };
     for &e in &active {
         ctx.element_slots(e, &mut slots);
         if slots.contains(&NO_DOF) {
             return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
         }
         let nd = slots.len();
-        let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient)?;
+        let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix.as_mut().map(|(f, _)| f))?;
         nodal.insert(e.0, np);
         // DefaultUpdateMass: the global mass matrix (`Use Global Mass
         // Matrix`), whose time terms DefaultFinishAssembly adds.
@@ -524,11 +616,23 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
         ctx.default_update(&ls, e)?;
     }
     ctx.default_finish_bulk_assembly()?;
+    // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
+    if let Some((f, case)) = fix.as_mut() {
+        f.solve(case).map_err(magneto)?;
+        for &e in &active {
+            ctx.element_slots(e, &mut slots);
+            let np = nodal.get(&e.0).copied().unwrap_or(0);
+            add_fix_force(ctx, f, e, np, degree, &slots)?;
+        }
+    }
     ctx.default_finish_boundary_assembly()?;
     let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
     ctx.default_dirichlet_after(&fixed)?;
     constrain_unused(ctx)?;
     ctx.default_solve()?;
+    if let Some((f, _)) = fix {
+        crate::solver::store_jfix(ctx, f.perm, f.values)?;
+    }
     if !transient && sp.get("variable output").is_none() && nodal.values().all(|&np| np == 0) {
         // WhitneyAVSolver_Init0: `Variable Output = False` without the
         // scalar potential in steady state.
