@@ -532,7 +532,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
         solver_meshes.push((name.to_string(), m));
     }
-    // LoadMesh2 and each SplitMeshEqual follow the curved boundaries.
+    // CreateDiscontMesh (LoadMesh2) on the loaded piece.
+    if let Some(m) = crate::levels::discont(&mesh, &mut model, &*ex)? {
+        mesh = m;
+    }
+    // PrepareMesh and each SplitMeshEqual follow the curved boundaries.
     crate::levels::follow(&mut mesh, &mut model, &*ex)?;
     for _ in 0..crate::levels::splits(&model.simulation)? {
         mesh = crate::levels::split(&mesh, &*ex)?;
