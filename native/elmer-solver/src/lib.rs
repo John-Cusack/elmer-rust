@@ -43,6 +43,8 @@ pub mod coupled;
 pub mod error;
 mod exported;
 pub mod follow_p;
+/// `RANDOM_NUMBER` of the run's seeded stream (`EvenRandom`).
+pub use elmer_itermethods::even_random;
 pub use exported::{dg_edges, dg_interfaces, ip_to_dg_in_element, parse_elemental_gauss_rules, DgIndexes};
 mod global_time;
 pub mod expr;
