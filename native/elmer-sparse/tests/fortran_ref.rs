@@ -120,10 +120,10 @@ fn save_files_round_trip_byte_for_byte() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `CRS_LUSolve`'s loop as the factor's arrays give it: four accumulators
-/// per row, the tail into the first.
+/// `CRS_LUSolve`'s loop over the factor in Elmer's storage: four
+/// accumulators per row, the tail into the first.
 fn lu_solve_reference(f: &Ilu<f64>, b: &mut [f64]) {
-    let (rows, cols, diag, vals) = (f.row_ptr(), f.col_idx(), f.diag_idx(), f.values());
+    let (rows, cols, diag, vals) = f.crs();
     let row = |b: &[f64], lo: usize, hi: usize, start: f64| {
         let mut s = [start, 0.0, 0.0, 0.0];
         let end4 = lo + 4 * ((hi - lo) / 4);

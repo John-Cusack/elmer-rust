@@ -4,9 +4,11 @@
 //!
 //! Loop bodies are transliterations of CRSMatrix.F90 (lines 4065-5570) with
 //! the same operation order, so factors and solves match the serial Fortran
-//! build bit for bit. Factors are stored as Elmer stores them: strictly lower
+//! build bit for bit. Factors hold what Elmer's do: strictly lower
 //! multipliers, the upper part, and the *reciprocal* of the pivot on the
-//! diagonal slot.
+//! diagonal slot. An LU factor is stored split by triangle ([`Split`]) so
+//! that each triangular sweep streams only the entries it reads;
+//! [`Ilu::crs`] gives Elmer's storage back.
 
 use crate::scalar::{diag_index, norm2, ElmerScalar, AEPS};
 use elmer_core::{CsrMatrix, LinalgError, Preconditioner, Scalar};
@@ -26,10 +28,77 @@ enum Kind {
 pub struct Ilu<T: Scalar = f64> {
     n: usize,
     kind: Kind,
+    /// Cholesky factors in Elmer's row storage; `vals` alone holds the
+    /// diagonal preconditioner. Empty for an LU factor.
     rows: Vec<usize>,
     cols: Vec<u32>,
     diag: Vec<usize>,
     vals: Vec<T>,
+    /// An LU factor; empty otherwise.
+    lu: Split<T>,
+}
+
+/// An LU factor split by triangle. Row `i`'s strictly lower entries are
+/// `lc/lv[lp[i]..lp[i + 1]]`, its strictly upper entries
+/// `uc/uv[up[i]..up[i + 1]]`, both in Elmer's column order, and `piv[i]` is
+/// its reciprocal pivot. In Elmer's storage a row keeps both triangles
+/// together, so each sweep would also pull the other triangle's entries
+/// through the cache. The solves run the same operations in the same order.
+#[derive(Clone, Debug)]
+struct Split<T> {
+    lp: Vec<usize>,
+    lc: Vec<u32>,
+    lv: Vec<T>,
+    up: Vec<usize>,
+    uc: Vec<u32>,
+    uv: Vec<T>,
+    piv: Vec<T>,
+}
+
+impl<T> Default for Split<T> {
+    fn default() -> Self {
+        Split {
+            lp: Vec::new(),
+            lc: Vec::new(),
+            lv: Vec::new(),
+            up: Vec::new(),
+            uc: Vec::new(),
+            uv: Vec::new(),
+            piv: Vec::new(),
+        }
+    }
+}
+
+impl<T> Split<T> {
+    /// The split of a pattern in Elmer's storage, without values.
+    fn pattern(rows: &[usize], cols: &[u32], diag: &[usize]) -> Self {
+        let n = diag.len();
+        let nu: usize = (0..n).map(|i| rows[i + 1] - diag[i] - 1).sum();
+        let mut s = Split {
+            lp: Vec::with_capacity(n + 1),
+            lc: Vec::with_capacity(cols.len() - n - nu),
+            up: Vec::with_capacity(n + 1),
+            uc: Vec::with_capacity(nu),
+            ..Default::default()
+        };
+        s.lp.push(0);
+        s.up.push(0);
+        for i in 0..n {
+            s.lc.extend_from_slice(&cols[rows[i]..diag[i]]);
+            s.lp.push(s.lc.len());
+            s.uc.extend_from_slice(&cols[diag[i] + 1..rows[i + 1]]);
+            s.up.push(s.uc.len());
+        }
+        s
+    }
+
+    fn lower_cols(&self, i: usize) -> &[u32] {
+        &self.lc[self.lp[i]..self.lp[i + 1]]
+    }
+
+    fn upper_cols(&self, i: usize) -> &[u32] {
+        &self.uc[self.up[i]..self.up[i + 1]]
+    }
 }
 
 /// Structure of the matrix in a form the factorization loops use.
@@ -166,48 +235,59 @@ impl<T: ElmerScalar> Ilu<T> {
         let p = pattern(a, true)?;
         let n = p.n;
         let (lr, lc, ld) = ilu_n_pattern(&p, level);
-        let mut lv = vec![T::zero(); lc.len()];
+        let mut f = Split::pattern(&lr, &lc, &ld);
+        drop((lr, lc, ld));
+        f.lv = vec![T::zero(); f.lc.len()];
+        f.uv = vec![T::zero(); f.uc.len()];
+        f.piv = vec![T::zero(); n];
         let mut s = vec![T::zero(); n];
         let mut c = vec![false; n];
         for i in 0..n {
             for k in p.rows[i]..p.rows[i + 1] {
                 s[p.cols[k] as usize] = values[k];
             }
-            for k in lr[i]..lr[i + 1] {
-                c[lc[k] as usize] = true;
+            for &j in f
+                .lower_cols(i)
+                .iter()
+                .chain(&[i as u32])
+                .chain(f.upper_cols(i))
+            {
+                c[j as usize] = true;
             }
-            for m in lr[i]..ld[i] {
-                let k = lc[m] as usize;
+            for m in f.lp[i]..f.lp[i + 1] {
+                let k = f.lc[m] as usize;
                 if s[k] == T::zero() {
                     continue;
                 }
-                let dk = lv[ld[k]];
+                let dk = f.piv[k];
                 if dk.abs() > AEPS {
                     s[k] = s[k].elmer_div(dk);
                 }
-                for l in ld[k] + 1..lr[k + 1] {
-                    let j = lc[l] as usize;
+                for l in f.up[k]..f.up[k + 1] {
+                    let j = f.uc[l] as usize;
                     if c[j] {
-                        s[j] = s[j] - s[k] * lv[l];
+                        s[j] = s[j] - s[k] * f.uv[l];
                     }
                 }
             }
-            for k in lr[i]..lr[i + 1] {
-                let col = lc[k] as usize;
-                lv[k] = s[col];
+            for k in f.lp[i]..f.lp[i + 1] {
+                let col = f.lc[k] as usize;
+                f.lv[k] = s[col];
+                s[col] = T::zero();
+                c[col] = false;
+            }
+            f.piv[i] = s[i];
+            s[i] = T::zero();
+            c[i] = false;
+            for k in f.up[i]..f.up[i + 1] {
+                let col = f.uc[k] as usize;
+                f.uv[k] = s[col];
                 s[col] = T::zero();
                 c[col] = false;
             }
         }
-        invert_pivots(&ld, &mut lv);
-        Ok(Ilu {
-            n,
-            kind: Kind::Lu,
-            rows: lr,
-            cols: lc,
-            diag: ld,
-            vals: lv,
-        })
+        invert_pivots(&mut f.piv);
+        Ok(Ilu::lu(n, f))
     }
 
     /// ILUT with drop tolerance `tol` relative to the row norm of `a`
@@ -234,10 +314,9 @@ impl<T: ElmerScalar> Ilu<T> {
             })
             .collect();
 
-        let mut lr = vec![0usize; n + 1];
-        let mut lc: Vec<u32> = Vec::new();
-        let mut lv: Vec<T> = Vec::new();
-        let mut ld = vec![usize::MAX; n];
+        let mut f = Split::<T>::default();
+        f.lp.push(0);
+        f.up.push(0);
         let mut s = vec![T::zero(); n];
         let mut c = vec![false; n];
         for i in 0..n {
@@ -250,21 +329,22 @@ impl<T: ElmerScalar> Ilu<T> {
             let mut row_max = p.cols[p.rows[i + 1] - 1] as usize;
             for k in row_min..i {
                 if c[k] {
-                    let dk = lv[ld[k]];
+                    let dk = f.piv[k];
                     if dk.abs() > AEPS {
                         s[k] = s[k].elmer_div(dk);
                     }
-                    for l in ld[k] + 1..lr[k + 1] {
-                        let j = lc[l] as usize;
+                    for l in f.up[k]..f.up[k + 1] {
+                        let j = f.uc[l] as usize;
                         if !c[j] {
                             c[j] = true;
                             row_max = row_max.max(j);
                         }
-                        s[j] = s[j] - s[k] * lv[l];
+                        s[j] = s[j] - s[k] * f.uv[l];
                     }
                 }
             }
             let thresh = tol * row_norms[i];
+            let mut has_diag = false;
             for k in row_min..=row_max {
                 if c[k] {
                     let m = s[k].abs();
@@ -273,31 +353,41 @@ impl<T: ElmerScalar> Ilu<T> {
                     } else {
                         m > thresh
                     };
-                    if keep || k == i {
-                        if k == i {
-                            ld[i] = lc.len();
-                        }
-                        lc.push(k as u32);
-                        lv.push(s[k]);
+                    if k == i {
+                        has_diag = true;
+                        f.piv.push(s[k]);
+                    } else if keep && k < i {
+                        f.lc.push(k as u32);
+                        f.lv.push(s[k]);
+                    } else if keep {
+                        f.uc.push(k as u32);
+                        f.uv.push(s[k]);
                     }
                     s[k] = T::zero();
                     c[k] = false;
                 }
             }
-            if ld[i] == usize::MAX {
+            if !has_diag {
                 return Err(LinalgError::Singular(i));
             }
-            lr[i + 1] = lc.len();
+            f.lp.push(f.lc.len());
+            f.up.push(f.uc.len());
         }
-        invert_pivots(&ld, &mut lv);
-        Ok(Ilu {
+        invert_pivots(&mut f.piv);
+        Ok(Ilu::lu(n, f))
+    }
+
+    /// An LU factor.
+    fn lu(n: usize, lu: Split<T>) -> Self {
+        Ilu {
             n,
             kind: Kind::Lu,
-            rows: lr,
-            cols: lc,
-            diag: ld,
-            vals: lv,
-        })
+            rows: Vec::new(),
+            cols: Vec::new(),
+            diag: Vec::new(),
+            vals: Vec::new(),
+            lu,
+        }
     }
 
     /// `CRS_DiagPrecondition` / `CRS_ComplexDiagPrecondition`: `z = r / diag(A)`.
@@ -313,6 +403,7 @@ impl<T: ElmerScalar> Ilu<T> {
             cols: Vec::new(),
             diag: Vec::new(),
             vals,
+            lu: Split::default(),
         }
     }
 
@@ -322,23 +413,43 @@ impl<T: ElmerScalar> Ilu<T> {
     }
     /// Stored factor entries (zero for the diagonal preconditioner).
     pub fn nnz(&self) -> usize {
-        self.cols.len()
+        match self.kind {
+            Kind::Lu => self.lu.lc.len() + self.n + self.lu.uc.len(),
+            _ => self.cols.len(),
+        }
     }
-    /// Row pointers of the factor pattern (`ILURows`, 0-based).
-    pub fn row_ptr(&self) -> &[usize] {
-        &self.rows
-    }
-    /// Column indices of the factor pattern (`ILUCols`, 0-based).
-    pub fn col_idx(&self) -> &[u32] {
-        &self.cols
-    }
-    /// Diagonal slots of the factor (`ILUDiag`, 0-based).
-    pub fn diag_idx(&self) -> &[usize] {
-        &self.diag
-    }
-    /// Factor values (`ILUValues`): reciprocal pivots on the diagonal slots.
-    pub fn values(&self) -> &[T] {
-        &self.vals
+    /// The factor in Elmer's storage (zero-based `ILURows`, `ILUCols`,
+    /// `ILUDiag` and `ILUValues`, reciprocal pivots on the diagonal slots).
+    /// For the diagonal preconditioner only the values: the diagonal.
+    pub fn crs(&self) -> (Vec<usize>, Vec<u32>, Vec<usize>, Vec<T>) {
+        if self.kind != Kind::Lu {
+            return (
+                self.rows.clone(),
+                self.cols.clone(),
+                self.diag.clone(),
+                self.vals.clone(),
+            );
+        }
+        let s = &self.lu;
+        let nnz = self.nnz();
+        let (mut rows, mut cols, mut diag, mut vals) = (
+            Vec::with_capacity(self.n + 1),
+            Vec::with_capacity(nnz),
+            Vec::with_capacity(self.n),
+            Vec::with_capacity(nnz),
+        );
+        rows.push(0);
+        for i in 0..self.n {
+            cols.extend_from_slice(&s.lc[s.lp[i]..s.lp[i + 1]]);
+            vals.extend_from_slice(&s.lv[s.lp[i]..s.lp[i + 1]]);
+            diag.push(cols.len());
+            cols.push(i as u32);
+            vals.push(s.piv[i]);
+            cols.extend_from_slice(&s.uc[s.up[i]..s.up[i + 1]]);
+            vals.extend_from_slice(&s.uv[s.up[i]..s.up[i + 1]]);
+            rows.push(cols.len());
+        }
+        (rows, cols, diag, vals)
     }
 
     /// `b <- M^-1 b` (`CRS_LUSolve` / `CRS_ComplexLUSolve`).
@@ -352,7 +463,7 @@ impl<T: ElmerScalar> Ilu<T> {
                     }
                 }
             }
-            Kind::Lu => lu_solve(self, b),
+            Kind::Lu => lu_solve(&self.lu, b),
             Kind::Cholesky => cholesky_solve(self, b),
         }
     }
@@ -363,19 +474,20 @@ impl<T: ElmerScalar> Ilu<T> {
         match self.kind {
             Kind::Jacobi | Kind::Cholesky => self.solve_in_place(b),
             Kind::Lu => {
+                let f = &self.lu;
                 for i in 0..self.n {
-                    let wi = b[i] * self.vals[self.diag[i]];
+                    let wi = b[i] * f.piv[i];
                     b[i] = wi;
-                    for j in self.diag[i] + 1..self.rows[i + 1] {
-                        let c = self.cols[j] as usize;
-                        b[c] = b[c] - self.vals[j] * wi;
+                    for j in f.up[i]..f.up[i + 1] {
+                        let c = f.uc[j] as usize;
+                        b[c] = b[c] - f.uv[j] * wi;
                     }
                 }
                 for i in (0..self.n).rev() {
                     let zi = b[i];
-                    for j in self.rows[i]..self.diag[i] {
-                        let c = self.cols[j] as usize;
-                        b[c] = b[c] - self.vals[j] * zi;
+                    for j in f.lp[i]..f.lp[i + 1] {
+                        let c = f.lc[j] as usize;
+                        b[c] = b[c] - f.lv[j] * zi;
                     }
                 }
             }
@@ -384,24 +496,25 @@ impl<T: ElmerScalar> Ilu<T> {
 }
 
 /// "Prescale the diagonal for the LU solve": pivots below `AEPS` become 1.
-fn invert_pivots<T: ElmerScalar>(ld: &[usize], lv: &mut [T]) {
-    for &d in ld {
-        lv[d] = if lv[d].abs() < AEPS {
+fn invert_pivots<T: ElmerScalar>(piv: &mut [T]) {
+    for d in piv {
+        *d = if d.abs() < AEPS {
             T::one()
         } else {
-            T::one().elmer_div(lv[d])
+            T::one().elmer_div(*d)
         };
     }
 }
 
-fn lu_solve<T: ElmerScalar>(f: &Ilu<T>, b: &mut [T]) {
-    let (rows, cols, diag, vals) = (&f.rows, &f.cols, &f.diag, &f.vals);
-    for i in 0..f.n {
-        b[i] = row_minus(b[i], &cols[rows[i]..diag[i]], &vals[rows[i]..diag[i]], b);
+fn lu_solve<T: ElmerScalar>(f: &Split<T>, b: &mut [T]) {
+    let n = f.piv.len();
+    for i in 0..n {
+        let (lo, hi) = (f.lp[i], f.lp[i + 1]);
+        b[i] = row_minus(b[i], &f.lc[lo..hi], &f.lv[lo..hi], b);
     }
-    for i in (0..f.n).rev() {
-        let (lo, hi) = (diag[i] + 1, rows[i + 1]);
-        b[i] = vals[diag[i]] * row_minus(b[i], &cols[lo..hi], &vals[lo..hi], b);
+    for i in (0..n).rev() {
+        let (lo, hi) = (f.up[i], f.up[i + 1]);
+        b[i] = f.piv[i] * row_minus(b[i], &f.uc[lo..hi], &f.uv[lo..hi], b);
     }
 }
 
@@ -526,6 +639,7 @@ impl Ilu<f64> {
             cols: lc,
             diag: ld,
             vals: lv,
+            lu: Split::default(),
         })
     }
 }
@@ -545,7 +659,9 @@ impl<T: ElmerScalar> Preconditioner<T> for Ilu<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::ilu1_pattern;
+    use super::{ilu1_pattern, ilu_n_pattern, pattern, row_minus, Ilu, AEPS};
+    use crate::scalar::{norm2, ElmerScalar};
+    use elmer_core::CsrMatrix;
 
     /// `InitializeILU1` as CRSMatrix.F90 writes it, with the band scans.
     fn ilu1_pattern_band(
@@ -637,6 +753,222 @@ mod tests {
                 p = ilu1_pattern(n, &p.0, &p.1, &p.2);
                 q = ilu1_pattern_band(n, &q.0, &q.1, &q.2);
                 assert_eq!(p, q, "n {n} per_row {per_row} band {band} level {level}");
+            }
+        }
+    }
+
+    type Elmer = (Vec<usize>, Vec<u32>, Vec<usize>, Vec<f64>);
+
+    /// Pivots inverted as before the split, on the diagonal slots.
+    fn invert_on_slots(ld: &[usize], lv: &mut [f64]) {
+        for &d in ld {
+            lv[d] = if lv[d].abs() < AEPS { 1.0 } else { 1.0 / lv[d] };
+        }
+    }
+
+    /// `ilu_n_with_values` as it factored into Elmer's storage before the split.
+    #[allow(clippy::assign_op_pattern, clippy::identity_op)] // kept verbatim
+    fn ilu_n_elmer_storage(a: &CsrMatrix<f64>, level: usize) -> Elmer {
+        let values = &a.values;
+        let p = pattern(a, true).unwrap();
+        let n = p.n;
+        let (lr, lc, ld) = ilu_n_pattern(&p, level);
+        let mut lv = vec![0.0f64; lc.len()];
+        let mut s = vec![0.0f64; n];
+        let mut c = vec![false; n];
+        for i in 0..n {
+            for k in p.rows[i]..p.rows[i + 1] {
+                s[p.cols[k] as usize] = values[k];
+            }
+            for k in lr[i]..lr[i + 1] {
+                c[lc[k] as usize] = true;
+            }
+            for m in lr[i]..ld[i] {
+                let k = lc[m] as usize;
+                if s[k] == 0.0 {
+                    continue;
+                }
+                let dk = lv[ld[k]];
+                if dk.abs() > AEPS {
+                    s[k] = s[k].elmer_div(dk);
+                }
+                for l in ld[k] + 1..lr[k + 1] {
+                    let j = lc[l] as usize;
+                    if c[j] {
+                        s[j] = s[j] - s[k] * lv[l];
+                    }
+                }
+            }
+            for k in lr[i]..lr[i + 1] {
+                let col = lc[k] as usize;
+                lv[k] = s[col];
+                s[col] = 0.0;
+                c[col] = false;
+            }
+        }
+        invert_on_slots(&ld, &mut lv);
+        (lr, lc, ld, lv)
+    }
+
+    /// `ilut_with_values` as it factored into Elmer's storage before the split.
+    #[allow(clippy::assign_op_pattern, clippy::identity_op)] // kept verbatim
+    fn ilut_elmer_storage(a: &CsrMatrix<f64>, tol: f64) -> Elmer {
+        let values = &a.values;
+        let p = pattern(a, false).unwrap();
+        let n = p.n;
+        // The Fortran norm of a complex row runs over the interleaved (re, -im) reals.
+        let row_norms: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut comps = Vec::with_capacity(1 * (p.rows[i + 1] - p.rows[i]));
+                for k in p.rows[i]..p.rows[i + 1] {
+                    values[k].for_each_component(&mut |x| comps.push(x));
+                }
+                norm2(comps.into_iter())
+            })
+            .collect();
+
+        let mut lr = vec![0usize; n + 1];
+        let mut lc: Vec<u32> = Vec::new();
+        let mut lv: Vec<f64> = Vec::new();
+        let mut ld = vec![usize::MAX; n];
+        let mut s = vec![0.0f64; n];
+        let mut c = vec![false; n];
+        for i in 0..n {
+            for k in p.rows[i]..p.rows[i + 1] {
+                let col = p.cols[k] as usize;
+                c[col] = true;
+                s[col] = values[k];
+            }
+            let row_min = p.cols[p.rows[i]] as usize;
+            let mut row_max = p.cols[p.rows[i + 1] - 1] as usize;
+            for k in row_min..i {
+                if c[k] {
+                    let dk = lv[ld[k]];
+                    if dk.abs() > AEPS {
+                        s[k] = s[k].elmer_div(dk);
+                    }
+                    for l in ld[k] + 1..lr[k + 1] {
+                        let j = lc[l] as usize;
+                        if !c[j] {
+                            c[j] = true;
+                            row_max = row_max.max(j);
+                        }
+                        s[j] = s[j] - s[k] * lv[l];
+                    }
+                }
+            }
+            let thresh = tol * row_norms[i];
+            for k in row_min..=row_max {
+                if c[k] {
+                    let m = s[k].abs();
+                    let keep = if <f64 as ElmerScalar>::DROP_INCLUSIVE {
+                        m >= thresh
+                    } else {
+                        m > thresh
+                    };
+                    if keep || k == i {
+                        if k == i {
+                            ld[i] = lc.len();
+                        }
+                        lc.push(k as u32);
+                        lv.push(s[k]);
+                    }
+                    s[k] = 0.0;
+                    c[k] = false;
+                }
+            }
+            if ld[i] == usize::MAX {
+                panic!("singular row {i}");
+            }
+            lr[i + 1] = lc.len();
+        }
+        invert_on_slots(&ld, &mut lv);
+        (lr, lc, ld, lv)
+    }
+
+    /// `CRS_LUSolve` and the transpose solve over Elmer's storage, as they
+    /// ran before the split.
+    fn solves_in_elmer_storage(f: &Ilu<f64>, b: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let (rows, cols, diag, vals) = f.crs();
+        let n = f.n();
+        let mut x = b.to_vec();
+        for i in 0..n {
+            x[i] = row_minus(x[i], &cols[rows[i]..diag[i]], &vals[rows[i]..diag[i]], &x);
+        }
+        for i in (0..n).rev() {
+            let (lo, hi) = (diag[i] + 1, rows[i + 1]);
+            x[i] = vals[diag[i]] * row_minus(x[i], &cols[lo..hi], &vals[lo..hi], &x);
+        }
+        let mut y = b.to_vec();
+        for i in 0..n {
+            let wi = y[i] * vals[diag[i]];
+            y[i] = wi;
+            for j in diag[i] + 1..rows[i + 1] {
+                y[cols[j] as usize] -= vals[j] * wi;
+            }
+        }
+        for i in (0..n).rev() {
+            let zi = y[i];
+            for j in rows[i]..diag[i] {
+                y[cols[j] as usize] -= vals[j] * zi;
+            }
+        }
+        (x, y)
+    }
+
+    #[test]
+    fn split_factor_solves_as_elmer_storage() {
+        for (n, per_row, band, seed) in [
+            (1, 0, 1, 7),
+            (60, 3, 8, 8),
+            (400, 7, 40, 9),
+            (300, 4, 300, 10),
+        ] {
+            let (row_ptr, col_idx, diag) = random_pattern(n, per_row, band, seed);
+            let mut x = seed;
+            let mut next = || {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            };
+            let mut values: Vec<f64> = (0..col_idx.len()).map(|_| next()).collect();
+            for &d in &diag {
+                values[d] += 4.0 + per_row as f64;
+            }
+            let b: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a = CsrMatrix {
+                nrows: n,
+                ncols: n,
+                row_ptr,
+                col_idx,
+                values,
+                diag: None,
+            };
+            let factors = (0..3)
+                .map(|level| Ilu::ilu_n(&a, level).unwrap())
+                .chain([0.0, 0.05].map(|tol| Ilu::ilut(&a, tol).unwrap()));
+            let before = (0..3)
+                .map(|level| ilu_n_elmer_storage(&a, level))
+                .chain([0.0, 0.05].map(|tol| ilut_elmer_storage(&a, tol)));
+            for (k, (f, old)) in factors.zip(before).enumerate() {
+                let (rows, cols, diag, vals) = f.crs();
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    (&rows, &cols, &diag),
+                    (&old.0, &old.1, &old.2),
+                    "n {n} factor {k}"
+                );
+                assert_eq!(bits(&vals), bits(&old.3), "n {n} factor {k} values");
+                assert_eq!(f.nnz(), cols.len());
+                assert!((0..n).all(|i| cols[diag[i]] as usize == i
+                    && cols[rows[i]..rows[i + 1]].windows(2).all(|w| w[0] < w[1])));
+                let (want, want_t) = solves_in_elmer_storage(&f, &b);
+                let (mut got, mut got_t) = (b.clone(), b.clone());
+                f.solve_in_place(&mut got);
+                f.solve_transpose_in_place(&mut got_t);
+                assert_eq!(bits(&got), bits(&want), "n {n} factor {k}");
+                assert_eq!(bits(&got_t), bits(&want_t), "n {n} factor {k} transpose");
             }
         }
     }
