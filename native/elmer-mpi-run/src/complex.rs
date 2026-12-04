@@ -17,7 +17,7 @@
 //! * the preconditioner factors the inside block (`PrecValues` when the
 //!   solver has them), as in serial.
 
-use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap, Params};
+use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap, Params, SolveStatus};
 use elmer_dist::{rhs_round_trip, scaling_round_trip, DistCsr, DofLayout, Exchange};
 use elmer_solver::elmer_eigen::Complex64;
 use elmer_solver::linsys::{pair_up, solve_complex_iterative, to_complex};
@@ -251,7 +251,14 @@ pub(crate) fn complex_solve(
     let mut x_own = pair_up(&layout.gather_owned(x));
     let op = ComplexOperator { split: &split, ex };
     let comm: &dyn elmer_core::Communicator = ex;
-    let r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm);
+    let r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm).and_then(|stats| {
+        // IterSolve.F90:1652-1659.
+        let abort = p.logical("linear system abort not converged").unwrap_or(true);
+        if abort && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
+            return Err(SolverError::fatal("IterSolve", "Numerical Error: Too many iterations were needed."));
+        }
+        Ok(stats)
+    });
     let xr: Vec<f64> = x_own.iter().flat_map(|z| [z.re, z.im]).collect();
     layout.owned_to_local(ex, &xr, x);
     if let Some((d, rhs_scaling)) = scaling {

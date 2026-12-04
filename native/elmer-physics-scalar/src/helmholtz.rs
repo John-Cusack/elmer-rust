@@ -146,6 +146,26 @@ fn interp_c(phi: &[f64], nodal: &[Complex64]) -> Complex64 {
     phi.iter().zip(nodal).map(|(b, v)| *v * *b).sum()
 }
 
+/// `B = Basis(p) * CMPLX(L1,L2)`, `B = B / Rho`, `s * B`: each a real
+/// factor applied to both parts.
+fn elmer_load(load: Complex64, phi: f64, rho: f64, s: f64) -> Complex64 {
+    Complex64::new(s * ((phi * load.re) / rho), s * ((phi * load.im) / rho))
+}
+
+/// gfortran's complex quotient (`-fcx-fortran-rules`: Smith's method, as
+/// GCC's `expand_complex_div_wide`).
+fn fortran_div(a: Complex64, b: Complex64) -> Complex64 {
+    if b.re.abs() < b.im.abs() {
+        let ratio = b.re / b.im;
+        let div = b.re * ratio + b.im;
+        Complex64::new((a.re * ratio + a.im) / div, (a.im * ratio - a.re) / div)
+    } else {
+        let ratio = b.im / b.re;
+        let div = b.im * ratio + b.re;
+        Complex64::new((a.im * ratio + a.re) / div, (a.im - a.re * ratio) / div)
+    }
+}
+
 fn measure(cfg: &HelmholtzConfig, w: f64, phi: &[f64], xyz: &[[f64; 3]]) -> f64 {
     if cfg.axisymmetric {
         w * phi.iter().zip(xyz).map(|(b, x)| b * x[0]).sum::<f64>()
@@ -208,16 +228,22 @@ pub fn helmholtz_bulk_local(
         }
         for p in 0..n {
             for q in 0..n {
-                let grad: f64 = (0..cfg.dim).map(|i| dphi[q][i] * dphi[p][i]).sum();
-                let a = Complex64::new(m, d) * (phi[q] * phi[p]) + grad;
-                out.stiff[p * n + q] += a * (s / rho);
+                // `A = CMPLX(M,D) * Basis(q) * Basis(p)`, the diffusion
+                // terms added one by one, `STIFF += s * (A / Rho)`: the
+                // complex-by-real products and quotient go part by part.
+                let mut are = m * phi[q] * phi[p];
+                let aim = d * phi[q] * phi[p];
+                for i in 0..cfg.dim {
+                    are += dphi[q][i] * dphi[p][i];
+                }
+                out.stiff[p * n + q] += Complex64::new(s * (are / rho), s * (aim / rho));
                 // `B = -M * ShiftCoeff * Basis(q) * Basis(p)`, `PREC += s*B/Rho`.
                 if let Some(shift) = cfg.prec_shift {
                     let b = Complex64::new(-m, 0.0) * shift * phi[q] * phi[p];
                     out.prec[p * n + q] += b * s / rho;
                 }
             }
-            out.force[p] += load * (s * phi[p] / rho);
+            out.force[p] += elmer_load(load, phi[p], rho, s);
         }
     }
     // `PREC = STIFF + PREC`.
@@ -265,7 +291,7 @@ pub fn helmholtz_boundary_local(
         let admittance = if z.re.abs() < AEPS && z.im.abs() < AEPS {
             Complex64::new(0.0, 0.0)
         } else {
-            Complex64::new(0.0, cfg.angular_frequency) / z
+            fortran_div(Complex64::new(0.0, cfg.angular_frequency), z)
         };
         let rho = interp(phi, &bc.density);
         let load = bc
@@ -274,9 +300,12 @@ pub fn helmholtz_boundary_local(
             .map_or(Complex64::new(0.0, 0.0), |l| interp_c(phi, l));
         for p in 0..n {
             for q in 0..n {
-                out.stiff[p * n + q] += admittance * (s * phi[q] * phi[p] / rho);
+                // `A = Admittance * Basis(q) * Basis(p)`, `STIFF += s * (A / Rho)`.
+                let are = admittance.re * phi[q] * phi[p];
+                let aim = admittance.im * phi[q] * phi[p];
+                out.stiff[p * n + q] += Complex64::new(s * (are / rho), s * (aim / rho));
             }
-            out.force[p] += load * (s * phi[p] / rho);
+            out.force[p] += elmer_load(load, phi[p], rho, s);
         }
     }
     // LocalMatrixBoundary: `DefaultUpdatePrec(STIFF)`.

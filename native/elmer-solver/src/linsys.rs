@@ -427,9 +427,9 @@ fn solve_complex_op(
         }
         "iterative" => {
             if elmer_product {
-                solve_complex_iterative(p, &crate::matvec::ElmerComplexMatvec(a), prec.unwrap_or(a), b, x, log, comm)
+                solve_complex_iterative(p, &crate::matvec::ElmerComplexMatvec(a), prec.unwrap_or(a), b, x, log, comm).map(|_| ())
             } else {
-                solve_complex_iterative(p, a, prec.unwrap_or(a), b, x, log, comm)
+                solve_complex_iterative(p, a, prec.unwrap_or(a), b, x, log, comm).map(|_| ())
             }
         }
         other => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
@@ -449,7 +449,7 @@ pub fn solve_complex_iterative(
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
-) -> Result<(), SolverError> {
+) -> Result<elmer_core::SolveStats, SolverError> {
     let m = p
         .string("linear system iterative method")
         .map(normalize_key)
@@ -473,8 +473,7 @@ pub fn solve_complex_iterative(
     };
     // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
     let precond = complex_precond(p, prec_src, log)?;
-    solver.solve(op, &*precond, b, x, comm)?;
-    Ok(())
+    Ok(solver.solve(op, &*precond, b, x, comm)?)
 }
 
 fn complex_precond(
