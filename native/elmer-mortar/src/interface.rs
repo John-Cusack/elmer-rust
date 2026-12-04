@@ -147,6 +147,7 @@ pub type FaceOf<'a> = &'a dyn Fn(ElemId) -> Option<(Vec<u32>, Vec<u32>)>;
 /// [`create_interface_meshes`] of a mesh with faces (`Mesh % Faces`
 /// associated): an element takes its mesh face's node order and keeps the
 /// face's edges (MortarUtils.F90:485-515).
+#[allow(clippy::too_many_arguments)]
 pub fn create_interface_meshes_faces(
     mesh: &dyn MeshView,
     bc_of: &dyn Fn(i32) -> Option<usize>,
