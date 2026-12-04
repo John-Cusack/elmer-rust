@@ -140,7 +140,7 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
     let halo_nodes = mesh.halo_elements().filter(|h| h[..mesh.n_bulk()].iter().any(|&x| x)).and_then(|h| {
         let mut node = vec![true; mesh.n_nodes()];
         for e in (0..mesh.n_bulk()).filter(|&e| !h[e]) {
-            for &j in &mesh.element(elmer_core::ElemId(e as u32)).nodes {
+            for &j in mesh.element(elmer_core::ElemId(e as u32)).nodes {
                 node[j as usize] = false;
             }
         }
