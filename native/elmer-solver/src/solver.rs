@@ -2706,9 +2706,6 @@ impl<'a> SolverCtx<'a> {
         if slot.nt.is_some() && eliminate {
             return Err(SolverError::Unsupported("normal-tangential systems with EliminateDirichlet".into()));
         }
-        if slot.nt.is_some() && ca.is_some() && p.logical("calculate loads") == Some(true) {
-            return Err(SolverError::Unsupported("Calculate Loads of a normal-tangential system with linear constraints".into()));
-        }
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
@@ -2740,12 +2737,6 @@ impl<'a> SolverCtx<'a> {
                 p
             };
             sim.slots[slot_ix].lin_converged = solve_linear(&sim.backends.linear, &env, p, a, b, x, bnorm, nullify, log, comm)?;
-            // SolveCore.F90:1744-1748: SolveLinearSystem back-rotates the n-t
-            // dofs of the collection solution (through the variable's perm,
-            // so only its first n entries).
-            if let (Some(nt), Some(perm)) = (nt_sys.as_ref(), var.perm.clone()) {
-                nt.back_rotate(&mut x[..n], &perm, var.dofs, mesh.dim());
-            }
             // ComputeChange over the collection solution, multipliers
             // included; then 'Picking solution from collection solution'.
             // Without NonlinValues the Fortran's x0 is the variable's own
@@ -2758,8 +2749,14 @@ impl<'a> SolverCtx<'a> {
             }
             var.values_changed = true;
             // CalculateLoads with the original matrix (BulkMatrix =
-            // StiffMatrix) on the first n entries.
+            // StiffMatrix) on the first n entries, still in n-t components;
+            // then SolveCore.F90:1744-1748: SolveLinearSystem back-rotates
+            // the collection solution (through the variable's perm, so only
+            // its first n entries) and the loads.
             sim.calculate_loads(slot_ix, n, true, mesh, log)?;
+            if let Some(nt) = nt_sys.as_ref() {
+                back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+            }
             if !skip_constraints {
                 sim.compute_change(slot_ix, false, Some(nc), true, mesh, log, comm)?;
             }
@@ -2822,18 +2819,7 @@ impl<'a> SolverCtx<'a> {
                 // default true); the change; :1763-1771 the residual.
                 sim.calculate_loads(slot_ix, n, true, mesh, log)?;
                 if let Some(nt) = nt_sys.as_ref() {
-                    let dim = mesh.dim();
-                    let var = sim.vars.by_id_mut(id);
-                    let (dofs, perm) = (var.dofs, var.perm.clone());
-                    if let Some(perm) = perm.as_deref() {
-                        nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
-                        let lname = format!("{} loads", var.name);
-                        if let Some(lv) = sim.vars.get_mut(&lname) {
-                            if let Some(lp) = lv.perm.clone() {
-                                nt.back_rotate(&mut lv.values, &lp, dofs, dim);
-                            }
-                        }
-                    }
+                    back_rotate_with_loads(sim, id, nt, n, mesh.dim());
                 }
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
                 sim.calculate_loads(slot_ix, n, false, mesh, log)?;
@@ -3469,6 +3455,21 @@ impl elmer_expr::FieldLookup for PointLookup<'_> {
     }
 }
 
+/// SolveCore.F90:1744-1748: the solution's first `n` entries and the
+/// `<var> Loads` back from n-t to Cartesian components.
+fn back_rotate_with_loads(sim: &mut Simulation, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+    let var = sim.vars.by_id_mut(id);
+    let (dofs, perm) = (var.dofs, var.perm.clone());
+    let Some(perm) = perm.as_deref() else { return };
+    nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
+    let lname = format!("{} loads", var.name);
+    if let Some(lv) = sim.vars.get_mut(&lname) {
+        if let Some(lp) = lv.perm.clone() {
+            nt.back_rotate(&mut lv.values, &lp, dofs, dim);
+        }
+    }
+}
+
 #[cfg(test)]
 mod eliminate_tests {
     use super::*;
@@ -3540,3 +3541,4 @@ mod eliminate_tests {
         }
     }
 }
+

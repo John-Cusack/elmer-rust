@@ -215,7 +215,12 @@ impl NtSystem {
         if model.solvers.iter().any(|s| s.logical("use p normals") == Some(true)) {
             return Err(unsupported("Use p Normals"));
         }
-        if model.simulation.logical("use cylinder system").is_some() || model.simulation.logical("use lhs system") == Some(true) {
+        // BoundaryConditionUtils.F90:4168-4250: both only orient the second
+        // tangent, which a 2D system does not have.
+        if dim == 3
+            && (model.simulation.logical("use cylinder system").is_some()
+                || model.simulation.logical("use lhs system") == Some(true))
+        {
             return Err(unsupported("Use Cylinder System / Use Lhs System"));
         }
         let nb = mesh.n_bulk();
