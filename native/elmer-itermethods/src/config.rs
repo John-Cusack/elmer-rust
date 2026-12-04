@@ -6,7 +6,8 @@ use num_complex::Complex64;
 
 /// The methods of `IterativeMethods.F90` this crate implements. HUTI methods
 /// (CG, CGS, BiCGStab, BiCGStab2, TFQMR, GMRES) belong to `elmer-krylov`;
-/// MPRGP (bound constrained) is not covered.
+/// MPRGP (bound constrained) needs its bound and is built on its own
+/// ([`crate::Mprgp`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IterMethod {
     Jacobi,
@@ -92,6 +93,12 @@ pub struct IterMethodsConfig {
     /// seeded it ([`crate::initialize_random_seed`]): `Random Number Seed`,
     /// default 314159265.
     pub random_seed: u64,
+    /// `Linear System MPRGP Gamma`, default 1.
+    pub mprgp_gamma: f64,
+    /// `Linear System MPRGP TolFactor`, default 5.
+    pub mprgp_tol_factor: f64,
+    /// `Linear System MPRGP Adaptive`: on unless given false.
+    pub mprgp_adapt: bool,
 }
 
 impl Default for IterMethodsConfig {
@@ -112,6 +119,9 @@ impl Default for IterMethodsConfig {
             pseudo_complex: PseudoComplex::Off,
             zero_guess_fill: Some(1e-8),
             random_seed: 314_159_265,
+            mprgp_gamma: 1.0,
+            mprgp_tol_factor: 5.0,
+            mprgp_adapt: true,
         }
     }
 }
@@ -218,6 +228,9 @@ impl IterMethodsConfig {
                 .integer("Random Number Seed")
                 .map(|v| v as u32 as u64)
                 .unwrap_or(314_159_265),
+            mprgp_gamma: p.real("Linear System MPRGP Gamma").unwrap_or(1.0),
+            mprgp_tol_factor: p.real("Linear System MPRGP TolFactor").unwrap_or(5.0),
+            mprgp_adapt: p.logical("Linear System MPRGP Adaptive") != Some(false),
         })
     }
 

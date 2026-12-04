@@ -425,3 +425,36 @@ fn dimension_mismatch_is_an_error() {
         .solve(&a, &IdentityPrecond, &[1.0; 4], &mut x, &SerialComm)
         .is_err());
 }
+
+/// MPRGP on a 1D Laplacian whose unconstrained solution (a parabola,
+/// peak 0.125) passes an upper bound of 0.05: the result keeps the
+/// bound, sits on it where the free solution would pass it, and solves
+/// the free rows there.
+#[test]
+fn mprgp_keeps_an_upper_bound() {
+    let n = 41;
+    let a = tridiag(n, -1.0, 2.0, -1.0);
+    let h = 1.0 / (n + 1) as f64;
+    let b = vec![h * h; n];
+    let mut cfg = cfg("mprgp");
+    cfg.tolerance = 1e-12;
+    cfg.mprgp_adapt = false;
+    let bound = 0.05;
+    let mut s = Mprgp::new(&cfg, vec![bound; n], true);
+    let (x, st) = solve_real(&mut s, &a, &b);
+    assert_eq!(st.status, SolveStatus::Converged);
+    assert!(x.iter().all(|&v| v <= bound));
+    let at_bound = x.iter().filter(|&&v| v == bound).count();
+    assert!(at_bound > 0 && at_bound < n);
+    let mut ax = vec![0.0; n];
+    elmer_core::LinearOperator::apply(&a, &x, &mut ax);
+    for i in 0..n {
+        let g = ax[i] - b[i];
+        if x[i] < bound - 1e-12 {
+            assert!(g.abs() < 1e-10, "free row {i}: gradient {g}");
+        } else {
+            // On the upper bound the gradient pushes up (g <= 0).
+            assert!(g <= 1e-10, "bound row {i}: gradient {g}");
+        }
+    }
+}
