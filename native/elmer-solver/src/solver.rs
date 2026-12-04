@@ -3342,6 +3342,23 @@ pub(crate) fn solve_linear(
     log: &dyn Logger,
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
+    // DEBUG (scratch branch, not for a PR): SaveLinearSystem's
+    // `linsys_a.dat` / `linsys_b.dat` in Elmer's row, column, value layout.
+    if p.logical("linear system save") == Some(true) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::File::create("linsys_a.dat") {
+            for r in 0..matrix.nrows {
+                for k in matrix.row_ptr[r]..matrix.row_ptr[r + 1] {
+                    let _ = writeln!(f, "{} {} {:?}", r + 1, matrix.col_idx[k] as usize + 1, matrix.values[k]);
+                }
+            }
+        }
+        if let Ok(mut f) = std::fs::File::create("linsys_b.dat") {
+            for (r, v) in b.iter().enumerate() {
+                let _ = writeln!(f, "{} {:?}", r + 1, v);
+            }
+        }
+    }
     let complex = p.logical("linear system complex") == Some(true)
         && p.logical("linear system skip complex") != Some(true);
     // The complex solves below are rank-local: in parallel each partition
