@@ -527,9 +527,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
         if !real {
             return Err(unsupported("nodal forces of a harmonic target"));
         }
-        if t.hcurl {
-            return Err(unsupported("nodal forces of an edge-element target"));
-        }
         if axi {
             return Err(unsupported("nodal forces in axial symmetry"));
         }
@@ -582,6 +579,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
 
     // An edge-element target: its DOF layout (`WhitneyAV*` keep their own,
     // nodal V first, then the edges).
+    // `ImposeBodyForcePotential` of an edge-element target.
+    let mut bf_potential_on = false;
     let edge = if t.hcurl {
         if axi {
             return Err(unsupported("an edge-element target in axial symmetry"));
@@ -594,9 +593,13 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
             Some(b) => b,
             None => ctx.sim.model.body_forces.iter().any(|b| b.get("electric potential").is_some()),
         };
-        if bf_potential {
-            return Err(unsupported("'Impose Body Force Potential'"));
+        // `ElPotSol = GetReal(BodyForce, 'Electric Potential')`: without one
+        // in any body force it is zero and `E - grad(ElPotSol)` is `E`; only
+        // `JouleHeatingFromCurrent` changes.
+        if bf_potential && ctx.sim.model.body_forces.iter().any(|b| b.get("electric potential").is_some()) {
+            return Err(unsupported("'Impose Body Force Potential' with a body force 'Electric Potential'"));
         }
+        bf_potential_on = bf_potential;
         if piola {
             if vdofs != 1 {
                 return Err(unsupported("a harmonic Piola edge-element target"));
@@ -748,7 +751,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
                     jat[1][l] = dot(&cmat_im[l], &ev[0]) + dot(&cmat_re[l], &ev[1]) + bf_ip[l][1];
                 }
             }
-            let joule_from_current = np == 0;
+            let joule_from_current = np == 0 && !bf_potential_on;
             // Energy(1:2): 0.5 |eps| E.E and w_dens = 0.5 B.(Nu B).
             {
                 let pr_ip = dot(basis, &pr_nodes);
