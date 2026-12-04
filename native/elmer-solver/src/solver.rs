@@ -145,6 +145,15 @@ pub struct SolverCtx<'a> {
     pub(crate) slot: usize,
 }
 
+/// A local system of `n` rows over `slots` slots: `dofs` rows per slot.
+fn sizes_match(n: usize, slots: usize) -> bool {
+    if slots == 0 {
+        n == 0
+    } else {
+        n.is_multiple_of(slots)
+    }
+}
+
 impl<'a> SolverCtx<'a> {
     pub fn new(
         sim: &'a mut Simulation,
@@ -1246,8 +1255,9 @@ impl<'a> SolverCtx<'a> {
     /// Indexes)` with the slots given: `local` is added at rows and columns
     /// `slots` (a DG solver's boundary and jump terms, assembled at DG
     /// indexes the element itself does not own).
+    /// With `dofs` components per slot, `local.n` is `dofs * slots.len()`.
     pub fn update_global_equations(&mut self, local: &LocalSystem, slots: &[u32]) -> Result<(), SolverError> {
-        if local.n != slots.len() {
+        if !sizes_match(local.n, slots.len()) {
             return Err(SolverError::fatal("UpdateGlobalEquations", "local system and index list sizes differ"));
         }
         let sim = &mut *self.sim;
@@ -1342,6 +1352,34 @@ impl<'a> SolverCtx<'a> {
         std::mem::swap(&mut sys.matrix.values, prec);
         let mut scratch = vec![0.0; sys.rhs.len()];
         backend.add_local(&mut sys.matrix, &mut scratch, &idx, &zero);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        Ok(())
+    }
+
+    /// `DefaultUpdatePrec` at the slots given, as
+    /// [`update_global_equations`](Self::update_global_equations) adds the
+    /// system's (a boundary face's terms at its parent's dofs).
+    pub fn update_global_prec(&mut self, local: &LocalSystem, slots: &[u32]) -> Result<(), SolverError> {
+        if !sizes_match(local.n, slots.len()) {
+            return Err(SolverError::fatal("DefaultUpdatePrec", "local system and index list sizes differ"));
+        }
+        let sim = &mut *self.sim;
+        let backend = sim
+            .backends
+            .assembly
+            .as_ref()
+            .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+        let slot = &mut sim.slots[self.slot];
+        let sys = slot
+            .system
+            .as_mut()
+            .ok_or_else(|| SolverError::fatal("DefaultUpdatePrec", "call default_initialize first"))?;
+        let prec = slot.asm.prec.get_or_insert_with(|| vec![0.0; sys.matrix.values.len()]);
+        let mut zero = LocalSystem::zeros(local.n);
+        zero.stiff.copy_from_slice(&local.stiff);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        let mut scratch = vec![0.0; sys.rhs.len()];
+        backend.add_local(&mut sys.matrix, &mut scratch, slots, &zero);
         std::mem::swap(&mut sys.matrix.values, prec);
         Ok(())
     }

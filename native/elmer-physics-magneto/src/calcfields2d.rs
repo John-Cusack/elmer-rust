@@ -275,7 +275,7 @@ pub fn init_section(model: &mut Model, i: usize, dim: usize) {
 
 /// `LUDecomp` (LinearAlgebra.F90:191) of the column-major `n x n` matrix:
 /// column pivoting, the diagonal replaced by its reciprocal.
-fn lu_decomp(a: &mut [f64], n: usize, pivot: &mut [usize]) -> bool {
+pub(crate) fn lu_decomp(a: &mut [f64], n: usize, pivot: &mut [usize]) -> bool {
     let at = |i: usize, j: usize| j * n + i;
     for i in 0..n {
         let mut j = i;
@@ -316,7 +316,7 @@ fn lu_decomp(a: &mut [f64], n: usize, pivot: &mut [usize]) -> bool {
 }
 
 /// `LUSolve` (LinearAlgebra.F90) with the pivots of [`lu_decomp`].
-fn lu_solve(n: usize, a: &[f64], x: &mut [f64], pivot: &[usize]) {
+pub(crate) fn lu_solve(n: usize, a: &[f64], x: &mut [f64], pivot: &[usize]) {
     let at = |i: usize, j: usize| j * n + i;
     for i in 0..n {
         let mut s = x[i];

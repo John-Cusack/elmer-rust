@@ -51,6 +51,7 @@ pub mod statmag;
 pub mod steady;
 pub mod topology;
 pub mod zlapack;
+pub mod vectorhelmholtz;
 pub mod vhnodal;
 
 pub use calcfields::{calc_fields, CalcFieldsResult, Potential};
