@@ -291,7 +291,8 @@ fn p_solver(p: &ParamMap) -> Option<usize> {
 /// `DOFs*(maxnode+maxedofs*(GElementIndex(edge)-1)+j-1)+m`, the first of
 /// the edge's `EdgeNeighbourList`; the global bubbles
 /// `DOFs*(maxnode+maxedge*maxedofs+maxbdofs*(GElementIndex-1)+l-1)+j`, this
-/// rank's (Elmer's 1-based numbers less one). 2D meshes (no faces).
+/// rank's (Elmer's 1-based numbers less one). 2D meshes (no faces), or
+/// 3D ones whose p elements have only the nodal dofs.
 fn register_p_matrices(
     sim: &mut Simulation,
     mesh: &ParMesh,
@@ -333,6 +334,18 @@ fn register_p_matrices(
                 owner[row] = o;
             }
         };
+        // The nodal dofs through the permutation, whose first entries are
+        // the mesh nodes': a p tetrahedron's element slots follow its
+        // ConvertToACTetra order, not its node list.
+        let perm = sim.slots[ix].perm.clone().ok_or_else(|| SolverError::fatal("MatrixParallelInfoDefault", "a p-element solver without a permutation"))?;
+        for (node, &s) in perm.iter().enumerate().take(node_gid.len()) {
+            if s == NO_DOF {
+                continue;
+            }
+            for k in 0..dofs {
+                set(s as usize * dofs as usize + k as usize, dofs * (node_gid[node] - 1) + k, node_owner[node]);
+            }
+        }
         for t in 0..mesh.n_bulk() {
             let e = ElemId(t as u32);
             let el = mesh.element(e);
@@ -345,16 +358,11 @@ fn register_p_matrices(
                 &[]
             };
             for (j, &s) in slots.iter().enumerate() {
-                if s == NO_DOF {
+                if s == NO_DOF || j < n {
                     continue;
                 }
                 let base = s as usize * dofs as usize;
-                if j < n {
-                    let node = el.nodes[j] as usize;
-                    for k in 0..dofs {
-                        set(base + k as usize, dofs * (node_gid[node] - 1) + k, node_owner[node]);
-                    }
-                } else if j < n + emap.len() * edofs as usize {
+                if j < n + emap.len() * edofs as usize {
                     let (l, jj) = ((j - n) / edofs as usize, (j - n) as u64 % edofs);
                     let [a0, b0] = emap[l];
                     let (ga, gb) = (node_gid[el.nodes[a0] as usize], node_gid[el.nodes[b0] as usize]);
