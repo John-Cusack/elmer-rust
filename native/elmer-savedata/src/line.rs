@@ -721,8 +721,11 @@ impl Solver for SaveLine {
                 timestep: transient,
                 skip_boundary_info: plan.skip_boundary_info,
             };
+            // Fortran also names the file itself from that SideFile, so a
+            // partition without rows writes it to the working directory;
+            // here it stays in the output directory.
             let side_file = if opened { display.as_str() } else { display.rsplit('/').next().unwrap_or(&display) };
-            let names_path = format!("{side_file}.names");
+            let names_path = format!("{display}.names");
             std::fs::write(&names_path, line_names_text(&meta, side_file, counts, lc, &names))
                 .map_err(|e| SolverError::fatal(CALLER, format!("Could not save {names_path}: {e}")))?;
         }
