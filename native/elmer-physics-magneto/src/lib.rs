@@ -37,6 +37,7 @@ pub mod emport;
 pub mod emwave;
 pub mod error;
 pub mod harmonic;
+pub(crate) mod jfix;
 pub mod helmholtz_bem;
 pub mod poisson_bem;
 pub mod layout;

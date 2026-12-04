@@ -31,6 +31,9 @@ pub struct AvSolution {
     /// `ComputeNorm` with `Norm Permutation = nNodes+1`: the RMS of the
     /// edge DOFs.
     pub norm: f64,
+    /// `Jfix`: its permutation (node to slot) and values, with `Fix Input
+    /// Current Density`.
+    pub jfix: Option<(Vec<u32>, Vec<f64>)>,
 }
 
 /// Keywords whose behaviour is not ported, refused when set in the solver
@@ -130,7 +133,7 @@ pub(crate) fn static_conductivity(case: &Case, sp: &ParamMap) -> bool {
 
 /// `Fix Input Current Density`; in steady state it defaults to whether any
 /// body force gives a `Current Density` (WhitneyAVSolver.F90:608).
-fn jfix(case: &Case, sp: &ParamMap) -> bool {
+pub(crate) fn jfix(case: &Case, sp: &ParamMap) -> bool {
     sp.logical("fix input current density")
         .unwrap_or_else(|| case.body_forces.iter().flatten().any(|bf| has_prefix(bf, "current density")))
 }
@@ -160,9 +163,6 @@ pub fn solve_steady_with(
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
     check_solver(case, sp)?;
-    if jfix(case, sp) {
-        return Err(MagnetoError::unsupported("Fix Input Current Density (JFixPotentialSolver)"));
-    }
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
     }
@@ -174,6 +174,8 @@ pub fn solve_steady_with(
     let (n, n_nodal) = (lay.n(), lay.n_nodal);
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
+    // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
+    let mut fix = if jfix(case, sp) { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
 
     // Bulk assembly.
     for (k, &e) in lay.active.iter().enumerate() {
@@ -220,6 +222,27 @@ pub fn solve_steady_with(
         let np = if with_v { nn } else { 0 };
         let loc = local::bulk_matrix(el.code, &xyz, &gindex, np, &co)?;
         glue(&mut a, &mut rhs, &lay.elem_dofs[k], &loc.stiff, &loc.force);
+        if let Some(f) = fix.as_mut() {
+            f.add_element(el.code, &el.nodes, &xyz, &gindex, &|b, d| local::sources(b, d, &co).1)?;
+        }
+    }
+
+    // Phase 2 and `LocalFixMatrix`: the fixing potential's gradient on
+    // the right-hand side (WhitneyAVSolver.F90:1020-1046).
+    if let Some(f) = fix.as_mut() {
+        f.solve(case)?;
+        for (k, &e) in lay.active.iter().enumerate() {
+            let el = &case.mesh.bulk[e];
+            let np = if with_v { el.nodes.len() } else { 0 };
+            let dofs = &lay.elem_dofs[k];
+            let (xyz, gindex) = geometry(case, &el.nodes);
+            if let Some(force) = f.fix_force(el.code, &el.nodes, &xyz, &gindex, dofs.len() - np)? {
+                for (i, v) in force.iter().enumerate() {
+                    let r = dofs[np + i] as usize;
+                    rhs[r] += v;
+                }
+            }
+        }
     }
 
     // Boundary terms (Robin type in H, current density, air gap).
@@ -352,6 +375,7 @@ pub fn solve_steady_with(
         node_slot: lay.node_slot,
         edges: lay.edges,
         norm,
+        jfix: fix.map(|f| (f.perm, f.values)),
     })
 }
 

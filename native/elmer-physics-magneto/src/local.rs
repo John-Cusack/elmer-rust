@@ -145,25 +145,11 @@ pub fn bulk_matrix(
     Ok(loc)
 }
 
-/// One integration point of [`bulk_matrix`]'s `LocalMatrix` loop: nodal
-/// `basis` / `db` (`n` of them), the edge-type basis `w` / `curl` (`nd - np`)
-/// and the weight `det_j`, `s`. Shared with the Piola path
-/// ([`crate::piola`]) so the two accumulate the same way.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_bulk_point(
-    loc: &mut Local,
-    basis: &[f64],
-    db: &[[f64; 3]],
-    w: &[[f64; 3]],
-    curl: &[[f64; 3]],
-    det_j: f64,
-    s: f64,
-    np: usize,
-    co: &BulkCoeffs,
-) {
+/// The conductivity `C`, the source `L - C grad(V^s)` and the
+/// magnetization `M` at one point of `LocalMatrix` (WhitneyAVSolver.F90:
+/// 2229-2256).
+pub(crate) fn sources(basis: &[f64], db: &[[f64; 3]], co: &BulkCoeffs) -> ([[f64; 3]; 3], [f64; 3], [f64; 3]) {
     let n = basis.len();
-    let ne = w.len();
-    let mu = interp(basis, &co.nu);
     let mut c = [[0.0; 3]; 3];
     for (i, ci) in c.iter_mut().enumerate() {
         for (j, cij) in ci.iter_mut().enumerate() {
@@ -193,7 +179,28 @@ pub(crate) fn add_bulk_point(
     for i in 0..3 {
         l[i] -= cg[i];
     }
+    (c, l, m)
+}
 
+/// One integration point of [`bulk_matrix`]'s `LocalMatrix` loop: nodal
+/// `basis` / `db` (`n` of them), the edge-type basis `w` / `curl` (`nd - np`)
+/// and the weight `det_j`, `s`. Shared with the Piola path
+/// ([`crate::piola`]) so the two accumulate the same way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_bulk_point(
+    loc: &mut Local,
+    basis: &[f64],
+    db: &[[f64; 3]],
+    w: &[[f64; 3]],
+    curl: &[[f64; 3]],
+    det_j: f64,
+    s: f64,
+    np: usize,
+    co: &BulkCoeffs,
+) {
+    let ne = w.len();
+    let mu = interp(basis, &co.nu);
+    let (c, l, m) = sources(basis, db, co);
     // Conductor: <C grad V, grad v> and <C grad V, eta>.
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
     if csum > elmer_sparse::AEPS {

@@ -79,6 +79,10 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     if !harmonic && transient {
         params.insert("Use Global Mass Matrix", Value::Logical(true));
     }
+    // `ListAddNewString(SolverParams, 'Variable', 'AV')`.
+    if !harmonic && params.get("variable").is_none() {
+        params.insert("Variable", Value::Str("AV".into()));
+    }
     if params.get("element").is_some() {
         return;
     }
@@ -244,13 +248,24 @@ impl Solver for WhitneyAv {
             Some(d) => Some(elmer_order(&case, id, self.harmonic, d)?),
             None => None,
         };
+        let mut jfix = None;
         let (values, node_slot, n_nodal, n_edges, dofs) = if self.harmonic {
             let s = crate::harmonic::solve_harmonic_ordered(&case, id, order.as_deref())?;
             let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
             (v, s.node_slot, s.n_nodal, s.n_edges, 2)
         } else {
             let mag = material_magnetization(ctx)?;
+            if ctx.comm.size() > 1 {
+                if let Some(sp) = case.solver(id) {
+                    if crate::steady::jfix(&case, sp) {
+                        return Err(SolverError::Unsupported(
+                            "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
+                        ));
+                    }
+                }
+            }
             let s = crate::steady::solve_steady_with(&case, id, order.as_deref(), &mag)?;
+            jfix = s.jfix;
             (s.values, s.node_slot, s.n_nodal, s.n_edges, 1)
         };
         let n_nodes = node_slot.len();
@@ -307,6 +322,22 @@ impl Solver for WhitneyAv {
         }
         if !self.harmonic {
             slot.params.insert("Norm Permutation", Value::Integer(vec![n_nodes as i32 + 1]));
+        }
+        // `VariableAddVector(..., 'Jfix', 1, fixpot, Perm)` at the first
+        // solve, then its values.
+        if let Some((jperm, jvalues)) = jfix {
+            match ctx.sim.vars.id("jfix") {
+                Some(j) => {
+                    let v = ctx.sim.vars.by_id_mut(j);
+                    v.values = jvalues;
+                    v.values_changed = true;
+                }
+                None => {
+                    let perm: Arc<[u32]> = jperm.into();
+                    let v = elmer_solver::Variable::new("Jfix", elmer_core::FieldKind::Nodal, 1, Some(perm), jvalues);
+                    ctx.sim.vars.add_with_components(v, &[])?;
+                }
+            }
         }
         debug_assert!(node_slot.iter().all(|&s| s == NO_DOF || (s as usize) < n_nodal));
         ctx.nonlinear_change()?;
