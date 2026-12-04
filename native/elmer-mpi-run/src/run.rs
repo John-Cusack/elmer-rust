@@ -599,7 +599,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let mut discont_perm = None;
     if let Some((m, perm)) = crate::levels::discont(&mesh, &mut model, &*ex)? {
         mesh = m;
-        discont_perm = Some(Arc::new(perm));
+        discont_perm = perm.map(Arc::new);
     }
     // PrepareMesh and each SplitMeshEqual follow the curved boundaries.
     crate::levels::follow(&mut mesh, &mut model, &*ex)?;
