@@ -294,13 +294,15 @@ fn bubble_dofs_solve_exactly() {
         let got = u.values[perm[n + 1 + j] as usize];
         assert!((got - h * h / 8.0).abs() < 1e-14, "bubble {j}: {got}");
     }
+    // SEEN is shared with the other tests, which run in parallel and also
+    // record unpinned runs (of 3 elements): pick this run's by its Dirichlet
+    // dofs, the end nodes of 4 elements.
     let seen = SEEN.lock().unwrap();
-    let (idx, fixed) = seen
+    let (idx, _) = seen
         .iter()
-        .find(|(_, f)| f.len() == 2)
+        .find(|(_, f)| f == &[(0, 0.0), (n as u32, 0.0)])
         .expect("run without the pinned bubble");
     assert_eq!(idx, &[n as u32 - 1, n as u32, 2 * n as u32]);
-    assert_eq!(fixed, &[(0, 0.0), (n as u32, 0.0)]);
 }
 
 #[test]
