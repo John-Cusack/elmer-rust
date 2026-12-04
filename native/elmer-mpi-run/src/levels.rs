@@ -103,6 +103,7 @@ pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchang
     };
     let n0 = gids.len();
     let n1 = d.mesh.coords.len();
+    eprintln!("DBG discont rank {} nodes {} -> {} elems {} -> {} copies {}", mesh.rank(), n0, n1, mesh.element_gids().len(), d.mesh.elements.len(), d.element_copies.len());
     let mut gid: Vec<u64> = gids.to_vec();
     let mut parts: Vec<Vec<usize>> = mesh.node_parts().to_vec();
     gid.resize(n1, 0);

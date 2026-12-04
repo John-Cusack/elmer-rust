@@ -122,6 +122,15 @@ impl MortarSolver {
             edges,
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
+        {
+            let m = ctx.mesh;
+            let mut tags = std::collections::BTreeMap::new();
+            for t in 0..m.n_boundary() {
+                let el = m.element(elmer_core::ElemId((m.n_bulk() + t) as u32));
+                *tags.entry((el.tag, model.bc_of_tag(el.tag))).or_insert(0) += 1;
+            }
+            eprintln!("DBG mortar nodes {} tags {:?} perm {:?}", m.n_nodes(), tags, self.discont_perm.as_ref().map(|p| (p.len(), p.iter().filter(|&&x| x > 0).count())));
+        }
         let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {
             Some((p, false)) => p,
             Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
