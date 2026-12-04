@@ -907,9 +907,30 @@ impl<'a> SolverCtx<'a> {
             self.sim.slots[self.slot].nt = None;
             return Ok(());
         }
-        if self.params().logical("displace mesh at init") == Some(true) {
-            return Err(SolverError::Unsupported("Displace Mesh At Init with normal-tangential boundaries".into()));
-        }
+        // DefUtils.F90:3923-3952: `Displace Mesh At Init` (StressSolve_Init's
+        // default) moves the mesh by the solution for the n-t normals, then
+        // back by subtraction; mortar contact moves it itself.
+        let displace = self.params().logical("displace mesh at init") == Some(true)
+            && self.params().logical("apply contact bcs") != Some(true);
+        let moved = if displace {
+            let v = self.sim.vars.by_id(id);
+            let (dofs, values) = (v.dofs, v.values.clone());
+            let perm = v.perm.as_deref().ok_or_else(|| SolverError::fatal("DefaultInitialize", "solver variable has no permutation"))?.to_vec();
+            match crate::node_mover::mover() {
+                Some(m) => {
+                    let base: Vec<[f64; 3]> = (0..self.mesh.n_nodes() as u32).map(|n| self.mesh.coord(n)).collect();
+                    let x = crate::node_mover::displaced(&base, &values, 1.0, &perm, dofs);
+                    m(&x);
+                    Some((m, x, values, perm, dofs))
+                }
+                None if values.iter().any(|&v| v != 0.0) => {
+                    return Err(SolverError::Unsupported("Displace Mesh At Init without the runner's node mover".into()));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let projectors = self
             .sim
             .backends
@@ -926,8 +947,11 @@ impl<'a> SolverCtx<'a> {
             self.mesh.dim(),
             &projectors,
             self.sim.backends.fe.as_ref(),
-        )?;
-        self.sim.slots[self.slot].nt = nt;
+        );
+        if let Some((m, x, values, perm, dofs)) = moved {
+            m(&crate::node_mover::displaced(&x, &values, -1.0, &perm, dofs));
+        }
+        self.sim.slots[self.slot].nt = nt?;
         Ok(())
     }
 

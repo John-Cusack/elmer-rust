@@ -781,6 +781,12 @@ impl Solver for StressSolver {
                 format!("'Variable DOFs' must equal the coordinate dimension {dim}, got {dofs:?}"),
             ));
         }
+        // StressSolve_Init (StressSolve.F90:349): `Displace Mesh At Init` on
+        // unless the sif says otherwise; DefaultInitialize reads it for the
+        // n-t normals.
+        if ctx.params().get("displace mesh at init").is_none() {
+            ctx.params_mut().insert("Displace Mesh At Init", elmer_core::Value::Logical(true));
+        }
         // ElasticSolver_Init: the time derivative order is two unless the sif says otherwise.
         if ctx.params().get("time derivative order").is_none() {
             ctx.set_time_derivative_order(2)?;
