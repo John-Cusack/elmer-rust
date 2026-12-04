@@ -779,6 +779,30 @@ fn mesh_density(sim: &ParamMap, t: f64) -> Result<f64, String> {
     }
 }
 
+/// `CreateDiscontMesh` of LoadMesh2 on `mesh` with the `MapBodiesAndBCs`
+/// tags. When it splits the mesh, the new mesh's bulk and boundary tags are
+/// the body and BC indices and the model's `Target Bodies` / `Target
+/// Boundaries` become the identity; `None` (model untouched) when no BC is
+/// discontinuous or no node needs duplicating.
+pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView) -> Result<Option<elmer_mesh_ops::DiscontMesh>, SolverError> {
+    if !model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true)) {
+        return Ok(None);
+    }
+    let d = create_discont_mesh(&MappedTags::new(mesh, model), &model.simulation, &model.boundary_conditions).map_err(|e| match e {
+        MeshOpsError::Unsupported(m) => SolverError::Unsupported(m),
+        MeshOpsError::Invalid(m) => SolverError::fatal("MeshOps", m),
+    })?;
+    if d.is_some() {
+        for (i, body) in model.bodies.iter_mut().enumerate() {
+            body.insert("Target Bodies", Value::Integer(vec![i as i32 + 1]));
+        }
+        for (i, bc) in model.boundary_conditions.iter_mut().enumerate() {
+            bc.insert("Target Boundaries", Value::Integer(vec![i as i32 + 1]));
+        }
+    }
+    Ok(d)
+}
+
 /// Elmer's mesh-load transforms, in Elmer's order: `Mesh Levels` splits
 /// (`LoadModel`, ModelDescription.F90:3049), then `Extruded Mesh *`
 /// extrusion (`CreateExtrudedMesh`, ElmerSolver.F90:897). Extrusion works on
@@ -806,16 +830,11 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     };
     // `CreateDiscontMesh` (LoadMesh2) comes first, on the mapped mesh.
     let mut base: Option<LevelsMesh> = None;
-    if model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true)) {
-        let d = create_discont_mesh(&MappedTags::new(mesh, model), &model.simulation, &model.boundary_conditions)
-            .map_err(ops_err)?;
-        if let Some(d) = d {
-            if d.discont_mesh {
-                *discont_perm = Some(d.perm);
-            }
-            base = Some(d.mesh);
-            identity_targets(model);
+    if let Some(d) = discont_mesh(model, mesh)? {
+        if d.discont_mesh {
+            *discont_perm = Some(d.perm);
         }
+        base = Some(d.mesh);
     }
     let discont: &dyn MeshView = match &base {
         Some(m) => m,

@@ -519,6 +519,10 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
         solver_meshes.push((name.to_string(), m));
     }
+    // CreateDiscontMesh (LoadMesh2) on the loaded piece.
+    if let Some(m) = crate::levels::discont(&mesh, &mut model, &*ex)? {
+        mesh = m;
+    }
     for _ in 0..crate::levels::splits(&model.simulation, &model.boundary_conditions)? {
         mesh = crate::levels::split(&mesh, &*ex)?;
     }

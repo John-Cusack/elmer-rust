@@ -51,6 +51,71 @@ pub fn splits(simulation: &ParamMap, bcs: &[ParamMap]) -> Result<usize, SolverEr
     Ok(levels as usize - 1)
 }
 
+/// `CreateDiscontMesh` (LoadMesh2) on this rank's partition, then
+/// `EnlargeParallelInfo` (MeshBasics.F90:1314): a new node copies the
+/// global number of the node it duplicates plus the largest global number
+/// of any rank, and that node's neighbours. `None` when this rank's piece
+/// is left as it is. Collective when a BC is discontinuous.
+///
+/// Refused: a halo partitioning (`MarkHaloNodes` keeps the nodes only halo
+/// elements touch from being duplicated) and DG or p solvers, whose element
+/// numbering the new mesh does not carry.
+pub fn discont(mesh: &ParMesh, model: &mut elmer_solver::Model, ex: &dyn Exchange) -> Result<Option<ParMesh>, SolverError> {
+    const CALLER: &str = "CreateDiscontMesh";
+    let bcs: Vec<&ParamMap> = model.boundary_conditions.iter().filter(|bc| bc.logical("discontinuous boundary") == Some(true)).collect();
+    if bcs.is_empty() {
+        return Ok(None);
+    }
+    if ex.size() > 1 {
+        if bcs.iter().any(|bc| bc.get("discontinuous target bodies").is_none() && bc.get("discontinuous target body").is_none()) {
+            return Err(SolverError::fatal(CALLER, "Please give > Discontinuous Target Bodies < on the BC!"));
+        }
+        let element_numbered = |p: &ParamMap| {
+            p.logical("discontinuous galerkin") == Some(true) || p.string("element").is_some_and(|e| e.trim().to_ascii_lowercase().starts_with("p:"))
+        };
+        if model.solvers.iter().any(element_numbered) {
+            return Err(SolverError::Unsupported("Discontinuous Boundary in parallel with DG or p element solvers".into()));
+        }
+    }
+    let local = if mesh.halo_elements().is_some() {
+        Err(SolverError::Unsupported("Discontinuous Boundary on a halo partitioning (MarkHaloNodes)".into()))
+    } else {
+        elmer_run::case::discont_mesh(model, mesh)
+    };
+    // Every rank learns whether any rank failed before the collectives.
+    let mut failed = [if local.is_err() { 1.0 } else { 0.0 }];
+    ex.max_f64(&mut failed);
+    let d = match local {
+        Err(e) => return Err(e),
+        Ok(_) if failed[0] != 0.0 => return Err(SolverError::fatal(CALLER, "another rank could not split its partition")),
+        Ok(d) => d,
+    };
+    let gids = mesh.node_gids();
+    let mut goffset = [gids.iter().copied().max().unwrap_or(0) as f64];
+    ex.max_f64(&mut goffset);
+    let goffset = goffset[0] as u64;
+    let Some(d) = d else { return Ok(None) };
+    let n0 = gids.len();
+    let n1 = d.mesh.coords.len();
+    let mut gid: Vec<u64> = gids.to_vec();
+    let mut parts: Vec<Vec<usize>> = mesh.node_parts().to_vec();
+    gid.resize(n1, 0);
+    parts.resize(n1, vec![mesh.rank()]);
+    for (i, &k) in d.copies.iter().enumerate().take(n0) {
+        if k > 0 {
+            let j = n0 + k as usize - 1;
+            gid[j] = gids[i] + goffset;
+            parts[j] = mesh.node_parts()[i].clone();
+        }
+    }
+    if gid[n0..].contains(&0) {
+        return Err(SolverError::fatal(CALLER, "a new node that copies no node"));
+    }
+    let nodes = Nodes { coords: d.mesh.coords.clone(), gid, parts };
+    let elems = d.mesh.elements.iter().map(|e| Elem { etype: e.etype, nodes: e.nodes.clone(), tag: e.tag, parents: e.parents }).collect();
+    Ok(Some(ParMesh::new(mesh.rank(), mesh.n_parts(), d.mesh.dim, nodes, elems, d.mesh.n_bulk)))
+}
+
 /// The old nodes each new node of `split_mesh_equal(old)` averages, in the
 /// split's numbering: edges, quadrilateral faces, 404/808 centres.
 fn new_node_parents(old: &Mesh) -> Result<Vec<Vec<u32>>, SolverError> {
