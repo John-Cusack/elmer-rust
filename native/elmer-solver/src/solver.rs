@@ -3889,7 +3889,7 @@ pub(crate) fn solve_linear(
         let Some(solve) = linear.complex_parallel() else {
             return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
         };
-        return solve(p, matrix, block.prec_values, block.ndeg, b, x, nullify, log);
+        return solve(p, matrix, block.prec_values, block.ndeg, block.p_degrees, b, x, nullify, log);
     }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);

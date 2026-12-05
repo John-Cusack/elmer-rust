@@ -32,6 +32,9 @@ struct Registered {
     /// ParallelInfo % GInterface )` of a nodal matrix); `None` for rows
     /// given by [`RankContext::register_rows`].
     interface: Option<usize>,
+    /// `Matrix % ParallelInfo % GInterface` of every row, where known: a
+    /// nodal row's node's, or what [`RankContext::set_ginterface`] gave.
+    ginterface: Option<Vec<bool>>,
 }
 
 /// Transport and ownership of one rank.
@@ -81,6 +84,7 @@ impl RankContext {
         let mut gid = vec![0u64; a.nrows];
         let mut owner = vec![0usize; a.nrows];
         let mut interface = 0;
+        let mut ginterface = vec![false; a.nrows];
         let d = dofs as u64;
         for (node, &slot) in perm.iter().enumerate().take(self.node_gid.len()) {
             if slot == NO_DOF {
@@ -93,7 +97,9 @@ impl RankContext {
                     owner[row] = self.node_owner[node];
                     // MatrixParallelInfoDefault: a nodal row's GInterface
                     // is its node's (ParallelUtils.F90:561).
-                    interface += usize::from(self.node_shared.get(node).copied().unwrap_or(false));
+                    let shared = self.node_shared.get(node).copied().unwrap_or(false);
+                    interface += usize::from(shared);
+                    ginterface[row] = shared;
                 }
             }
         }
@@ -109,6 +115,7 @@ impl RankContext {
             dirichlet: Vec::new(),
             kept: None,
             interface: Some(interface),
+            ginterface: Some(ginterface),
         });
     }
 
@@ -119,7 +126,22 @@ impl RankContext {
         // The dofs the matrix was created with stay.
         let dofs = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(1, |r| r.dofs);
         m.retain(|r| r.row_ptr != a.row_ptr || r.col_idx != a.col_idx);
-        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None, interface: None });
+        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None, interface: None, ginterface: None });
+    }
+
+    /// Records `GInterface` of every row of a registered matrix (an edge
+    /// element matrix's, from its nodes', edges' and faces' interface flags).
+    pub fn set_ginterface(&self, a: &CsrMatrix<f64>, ginterface: Vec<bool>) {
+        let mut m = self.matrices.borrow_mut();
+        if let Some(r) = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
+            r.ginterface = Some(ginterface);
+        }
+    }
+
+    /// `GInterface` of every row of a registered matrix, when known.
+    pub fn ginterface_of(&self, a: &CsrMatrix<f64>) -> Option<Vec<bool>> {
+        let m = self.matrices.borrow();
+        m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).and_then(|r| r.ginterface.clone())
     }
 
     /// Every holder's value of each shared mesh node summed into each copy,

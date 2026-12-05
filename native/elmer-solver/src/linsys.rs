@@ -820,7 +820,7 @@ pub fn solve_complex_iterative(
 }
 
 /// [`solve_complex_iterative`] with the preconditioner given.
-pub(crate) fn solve_complex_iterative_with(
+pub fn solve_complex_iterative_with(
     p: &ParamMap,
     op: &dyn elmer_core::LinearOperator<Complex64>,
     precond: &dyn Preconditioner<Complex64>,
