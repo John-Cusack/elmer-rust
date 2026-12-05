@@ -731,10 +731,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
             }
         }
-        // GetCMPLXElectricConductivityTensor: a scalar on the diagonal.
+        // GetCMPLXElectricConductivityTensor (MagnetoDynamicsUtils.F90:37-126):
+        // a scalar on the diagonal, or a constant real array (a row or
+        // column on the diagonal, else the 3x3 tensor), the same at every
+        // node.
+        let c_tensor = match &material {
+            Some(mt) => match mt.get("electric conductivity") {
+                Some(Value::Real { rows, cols, .. }) if *rows * *cols != 1 => Some(crate::material::conductivity(mt)?),
+                _ => None,
+            },
+            None => None,
+        };
         let (c_re, c_im) = match &material {
             Some(mt) => (
-                scalar_at_nodes(ctx, mt, "electric conductivity", e, n)?,
+                if c_tensor.is_some() { vec![0.0; n] } else { scalar_at_nodes(ctx, mt, "electric conductivity", e, n)? },
                 scalar_at_nodes(ctx, mt, "electric conductivity im", e, n)?,
             ),
             None => (vec![0.0; n], vec![0.0; n]),
@@ -896,6 +906,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             for k in 0..3 {
                 cmat_re[k][k] = c_re_ip;
                 cmat_im[k][k] = c_im_ip;
+            }
+            // `CMat_ip(k,l) = SUM( Tcoef(k,l,1:n) * Basis(1:n) )` (CalcFields.F90:1463).
+            if let Some(t) = &c_tensor {
+                for k in 0..3 {
+                    for l in 0..3 {
+                        cmat_re[k][l] = basis[..n].iter().fold(0.0, |acc, b| acc + t[k][l] * b);
+                    }
+                }
             }
             // GetElectricConductivityTensor: a foil winding's Tcoef(1,1) = 0.
             if real_e.as_ref().is_some_and(|r| matches!(coil_kind(&r.coil), Some("foil winding"))) {
