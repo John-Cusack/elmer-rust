@@ -291,7 +291,15 @@ impl Solver for WhitneyAv {
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
         let ev = edge_dirichlet_values(ctx)?;
-        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, edge_values: ev.as_ref(), ..Default::default() };
+        let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
+        let inputs = crate::steady::SteadyInputs {
+            material_mag: &mag,
+            current_density: &current,
+            edge_values: ev.as_ref(),
+            source_term: source_term.as_deref(),
+            fixing_term: fixing_term.as_ref().map(|(p, v)| (&p[..], &v[..])),
+            ..Default::default()
+        };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
@@ -417,6 +425,41 @@ fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Op
 /// `WhitneyAVSolver_Init0` (WhitneyAVSolver.F90:163): steady without
 /// `Static Conductivity` (or the Lagrange gauge), `Variable Output = False`
 /// unless the sif gives it (`ListAddNewLogical`).
+/// `g fix` and `g` of `Precomputed Fixing Term` and `Precomputed Source
+/// Term` (WhitneyAVSolver.F90:1027-1051, `VariableGet( Mesh % Variables,
+/// 'g fix' )` and `'g'`), with their messages; `g` must share the solver's
+/// `Perm`, as `Solver % Matrix % Rhs + Var % Values` takes it to.
+#[allow(clippy::type_complexity)]
+fn precomputed_terms(ctx: &SolverCtx<'_>, case: &Case) -> Result<(Option<Vec<f64>>, Option<(Vec<u32>, Vec<f64>)>), SolverError> {
+    const CALLER: &str = "WhitneyAVSolver";
+    let p = ctx.params();
+    // Inside `IF( JFixSolve )`: with `Fix Input Current Density`.
+    let fix = if p.logical("precomputed fixing term") == Some(true) && crate::steady::jfix(case, p) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g fix", 4);
+        let v = ctx.sim.vars.get("g fix").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g fix'"))?;
+        let perm = v.perm.as_deref().ok_or_else(|| SolverError::Unsupported("a 'g fix' without a Perm".into()))?;
+        if v.dofs != 1 {
+            return Err(SolverError::Unsupported(format!("a 'g fix' of {} components", v.dofs)));
+        }
+        Some((perm.to_vec(), v.values.clone()))
+    } else {
+        None
+    };
+    let source = if p.logical("precomputed source term") == Some(true) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g", 4);
+        let v = ctx.sim.vars.get("g").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g'"))?;
+        let id = ctx.solver_id();
+        let own = ctx.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.perm.as_deref());
+        if v.dofs != 1 || v.perm.as_deref() != own {
+            return Err(SolverError::Unsupported("a 'g' that does not share the solver's Perm".into()));
+        }
+        Some(v.values.clone())
+    } else {
+        None
+    };
+    Ok((source, fix))
+}
+
 fn output_off(case: &Case, id: usize) -> bool {
     case.solver(id).is_some_and(|sp| {
         sp.get("variable output").is_none() && !crate::steady::static_conductivity(case, sp) && sp.logical("use lagrange gauge") != Some(true)
@@ -570,6 +613,9 @@ fn solve_nonlinear(
                 prev: Some(&prev),
                 newton_eps: newton.then_some(newton_eps),
                 jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
+                // The precomputed terms are refused in the nonlinear solve.
+                source_term: None,
+                fixing_term: None,
             };
             crate::steady::solve_steady_ext(case, id, order, &inputs)?
         };
