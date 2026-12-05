@@ -1438,13 +1438,21 @@ impl Solver for IncompressibleNsSolver {
                 {
                     continue;
                 }
-                // LocalBoundaryMatrix's n-t form (forces and slip in n-t
-                // components) is not ported; without loads the element adds
-                // nothing and the n-t system is the framework's.
-                if bc.is_some_and(|b| {
-                    flag(b, "normal-tangential velocity") || flag(b, &format!("normal-tangential {var_name}"))
-                }) {
-                    return Err(unsupported("normal-tangential velocity with boundary forces or slip"));
+                // LocalBoundaryMatrix's n-t form: `Normal-Tangential
+                // Velocity`, else `Normal-Tangential <var>`. Its normal is
+                // ConsistentNormalVector's, which reads a `Normal Vector`
+                // variable when there is one; without, NormalVector's.
+                let normal_tangential = bc.is_some_and(|b| match b.logical("normal-tangential velocity") {
+                    Some(v) => v,
+                    None => flag(b, &format!("normal-tangential {var_name}")),
+                });
+                if normal_tangential {
+                    let normal_name = ctx.params().string("normal vector name").unwrap_or("normal vector").to_string();
+                    if ctx.component(&normal_name).is_some() {
+                        return Err(unsupported(
+                            "normal-tangential boundary loads or slip with a Normal Vector variable (ConsistentNormalVector)",
+                        ));
+                    }
                 }
                 let parent_center = normal_parent(ctx, e)
                     .map(|pe| elmer_physics_flow::boundary::element_center(&node_xyz(ctx.mesh, ctx.mesh.element(pe).nodes)));
@@ -1468,6 +1476,7 @@ impl Solver for IncompressibleNsSolver {
                     parent_center,
                     np: None,
                     axisymmetric,
+                    normal_tangential,
                 };
                 let mut sums = SlipSums::default();
                 match ctx.solver_dofs() {
