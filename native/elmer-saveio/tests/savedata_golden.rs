@@ -52,6 +52,23 @@ fn scalars_dat_and_names_match() {
     );
 }
 
+/// A partition's rows go to `<file>.<rank>`, the names to `<file>.names`
+/// (SaveScalars.F90:1364-1371, ParallelWrite without Parallel Reduce).
+#[test]
+fn scalars_rows_path_keeps_the_names_file() {
+    let dir = std::env::temp_dir().join(format!("elmer-saveio-sc-rank-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("scalars.dat");
+    let mut w = ScalarsWriter::new(&path, "./scalars.dat", NamesMeta::default()).with_rows_path(&dir.join("scalars.dat.1"));
+    w.row(&[("a".to_string(), 1.0), ("b".to_string(), 2.0)]).unwrap();
+    w.row(&[("a".to_string(), 3.0), ("b".to_string(), 4.0)]).unwrap();
+    assert!(!path.exists());
+    let rows = std::fs::read_to_string(dir.join("scalars.dat.1")).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    let names = std::fs::read_to_string(dir.join("scalars.dat.names")).unwrap();
+    assert!(names.contains("Metadata for SaveScalars file: ./scalars.dat"), "{names}");
+}
+
 #[test]
 fn line_dat_and_names_match() {
     let want_names = fx_str("tr_asc/line.dat.names");

@@ -240,7 +240,8 @@ impl Solver for SaveScalars {
         // SaveScalars.F90:283-325. In parallel with `Parallel Reduce` over
         // all ranks the values are reduced and rank 0 writes and echoes;
         // without it each rank keeps its own values (unreduced), only rank 0
-        // echoes them, and each would write its own file (refused).
+        // echoes them, and each writes its own rows to `<file>.<rank>`
+        // (ParallelWrite, WriteCore on every rank; SaveScalars.F90:1364).
         let parallel = ctx.comm.size() > 1;
         let mut reduce = false;
         if parallel {
@@ -249,9 +250,10 @@ impl Solver for SaveScalars {
                 return Err(SolverError::Unsupported("SaveScalars: Slices Reduce / Times Reduce".into()));
             }
             reduce = p.logical("parallel reduce") == Some(true);
-            if !reduce && self.plan.filename.is_some() {
+            // Every rank would write the same `.csv` (SaveScalars.F90:1422).
+            if !reduce && self.plan.filename.is_some() && self.plan.live_graph {
                 return Err(SolverError::Unsupported(
-                    "SaveScalars: per-partition files in parallel (without Parallel Reduce)".into(),
+                    "SaveScalars: Live Graph per-partition files in parallel (without Parallel Reduce)".into(),
                 ));
             }
             // With `Parallel Reduce` the save coordinates are exact ones
@@ -274,8 +276,8 @@ impl Solver for SaveScalars {
         }
         ctx.info(CALLER, &format!("Found {} values to save in total", list.values.len()), 6);
 
-        if self.plan.filename.is_some() && write_core {
-            self.write_files(ctx, &list)?;
+        if self.plan.filename.is_some() && (write_core || (parallel && !reduce)) {
+            self.write_files(ctx, &list, parallel && !reduce)?;
         }
         if self.plan.echo_values && write_core {
             ctx.info(CALLER, "Showing computed results:", 3);
@@ -970,7 +972,10 @@ impl SaveScalars {
         Ok(())
     }
 
-    fn write_files(&mut self, ctx: &mut SolverCtx<'_>, list: &SaveList) -> Result<(), SolverError> {
+    /// `per_rank`: the rows go to `<file>.<rank>` (ParallelWrite without
+    /// `Parallel Reduce`), the names file to `<file>.names` from every rank
+    /// as the Fortran writes it.
+    fn write_files(&mut self, ctx: &mut SolverCtx<'_>, list: &SaveList, per_rank: bool) -> Result<(), SolverError> {
         let visited = ctx.sim.slots[slot_index(ctx)].times_visited;
         let (display, path) = output_path(ctx, self.plan.filename.as_deref().unwrap_or_default(), &self.plan, visited == 0)?;
         if self.writer.is_none() {
@@ -980,6 +985,9 @@ impl SaveScalars {
             let mut w = ScalarsWriter::new(&path, &display, meta).with_file_append(self.plan.file_append);
             if self.plan.line_marker != 0 {
                 w = w.with_line_marker(self.plan.line_marker);
+            }
+            if per_rank {
+                w = w.with_rows_path(&PathBuf::from(format!("{}.{}", path.display(), ctx.comm.rank())));
             }
             self.writer = Some(w);
         }
