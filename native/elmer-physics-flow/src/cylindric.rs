@@ -1,14 +1,17 @@
 //! `NavierStokesCylindricalCompose` (NavierStokesCylindrical.F90:58) for
-//! `Coordinate System = Cylindric Symmetric`: the incompressible
-//! Navier-Stokes equations in the (r, z) plane with the swirl velocity as a
-//! third component, four dofs per basis function (`u_r`, `u_z`, `u_phi`, p).
+//! `Coordinate System = Cylindric Symmetric` and `Axi Symmetric`: the
+//! incompressible Navier-Stokes equations in the (r, z) plane, assembled
+//! with `dim = 3`, `c = 4` (`u_r`, `u_z`, `u_phi`, p). Cylindric symmetry
+//! keeps the swirl velocity, four dofs per basis function; axisymmetry
+//! drops it, three dofs (`IMap = (1, 2, 4)`).
 //!
 //! Ported: the p-bubble formulation (`Stabilization Method = pbubbles` on
 //! p elements whose bubbles are condensed locally), the stabilized one
 //! (`Stabilization Method = stabilized`: the `SU` / `SW` residual and
-//! weight terms, `Tau` and `Delta`, NavierStokesCylindrical.F90:229-552,
-//! 755-776, 852-858), Stokes and Navier-Stokes with Picard or Newton
-//! linearization, the `Gradp Discretization` variant, body forces, the
+//! weight terms, `Tau` and `Delta` with `Element % hK` and
+//! `StabilizationMK`, NavierStokesCylindrical.F90:229-552, 755-776,
+//! 852-858), Stokes and Navier-Stokes with Picard or Newton linearization,
+//! the `Gradp Discretization` variant, body forces, mesh velocity, the
 //! Lorentz force (:340-374); and [`ns_condensate`] (`NSCondensate`,
 //! MatrixAssembly.F90:777). The legacy-bubble and P2/P1 formulations,
 //! compressible and pseudo-compressible models, porous drag and potential
@@ -27,8 +30,14 @@ pub struct CylindricBulkInput<'a> {
     pub xyz: &'a [[f64; 3]],
     pub density: &'a [f64],
     pub viscosity: &'a [f64],
-    /// `Ux, Uy, Uz` at the element nodes (the previous nonlinear iterate).
+    /// `Ux, Uy, Uz` at the element nodes (the previous nonlinear iterate;
+    /// `Uz` zero without the swirl).
     pub velocity: &'a [[f64; 3]],
+    /// `MUx, MUy, MUz`: the `Mesh Velocity` at the nodes, if any.
+    pub mesh_velocity: Option<&'a [[f64; 3]]>,
+    /// `CylindricSymmetry`: the swirl velocity is a dof (four dofs per
+    /// basis function), else axisymmetric (three).
+    pub swirl: bool,
     /// `LoadVector(1:4)` at the nodes: the three momentum loads per unit
     /// mass and the continuity load.
     pub load: &'a [[f64; 4]],
@@ -47,9 +56,9 @@ pub struct CylindricBulkInput<'a> {
 }
 
 /// The local stiffness matrix and force vector of one bulk element,
-/// `4 * (n + bubbles)` square, the bubbles' pressure rows set to the
-/// identity. `basis` and `points` are the element's own (`ElementInfo`,
-/// `GaussPointsAdapt(Element)`).
+/// `k * (n + bubbles)` square (`k` 4 with the swirl, else 3), the bubbles'
+/// pressure rows set to the identity. `basis` and `points` are the
+/// element's own (`ElementInfo`, `GaussPointsAdapt(Element)`).
 pub fn cylindric_bulk_local(
     basis: &dyn ElementBasis,
     points: &[QuadPoint],
@@ -58,13 +67,24 @@ pub fn cylindric_bulk_local(
 ) -> Result<(), FlowError> {
     let n = inp.xyz.len();
     let nbasis = n + inp.bubbles;
-    const C: usize = 4;
-    let nd = C * nbasis;
+    if inp.lorentz.is_some() && !inp.swirl {
+        // The Lorentz force's azimuthal component without the swirl dof
+        // has no verifying case.
+        return Err(FlowError::Unsupported("Axi Symmetric FlowSolve with the Lorentz force".into()));
+    }
+    if inp.stab.is_some() && inp.bubbles > 0 {
+        return Err(FlowError::Unsupported("stabilization and p bubbles both".into()));
+    }
+    // The element matrix's dofs per basis function, and the rows and
+    // columns of the 4x4 nodal blocks they take (`IMap`).
+    let (k_out, imap): (usize, &[usize]) = if inp.swirl { (4, &[0, 1, 2, 3]) } else { (3, &[0, 1, 3]) };
+    let nd = k_out * nbasis;
     for (what, got) in [
         ("density", inp.density.len()),
         ("viscosity", inp.viscosity.len()),
         ("velocity", inp.velocity.len()),
         ("load", inp.load.len()),
+        ("mesh velocity", inp.mesh_velocity.map_or(n, <[_]>::len)),
     ] {
         if got != n {
             return Err(FlowError::NodalLength { what, expected: n, got });
@@ -80,7 +100,8 @@ pub fn cylindric_bulk_local(
     out.force.resize(nd, 0.0);
     out.mass = None;
     out.damp = None;
-    let csys = CoordinateSystem { kind: CoordinateKind::CylindricSymmetric, dim: 2 };
+    let kind = if inp.swirl { CoordinateKind::CylindricSymmetric } else { CoordinateKind::AxisSymmetric };
+    let csys = CoordinateSystem { kind, dim: 2 };
     let mut be = BasisEval::default();
     let sum_n = |f: &dyn Fn(usize) -> f64| {
         let mut s = 0.0;
@@ -118,21 +139,27 @@ pub fn cylindric_bulk_local(
         let s = ci.sqrt_metric * be.det_j * qp.weight;
 
         let density = sum_n(&|k| inp.density[k] * phi[k]);
+        let mu = |k: usize, i: usize| inp.mesh_velocity.map_or(0.0, |m| m[k][i]);
         let mut velo = [0.0; 3];
-        for (i, v) in velo.iter_mut().enumerate() {
-            *v = sum_n(&|k| inp.velocity[k][i] * phi[k]);
+        for (i, v) in velo.iter_mut().enumerate().take(if inp.swirl { 3 } else { 2 }) {
+            *v = sum_n(&|k| (inp.velocity[k][i] - mu(k, i)) * phi[k]);
         }
         let mut dvelodx = [[0.0; 3]; 3];
         if inp.newton {
             for i in 0..3 {
-                for (a, row) in dvelodx.iter_mut().enumerate() {
+                for (a, row) in dvelodx.iter_mut().enumerate().take(if inp.swirl { 3 } else { 2 }) {
                     row[i] = sum_n(&|k| inp.velocity[k][a] * dphi[k][i]);
                 }
             }
         }
         let lrf = inp.lorentz.as_ref().map(|l| lorentz_force(l, &phi[..n], &dphi[..n], inp.xyz, true));
+        // Force(1:4); without the swirl Force(3) = 0 and Force(4) the
+        // continuity load.
         let mut force = [0.0; 4];
         for (i, f) in force.iter_mut().enumerate() {
+            if i == 2 && !inp.swirl {
+                continue;
+            }
             *f = sum_n(&|k| inp.load[k][i] * phi[k]);
         }
         if let Some(lrf) = lrf {
@@ -157,6 +184,7 @@ pub fn cylindric_bulk_local(
                 ci: &ci,
                 convect: inp.convect,
                 newton: inp.newton,
+                swirl: inp.swirl,
             })
         });
 
@@ -172,6 +200,11 @@ pub fn cylindric_bulk_local(
                         a[i][i] += viscosity * metric[j] * dq[j] * dp[j];
                         a[i][j] += viscosity * metric[i] * dq[i] * dp[j];
                     }
+                }
+                if !inp.swirl {
+                    a[0][2] -= 2.0 * viscosity * metric[2] * symb(3, 3, 1) * bp * dq[2];
+                    a[2][0] += 2.0 * viscosity * metric[2] * symb(1, 3, 3) * bq * dp[2];
+                    a[2][0] -= 2.0 * viscosity * metric[2] * symb(1, 3, 3) * bp * dq[2];
                 }
                 a[0][0] += 2.0 * viscosity * metric[2] * bq * bp;
                 a[2][2] -= 2.0 * viscosity * symb(3, 1, 3) * dq[0] * bp;
@@ -243,9 +276,9 @@ pub fn cylindric_bulk_local(
                         }
                     }
                 }
-                for (i, row) in a.iter().enumerate() {
-                    for (j, &v) in row.iter().enumerate() {
-                        out.stiff[(C * p + i) * nd + C * q + j] += s * v;
+                for (i, &ri) in imap.iter().enumerate() {
+                    for (j, &cj) in imap.iter().enumerate() {
+                        out.stiff[(k_out * p + i) * nd + k_out * q + j] += s * a[ri][cj];
                     }
                 }
             }
@@ -261,15 +294,17 @@ pub fn cylindric_bulk_local(
                     *f += dvelodx[i][j] * u;
                 }
             }
-            force[0] += symb(3, 3, 1) * uvelo[2] * uvelo[2];
-            force[2] += symb(3, 1, 3) * uvelo[0] * uvelo[2];
-            force[2] += symb(1, 3, 3) * uvelo[2] * uvelo[0];
+            if inp.swirl {
+                force[0] += symb(3, 3, 1) * uvelo[2] * uvelo[2];
+                force[2] += symb(3, 1, 3) * uvelo[0] * uvelo[2];
+                force[2] += symb(1, 3, 3) * uvelo[2] * uvelo[0];
+            }
         }
         match &stab {
             None => {
                 for p in 0..nbasis {
-                    for (i, &f) in force.iter().enumerate() {
-                        out.force[C * p + i] += s * (density * f * phi[p]);
+                    for (i, &ri) in imap.iter().enumerate() {
+                        out.force[k_out * p + i] += s * (density * force[ri] * phi[p]);
                     }
                 }
             }
@@ -285,8 +320,8 @@ pub fn cylindric_bulk_local(
                             *l += st.tau * density * force[i] * st.sw[p][i][j];
                         }
                     }
-                    for (i, &l) in load.iter().enumerate() {
-                        out.force[C * p + i] += s * l;
+                    for (i, &ri) in imap.iter().enumerate() {
+                        out.force[k_out * p + i] += s * load[ri];
                     }
                 }
             }
@@ -295,7 +330,7 @@ pub fn cylindric_bulk_local(
 
     // PBubbles: the bubbles carry no pressure.
     for i in n..nbasis {
-        let k = C * i + 3;
+        let k = k_out * i + k_out - 1;
         for j in 0..nd {
             out.stiff[k * nd + j] = 0.0;
             out.stiff[j * nd + k] = 0.0;
@@ -322,6 +357,9 @@ struct StabInput<'a> {
     ci: &'a elmer_fe::CoordinateInfo,
     convect: bool,
     newton: bool,
+    /// `CylindricSymmetry`: without it the `u_phi` columns of `SU` and `SW`
+    /// are zero.
+    swirl: bool,
 }
 
 /// `Tau`, `Delta`, `SU(p,i,j)` and `SW(p,i,j)` (0-based) at one point.
@@ -332,10 +370,10 @@ struct Stab {
     sw: Vec<[[f64; 4]; 4]>,
 }
 
-/// NavierStokesCylindrical.F90:399-552 with `DIM = 3` and cylindric
+/// NavierStokesCylindrical.F90:399-552 with `DIM = 3`, cylindric or axi
 /// symmetry; the Fortran's 1-based indices are kept in the loops.
 fn stabilization(inp: &StabInput<'_>) -> Stab {
-    let StabInput { st, n, phi, dphi, dnodal, viscosity, density, velo, dvelodx, metric, ci, convect, newton, .. } = *inp;
+    let StabInput { st, n, phi, dphi, dnodal, viscosity, density, velo, dvelodx, metric, ci, convect, newton, swirl, .. } = *inp;
     let (hk, mk) = (st.hk, st.mk);
     let symb = |i: usize, j: usize, k: usize| ci.symbols[i - 1][j - 1][k - 1];
     let dsymb = |i: usize, j: usize, k: usize, l: usize| ci.dsymbols[i - 1][j - 1][k - 1][l - 1];
@@ -451,6 +489,14 @@ fn stabilization(inp: &StabInput<'_>) -> Stab {
                 for l in [1, 3] {
                     w[i - 1][l - 1] += dv(j) * (m(j) * b * symb(i, j, l) + m(i) * b * symb(j, i, l));
                 }
+            }
+        }
+    }
+    if !swirl {
+        for (u, w) in su.iter_mut().zip(sw.iter_mut()) {
+            for i in 0..3 {
+                u[i][2] = 0.0;
+                w[i][2] = 0.0;
             }
         }
     }

@@ -4,9 +4,9 @@
 //! the solver's mesh) and the L2 / H1-seminorms of the fields and of their
 //! difference, printed.
 //!
-//! [`init_section`] lists `F1` and `F2` as the section's `Interpolated
-//! Field 1..2`, for which the framework keeps the interpolated copies of
-//! fields of other meshes (`elmer_solver` `multimesh`).
+//! [`init_section`] lists `F1` and `F2` under the section's internal
+//! [`elmer_solver::multimesh::INTERPOLATED_FIELD_KEY`] `1..2`, for which
+//! the framework keeps the interpolated copies of fields of other meshes.
 //!
 //! `Difference % Values = F1 % Values - F2 % Values` subtracts the value
 //! arrays as they are stored, whatever their permutations (Difference.f90:
@@ -20,11 +20,11 @@ use crate::udf::list_real;
 
 const CALLER: &str = "DifferenceSolve";
 
-/// The section edit: `F1`, `F2` as `Interpolated Field 1..2`.
+/// The section edit: `F1`, `F2` under `INTERPOLATED_FIELD_KEY 1..2`.
 pub fn init_section(p: &mut ParamMap) {
     for (k, key) in ["f1", "f2"].iter().enumerate() {
         if let Some(name) = p.string(key).map(str::to_string) {
-            p.insert(&format!("Interpolated Field {}", k + 1), Value::Str(name));
+            p.insert(&format!("{} {}", elmer_solver::multimesh::INTERPOLATED_FIELD_KEY, k + 1), Value::Str(name));
         }
     }
 }
@@ -182,5 +182,25 @@ impl Solver for Difference {
             ctx.info(CALLER, &format!("{label}{}", list_real(x)), 4);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use elmer_solver::multimesh::INTERPOLATED_FIELD_KEY;
+
+    /// A sif that spells the key (UTF-8 `→` inside quotes) reads as
+    /// Latin-1 and gives another key.
+    #[test]
+    fn a_sif_cannot_spell_the_interpolated_field_key() {
+        let dir = std::env::temp_dir().join(format!("elmer-interp-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sif = dir.join("case.sif");
+        std::fs::write(&sif, format!("Header\nEnd\nSolver 1\n  \"{INTERPOLATED_FIELD_KEY} 1\" = String \"u\"\nEnd\n")).unwrap();
+        let parsed = elmer_sif::parse_file(sif.to_str().unwrap()).unwrap();
+        let p = elmer_sif::section_to_param_map(&parsed.sif.runs[0].solvers[0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(p.0.len(), 1);
+        assert!(p.0.keys().all(|k| !k.starts_with(INTERPOLATED_FIELD_KEY)));
     }
 }
