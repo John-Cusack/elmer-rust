@@ -1636,6 +1636,17 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].constraints = c;
     }
 
+    /// `Default1stOrderTimeGlobal(Solver)` called by the solver itself:
+    /// the time terms of [`default_finish_boundary_assembly`]'s `Use Global
+    /// Mass Matrix` path on the present system (BatterySolver's
+    /// `SolidPhaseCons` restores one bulk system per node and adds them
+    /// each time).
+    ///
+    /// [`default_finish_boundary_assembly`]: Self::default_finish_boundary_assembly
+    pub fn default_first_order_time_global(&mut self) -> Result<(), SolverError> {
+        self.global_time_terms()
+    }
+
     /// DefaultFinishAssembly's `Use Global Mass Matrix` branch: in a
     /// transient run (`Steady State Condition` not positive) of time order
     /// 1, `Default1stOrderTimeGlobal` -> `Add1stOrderTime_CRS`.

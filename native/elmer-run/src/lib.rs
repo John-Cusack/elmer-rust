@@ -50,6 +50,7 @@ mod openfoam;
 mod saveprojection;
 pub mod follow;
 mod energy_release;
+mod battery;
 pub use motion::{MotionGuard, MovableMesh};
 pub mod result_file;
 pub mod output;

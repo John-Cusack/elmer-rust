@@ -158,6 +158,19 @@ impl Simulation {
         }
     }
 
+    /// [`mesh_vars`](Self::mesh_vars), mutable: a solver of one mesh
+    /// writing the fields of another (BatterySolver's `SolidPhaseCons` on
+    /// its 1D mesh updates `Cs` of the first mesh, `BatteryPost` the 1D
+    /// `Cs OneDim`), as a Fortran solver writes through `Variable_t`
+    /// pointers of any mesh.
+    pub fn mesh_vars_mut(&mut self, m: usize) -> Option<&mut VariableStore> {
+        if self.meshes.list.is_empty() || m == self.meshes.active {
+            Some(&mut self.vars)
+        } else {
+            self.meshes.parked.get_mut(m).and_then(Option::as_mut)
+        }
+    }
+
     /// Mesh `m`'s variable list: the active one ([`Simulation::vars`]) or
     /// the one parked for it.
     pub(crate) fn mesh_vars(&self, m: usize) -> Option<&VariableStore> {
