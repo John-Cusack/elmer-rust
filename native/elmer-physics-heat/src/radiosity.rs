@@ -15,8 +15,9 @@
 //! `LocalMatrixDiffuseGray` and `CalculateRadiosityFields`.
 //!
 //! Refused: `Accurate Spectral Newton`, `Radiosity Simple Temperature
-//! Dependence`, `Use Full Matrix for Radiation`, a DG solver, a partitioned
-//! run and more than one `Radiation Boundary`.
+//! Dependence`, `Use Full Matrix for Radiation`, a DG solver and more than
+//! one `Radiation Boundary`. A partitioned run solves on rank 0 for all
+//! ranks (`RadiationLinearSolver`'s first active task).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -293,10 +294,10 @@ impl Radiosity {
             }
         }
         let mut sol = vec![0.0; n];
-        self.linear_solve(&mut vals, &mut diag, &mut sol, &mut rhs, true)?;
+        self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut sol, &mut rhs, true)?;
         let sol_d = if newton {
             let mut x = vec![0.0; n];
-            self.linear_solve(&mut vals, &mut diag, &mut x, &mut rhs_d, false)?;
+            self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut x, &mut rhs_d, false)?;
             Some(x)
         } else {
             None
@@ -417,7 +418,7 @@ impl Radiosity {
                 }
             }
             totsum += qsum;
-            self.linear_solve(&mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
+            self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
             // ApproxNewton: only the surface's own dependence.
             let w = 4.0 / trad;
             for i in 0..n {
@@ -468,7 +469,7 @@ impl Radiosity {
                         }
                     }
                 }
-                self.linear_solve(&mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
+                self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
                 for i in 0..n {
                     sol[i] += tmp[i];
                     eff_temp[i] += trad * tmp[i];
@@ -488,8 +489,14 @@ impl Radiosity {
     /// `RadiationLinearSolver` (serial): scale the matrix to a unit
     /// diagonal (`scale`, else reuse the scaled `vals` and the square roots
     /// in `diag`) and the right-hand side to unit norm, solve, unscale.
+    ///
+    /// In a partitioned run every rank holds all the surfaces (the imported
+    /// ones too, in the same global order); Elmer solves on the first
+    /// active task and sends its solution to the others (by global element
+    /// index), which here is rank 0's `x` summed with zeros.
     fn linear_solve(
         &self,
+        comm: Option<&dyn elmer_core::Communicator>,
         vals: &mut [f64],
         diag: &mut [f64],
         x: &mut [f64],
@@ -541,6 +548,12 @@ impl Radiosity {
         }
         for i in 0..n {
             x[i] = x[i] * bscal * diag[i];
+        }
+        if let Some(c) = comm.filter(|c| c.size() > 1) {
+            if c.rank() != 0 {
+                x.iter_mut().for_each(|v| *v = 0.0);
+            }
+            c.sum_f64(x);
         }
         Ok(())
     }
@@ -1006,7 +1019,7 @@ mod tests {
         let b = vec![-1.0, -2.0];
         let mut rhs = b.clone();
         let mut x = vec![0.0; 2];
-        rad.linear_solve(&mut vals, &mut diag, &mut x, &mut rhs, true).unwrap();
+        rad.linear_solve(None, &mut vals, &mut diag, &mut x, &mut rhs, true).unwrap();
         let mut ax = vec![0.0; 2];
         matvec(&rad.row_ptr, &rad.cols, &orig, &x, &mut ax);
         for (u, v) in ax.iter().zip(&b) {
@@ -1014,7 +1027,7 @@ mod tests {
         }
         let mut rhs2 = b.clone();
         let mut x2 = vec![0.0; 2];
-        rad.linear_solve(&mut vals, &mut diag, &mut x2, &mut rhs2, false).unwrap();
+        rad.linear_solve(None, &mut vals, &mut diag, &mut x2, &mut rhs2, false).unwrap();
         for (u, v) in x.iter().zip(&x2) {
             assert!((u - v).abs() < 1.0e-10 * v.abs());
         }
