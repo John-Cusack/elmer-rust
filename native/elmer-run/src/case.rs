@@ -1355,6 +1355,8 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
         elmer_physics_magneto::mgdyn2d_steady::init_section(p);
     }
+    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
+    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)?;
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
         elmer_physics_magneto::bsolver::init_section(p);
     }

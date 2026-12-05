@@ -38,6 +38,37 @@ pub fn complete_run(run: &mut Model, sif_path: &str) -> Result<(), String> {
     check_obsolete_transmittivity(run)?;
     contact_names(run);
     copy_to_master_bcs(run);
+    master_names(run)?;
+    Ok(())
+}
+
+/// `CompleteModelKeywords` (ModelDescription.F90:3731-3790): a component's
+/// `Master Bodies Name` (else `Master Boundaries Name`) becomes `Master
+/// Bodies` (`Master Boundaries`): the ids of the bodies (boundary
+/// conditions) whose `Name` is that string, in id order. None is a Fatal.
+fn master_names(run: &mut Model) -> Result<(), String> {
+    let text = |s: &crate::model::Section, key: &str| match s.get(key).map(|e| &e.value) {
+        Some(Value::Text { text, .. }) => Some(text.trim_end().to_string()),
+        _ => None,
+    };
+    for i in 0..run.components.len() {
+        let (name, bc_mode) = match text(&run.components[i], "master bodies name") {
+            Some(n) => (n, false),
+            None => match text(&run.components[i], "master boundaries name") {
+                Some(n) => (n, true),
+                None => continue,
+            },
+        };
+        let sections = if bc_mode { &run.bcs } else { &run.bodies };
+        let mut ids: Vec<i32> =
+            sections.iter().filter(|s| text(s, "name").as_deref() == Some(name.as_str())).map(|s| s.id as i32).collect();
+        ids.sort_unstable();
+        let (key, what) = if bc_mode { ("master boundaries", "Master Boundaries") } else { ("master bodies", "Master Bodies") };
+        if ids.is_empty() {
+            return Err(format!("CompleteModelKeywords: Could not find entities for \"{what}\" with name: {name}"));
+        }
+        run.components[i].set(Entry { name: key.to_string(), value: Value::IntArray { values: ids }, partag: None, distribute: false });
+    }
     Ok(())
 }
 
@@ -294,4 +325,36 @@ fn check_obsolete_transmittivity(run: &Model) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Section;
+
+    fn text(name: &str, t: &str) -> Entry {
+        Entry { name: name.into(), value: Value::Text { text: t.into(), is_file: false }, partag: None, distribute: false }
+    }
+
+    /// `Master Bodies Name` resolves to the ids of the bodies of that
+    /// `Name`; an unknown name is a Fatal (CompleteModelKeywords).
+    #[test]
+    fn master_bodies_name_becomes_master_bodies() {
+        let mut run = Model {
+            bodies: vec![
+                Section { id: 1, entries: vec![text("name", "air")] },
+                Section { id: 2, entries: vec![text("name", "test 1")] },
+                Section { id: 3, entries: vec![text("name", "test 1")] },
+            ],
+            components: vec![Section { id: 1, entries: vec![text("master bodies name", "test 1")] }],
+            ..Model::default()
+        };
+        master_names(&mut run).unwrap();
+        assert!(matches!(
+            run.components[0].get("master bodies").map(|e| &e.value),
+            Some(Value::IntArray { values }) if values == &vec![2, 3]
+        ));
+        run.components[0] = Section { id: 1, entries: vec![text("master bodies name", "none")] };
+        assert!(master_names(&mut run).is_err());
+    }
 }

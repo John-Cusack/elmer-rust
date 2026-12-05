@@ -201,15 +201,30 @@ impl Model {
         }
     }
 
-    /// 1-based body id for a bulk element tag: a body whose `Target Bodies`
-    /// lists the tag, else the body with that id.
+    /// 1-based body id for a bulk element tag (MapBodiesAndBCs,
+    /// MeshLoad.F90:230). Without any `Target Bodies` or `Default Target`
+    /// body the tag is the body id. Otherwise the bodies are visited in
+    /// order: one with `Target Bodies` claims the listed tags, one without
+    /// claims its own id (unless a `Default Target` body is given); the
+    /// first claim wins. An unclaimed tag goes to the `Default Target` body
+    /// (the last one flagged), else to no body.
     pub fn body_of_tag(&self, tag: i32) -> Option<usize> {
+        let default = self.bodies.iter().rposition(|b| b.logical("default target") == Some(true)).map(|i| i + 1);
+        let any_target = self.bodies.iter().any(|b| b.get("target bodies").is_some());
+        if !any_target && default.is_none() {
+            return (tag >= 1 && (tag as usize) <= self.bodies.len()).then_some(tag as usize);
+        }
         for (i, b) in self.bodies.iter().enumerate() {
-            if int_list(b, "target bodies").contains(&tag) {
-                return Some(i + 1);
+            let id = i + 1;
+            if b.get("target bodies").is_some() {
+                if int_list(b, "target bodies").contains(&tag) {
+                    return Some(id);
+                }
+            } else if default.is_none() && tag >= 1 && id == tag as usize {
+                return Some(id);
             }
         }
-        (tag >= 1 && (tag as usize) <= self.bodies.len()).then_some(tag as usize)
+        default
     }
 
     /// The body a boundary element of `tag` belongs to through its BC's
@@ -312,6 +327,9 @@ mod tests {
         assert_eq!(m.body_of_tag(1), Some(1));
         assert_eq!(m.body_of_tag(7), Some(2));
         assert_eq!(m.body_of_tag(9), None);
+        // Body 2 has `Target Bodies`, so it does not claim its own id
+        // (MapBodiesAndBCs): tag 2 is in no body.
+        assert_eq!(m.body_of_tag(2), None);
         assert_eq!(m.bc_of_tag(3), Some(1));
         assert_eq!(m.bc_of_tag(2), None);
         assert!(m.solver_active_on_body(2, 1));
