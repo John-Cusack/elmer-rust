@@ -334,12 +334,18 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
     let current_im = body_force_current_im(ctx)?;
     let mut prev: Option<Vec<num_complex::Complex64>> = None;
     let mut fixpot: Option<(Vec<u32>, Vec<f64>, Vec<f64>)> = None;
+    // The lowest-order basis: triangle and quadrilateral faces carry edge
+    // DOFs only.
+    let (re, im) = crate::harmonic::components(&sp)?;
+    let ev_re = edge_values_of(ctx, &re, &[3, 4])?;
+    let ev_im = edge_values_of(ctx, &im, &[3, 4])?;
     for i in 1..=max_iter {
         let inputs = crate::harmonic::HarmonicInputs {
             current: &current,
             current_im: &current_im,
             prev: prev.as_deref(),
             jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
+            edge_values: [ev_re.as_ref(), ev_im.as_ref()],
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
         let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
@@ -372,6 +378,12 @@ type EdgeValues = std::collections::HashMap<(u32, u32), f64>;
 fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, SolverError> {
     let var = elmer_core::normalize_key(ctx.variable_name().unwrap_or("AV"));
     let var = var.split_whitespace().next().unwrap_or("av").to_string();
+    edge_values_of(ctx, &var, &[3])
+}
+
+/// [`edge_dirichlet_values`] of the component `var` (`<var> {e}`) on
+/// boundary faces of the element `families`.
+fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Option<EdgeValues>, SolverError> {
     let prefix = format!("{var} {{e}}");
     let zero = |bc: &ParamMap| {
         bc.0.iter()
@@ -389,10 +401,11 @@ fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, Solv
             continue;
         }
         let el = ctx.mesh.element(b);
-        if el.etype.0 / 100 != 3 {
+        let fam = el.etype.0 / 100;
+        if !families.contains(&fam) {
             continue;
         }
-        for &[i, j] in crate::topology::edge_map(3) {
+        for &[i, j] in crate::topology::edge_map(fam) {
             let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
             let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
             map.insert((lo, hi), v);

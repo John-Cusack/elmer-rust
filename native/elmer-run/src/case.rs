@@ -1473,6 +1473,8 @@ fn run_case_meshes(
             elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
         }
     }
+    // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
+    crate::scanned_field::init_sections(&mut model.solvers)?;
     let mut sim = Simulation::new(model);
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
     for (name, m) in solver_meshes {

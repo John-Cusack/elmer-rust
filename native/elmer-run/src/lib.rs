@@ -48,6 +48,7 @@ mod flow_amr;
 mod gmsh_reader;
 mod openfoam;
 mod saveprojection;
+mod scanned_field;
 pub mod follow;
 mod energy_release;
 pub use motion::{MotionGuard, MovableMesh};
