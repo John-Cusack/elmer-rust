@@ -98,11 +98,25 @@ fn axisymmetric_cavity_matches_elmer() {
     );
 }
 
+/// The same cavity read as Cartesian 2D: the view factors of `view3d`
+/// (`elmer-viewfactors` compares them with the `ViewFactors` program); the
+/// heat flows out through the walls at 100, so the cavity ends up warmer.
 #[test]
-fn cartesian_geometry_is_refused() {
+fn cartesian_cavity_runs() {
     let mesh = SimMesh::new(read_elmer_mesh(&data("radiation"), 2));
     let mut m = model();
-    m.simulation.insert("Coordinate System", st("Cartesian"));
+    m.simulation.insert("Coordinate System", st("Cartesian 2D"));
+    let sim = run(m, &mesh).unwrap();
+    let got = norm(&sim, "temperature");
+    assert!(got.is_finite() && got > 100.0, "norm {got}");
+}
+
+#[test]
+fn closed_form_view_factors_are_refused() {
+    let mesh = SimMesh::new(read_elmer_mesh(&data("radiation"), 2));
+    let mut m = model();
+    m.simulation.insert("Coordinate System", st("Cartesian 2D"));
+    m.solvers[0].insert("Viewfactor Closed Form Integration", Value::Logical(true));
     let err = run(m, &mesh).err().expect("refused").to_string();
-    assert!(err.contains("view"), "{err}");
+    assert!(err.contains("Closed Form"), "{err}");
 }

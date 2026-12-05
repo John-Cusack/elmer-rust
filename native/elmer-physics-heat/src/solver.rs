@@ -1314,7 +1314,8 @@ impl Solver for HeatSolver {
                 if let Some(Some(dg)) = &self.diffuse {
                     if is_diffuse_gray(ctx, e) {
                         let sigma = stefan.expect("checked above");
-                        dg.assemble(ctx, &*self.basis, &*self.quad, e, &t4, newton, sigma)?;
+                        let rad = self.radiators.as_ref().and_then(Option::as_ref);
+                        dg.assemble(ctx, &*self.basis, &*self.quad, e, &t4, newton, sigma, rad)?;
                     }
                 }
             }
