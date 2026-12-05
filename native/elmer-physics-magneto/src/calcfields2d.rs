@@ -644,21 +644,23 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let nodal_fields = fields.iter().any(|f| f.nodal.is_some());
     let elemental_fields = fields.iter().any(|f| f.elem.is_some());
     // In parallel the elemental fields are local to each partition and the
-    // integrals are summed (CalcFields.F90:2700-2706); the nodal fields'
-    // projection (GlobalSol), halo elements, layer and component results
-    // are not ported there.
+    // integrals are summed (CalcFields.F90:2700-2706). The nodal fields'
+    // projection (GlobalSol, :3661-3716) is the partitioned DefaultSolve of
+    // the local mass matrix and load; `Nodal Force` is the partition's own
+    // `Gforce` column (:2471-2474), not summed over the interface. Halo
+    // elements, layer and component results are not ported there.
     if parallel {
-        if nodal_fields {
-            return Err(unsupported("nodal fields (GlobalSol) in parallel"));
-        }
         if ctx.sim.halo_elements().is_some() {
             return Err(unsupported("halo elements in parallel"));
         }
         if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
             return Err(unsupported("'Layer Electric Conductivity' in parallel"));
         }
-        if nf.any() {
-            return Err(unsupported("nodal forces in parallel"));
+        let comp_forces = ctx.sim.model.components.iter().any(|c| {
+            logical(c, "calculate magnetic force") == Some(true) || logical(c, "calculate magnetic torque") == Some(true)
+        });
+        if nf.any() && comp_forces {
+            return Err(unsupported("component forces and torques in parallel (ComponentNodalForceReduction)"));
         }
     }
 
