@@ -221,9 +221,6 @@ pub type MatcFn = dyn Fn(&str, [f64; 4]) -> Result<f64, String> + Send + Sync;
 /// non-nodal definition applies to: its own `Element`, a body's `Solver
 /// id: Element`, an equation's `Element{id}`, or (without its own) an
 /// equation `Element`.
-///
-/// Refused: boundary elements that a BC `Body Id` makes active (that
-/// changes the active set in a way not ported).
 #[derive(Clone, Default)]
 pub struct PDofsBackend {
     matc: Option<Arc<MatcFn>>,
@@ -402,15 +399,14 @@ impl PDofsBackend {
         topology: Option<Topology<'_>>,
     ) -> Result<PSetup, SolverError> {
         let model = other.model;
-        if model
-            .boundary_conditions
-            .iter()
-            .any(|bc| bc.get("body id").is_some())
-        {
-            return Err(SolverError::Unsupported(
-                "Boundary Condition: Body Id with p elements".into(),
-            ));
-        }
+        // MapBodiesAndBCs (MeshLoad.F90:448): a BC's `Body Id` is the
+        // `BodyId` of its boundary elements, which then count as elements of
+        // that body (here for Def_Dofs, the basis degree and the active set).
+        let n_bulk = mesh.n_bulk();
+        let boundary_body = |i: usize| {
+            let tag = mesh.element(ElemId((n_bulk + i) as u32)).tag;
+            model.boundary_body(tag).map_or(0, |b| b as i32)
+        };
         let mut is_active = vec![false; mesh.n_bulk() + mesh.n_boundary()];
         for &e in active {
             is_active[e.0 as usize] = true;
@@ -470,7 +466,7 @@ impl PDofsBackend {
                 body_solver_element: &|b| other.body_solver_element(b),
                 equation_activates: &|q| other.equation_activates(q),
                 active: &|e: ElemId| is_active[e.0 as usize],
-                boundary_body: &|_| 0,
+                boundary_body: &boundary_body,
                 bulk_body: &|t| model.body_of_tag(t).map_or(0, |b| b as i32),
                 matc_degree: &mut matc_degree,
                 solver_id: other.id,
