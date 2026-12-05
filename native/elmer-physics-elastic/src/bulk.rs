@@ -84,6 +84,12 @@ pub struct StressBulkInput<'a> {
     pub incompressible: bool,
     /// `Maxwell material` at this element.
     pub maxwell: Option<Maxwell<'a>>,
+    /// `LocalDisplacement`: the current iterate at the element's dofs (`nd`
+    /// of them), zero under `Elasticity Solver Linear` (ElasticSolve.F90:
+    /// 2301-2308). The force is assembled in residual form, `- dphi :
+    /// (C:eps(u) + offset) + dphi : C:eps(u)` (:4593-4624), which is the
+    /// offset alone in exact arithmetic but rounds with `u`. `None` is zero.
+    pub displacement: Option<&'a [[f64; 3]]>,
 }
 
 /// The geometric stiffness term of ElasticSolve's `LocalMatrix`
@@ -380,6 +386,9 @@ fn bulk_impl(
             return Err(StressError::Input(format!("integration point data must have {np} entries")));
         }
     }
+    if inp.displacement.is_some_and(|u| u.len() != nd) {
+        return Err(StressError::Input(format!("{nd} nodal displacements expected")));
+    }
     let mut be = BasisEval::default();
     // Reused across points and trial functions.
     let mut dstress: Vec<Tensor3> = vec![ZERO3; ndof];
@@ -541,8 +550,59 @@ fn bulk_impl(
             let resp = law.stress(dim, false, &eigen);
             for i in 0..3 {
                 for j in 0..3 {
-                    // `+ VeLoad`: the lag stress relaxed by xPhi.
-                    stress_offset[i][j] -= resp[i][j] + x_phi * lag[i][j];
+                    // ElasticSolve.F90:4268,4310: `StressOffset - Stress`, then
+                    // `- xPhi * LagStress`.
+                    stress_offset[i][j] = stress_offset[i][j] - resp[i][j] - x_phi * lag[i][j];
+                }
+            }
+        }
+
+        // ElasticSolve.F90:4317-4421 without Large Deflection (DefG = I):
+        // `Stress2` of the current iterate's strain, `xPhi`-relaxed, plus the
+        // offset; `dStress1U` the same stress without the offset.
+        let mut stress_u = ZERO3;
+        if let Some(u) = inp.displacement {
+            let mut grad = ZERO3;
+            let sum = |f: &dyn Fn(usize) -> f64| {
+                let mut acc = 0.0;
+                for k in 0..nd {
+                    acc += f(k);
+                }
+                acc
+            };
+            if axi {
+                grad[0][0] = sum(&|k| u[k][0] * db[k][0]);
+                grad[0][1] = sum(&|k| u[k][0] * db[k][1]);
+                grad[2][2] = 1.0 / r * sum(&|k| u[k][0] * bas[k]);
+                grad[1][0] = sum(&|k| u[k][1] * db[k][0]);
+                grad[1][1] = sum(&|k| u[k][1] * db[k][1]);
+            } else {
+                for a in 0..dim {
+                    for b in 0..dim {
+                        grad[a][b] = sum(&|k| u[k][a] * db[k][b]);
+                    }
+                }
+            }
+            let mut strain = ZERO3;
+            for i in 0..3 {
+                for j in 0..3 {
+                    strain[i][j] = (grad[j][i] + grad[i][j]) / 2.0;
+                }
+            }
+            stress_u = law.stress(dim, false, &strain);
+            if maxwell.is_some() {
+                for row in stress_u.iter_mut() {
+                    for v in row.iter_mut() {
+                        *v *= x_phi;
+                    }
+                }
+            }
+        }
+        let mut stress2 = stress_u;
+        if got_offset {
+            for i in 0..3 {
+                for j in 0..3 {
+                    stress2[i][j] = stress_u[i][j] + stress_offset[i][j];
                 }
             }
         }
@@ -583,15 +643,24 @@ fn bulk_impl(
         for p in 0..nd {
             for i in 0..cdim {
                 let k = cdim * p + i;
-                let offset_term = if axi {
-                    (0..3)
-                        .map(|a| (0..3).map(|b| ddefg[k][a][b] * stress_offset[a][b]).sum::<f64>())
-                        .sum::<f64>()
+                // `- DDOTPROD(dDefG, Stress1) + DDOTPROD(dDefG, dStress1U)`, or
+                // the DOT_PRODUCTs with `dBasisdx(p,:)` in cartesian coordinates.
+                let (stress_term, du_term) = if axi {
+                    let ddot = |t: &Tensor3| {
+                        let mut c = 0.0;
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                c += ddefg[k][a][b] * t[a][b];
+                            }
+                        }
+                        c
+                    };
+                    (ddot(&stress2), ddot(&stress_u))
                 } else {
-                    dot3(&db[p], &stress_offset[i])
+                    (dot3(&db[p], &stress2[i]), dot3(&db[p], &stress_u[i]))
                 };
                 out.force[k] +=
-                    (bas[p] * force[i] + pressure * db[p][i] - offset_term) * s;
+                    (bas[p] * force[i] + pressure * db[p][i] - stress_term + du_term) * s;
                 let ds = &dstress[k];
                 if !axi && gpa_ip.is_none() {
                     // The cartesian case without GPA: the same `dot3(dB(q), dS(j))
