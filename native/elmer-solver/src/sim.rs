@@ -2335,6 +2335,7 @@ impl Simulation {
         v.extend(m.body_forces.iter_mut());
         v.extend(m.initial_conditions.iter_mut());
         v.extend(m.boundary_conditions.iter_mut());
+        v.extend(m.components.iter_mut());
         v.extend(self.slots.iter_mut().map(|s| &mut s.params));
         v
     }
@@ -2675,6 +2676,12 @@ impl Simulation {
                 }
                 self.vars.set_scalar("coupled iter", i as f64);
             }
+            // MainUtils.F90:3348: `IF( GetNamespaceCheck() ) CALL
+            // ListPushNamespace('coupled '//i2s(i)//': ')` (`Additive
+            // Namespaces`, ElmerSolver.F90:437), popped after the sequence
+            // (:3512).
+            let coupled_ns = (self.model.simulation.logical("additive namespaces") == Some(true))
+                .then(|| self.push_namespace(&format!("coupled {i}: "), log));
             done.iter_mut().for_each(|d| *d = false);
             for k in 0..ns {
                 // The slot's own mesh and variable list (solver meshes).
@@ -2765,6 +2772,9 @@ impl Simulation {
                 if done.iter().all(|&d| d) {
                     break;
                 }
+            }
+            if let Some(o) = coupled_ns {
+                self.pop_namespace(o);
             }
             self.enter_mesh(0);
             if divergence_exit || done.iter().all(|&d| d) {

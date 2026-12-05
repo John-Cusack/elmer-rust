@@ -566,7 +566,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     for n in [
         "jxb",
         "winding voltage",
-        "relative permeability",
         "maxwell stress",
         "nodal joule heating",
         "harmonic loss linear",
@@ -595,10 +594,13 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         field("electric field", 3 * vdofs)
     };
     let cd = field("current density", 3 * vdofs);
+    // `MPerm`: `1/Nu(1,1)/mu0`, between the current density and the Joule
+    // heating (JXB and FWP, refused above, would come between).
+    let mperm = field("relative permeability", vdofs);
     let jh = field("joule heating", 1);
     // `Nodal Force`: the assembled load itself, not projected.
     let nf = field("nodal force", fdim);
-    let fields = [&mfd, &mfs, &vp, &ef, &cd, &jh, &nf];
+    let fields = [&mfd, &mfs, &vp, &ef, &cd, &mperm, &jh, &nf];
     if flux_linkage && !(vp.any() && cd.any()) {
         ctx.warn("CalcFields", "Calculate Flux Linkage requested but Vector Potential and/or Current Density missing!");
     }
@@ -1198,6 +1200,25 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         k += 3;
                     }
                 }
+                if mperm.any() {
+                    // s*1_dp/Nu(1,1)/mu0*Basis(p) with the complex Nu
+                    // (CalcFields.F90:2004-2014); the harmonic one takes
+                    // REAL and AIMAG of 1_dp/Nu(1,1)/mu0.
+                    use elmer_itermethods::IterScalar;
+                    let nu11 = num_complex::Complex64::new(nu_t[0][0], 0.0);
+                    if real {
+                        let x = num_complex::Complex64::new(s, 0.0).fortran_div(nu11);
+                        let x = num_complex::Complex64::new(x.re / MU0_CALCFIELDS, x.im / MU0_CALCFIELDS);
+                        force[k][p] += x.re * basis[p];
+                        k += 1;
+                    } else {
+                        let x = num_complex::Complex64::new(1.0, 0.0).fortran_div(nu11);
+                        let x = num_complex::Complex64::new(x.re / MU0_CALCFIELDS, x.im / MU0_CALCFIELDS);
+                        force[k][p] += s * x.re * basis[p];
+                        force[k + 1][p] += s * x.im * basis[p];
+                        k += 2;
+                    }
+                }
                 let coeff = if real && joule_from_current && cd.any() {
                     // J.J / sigma.
                     let mut c = 0.0;
@@ -1313,7 +1334,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             // FORCE(:,jh_k): the Joule heating column after the fields
             // before it.
             let mut jh_col = 0;
-            for f in [&mfd, &mfs, &vp, &ef, &cd] {
+            for f in [&mfd, &mfs, &vp, &ef, &cd, &mperm] {
                 if f.any() {
                     jh_col += f.m;
                 }
@@ -2762,6 +2783,9 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: thin line power", total);
     Ok(())
 }
+
+/// CalcFields' `mu0` (`SAVE :: mu0 = 1.2566370614359173e-6_dp`, :626).
+const MU0_CALCFIELDS: f64 = 1.2566370614359173e-6;
 
 /// What the bulk loop of CalcFields leaves behind for its boundary loop:
 /// `Wbase` of the last coil element, and the last active element, whose
