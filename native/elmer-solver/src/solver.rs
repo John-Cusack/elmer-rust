@@ -248,6 +248,12 @@ impl<'a> SolverCtx<'a> {
         self.sim.vars.scalar(name)
     }
 
+    /// Registers the solver's `BoundaryWaveFlux` for its `Constraint Modes
+    /// EM Wave` fluxes ([`crate::WaveFluxFn`]).
+    pub fn set_wave_flux(&mut self, f: crate::constraint_modes::WaveFluxFn) {
+        self.sim.slots[self.slot].wave_flux = Some(f);
+    }
+
     /// The solver's primary variable name, if it has one.
     pub fn variable_name(&self) -> Option<&str> {
         let id = self.sim.slots[self.slot].variable?;

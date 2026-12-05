@@ -25,10 +25,26 @@ pub fn parse_file(path: &str) -> Result<ParseResult, SifError> {
     parse_file_inner(path, true)
 }
 
+/// The `Run Control` section, read without MATC evaluation, as ElmerSolver
+/// first reads only that section
+/// (`LoadInputFile(..., ControlOnly=.TRUE.)`), before the MATC parameters
+/// `rpar` the other sections refer to exist.
+///
+/// Only the `Run Control` section is read: the reading stops at it, or at
+/// the first other section (the section has to precede `Simulation`).
+pub fn parse_control_section(path: &str) -> Result<Option<Section>, SifError> {
+    let lexer = Lexer::open(path, false)?;
+    let mut p = Parser { lexer, warnings: Vec::new(), numbering: true, check_abort: 1, control_only: true };
+    let mut sif = Sif::default();
+    p.parse_header_only(&mut sif)?;
+    p.parse_blocks(&mut sif)?;
+    Ok(sif.runs.into_iter().next().and_then(|m| m.control))
+}
+
 fn parse_file_inner(path: &str, do_eval: bool) -> Result<ParseResult, SifError> {
     let lexer = Lexer::open(path, do_eval)?;
     // Default `Check Keywords` level is Warn (ModelDescription.F90:366).
-    let mut p = Parser { lexer, warnings: Vec::new(), numbering: true, check_abort: 1 };
+    let mut p = Parser { lexer, warnings: Vec::new(), numbering: true, check_abort: 1, control_only: false };
     let mut sif = Sif::default();
     p.parse_header_only(&mut sif)?;
     p.parse_blocks(&mut sif)?;
@@ -43,6 +59,7 @@ fn parse_sections_file(path: &str, model: &mut Model, p: &mut Parser) -> Result<
         warnings: Vec::new(),
         numbering: p.numbering,
         check_abort: p.check_abort,
+        control_only: false,
     };
     // Included files have no header pass; sections append directly.
     sub.parse_one_block(model)?;
@@ -55,6 +72,8 @@ struct Parser {
     warnings: Vec<String>,
     numbering: bool,
     check_abort: i32,
+    /// [`parse_control_section`]: stop after the `Run Control` section.
+    control_only: bool,
 }
 
 impl Parser {
@@ -201,6 +220,9 @@ impl Parser {
             if text.starts_with("echo ") || text.starts_with("check ") {
                 continue;
             }
+            if self.control_only && !text.starts_with("run control") {
+                return Ok(true);
+            }
             if text == "run" {
                 return Ok(false);
             }
@@ -226,6 +248,9 @@ impl Parser {
                 // the section) adds to the list, as SectionContents does.
                 let s = model.control.get_or_insert_with(Section::default);
                 self.parse_entries("run control", s, free)?;
+                if self.control_only {
+                    return Ok(true);
+                }
             } else if text.starts_with("constants") {
                 let s = model.constants.get_or_insert_with(Section::default);
                 self.parse_entries("constants", s, free)?;
@@ -401,6 +426,7 @@ impl Parser {
                     warnings: Vec::new(),
                     numbering: self.numbering,
                     check_abort: self.check_abort,
+                    control_only: false,
                 };
                 let mut tmp = Section::default();
                 sub.parse_entries(section, &mut tmp, free_names)?;
