@@ -33,6 +33,7 @@
 
 pub mod boundary;
 pub mod bulk;
+pub mod compressible_ns;
 pub mod cylindric;
 pub mod error;
 pub mod fix_tangent;
