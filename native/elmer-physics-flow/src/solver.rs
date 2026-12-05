@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use elmer_core::{ElemId, ElementBasis, LocalSystem, MeshView, ParamMap, Params, Quadrature, Value, NO_DOF};
 use elmer_solver::sim::parse_variable_spec;
+use elmer_solver::stab::StabSource;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
@@ -374,19 +375,20 @@ fn cylindric(ctx: &SolverCtx<'_>) -> Result<Option<bool>, SolverError> {
 /// `(Element % hK, Element % StabilizationMK)` of element `e`, as the
 /// framework keeps them ([`elmer_solver::stab`]): `StabParam` with `Mesh %
 /// Stabilize`, else `ElementDiameter` and a zero `StabilizationMK`, at the
-/// coordinates and with the `UseLongEdge` of their last computation.
+/// coordinates and with the `UseLongEdge` of their last computation; zero
+/// both under `Skip Mesh Stabilization` (`AllocateElement`).
 fn element_stab(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64), SolverError> {
     let el = ctx.mesh.element(e);
-    let src = ctx
-        .element_stab_source(e)?
-        .ok_or_else(|| unsupported("Skip Mesh Stabilization (Element % hK left unset; Types.F90 not available)"))?;
-    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| src.coords[k as usize]).collect();
-    if src.stabilize {
-        let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, ctx.mesh.dim(), src.long_edge)
+    let StabSource::Computed { coords, long_edge, stabilize } = ctx.element_stab_source(e)? else {
+        return Ok((0.0, 0.0));
+    };
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| coords[k as usize]).collect();
+    if stabilize {
+        let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, ctx.mesh.dim(), long_edge)
             .map_err(|m| SolverError::fatal("StabParam", m.to_string()))?;
         Ok((hk, mk))
     } else {
-        Ok((elmer_fe::element_diameter(el.etype, &xyz, src.long_edge), 0.0))
+        Ok((elmer_fe::element_diameter(el.etype, &xyz, long_edge), 0.0))
     }
 }
 
