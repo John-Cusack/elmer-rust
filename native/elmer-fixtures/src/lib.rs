@@ -72,6 +72,7 @@ pub mod stokes_pfem;
 pub mod stokes_proj;
 pub mod tangent_force;
 pub mod time_integrate;
+pub mod time_profile;
 pub mod travelling_heater;
 pub mod tresca;
 pub mod udf;

@@ -70,6 +70,7 @@
 //! need neither.
 #![forbid(unsafe_code)]
 
+mod boundary_values;
 mod dependence;
 mod integrals;
 mod line;
@@ -78,6 +79,7 @@ mod plan;
 mod reload;
 mod scalars;
 mod timing;
+mod transient_cost;
 mod view;
 
 use std::sync::OnceLock;
@@ -86,11 +88,13 @@ use elmer_core::{ElementBasis, ParamMap, Quadrature};
 use elmer_saveio::savedata::NamesMeta;
 use elmer_solver::{Solver, SolverError, SolverRegistry};
 
+pub use boundary_values::SaveBoundaryValues;
 pub use dependence::SaveDependence;
 pub use line::SaveLine;
 pub use materials::SaveMaterials;
 pub use plan::{LinePlan, ScalarPlan};
 pub use scalars::SaveScalars;
+pub use transient_cost::{transient_cost_init, TransientCost, TRANSIENT_COST};
 
 /// `Procedure = "SaveData" "SaveScalars"`.
 pub const SAVE_SCALARS: (&str, &str) = ("SaveData", "SaveScalars");
@@ -98,6 +102,8 @@ pub const SAVE_SCALARS: (&str, &str) = ("SaveData", "SaveScalars");
 pub const SAVE_LINE: (&str, &str) = ("SaveData", "SaveLine");
 /// `Procedure = "SaveData" "SaveDependence"`.
 pub const SAVE_DEPENDENCE: (&str, &str) = ("SaveData", "SaveDependence");
+/// `Procedure = "SaveData" "SaveBoundaryValues"`.
+pub const SAVE_BOUNDARY_VALUES: (&str, &str) = ("SaveData", "SaveBoundaryValues");
 /// `Procedure = "SaveData" "SaveMaterials"`.
 pub const SAVE_MATERIALS: (&str, &str) = ("SaveData", "SaveMaterials");
 
@@ -132,14 +138,18 @@ fn names_meta() -> fn() -> NamesMeta {
 }
 
 /// Registers `("SaveData", "SaveScalars")`, `("SaveData", "SaveLine")`,
-/// `("SaveData", "SaveMaterials")`, `("SaveData", "SaveDependence")` and
-/// `("ReloadData", "ReloadSolution")`.
+/// `("SaveData", "SaveMaterials")`, `("SaveData", "SaveBoundaryValues")`,
+/// `("SaveData", "SaveDependence")`,
+/// `("ReloadData", "ReloadSolution")` and `("TransientCost",
+/// "TransientCost")`.
 pub fn register(registry: &mut SolverRegistry) {
     registry.register("ReloadData", "ReloadSolution", reload_factory);
     registry.register(SAVE_SCALARS.0, SAVE_SCALARS.1, scalars_factory);
     registry.register(SAVE_LINE.0, SAVE_LINE.1, line_factory);
     registry.register(SAVE_MATERIALS.0, SAVE_MATERIALS.1, materials_factory);
+    registry.register(SAVE_BOUNDARY_VALUES.0, SAVE_BOUNDARY_VALUES.1, |p| Ok(Box::new(SaveBoundaryValues::from_params(p)?)));
     registry.register(SAVE_DEPENDENCE.0, SAVE_DEPENDENCE.1, dependence_factory);
+    registry.register(TRANSIENT_COST.0, TRANSIENT_COST.1, transient_cost::transient_cost_factory);
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`SaveScalars`]: reads

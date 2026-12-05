@@ -522,11 +522,11 @@ fn check_body(mat: Option<&ParamMap>, _bf: Option<&ParamMap>) -> Result<(), Solv
         }
         if let Some(v) = m.string("viscosity model") {
             let v = elmer_core::normalize_key(v);
-            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "spalart-allmaras", "sst k-omega"]
+            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "k-omega", "spalart-allmaras", "sst k-omega"]
                 .contains(&v.as_str())
             {
                 return Err(unsupported(format!(
-                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, spalart-allmaras, sst k-omega)"
+                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, k-omega, spalart-allmaras, sst k-omega)"
                 )));
             }
             // Fatal in the pristine solver ("Parameter > Basis < is required").
@@ -623,6 +623,7 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             ViscosityModel::Turbulent(KeParams { cmu, v2f_ct })
         }
         "spalart-allmaras" => ViscosityModel::SpalartAllmaras,
+        "k-omega" => ViscosityModel::KOmega,
         "sst k-omega" => ViscosityModel::Sst,
         "glen" => {
             if m.get("glen enhancement factor function").is_some() {
@@ -1177,6 +1178,10 @@ impl Solver for IncompressibleNsSolver {
                             None => None,
                         };
                         Some((at("kinetic energy")?, at("kinetic dissipation")?, v2))
+                    }
+                    Some(ViscosityModel::KOmega) => {
+                        let at = |name: &str| ke_nodal(ctx, name, e).map(|v| reorder(v, el.nodes, nodes));
+                        Some((at("kinetic energy")?, at("kinetic dissipation")?, None))
                     }
                     _ => None,
                 };
