@@ -1083,7 +1083,6 @@ impl Solver for ShellSolver {
         for k in [
             "cartesian formulation",
             "mesh reparametrization",
-            "drilling dofs",
             "rotate dofs",
             "bubbles",
             "principal axes output",
@@ -1158,7 +1157,24 @@ impl Solver for ShellSolver {
             membrane_alpha: ctx.creal(&p, "membrane relaxation alpha")?.unwrap_or(0.0),
             stretch_alpha: ctx.creal(&p, "stretch relaxation alpha")?.unwrap_or(0.0),
             benchmark: !ld && flag(&p, "benchmark problem"),
+            drilling: None,
         };
+        // ShellSolver.F90:310-318, 333-334: `Drilling DOFs` and its
+        // `Drilling Stabilization Parameter` (default 1).
+        let mut opts = opts;
+        if flag(&p, "drilling dofs") {
+            ctx.warn(
+                CALLER,
+                "Drilling DOFs do not support all options and alters the meaning of all rotational DOFs/BCs",
+            );
+            if ld {
+                return Err(SolverError::fatal(
+                    CALLER,
+                    "Drilling DOFs cannot yet be combined with Large Deflection",
+                ));
+            }
+            opts.drilling = Some(ctx.creal(&p, "drilling stabilization parameter")?.unwrap_or(1.0));
+        }
         let (perm, nsize) = {
             let v = ctx
                 .primary()
@@ -1190,6 +1206,11 @@ impl Solver for ShellSolver {
             .filter(|&e| matches!(ctx.mesh.element(e).etype.0 / 100, 3 | 4))
             .collect();
         let pv = pversion(&p);
+        if opts.drilling.is_some() && (pv || !beams.is_empty()) {
+            return Err(unsupported(
+                "Drilling DOFs with p elements or beam sections (ShellLocalMatrixCartesian, BeamStiffnessMatrix)",
+            ));
+        }
         // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
         // (transient and harmonic systems are refused at init). Only the
         // lines-of-curvature shell element assembles its mass here.
