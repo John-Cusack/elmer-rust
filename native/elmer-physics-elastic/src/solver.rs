@@ -1299,6 +1299,10 @@ impl Solver for StressSolver {
                     parent_center: center,
                     np: None,
                     stride: ctx.primary().map_or(0, |f| f.dofs),
+                    // ElasticSolve.F90:1560, :2536-2537.
+                    pseudo_traction: bc
+                        .logical("pseudo-traction")
+                        .unwrap_or_else(|| ctx.params().logical("pseudo-traction") == Some(true)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match ctx.solver_dofs() {
