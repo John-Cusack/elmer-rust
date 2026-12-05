@@ -784,6 +784,9 @@ pub(crate) fn boundary_statistics(
     };
     let mut seen = vec![false; view.values.len() / view.stride.max(1)];
     let mut count = 0usize;
+    // In a partitioned run a sum counts only the nodes this rank owns
+    // (`NeighbourList(..) % Neighbours(1) == MyPE`, SaveScalars.F90:2951).
+    let owned = if find_min_max { None } else { ctx.node_owned() };
     let nb = ctx.mesh.n_bulk() as u32;
     for t in nb..nb + ctx.mesh.n_boundary() as u32 {
         let e = ElemId(t);
@@ -793,9 +796,13 @@ pub(crate) fn boundary_statistics(
         }
         for &n in ctx.mesh.element(e).nodes {
             let Some(slot) = view.slot(n as usize) else { continue };
-            if std::mem::replace(&mut seen[slot], true) {
+            if seen[slot] {
                 continue;
             }
+            if owned.is_some_and(|o| !o[n as usize]) {
+                continue;
+            }
+            seen[slot] = true;
             let val = if view.ncomp <= 1 {
                 view.at(slot, 0)
             } else {

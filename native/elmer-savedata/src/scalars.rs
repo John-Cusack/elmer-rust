@@ -61,6 +61,20 @@ fn oper_to_par_oper(oper: &str) -> &'static str {
 /// the ranks, the rest are left as each rank has them. `None`: the
 /// operator is not one of them (`bounding box` reduces each extent with
 /// its own min or max).
+/// Whether `name` is a solver's own variable with a matrix (its primary
+/// variable or `<primary> Loads`): `Var % Solver % Matrix`, whose
+/// `ParallelInfo` BoundaryStatistics asks for each node's owner.
+fn solver_variable(ctx: &SolverCtx<'_>, name: &str) -> bool {
+    let name = normalize_key(name);
+    ctx.sim.slots.iter().any(|s| {
+        s.system.is_some()
+            && s.variable.is_some_and(|id| {
+                let v = &ctx.sim.vars.by_id(id).name;
+                *v == name || format!("{v} loads") == name
+            })
+    })
+}
+
 fn count_par_oper(oper: &str) -> Option<&'static str> {
     match oper {
         "nodes" | "elements" | "dofs" | "nans" | "partition checksum" | "partition neighbours checksum" => Some("sum"),
@@ -429,6 +443,14 @@ impl SaveScalars {
                 .filter(|&m| m == "none" || ctx.sim.halo_elements().is_none() || op.oper.starts_with("partition "));
             if let (true, Some(map)) = (list.reduce, count_oper) {
                 list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
+            } else if list.reduce
+                && op.kind == OperKind::BoundaryStatistic
+                && matches!(op.oper.as_str(), "boundary sum" | "boundary dofs")
+                && solver_variable(ctx, &variable)
+            {
+                // `OperToParOperMap`: the sums over the ranks; each rank
+                // counts the nodes it owns (BoundaryStatistics).
+                list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| "sum".to_string(), normalize_key));
             } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
             }
@@ -532,6 +554,7 @@ impl SaveScalars {
                     }
                     let name = scalar_column_name(&op.oper, &variable, &ScalarScope::BcMask(mask_name.clone()));
                     list.add(&plan, ctx, &name, val, false)?;
+                    list.par_oper = None;
                 }
                 OperKind::BoundaryIntegral => {
                     let active: Vec<bool> = ctx
