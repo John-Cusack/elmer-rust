@@ -12,17 +12,36 @@
 //! factored once for the preconditioner (`mglowest: Linear System
 //! Refactorize` only for a new system).
 //!
-//! As with the algebraic preconditioner, the cycle logs nothing (the
-//! preconditioner has no logger); pmultg's and SD_pmultg's `MG Residual`
-//! lines were checked against the golden output while porting.
+//! With `Edge Basis` (Multigrid.F90:1092-1128) every row has degree 2 but
+//! those that the node numbers and the first DOF of each edge address
+//! (`NumberOfNodes + 2*(i-1)+1`, `Second Kind Basis`: the first two of
+//! three), which have degree 1.
 //!
-//! Refused: `Edge Basis`, `MG Lowest Linear Solver` other than direct, ILU
-//! or ILUT `MG Preconditioning` (the BiCGStab smoother's), `Linear System
-//! Solver = Multigrid` with p levels, and parallel runs.
+//! A complex system (`Linear System Complex`) runs the same cycle on its
+//! interleaved real form, the scaled matrix the Krylov method iterates on
+//! (`MultigridPrec`, MGPrec.F90:28, hands `GlobalMatrix` and the complex
+//! vectors as their (re, im) pairs to `MultiGridSolve`), with the complex
+//! smoothers of `MGSmooth` (Smoothers.F90:51): `cjacobi` (`ComplexJacobi`),
+//! `icsgs` (`InternalComplexSGS`) and their composite `cjacobi+isgs`, each
+//! relaxed by `MG Smoother Relaxation Factor`. The lowest level is solved
+//! by `DirectSolver` in the `mglowest:` namespace; of its keywords only the
+//! direct method reaches UMFPACK (`Linear System Scaling` is read by the
+//! MUMPS paths alone).
+//!
+//! As with the algebraic preconditioner, the cycle logs nothing (the
+//! preconditioner has no logger); pmultg's, SD_pmultg's and the
+//! VectorHelmholtz waveguides' `MG Residual` lines were checked against the
+//! golden output while porting.
+//!
+//! Refused: `MG Lowest Linear Solver` other than direct, ILU or ILUT `MG
+//! Preconditioning` (the BiCGStab smoother's), `Linear System Solver =
+//! Multigrid` with p levels, and parallel runs.
 
 use std::sync::Mutex;
 
 use elmer_core::{CsrMatrix, DirectSolver, ElemId, LinearOperator, Logger, MeshView, ParamMap, Params, NO_DOF};
+use elmer_krylov::HutiScalar;
+use num_complex::Complex64 as C;
 
 use crate::error::SolverError;
 use crate::multigrid::{e_fmt, Hierarchy, MgOptions};
@@ -36,15 +55,15 @@ const CALLER: &str = "PMGSolve";
 pub(crate) fn degrees(sim: &Simulation, ix: usize, mesh: &dyn MeshView, nrows: usize) -> Result<Vec<u32>, SolverError> {
     let slot = &sim.slots[ix];
     let p = &slot.params;
-    if p.logical("edge basis") == Some(true) {
-        return Err(SolverError::Unsupported("p-multigrid with Edge Basis".into()));
-    }
     let id = slot.variable.ok_or_else(|| SolverError::fatal("MultiGridSolve", "solver has no variable"))?;
     let dofs = sim.vars.by_id(id).dofs.max(1);
     let sd = slot
         .dofs
         .as_ref()
         .ok_or_else(|| SolverError::Unsupported("p-multigrid without p elements".into()))?;
+    if p.logical("edge basis") == Some(true) {
+        return edge_degrees(p, sd.as_ref(), mesh.n_nodes(), dofs, nrows);
+    }
     let mut degree = vec![0u32; nrows];
     let mut slots = Vec::new();
     for e in (0..mesh.n_bulk() as u32).map(ElemId) {
@@ -66,6 +85,43 @@ pub(crate) fn degrees(sim: &Simulation, ix: usize, mesh: &dyn MeshView, nrows: u
     Ok(degree)
 }
 
+/// `Degree` of the `EdgeBasis` block (Multigrid.F90:1092-1128): 2, but 1
+/// for the rows of the slots `Permutation(i)` of the first `NumberOfNodes`
+/// DOF indices and of `NumberOfNodes + 2*(i-1)+1` for each edge `i` (the
+/// first two of `NumberOfNodes + 3*(i-1)+j` with `Second Kind Basis`). The
+/// indices are taken as written, whatever the layout puts there.
+fn edge_degrees(p: &ParamMap, sd: &dyn crate::SolverDofs, n_nodes: usize, dofs: usize, nrows: usize) -> Result<Vec<u32>, SolverError> {
+    let perm = sd.perm().perm;
+    let second_kind = p.logical("second kind basis") == Some(true);
+    let mut degree = vec![2u32; nrows];
+    let mut mark = |g: usize| -> Result<(), SolverError> {
+        let j2 = *perm.get(g).ok_or_else(|| SolverError::fatal(CALLER, format!("DOF index {} beyond the permutation", g + 1)))?;
+        if j2 != NO_DOF {
+            for k in 0..dofs {
+                let r = dofs * j2 as usize + k;
+                if r >= nrows {
+                    return Err(SolverError::fatal(CALLER, format!("row {r} beyond the {nrows} rows")));
+                }
+                degree[r] = 1;
+            }
+        }
+        Ok(())
+    };
+    for i in 0..n_nodes {
+        mark(i)?;
+    }
+    for i in 0..sd.n_edges() {
+        if second_kind {
+            for j in 0..2 {
+                mark(n_nodes + 3 * i + j)?;
+            }
+        } else {
+            mark(n_nodes + 2 * i)?;
+        }
+    }
+    Ok(degree)
+}
+
 /// The p-multigrid preconditioner: the levels' matrices (coarsest first),
 /// each level's map from top rows to its own (`Matrix % Eperm`), and the
 /// factored lowest level.
@@ -74,6 +130,27 @@ pub(crate) struct PmgPrecond {
     eperm: Vec<Vec<u32>>,
     lowest: Mutex<Box<dyn DirectSolver<f64> + Send>>,
     opts: MgOptions,
+    /// The complex form of each level's matrix, for the complex smoothers.
+    cmats: Vec<Option<CsrMatrix<C>>>,
+    /// `MG Smoother Relaxation Factor`, indexed by `InvLevel`.
+    relax: Vec<f64>,
+}
+
+/// The complex smoothers of `MGSmooth`.
+const COMPLEX_SMOOTHERS: [&str; 3] = ["cjacobi", "icsgs", "cjacobi+isgs"];
+
+/// The `mglowest:` namespace over the section (`ListPushNamespace`): its
+/// keywords in place of the plain ones, with `Linear System Solver =
+/// direct`.
+pub(crate) fn lowest_params(p: &ParamMap) -> ParamMap {
+    let mut q = p.clone();
+    for (k, v) in &p.0 {
+        if let Some(rest) = k.strip_prefix("mglowest:") {
+            q.insert(rest.trim_start(), v.clone());
+        }
+    }
+    q.insert("Linear System Solver", elmer_core::Value::Str("direct".into()));
+    q
 }
 
 /// The p-multigrid preconditioner of the top matrix `a`, the lowest level
@@ -160,9 +237,27 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], mut direct: Box<dyn D
         .or_else(|| p.string("linear system iterative method"))
         .map(elmer_core::normalize_key)
         .unwrap_or_else(|| "sgs".into());
-    if !["jacobi", "sgs", "bsgs"].contains(&smoother.as_str()) {
+    let complex = COMPLEX_SMOOTHERS.contains(&smoother.as_str());
+    if !["jacobi", "sgs", "bsgs"].contains(&smoother.as_str()) && !complex {
         return Err(SolverError::Unsupported(format!("p-multigrid smoother {smoother}")));
     }
+    if complex && p.logical("linear system complex") != Some(true) {
+        return Err(SolverError::Unsupported(format!("the complex smoother {smoother} of a real system")));
+    }
+    for k in ["mg lowest smoother", "mg smoother reduction tol"] {
+        if p.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("p-multigrid with '{k}'")));
+        }
+    }
+    let relax = match p.get("mg smoother relaxation factor") {
+        None => vec![1.0],
+        Some(elmer_core::Value::Real { data, rows: 1, cols: 1 }) => data.clone(),
+        Some(_) => return Err(SolverError::Unsupported("an MG Smoother Relaxation Factor other than one constant".into())),
+    };
+    let cmats = mats
+        .iter()
+        .map(|m| if complex { crate::linsys::to_complex(m).map(Some) } else { Ok(None) })
+        .collect::<Result<Vec<_>, _>>()?;
     let opts = MgOptions {
         max_iter: p
             .integer("mg max iterations")
@@ -181,7 +276,7 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], mut direct: Box<dyn D
         smoother,
     };
     let h = Hierarchy::new(mats.into_iter().map(|m| (m, None)).collect(), None)?;
-    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts })
+    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts, cmats, relax })
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -259,7 +354,7 @@ impl PmgPrecond {
         x2: &mut [f64],
         log: &dyn Logger,
     ) -> Result<f64, SolverError> {
-        self.h.smooth(level, x, b, r, &self.opts, true)?;
+        self.smooth(level, x, b, r, true)?;
         let (here, below) = (&self.eperm[level - 1], &self.eperm[level - 2]);
         for (&k, &j) in here.iter().zip(below) {
             if j != NO_DOF {
@@ -272,7 +367,143 @@ impl PmgPrecond {
                 x[k as usize] += x2[j as usize];
             }
         }
-        self.h.smooth(level, x, b, r, &self.opts, false)
+        self.smooth(level, x, b, r, false)
+    }
+
+    /// `MGSmooth`: the complex smoothers here, the others in
+    /// [`Hierarchy::smooth`]; the residual `b - A x` is left in `r` and its
+    /// norm returned.
+    fn smooth(&self, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], pre: bool) -> Result<f64, SolverError> {
+        let Some(ac) = self.cmats[level - 1].as_ref() else {
+            return self.h.smooth(level, x, b, r, &self.opts, pre);
+        };
+        let a = &self.h.levels[level - 1].a;
+        let inv_level = (1 + self.total()).saturating_sub(level).max(1);
+        let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
+        let rounds = if pre { pick(&self.opts.pre) } else { pick(&self.opts.post) };
+        let w = self.relax[inv_level.min(self.relax.len()) - 1];
+        if rounds > 0 {
+            match self.opts.smoother.as_str() {
+                "cjacobi" => complex_jacobi(ac, x, b, r, w, rounds)?,
+                "icsgs" => internal_complex_sgs(ac, x, b, r, w, rounds)?,
+                _ => {
+                    // 'cjacobi+isgs': Jacobi, the internal SGS, Jacobi again.
+                    complex_jacobi(ac, x, b, r, w, rounds)?;
+                    internal_complex_sgs(ac, x, b, r, w, rounds)?;
+                    complex_jacobi(ac, x, b, r, w, rounds)?;
+                }
+            }
+        }
+        a.apply(x, r);
+        for (ri, bi) in r.iter_mut().zip(b) {
+            *ri = bi - *ri;
+        }
+        Ok(norm(r))
+    }
+}
+
+/// The diagonal entries of a complex matrix (`Diag(2j-1)` of its real form).
+fn complex_diag(ac: &CsrMatrix<C>) -> Result<Vec<C>, SolverError> {
+    (0..ac.nrows)
+        .map(|i| {
+            (ac.row_ptr[i]..ac.row_ptr[i + 1])
+                .find(|&k| ac.col_idx[k] as usize == i)
+                .map(|k| ac.values[k])
+                .ok_or_else(|| SolverError::fatal("MGSmooth", format!("complex row {} has no diagonal", i + 1)))
+        })
+        .collect()
+}
+
+/// The (re, im) pairs of an interleaved real vector.
+fn pairs(v: &[f64]) -> Vec<C> {
+    v.as_chunks::<2>().0.iter().map(|&[re, im]| C::new(re, im)).collect()
+}
+
+fn unpair(z: &[C], v: &mut [f64]) {
+    for (k, c) in z.iter().enumerate() {
+        v[2 * k] = c.re;
+        v[2 * k + 1] = c.im;
+    }
+}
+
+/// `ComplexJacobi(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:680): `r =
+/// (b - A x) / diag(A)` with the complex product of `MGCmv`
+/// (`CRS_ComplexMatrixVectorMultiply`) and gfortran's complex quotient
+/// (Smith's, [`HutiScalar::fdiv`]; num_complex's inherent `fdiv` is not it),
+/// then `x = x + w r`.
+fn complex_jacobi(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
+    let diag = complex_diag(ac)?;
+    let mut xc = pairs(x);
+    let bc = pairs(b);
+    let mut rc = vec![C::new(0.0, 0.0); ac.nrows];
+    for _ in 0..rounds {
+        crate::matvec::crs_complex_matrix_vector_multiply(ac, &xc, &mut rc);
+        for j in 0..ac.nrows {
+            rc[j] = HutiScalar::fdiv(bc[j] - rc[j], diag[j]);
+            xc[j] += C::new(w * rc[j].re, w * rc[j].im);
+        }
+    }
+    unpair(&xc, x);
+    unpair(&rc, r);
+    Ok(())
+}
+
+/// `InternalComplexSGS(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:915) of
+/// a serial run: a forward then a backward relaxed Gauss-Seidel sweep over
+/// the complex rows, each row's sum `SUM x(col) * a` in column order.
+fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
+    let diag = complex_diag(ac)?;
+    let mut xc = pairs(x);
+    let bc = pairs(b);
+    let mut rc = pairs(r);
+    let n = ac.nrows;
+    let row = |l: usize, xc: &mut Vec<C>, rc: &mut Vec<C>| {
+        let mut s = C::new(0.0, 0.0);
+        for k in ac.row_ptr[l]..ac.row_ptr[l + 1] {
+            s += xc[ac.col_idx[k] as usize] * ac.values[k];
+        }
+        rc[l] = HutiScalar::fdiv(bc[l] - s, diag[l]);
+        xc[l] += C::new(w * rc[l].re, w * rc[l].im);
+    };
+    for _ in 0..rounds {
+        for l in 0..n {
+            row(l, &mut xc, &mut rc);
+        }
+        for l in (0..n).rev() {
+            row(l, &mut xc, &mut rc);
+        }
+    }
+    unpair(&xc, x);
+    unpair(&rc, r);
+    Ok(())
+}
+
+/// `MultigridPrec` (MGPrec.F90:28) of a complex system: the p-multigrid
+/// cycle on the (re, im) pairs of the complex vectors, from `x = b`.
+pub(crate) struct PmgComplex(PmgPrecond);
+
+/// The p-multigrid preconditioner of a complex system whose scaled
+/// interleaved real form is `a` (`GlobalMatrix`).
+pub(crate) fn complex_preconditioner(
+    p: &ParamMap,
+    a: &CsrMatrix<f64>,
+    degree: &[u32],
+    direct: Box<dyn DirectSolver<f64> + Send>,
+) -> Result<PmgComplex, SolverError> {
+    Ok(PmgComplex(build(p, a, degree, direct)?))
+}
+
+impl elmer_core::Preconditioner<C> for PmgComplex {
+    fn apply(&self, r: &[C], z: &mut [C]) {
+        let mut v = vec![0.0; 2 * r.len()];
+        unpair(r, &mut v);
+        let mut u = v.clone();
+        if let Err(e) = self.0.solve(self.0.total(), &mut u, &v, &elmer_core::NullLogger) {
+            panic!("MultigridPrec: {e}");
+        }
+        for (k, zk) in z.iter_mut().enumerate() {
+            *zk = C::new(u[2 * k], u[2 * k + 1]);
+        }
     }
 }
 
@@ -336,5 +567,66 @@ mod tests {
         a.apply(&x, &mut r);
         let res: f64 = r.iter().zip(&b).map(|(ri, bi)| (bi - ri) * (bi - ri)).sum::<f64>().sqrt();
         assert!(res < norm(&b), "{res}");
+    }
+
+    /// A complex tridiagonal system with a dominant diagonal.
+    fn complex_system() -> (CsrMatrix<C>, Vec<f64>) {
+        let n = 5;
+        let mut a = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+        for i in 0..n {
+            for j in i.saturating_sub(1)..(i + 2).min(n) {
+                a.col_idx.push(j as u32);
+                a.values.push(if i == j { C::new(4.0, 1.0 + i as f64) } else { C::new(-1.0, 0.5) });
+            }
+            a.row_ptr.push(a.values.len());
+        }
+        let b: Vec<f64> = (0..2 * n).map(|k| 1.0 + k as f64 * 0.25).collect();
+        (a, b)
+    }
+
+    fn complex_residual(a: &CsrMatrix<C>, x: &[f64], b: &[f64]) -> f64 {
+        let ar = crate::linsys::to_interleaved(a);
+        let mut r = vec![0.0; x.len()];
+        ar.apply(x, &mut r);
+        r.iter().zip(b).map(|(ri, bi)| (bi - ri) * (bi - ri)).sum::<f64>().sqrt()
+    }
+
+    #[test]
+    fn complex_jacobi_and_sgs_converge_on_the_interleaved_system() {
+        let (a, b) = complex_system();
+        for sgs in [false, true] {
+            let mut x = vec![0.0; b.len()];
+            let mut r = vec![0.0; b.len()];
+            if sgs {
+                internal_complex_sgs(&a, &mut x, &b, &mut r, 1.0, 30).unwrap();
+            } else {
+                complex_jacobi(&a, &mut x, &b, &mut r, 1.0, 60).unwrap();
+            }
+            assert!(complex_residual(&a, &x, &b) < 1e-12 * norm(&b), "sgs {sgs}");
+        }
+    }
+
+    #[test]
+    fn one_relaxed_jacobi_round_is_a_scaled_diagonal_solve() {
+        let (a, b) = complex_system();
+        let mut x = vec![0.0; b.len()];
+        let mut r = vec![0.0; b.len()];
+        complex_jacobi(&a, &mut x, &b, &mut r, 0.5, 1).unwrap();
+        let d = complex_diag(&a).unwrap();
+        for j in 0..a.nrows {
+            let want = HutiScalar::fdiv(C::new(b[2 * j], b[2 * j + 1]), d[j]);
+            assert_eq!((x[2 * j], x[2 * j + 1]), (0.5 * want.re, 0.5 * want.im));
+        }
+    }
+
+    #[test]
+    fn the_lowest_namespace_overrides_the_plain_keys() {
+        let mut p = ParamMap::default();
+        p.insert("Linear System Scaling", elmer_core::Value::Logical(false));
+        p.insert("mglowest: Linear System Direct Method", elmer_core::Value::Str("umfpack".into()));
+        p.insert("Linear System Solver", elmer_core::Value::Str("iterative".into()));
+        let q = lowest_params(&p);
+        assert_eq!(q.string("linear system direct method"), Some("umfpack"));
+        assert_eq!(q.string("linear system solver"), Some("direct"));
     }
 }

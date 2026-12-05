@@ -7,16 +7,20 @@
 //! ```
 //!
 //! on the first-order Piola-transformed edge basis of tetrahedra
-//! (`Element = "n:0 e:1 ..."` of `_Init0`), with the Robin, magnetic
+//! (`Element = "n:0 e:1 ..."` of `_Init0`) and on the first- and
+//! second-order (`Quadratic Approximation`) bases of prisms, the latter also
+//! with `Gradient Basis Functions`, with the Robin, magnetic
 //! boundary load, surface current and absorbing conditions of
 //! `LocalMatrixBC`, and the damped preconditioning matrix (`Linear System
 //! Preconditioning Damp Coefficient`, `Mass-proportional Damping`, or
 //! `Curl-Curl Preconditioning`) that `DefaultUpdatePrec` assembles for the
 //! ILU of `A % PrecValues`.
 //!
-//! `LocalMatrixBC` assembles on `Mesh % Faces(k)`: the boundary triangle
-//! in the node order of its parent's face map (`FindMeshFaces3D`), whose
-//! edge DOFs are the parent's.
+//! `LocalMatrixBC` assembles on `Mesh % Faces(k)`: for a tetrahedron the
+//! boundary triangle in the node order of its parent's face map
+//! (`FindMeshFaces3D`), whose edge DOFs are the parent's; for a prism the
+//! mesh face (`Find_Face`) with its edges' DOFs and its own face DOFs
+//! (`-tri_face b:2 -quad_face b:4` of the second-order basis).
 //!
 //! CalcFields projects `B`, `H`, `E`, the Poynting vector, its divergence
 //! and the Joule heating onto the nodal basis (one solve per component,
@@ -30,7 +34,7 @@
 //! nonlinear iterations and the electric potential.
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
-use elmer_fe_hp::edge::edge_element_info_nodal;
+use elmer_fe_hp::edge::edge_element_info_nodal_v;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 use num_complex::Complex64 as C;
 
@@ -72,6 +76,12 @@ fn add_new(p: &mut ParamMap, key: &str, v: Value) {
     if p.get(key).is_none() {
         p.insert(key, v);
     }
+}
+
+/// `EdgeElementStyle(..., GradientVersion)`: `Gradient Basis Functions` or
+/// `Simplicial Mesh`.
+fn gradient(p: &ParamMap) -> bool {
+    p.logical("gradient basis functions") == Some(true) || p.logical("simplicial mesh") == Some(true)
 }
 
 /// `EdgeElementStyle`: (Piola, second kind, degree).
@@ -295,13 +305,17 @@ fn complex3_at(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, 
     Ok(out)
 }
 
-/// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., 1)`: the 3-point
-/// triangle and the 4-point tetrahedron on the p-reference elements.
-fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+/// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., degree)`
+/// (Integration.F90:3358): on the p-reference elements the 3-point
+/// triangle (6 points of degree 2), the 9-point quadrilateral, the 4-point
+/// tetrahedron and `GaussPointsWedge2(6, 3)` for the prism. The
+/// second-order tetrahedron is refused.
+fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     match code {
-        303 => {
-            let mut p = elmer_fe::quadrature::gauss_points_triangle(3).map_err(fatal)?;
+        303 | 706 => {
+            let np = if code == 706 || degree == 2 { 6 } else { 3 };
+            let mut p = elmer_fe::quadrature::gauss_points_triangle(np).map_err(fatal)?;
             let sqrt3 = 3.0f64.sqrt();
             for i in 0..p.len() {
                 let (uq, vq, sq) = (p.u[i], p.v[i], p.s[i]);
@@ -309,9 +323,25 @@ fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
                 p.v[i] = sqrt3 * vq;
                 p.s[i] = sqrt3 * 2.0 * sq;
             }
-            Ok(p)
+            if code == 303 {
+                return Ok(p);
+            }
+            // GaussPointsWedge2(6, 3, PReferenceElement=.TRUE.): the
+            // triangle's points outer, the segment's inner.
+            let seg = elmer_fe::quadrature::gauss_points(ElementType(202), Some(3)).map_err(fatal)?;
+            let mut w = elmer_fe::quadrature::GaussRule { u: Vec::new(), v: Vec::new(), w: Vec::new(), s: Vec::new() };
+            for i in 0..p.len() {
+                for j in 0..seg.len() {
+                    w.u.push(p.u[i]);
+                    w.v.push(p.v[i]);
+                    w.w.push(seg.u[j]);
+                    w.s.push(p.s[i] * seg.s[j]);
+                }
+            }
+            Ok(w)
         }
-        504 => {
+        404 => elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(fatal),
+        504 if degree == 1 => {
             let mut p = elmer_fe::quadrature::gauss_points_tetra(4).map_err(fatal)?;
             for i in 0..p.len() {
                 let (uq, vq, wq, sq) = (p.u[i], p.v[i], p.w[i], p.s[i]);
@@ -326,8 +356,9 @@ fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     }
 }
 
-/// `ElementInfo(..., EdgeBasis, RotBasis, USolver)` of the first-order
-/// Piola basis: the edge basis, its curl, the nodal basis and `detJ`.
+/// `ElementInfo(..., EdgeBasis, RotBasis, USolver)` of the Piola basis of
+/// the solver's degree (`GradientVersion` with `Gradient Basis
+/// Functions`): the edge basis, its curl, the nodal basis and `detJ`.
 struct Point {
     w: Vec<[f64; 3]>,
     curl: Vec<[f64; 3]>,
@@ -335,9 +366,10 @@ struct Point {
     det: f64,
 }
 
-fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3]) -> Result<Point, SolverError> {
+fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3], b: Basis) -> Result<Point, SolverError> {
     let gindex: Vec<i64> = nodes.iter().map(|&k| k as i64 + 1).collect();
-    let (ev, basis, _) = edge_element_info_nodal(ElementType(code), xyz, &gindex, uvw, 1, 3).map_err(|m| SolverError::fatal(CALLER, m))?;
+    let (ev, basis, _) =
+        edge_element_info_nodal_v(ElementType(code), xyz, &gindex, uvw, b.degree, b.gradient, 3).map_err(|m| SolverError::fatal(CALLER, m))?;
     Ok(Point { w: ev.edge[..ev.dofs].to_vec(), curl: ev.curl[..ev.dofs].to_vec(), basis, det: ev.det })
 }
 
@@ -394,8 +426,16 @@ fn face_of(ctx: &SolverCtx<'_>, b: ElemId) -> Option<(ElemId, Vec<u32>)> {
     })
 }
 
+/// The edge basis: `EdgeElementStyle`'s degree and `GradientVersion`.
+#[derive(Clone, Copy)]
+struct Basis {
+    degree: u8,
+    gradient: bool,
+}
+
 /// The solver's options.
 struct Opts {
+    basis: Basis,
     omega: f64,
     mu0inv: f64,
     eps0: f64,
@@ -416,7 +456,7 @@ const REFUSED_SOLVER: &[&str] = &[
     "calculate s matrix",
     "constraint modes analysis",
     "second kind basis",
-    "quadratic approximation",
+    "cubic approximation",
 ];
 
 const REFUSED_BC: &[&str] = &[
@@ -503,7 +543,9 @@ impl Solver for VectorHelmholtz {
         let first = active.first().copied().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
         let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Harmonic wave equation requires angular frequency!"))?;
+        let (_, _, degree) = style(&sp);
         let o = Opts {
+            basis: Basis { degree, gradient: gradient(&sp) },
             omega,
             mu0inv,
             eps0,
@@ -533,16 +575,20 @@ impl Solver for VectorHelmholtz {
             let Some(bc) = ctx.bc_params(b).cloned() else { continue };
             match ctx.mesh.element(b).etype.0 / 100 {
                 1 => continue,
-                3 => {}
+                3 | 4 => {}
                 c => return Err(unsupported(format!("boundary conditions on elements of family {c}"))),
             }
-            let Some((parent, fnodes)) = face_of(ctx, b) else {
-                return Err(unsupported(format!("boundary element {} outside the tetrahedra", b.0)));
+            let face = match face_of(ctx, b) {
+                Some((parent, fnodes)) => Some((parent, fnodes, None)),
+                None => prism_face(ctx, b, o.basis)?.map(|(p, f, s)| (p, f, Some(s))),
+            };
+            let Some((parent, fnodes, slots)) = face else {
+                return Err(unsupported(format!("boundary element {} outside the tetrahedra and prisms", b.0)));
             };
             if !active_set.contains(&parent.0) {
                 continue;
             }
-            local_matrix_bc(ctx, &bc, b, parent, &fnodes, &o)?;
+            local_matrix_bc(ctx, &bc, b, parent, &fnodes, slots, &o)?;
         }
         ctx.default_finish_boundary_assembly()?;
         ctx.default_dirichlet()?;
@@ -560,7 +606,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
     let (material, body_force) = (bp.material, bp.body_force);
-    let rule = rule(code)?;
+    let rule = rule(code, o.basis.degree)?;
     let zero = C::new(0.0, 0.0);
     let mut stiff = vec![zero; nd * nd];
     let mut mass = vec![zero; nd * nd];
@@ -568,7 +614,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let mut force = vec![zero; nd];
     let im = C::new(0.0, 1.0);
     for t in 0..rule.len() {
-        let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]], o.basis)?;
         if pt.w.len() != nd {
             return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", pt.w.len())));
         }
@@ -637,11 +683,97 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     Ok((to_real(&stiff, &force, nd), prec))
 }
 
-/// `LocalMatrixBC` on the face of boundary triangle `b` (`fnodes`, in the
-/// face's order) of tetrahedron `parent`, glued at the parent's edge DOFs.
-fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: ElemId, fnodes: &[u32], o: &Opts) -> Result<(), SolverError> {
+/// A prism's boundary face: the parent, the face's nodes and its DOF slots.
+type PrismFace = (ElemId, Vec<u32>, Vec<u32>);
+
+/// `Find_Face(Mesh, Parent, Element)` of boundary element `b` whose parent
+/// is a prism: the parent, the mesh face's nodes and the face's DOF slots
+/// (`GetElementDOFs` of `Mesh % Faces(k)`: each of `Face % EdgeIndexes`'
+/// edge DOFs, then the face's own), read off the parent's slots, which
+/// hold the edges, then the faces, then the bubbles. `None` when `b` lies
+/// on no prism.
+fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<PrismFace>, SolverError> {
+    let el = ctx.mesh.element(b);
+    let nb = ctx.mesh.n_bulk();
+    // Find_Face's parent: Left, else Right.
+    let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else {
+        return Ok(None);
+    };
+    if ctx.mesh.element(parent).etype.0 != 706 {
+        return Ok(None);
+    }
+    let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DOF layout"))?;
+    let (Some((fnodes, fedges)), Some(pedges), Some(pfaces)) =
+        (dofs.boundary_face(b), dofs.element_edges(parent), dofs.element_faces(parent))
+    else {
+        return Err(SolverError::fatal(CALLER, format!("boundary element {} has no mesh face", b.0)));
+    };
+    let mut pslots = Vec::new();
+    dofs.element_slots(parent, &mut pslots);
+    // `-tri_face b:2 -quad_face b:4` of degree 2; `-quad_face b:2` of
+    // degree 1.
+    let edofs = basis.degree as usize;
+    let face_dofs = |n: usize| match (basis.degree, n) {
+        (2, 3) => 2,
+        (2, _) => 4,
+        (_, 3) => 0,
+        _ => 2,
+    };
+    let mut slots = Vec::new();
+    let fmap = edge_map(fnodes.len() as u16);
+    for (j, g) in fedges.iter().enumerate() {
+        let l = pedges
+            .iter()
+            .position(|(k, _)| k == g)
+            .ok_or_else(|| SolverError::fatal(CALLER, "a face edge outside its parent"))?;
+        // Face % EdgeIndexes(j) joins the face's nodes of its edge map.
+        let [a, c] = fmap[j];
+        let mut en = pedges[l].1;
+        en.sort_unstable();
+        let mut fe = [fnodes[a], fnodes[c]];
+        fe.sort_unstable();
+        if en != fe {
+            return Err(SolverError::fatal(CALLER, "the face's edges are not in its edge map order"));
+        }
+        slots.extend_from_slice(&pslots[edofs * l..edofs * (l + 1)]);
+    }
+    let mut want = fnodes.clone();
+    want.sort_unstable();
+    let mut off = edofs * pedges.len();
+    let mut found = false;
+    for (_, nodes) in &pfaces {
+        let mut have = nodes.clone();
+        have.sort_unstable();
+        let k = face_dofs(nodes.len());
+        if have == want {
+            slots.extend_from_slice(&pslots[off..off + k]);
+            found = true;
+            break;
+        }
+        off += k;
+    }
+    if !found {
+        return Err(SolverError::fatal(CALLER, "a boundary face outside its parent"));
+    }
+    Ok(Some((parent, fnodes, slots)))
+}
+
+/// `LocalMatrixBC` on the face of boundary element `b` (`fnodes`, in the
+/// face's order) of `parent`: a tetrahedron's triangle glued at the
+/// parent's edge DOFs, or a prism's face at `slots`.
+#[allow(clippy::too_many_arguments)]
+fn local_matrix_bc(
+    ctx: &mut SolverCtx<'_>,
+    bc: &ParamMap,
+    b: ElemId,
+    parent: ElemId,
+    fnodes: &[u32],
+    face_slots: Option<Vec<u32>>,
+    o: &Opts,
+) -> Result<(), SolverError> {
     let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-    let rule = rule(303)?;
+    let code = if fnodes.len() == 4 { 404 } else { 303 };
+    let rule = rule(code, o.basis.degree)?;
     let pmat = ctx.body_params(parent).and_then(|bp| bp.material).cloned();
     let constant = |m: &ParamMap, k: &str| -> Result<Option<C>, SolverError> {
         let one = |k: &str| -> Result<Option<f64>, SolverError> {
@@ -665,12 +797,18 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
     let muinv = mur * o.mu0inv;
     let im = C::new(0.0, 1.0);
     let zero = C::new(0.0, 0.0);
-    let nd = 3;
+    let nd = match &face_slots {
+        Some(s) => s.len(),
+        None => 3,
+    };
     let mut stiff = vec![zero; nd * nd];
     let mut force = vec![zero; nd];
     let mut update = false;
     for t in 0..rule.len() {
-        let pt = point(303, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point(code, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]], o.basis)?;
+        if pt.w.len() != nd {
+            return Err(SolverError::fatal(CALLER, format!("{nd} face DOFs for {} edge basis functions", pt.w.len())));
+        }
         let weight = pt.det * rule.s[t];
         let (bcoef, l) = if absorb {
             (im * o.rob0 * (epsr / mur).sqrt(), [zero; 3])
@@ -697,7 +835,25 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
     if !update {
         return Ok(());
     }
-    // The face's edges at the parent's edge DOFs.
+    let slots = match face_slots {
+        Some(s) => s,
+        None => tetra_face_slots(ctx, parent, fnodes, nd)?,
+    };
+    if let Some(damp) = o.prec {
+        let p: Vec<C> = if o.mass_proportional || o.curl_curl_prec {
+            stiff.clone()
+        } else {
+            stiff.iter().map(|&s| damp * s + s).collect()
+        };
+        ctx.update_global_prec(&to_real(&p, &vec![zero; nd], nd), &slots)?;
+    }
+    ctx.update_global_equations(&to_real(&stiff, &force, nd), &slots)?;
+    Ok(())
+}
+
+/// The slots of a tetrahedron's boundary triangle: the face's edges at the
+/// parent's edge DOFs.
+fn tetra_face_slots(ctx: &SolverCtx<'_>, parent: ElemId, fnodes: &[u32], nd: usize) -> Result<Vec<u32>, SolverError> {
     let pnodes = ctx.mesh.element(parent).nodes.to_vec();
     let mut pslots = Vec::new();
     ctx.element_slots(parent, &mut pslots);
@@ -711,16 +867,7 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
             .ok_or_else(|| SolverError::fatal(CALLER, "a face edge outside its parent"))?;
         slots.push(pslots[l]);
     }
-    if let Some(damp) = o.prec {
-        let p: Vec<C> = if o.mass_proportional || o.curl_curl_prec {
-            stiff.clone()
-        } else {
-            stiff.iter().map(|&s| damp * s + s).collect()
-        };
-        ctx.update_global_prec(&to_real(&p, &vec![zero; nd], nd), &slots)?;
-    }
-    ctx.update_global_equations(&to_real(&stiff, &force, nd), &slots)?;
-    Ok(())
+    Ok(slots)
 }
 
 struct CalcFields;
@@ -750,9 +897,11 @@ impl Solver for CalcFields {
             }
         }
         let (piola, second, degree) = style(&psp);
-        if !piola || second || degree != 1 || with_ndofs(&psp) {
-            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first-order Piola basis")));
+        if !piola || second || degree > 2 || with_ndofs(&psp) {
+            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first- and second-order Piola bases")));
         }
+        // ElementInfo(..., USolver = pSolver): the primary solver's style.
+        let basis = Basis { degree, gradient: gradient(&psp) };
         let pix = ctx
             .sim
             .slots
@@ -830,11 +979,11 @@ impl Solver for CalcFields {
                 .collect();
             let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALC_CALLER, format!("element {} has no body", e.0)))?;
             let (material, body_force) = (bp.material, bp.body_force);
-            let rule = rule(code)?;
+            let rule = rule(code, basis.degree)?;
             let mut mass = vec![0.0; n * n];
             let mut force = vec![vec![0.0; n]; nf.max(1)];
             for t in 0..rule.len() {
-                let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+                let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]], basis)?;
                 let nd = pt.w.len().min(sol.len());
                 let mut b = [zero; 3];
                 let mut ef = [zero; 3];
