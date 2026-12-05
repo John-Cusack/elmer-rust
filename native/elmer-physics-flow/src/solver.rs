@@ -1215,9 +1215,6 @@ impl Solver for FlowSolver {
                     self.compute_free = true;
                 }
                 if self.compute_free && p.logical("internal move boundary").unwrap_or(true) {
-                    if cyl {
-                        return Err(unsupported("free surface in Cylindric Symmetric or Axi Symmetric coordinates"));
-                    }
                     let relax = ctx.creal(&p, "free surface relaxation factor")?.unwrap_or(1.0);
                     crate::free_surface::move_boundary(ctx, relax, basis, quad)?;
                 }

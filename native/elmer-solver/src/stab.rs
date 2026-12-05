@@ -14,8 +14,11 @@
 //!   the moved nodes, without `UseLongEdge`, for each bulk element none of
 //!   whose nodes is outside `Perm`: MeshSolve's mesh update and
 //!   `DefaultInitialize`'s `Displace Mesh At Init`.
-//! - Any other move (the mesh mappers, StressSolve's `Displace Mesh`, a
-//!   free surface) leaves them as they were.
+//! - `MoveBoundary` (FreeSurface.F90:770-782) calls `StabParam( Element,
+//!   ElementNodes, n, mK, hK )` on every bulk element at the moved nodes,
+//!   without `UseLongEdge`, whether or not `Mesh % Stabilize`.
+//! - Any other move (the mesh mappers, StressSolve's `Displace Mesh`)
+//!   leaves them as they were.
 //!
 //! The values are functions of the coordinates and the flags they were
 //! computed from, and `StabParam` lives in `elmer-fe`, which this crate does
@@ -48,8 +51,9 @@ pub enum StabSource<'a> {
     },
 }
 
-/// The node coordinates and `UseLongEdge` of one computation.
-type Computed = (Arc<[[f64; 3]]>, bool);
+/// The node coordinates, `UseLongEdge` and whether `StabParam` ran
+/// whatever `Mesh % Stabilize` (`MoveBoundary`) of one computation.
+type Computed = (Arc<[[f64; 3]]>, bool, bool);
 
 /// The per-element stabilization parameters of one mesh.
 #[derive(Clone, Default)]
@@ -78,15 +82,27 @@ impl MeshStab {
             let nodes = mesh.element(ElemId(e as u32)).nodes;
             let outside = perm.is_some_and(|p| nodes.iter().any(|&k| p.get(k as usize).is_none_or(|&s| s == NO_DOF)));
             if !outside {
-                *slot = Some((coords.clone(), false));
+                *slot = Some((coords.clone(), false, false));
             }
+        }
+    }
+
+    /// `MoveBoundary`'s `StabParam` of every bulk element at the mesh's
+    /// current coordinates, without `UseLongEdge`.
+    pub(crate) fn free_surface_moved(&mut self, mesh: &dyn MeshView) {
+        let coords = coords_of(mesh);
+        let n = mesh.n_bulk().min(self.elems.len());
+        for slot in self.elems.iter_mut().take(n) {
+            *slot = Some((coords.clone(), false, true));
         }
     }
 
     /// `None` for an element number beyond the mesh.
     pub(crate) fn source(&self, e: ElemId) -> Option<StabSource<'_>> {
         Some(match self.elems.get(e.0 as usize)? {
-            Some((coords, long_edge)) => StabSource::Computed { coords, long_edge: *long_edge, stabilize: self.stabilize },
+            Some((coords, long_edge, forced)) => {
+                StabSource::Computed { coords, long_edge: *long_edge, stabilize: self.stabilize || *forced }
+            }
             None => StabSource::Unset,
         })
     }
@@ -120,7 +136,14 @@ impl Simulation {
         }
         let long_edge = sim.logical("stabilization use longest element edge") == Some(true);
         let coords = coords_of(mesh);
-        Ok(MeshStab { stabilize, elems: vec![Some((coords, long_edge)); n] })
+        Ok(MeshStab { stabilize, elems: vec![Some((coords, long_edge, false)); n] })
+    }
+
+    /// [`MeshStab::free_surface_moved`] of mesh `m`.
+    pub(crate) fn stab_free_surface(&mut self, m: usize, mesh: &dyn MeshView) {
+        if let Some(s) = self.stab.get_mut(m) {
+            s.free_surface_moved(mesh);
+        }
     }
 
     /// [`MeshStab::displaced`] of mesh `m`.
@@ -136,10 +159,10 @@ mod tests {
     use super::*;
     use elmer_core::{ElementRef, ElementType};
 
-    /// Two line elements 0-1 and 1-2 on the nodes `x`.
-    struct Lines(Vec<[f64; 3]>);
+    /// Two line elements 0-1 and 1-2 on movable nodes.
+    struct Line(Vec<[f64; 3]>);
     const ELEMS: [[u32; 2]; 2] = [[0, 1], [1, 2]];
-    impl MeshView for Lines {
+    impl MeshView for Line {
         fn dim(&self) -> usize {
             1
         }
@@ -150,7 +173,7 @@ mod tests {
             self.0[n as usize]
         }
         fn n_bulk(&self) -> usize {
-            ELEMS.len()
+            2
         }
         fn n_boundary(&self) -> usize {
             0
@@ -160,25 +183,55 @@ mod tests {
         }
     }
 
+    fn at(s: &MeshStab, e: u32) -> Option<(Vec<[f64; 3]>, bool)> {
+        match s.source(ElemId(e))? {
+            StabSource::Unset => None,
+            StabSource::Computed { coords, long_edge, .. } => Some((coords.to_vec(), long_edge)),
+        }
+    }
+
     #[test]
-    fn displace_mesh_recomputes_only_elements_inside_perm() {
-        let mesh = Lines(vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
-        let at_load: Arc<[[f64; 3]]> = coords_of(&mesh);
-        let mut stab = MeshStab { stabilize: true, elems: vec![Some((at_load.clone(), true)); 2] };
-        let moved = Lines(vec![[0.0; 3], [1.5, 0.0, 0.0], [2.0, 0.0, 0.0]]);
-        // Node 2 has no slot: element 1 keeps its load-time values, element
-        // 0 takes the moved nodes, without UseLongEdge.
-        stab.displaced(&moved, Some(&[0, 1, NO_DOF]));
-        let Some(StabSource::Computed { coords, long_edge, stabilize }) = stab.source(ElemId(0)) else { panic!() };
-        assert_eq!((coords[1], long_edge, stabilize), ([1.5, 0.0, 0.0], false, true));
-        let Some(StabSource::Computed { coords, long_edge, .. }) = stab.source(ElemId(1)) else { panic!() };
-        assert_eq!((coords[1], long_edge), ([1.0, 0.0, 0.0], true));
-        // Every node: both recomputed.
-        stab.displaced(&moved, None);
-        let Some(StabSource::Computed { coords, .. }) = stab.source(ElemId(1)) else { panic!() };
-        assert_eq!(coords[1], [1.5, 0.0, 0.0]);
-        // Skip Mesh Stabilization: none to recompute from.
-        let skipped = MeshStab { stabilize: true, elems: vec![None; 2] };
-        assert!(matches!(skipped.source(ElemId(0)), Some(StabSource::Unset)));
+    fn displace_mesh_recomputes_only_elements_all_of_whose_nodes_move() {
+        let x0 = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let mut mesh = Line(x0.clone());
+        let mut s = MeshStab { stabilize: true, elems: vec![Some((x0.clone().into(), true, false)); 2] };
+        // A move without DisplaceMesh's recomputation keeps the load values.
+        mesh.0[1][0] = 1.5;
+        assert_eq!(at(&s, 0), Some((x0.clone(), true)));
+        // DisplaceMesh(+1) over nodes 1 and 2: element 0 has node 0 outside
+        // the Perm and keeps them; element 1 is recomputed, without
+        // UseLongEdge.
+        let perm = [NO_DOF, 0, 1];
+        s.displaced(&mesh, Some(&perm));
+        assert_eq!(at(&s, 0), Some((x0.clone(), true)));
+        assert_eq!(at(&s, 1), Some((mesh.0.clone(), false)));
+        // With every node: both.
+        s.displaced(&mesh, None);
+        assert_eq!(at(&s, 0), Some((mesh.0.clone(), false)));
+    }
+
+    #[test]
+    fn skip_mesh_stabilization_leaves_elements_unset_until_displace_mesh() {
+        let mesh = Line(vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let mut s = MeshStab { stabilize: false, elems: vec![None; 2] };
+        assert!(matches!(s.source(ElemId(0)), Some(StabSource::Unset)));
+        assert!(s.source(ElemId(2)).is_none());
+        s.displaced(&mesh, None);
+        assert_eq!(at(&s, 1), Some((mesh.0.clone(), false)));
+    }
+
+    #[test]
+    fn move_boundary_recomputes_every_bulk_element_with_stab_param() {
+        let x0 = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let mut mesh = Line(x0.clone());
+        let mut s = MeshStab { stabilize: false, elems: vec![Some((x0.clone().into(), true, false)); 2] };
+        mesh.0[2][0] = 2.5;
+        s.free_surface_moved(&mesh);
+        // Every bulk element at the moved nodes, without UseLongEdge, and
+        // StabParam whatever Mesh % Stabilize.
+        for e in 0..2 {
+            assert_eq!(at(&s, e), Some((mesh.0.clone(), false)));
+            assert!(matches!(s.source(ElemId(e)), Some(StabSource::Computed { stabilize: true, .. })));
+        }
     }
 }

@@ -233,6 +233,13 @@ impl<'a> SolverCtx<'a> {
         self.sim.stab_displaced(m, self.mesh, perm);
     }
 
+    /// `MoveBoundary`'s `StabParam` on every bulk element of the solver's
+    /// mesh after the caller moved the nodes ([`crate::stab`]).
+    pub fn stab_after_free_surface(&mut self) {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        self.sim.stab_free_surface(m, self.mesh);
+    }
+
     pub fn primary(&self) -> Option<FieldRef<'_>> {
         let id = self.sim.slots[self.slot].variable?;
         Some(self.sim.vars.by_id(id).field_ref())
