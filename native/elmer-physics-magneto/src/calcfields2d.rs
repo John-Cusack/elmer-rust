@@ -25,9 +25,15 @@
 //! solution (CalcFields.F90:1151-1156, 1592-1600, 1663-1666), and its thin
 //! lines give `res: thin line power` (CalcFields.F90:2958-3070).
 //!
+//! Coil components of a circuit: a transient nodal 2D target, and a 3D
+//! edge-element one, harmonic (massive coils and foil windings) or
+//! transient (massive, stranded and foil winding coils), whose `E` takes
+//! the circuit voltages (`- localV grad W`) or currents (`I N_j w /
+//! sigma`) from the Lagrange multiplier.
+//!
 //! Refused rather than skipped: the other `Calculate *` fields (field
-//! strength, JxB, Maxwell stress, losses, winding voltage, permeability,
-//! nodal forces and heating, flux linkage), coils and circuits, velocities,
+//! strength, JxB, Maxwell stress, winding voltage, permeability, nodal
+//! forces and heating), other coils, velocities,
 //! tensor conductivities, transient targets other than the Piola one, eigen
 //! targets, `Vtu Style`, the
 //! elemental modes, DG averaging, a constant mass matrix and parallel runs.
@@ -459,8 +465,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     // harmonic edge-element one (below).
     let has_coils = m.components.iter().any(|c| c.get("coil type").is_some());
     let harmonic_edge = t.hcurl && t.vdofs == 2 && !transient;
-    if has_coils && !(transient && !t.hcurl) && !harmonic_edge {
-        return Err(unsupported("coil components outside a transient nodal 2D or a harmonic edge-element target"));
+    let transient_edge = t.hcurl && t.vdofs != 2 && transient;
+    if has_coils && !(transient && !t.hcurl) && !harmonic_edge && !transient_edge {
+        return Err(unsupported("coil components outside a transient nodal 2D, a harmonic or a transient edge-element target"));
     }
     // LossEstimation (CalcFields.F90:982-1012): without loss coefficients
     // in the materials only the Joule loss by bodies.
@@ -875,8 +882,46 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if lorentz && !matches!(edge, Some(EdgeTarget::Whitney(..))) {
             return Err(unsupported("velocity body forces without the lowest-order edge basis"));
         }
-        // A coil of a harmonic edge-element target (CalcFields.F90:1472-1545).
-        let hcoil = if harmonic_edge && has_coils { harmonic_coil(ctx, e, lagrange.as_deref())? } else { None };
+        // A coil of a harmonic (CalcFields.F90:1472-1545) or a transient
+        // (:1592-1650) edge-element target.
+        let hcoil = if harmonic_edge && has_coils {
+            harmonic_coil(ctx, e, lagrange.as_deref(), &c_re, &c_im)?
+        } else if transient_edge && has_coils {
+            if matches!(edge, Some(EdgeTarget::Piola(_))) {
+                return Err(unsupported("coil components of a Piola edge-element target"));
+            }
+            // A massive coil's or a foil winding's E reads `Wbase`, which
+            // `Coil Use W Vector` leaves unread.
+            if let Some(cp) = crate::circuits::component_params(ctx, e)? {
+                let ct = cp.string("coil type").map(elmer_core::normalize_key);
+                if logical(cp, "coil use w vector") == Some(true) && ct.as_deref() != Some("stranded") {
+                    return Err(unsupported("'Coil Use W Vector' outside a stranded coil of a transient edge-element target"));
+                }
+            }
+            match real_e.as_ref().map(|r| &r.coil) {
+                None | Some(None) => None,
+                Some(Some(CoilE::Massive { v })) => Some(EdgeCoil { v: [*v, 0.0], wbase: w_potential_base(ctx, e)?, stranded: None, foil: None }),
+                Some(Some(CoilE::Foil { v, thickness, alpha: _ })) => {
+                    let v = v.iter().map(|&(x, vf)| ([x, 0.0], vf)).collect();
+                    let foil = foil_edge(ctx, e, cp_of(ctx, e)?, v, *thickness, &c_re, &c_im, false)?;
+                    Some(EdgeCoil { v: [0.0; 2], wbase: w_potential_base(ctx, e)?, stranded: None, foil: Some(foil) })
+                }
+                Some(Some(CoilE::Stranded { current, n_j })) => {
+                    if c_tensor.is_some() {
+                        return Err(unsupported("a tensor conductivity in a stranded coil of a transient edge-element target"));
+                    }
+                    let wvec = stranded_wvec(ctx, e)?;
+                    let wbase = if wvec.is_some() { Vec::new() } else { w_potential_base(ctx, e)? };
+                    let stranded = StrandedE { current: *current, n_j: *n_j, wvec, c33: c_re.clone() };
+                    Some(EdgeCoil { v: [0.0; 2], wbase, stranded: Some(stranded), foil: None })
+                }
+            }
+        } else {
+            None
+        };
+        if c_tensor.is_some() && hcoil.as_ref().is_some_and(|h| h.foil.is_some()) {
+            return Err(unsupported("a tensor conductivity in a 3D foil winding"));
+        }
         let (ips, np) = match &edge {
             None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
             Some(EdgeTarget::Whitney(case, lay)) => {
@@ -954,8 +999,21 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                 }
             }
-            // GetElectricConductivityTensor: a foil winding's Tcoef(1,1) = 0.
-            if real_e.as_ref().is_some_and(|r| matches!(coil_kind(&r.coil), Some("foil winding"))) {
+            // GetElectricConductivityTensor: a foil winding's Tcoef(1,1) = 0;
+            // in 3D the nodal tensors are then turned by RotM.
+            if let Some(f) = hcoil.as_ref().and_then(|h| h.foil.as_ref()) {
+                for k in 0..3 {
+                    for l in 0..3 {
+                        let (mut v, mut w) = (0.0, 0.0);
+                        for ((t, ti), b) in f.tensor.iter().zip(&f.tensor_im).zip(basis) {
+                            v += t[k][l] * b;
+                            w += ti[k][l] * b;
+                        }
+                        cmat_re[k][l] = v;
+                        cmat_im[k][l] = w;
+                    }
+                }
+            } else if real_e.as_ref().is_some_and(|r| matches!(coil_kind(&r.coil), Some("foil winding"))) {
                 cmat_re[0][0] = 0.0;
                 cmat_im[0][0] = 0.0;
             }
@@ -1564,22 +1622,129 @@ fn loss_output(ctx: &mut SolverCtx<'_>, body_loss: &[f64]) -> Result<(), SolverE
 /// (CalcFields.F90:1200-1230, 1512-1520): `localV` (the circuit voltage
 /// times `Circuit Equation Voltage Factor`, real and imaginary) and
 /// `GetWPotential(Wbase)`.
-struct HarmonicCoil {
+struct EdgeCoil {
     v: [f64; 2],
     wbase: Vec<f64>,
+    /// A stranded coil of a transient target.
+    stranded: Option<StrandedE>,
+    /// A foil winding of a transient target.
+    foil: Option<FoilE>,
+}
+
+/// A foil winding of a transient edge-element target (CalcFields.F90:
+/// 1290-1325, 1637-1646): the voltage dofs (value, voltage factor), `Coil
+/// Thickness`, `Alpha` and the nodal conductivity turned by `RotM`.
+struct FoilE {
+    v: Vec<([f64; 2], f64)>,
+    thickness: f64,
+    alpha: Vec<f64>,
+    tensor: Vec<[[f64; 3]; 3]>,
+    tensor_im: Vec<[[f64; 3]; 3]>,
+    /// The W vector at the nodes with `Coil Use W Vector` (harmonic only).
+    wvec: Option<Option<Vec<[f64; 3]>>>,
+}
+
+/// A foil winding's `localV` (CalcFields.F90:1527-1535, 1637-1640) at the
+/// point of `basis`.
+fn foil_local_v(f: &FoilE, basis: &[f64]) -> [f64; 2] {
+    let mut a = 0.0;
+    for (x, b) in f.alpha.iter().zip(basis) {
+        a += x * b;
+    }
+    let la = f.thickness * a;
+    let mut lv = [0.0; 2];
+    for (k, (x, vf)) in f.v.iter().enumerate() {
+        lv[0] += x[0] * la.powi(k as i32) * vf;
+        lv[1] += x[1] * la.powi(k as i32) * vf;
+    }
+    lv
+}
+
+/// A stranded coil of a transient edge-element target (CalcFields.F90:
+/// 1606-1625): the circuit current, `N_j`, the W vector at the nodes with
+/// `Coil Use W Vector` (`None` inside: the element has no value) and the
+/// nodal `Tcoef(3,3)`.
+struct StrandedE {
+    current: f64,
+    n_j: f64,
+    wvec: Option<Option<Vec<[f64; 3]>>>,
+    c33: Vec<f64>,
+}
+
+/// `Coil Use W Vector` of the element's component: the nodal values of its
+/// `W Vector Variable Name` (`W Vector E`), as `ListGetElementVectorSolution`
+/// reads them.
+fn stranded_wvec(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<Option<Vec<[f64; 3]>>>, SolverError> {
+    let Some(cp) = crate::circuits::component_params(ctx, e)? else { return Ok(None) };
+    if logical(cp, "coil use w vector") != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(coil_wvec(ctx, cp, e)?))
+}
+
+/// The component's element of `e`.
+fn cp_of<'a>(ctx: &'a SolverCtx<'_>, e: ElemId) -> Result<&'a ParamMap, SolverError> {
+    crate::circuits::component_params(ctx, e)?.ok_or_else(|| SolverError::fatal(CALLER, "Component parameters not found"))
+}
+
+/// `ListGetElementVectorSolution(Wvec_h, ...)` at the nodes of `e`, the
+/// handle on the `W Vector Variable Name` (`W Vector E`) of `cp`.
+fn coil_wvec(ctx: &SolverCtx<'_>, cp: &ParamMap, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    // `CoilWVecVarname` is set once, from the first coil element's
+    // component (`WvecInitHandle`).
+    let names: Vec<&str> = ctx
+        .sim
+        .model
+        .components
+        .iter()
+        .filter(|c| logical(c, "coil use w vector") == Some(true))
+        .map(|c| c.string("w vector variable name").unwrap_or("W Vector E"))
+        .collect();
+    if names.iter().any(|n| !n.eq_ignore_ascii_case(names[0])) {
+        return Err(unsupported("components with different 'W Vector Variable Name's"));
+    }
+    let name = cp.string("w vector variable name").unwrap_or("W Vector E");
+    let id = ctx.sim.vars.id(name).ok_or_else(|| unsupported(format!("the W vector field '{name}' that does not exist")))?;
+    crate::wsolve::local_vector_of(ctx, id, e)
+}
+
+/// `GetWPotential(Wbase)` (CalcFields.F90:1234): `W Potential`, else (all
+/// zero) `W`, at the element's nodes.
+fn w_potential_base(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Vec<f64>, SolverError> {
+    let n = ctx.mesh.element(e).nodes.len();
+    let field = |name: &str| -> Result<Vec<f64>, SolverError> {
+        match ctx.sim.vars.id(name) {
+            Some(id) => crate::wsolve::local_field_of(ctx, id, e),
+            None => Ok(vec![0.0; n]),
+        }
+    };
+    let wbase = field("w potential")?;
+    if wbase.iter().all(|&w| w == 0.0) {
+        return field("w");
+    }
+    Ok(wbase)
 }
 
 /// The coil of a bulk element of a harmonic edge-element target; stranded
 /// coils, foil windings and `Coil Use W Vector` are refused.
-fn harmonic_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>) -> Result<Option<HarmonicCoil>, SolverError> {
+fn harmonic_coil(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    lagrange: Option<&[f64]>,
+    c_re: &[f64],
+    c_im: &[f64],
+) -> Result<Option<EdgeCoil>, SolverError> {
     let Some(bp) = ctx.body_params(e) else { return Ok(None) };
     let Some(k) = bp.body.integer("component") else { return Ok(None) };
     let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
     let Some(coil) = cp.string("coil type").map(elmer_core::normalize_key) else { return Ok(None) };
-    if logical(cp, "coil use w vector") == Some(true) {
-        return Err(unsupported("'Coil Use W Vector'"));
+    let use_wvec = logical(cp, "coil use w vector") == Some(true);
+    // A massive coil's E reads `Wbase`, which `Coil Use W Vector` leaves
+    // unread.
+    if use_wvec && coil == "massive" {
+        return Err(unsupported("'Coil Use W Vector' in a massive coil"));
     }
-    if coil != "massive" {
+    if coil != "massive" && coil != "foil winding" {
         return Err(unsupported(format!("a {coil} coil of a harmonic edge-element target")));
     }
     let vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
@@ -1593,20 +1758,61 @@ fn harmonic_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>) -> Re
             .copied()
             .ok_or_else(|| SolverError::fatal(CALLER, format!("circuit variable {id} outside the Lagrange multiplier")))
     };
-    let v = [0.0 + lv(vvar)? * vf, 0.0 + lv(vvar + 1)? * vf];
-    // GetWPotential: `W Potential`, else (all zero) `W`.
-    let n = ctx.mesh.element(e).nodes.len();
-    let field = |name: &str| -> Result<Vec<f64>, SolverError> {
-        match ctx.sim.vars.id(name) {
-            Some(id) => crate::wsolve::local_field_of(ctx, id, e),
-            None => Ok(vec![0.0; n]),
-        }
-    };
-    let mut wbase = field("w potential")?;
-    if wbase.iter().all(|&w| w == 0.0) {
-        wbase = field("w")?;
+    if coil == "foil winding" {
+        let thickness = ctx
+            .creal(cp, "coil thickness")?
+            .ok_or_else(|| SolverError::fatal(CALLER, "Foil Winding: Coil Thickness not found!"))?;
+        let dofs = cp
+            .integer("circuit voltage variable dofs")
+            .map(|i| i as usize)
+            .ok_or_else(|| SolverError::fatal(CALLER, "Circuit Voltage Variable dofs not found!"))?;
+        // Reindex = 2k, Imindex = 2k+1.
+        let v = (1..dofs).map(|k| Ok(([lv(vvar + 2 * k)?, lv(vvar + 2 * k + 1)?], vf))).collect::<Result<Vec<_>, SolverError>>()?;
+        let foil = foil_edge(ctx, e, cp, v, thickness, c_re, c_im, use_wvec)?;
+        let wbase = if use_wvec { Vec::new() } else { w_potential_base(ctx, e)? };
+        return Ok(Some(EdgeCoil { v: [0.0; 2], wbase, stranded: None, foil: Some(foil) }));
     }
-    Ok(Some(HarmonicCoil { v, wbase }))
+    let v = [0.0 + lv(vvar)? * vf, 0.0 + lv(vvar + 1)? * vf];
+    Ok(Some(EdgeCoil { v, wbase: w_potential_base(ctx, e)?, stranded: None, foil: None }))
+}
+
+/// A foil winding's [`FoilE`]: `Alpha` at the nodes, the conductivity with
+/// `Tcoef(1,1) = 0` turned by the element's `RotM` node by node
+/// (CalcFields.F90:1290-1318), and the W vector with `Coil Use W Vector`.
+#[allow(clippy::too_many_arguments)]
+fn foil_edge(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    cp: &ParamMap,
+    v: Vec<([f64; 2], f64)>,
+    thickness: f64,
+    c_re: &[f64],
+    c_im: &[f64],
+    use_wvec: bool,
+) -> Result<FoilE, SolverError> {
+    let n = ctx.mesh.element(e).nodes.len();
+    // GetLocalSolution(alpha, 'Alpha'): zero without the variable.
+    let alpha = match ctx.sim.vars.id("alpha") {
+        Some(a) => {
+            let av = ctx.sim.vars.by_id(a);
+            ctx.mesh.element(e).nodes.iter().map(|&nd| av.slot(nd).map_or(0.0, |s| av.values[s])).collect()
+        }
+        None => vec![0.0; n],
+    };
+    let rotm = crate::wsolve::element_rotm(ctx, e, cp)?;
+    let turn = |c: &[f64]| -> Vec<[[f64; 3]; 3]> {
+        rotm.iter()
+            .zip(c)
+            .map(|(r, &c)| {
+                let mut t = [[0.0; 3]; 3];
+                t[1][1] = c;
+                t[2][2] = c;
+                crate::local::rotate_tensor(&t, std::slice::from_ref(r), &[1.0])
+            })
+            .collect()
+    };
+    let wvec = if use_wvec { Some(coil_wvec(ctx, cp, e)?) } else { None };
+    Ok(FoilE { v, thickness, alpha, tensor: turn(c_re), tensor_im: turn(c_im), wvec })
 }
 
 /// The coil of a bulk element in a transient real target with the circuit
@@ -1647,7 +1853,8 @@ fn element_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>, n: usi
     let Some(k) = bp.body.integer("component") else { return Ok(None) };
     let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
     let Some(coil) = cp.string("coil type").map(elmer_core::normalize_key) else { return Ok(None) };
-    if logical(cp, "coil use w vector") == Some(true) {
+    // The 3D edge-element target reads the W vector itself.
+    if logical(cp, "coil use w vector") == Some(true) && ctx.mesh.dim() != 3 {
         return Err(unsupported("'Coil Use W Vector'"));
     }
     let vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
@@ -1824,7 +2031,7 @@ fn edge_points(
     omega: f64,
     motion: &crate::local::Motion,
     dt: Option<f64>,
-    hcoil: Option<&HarmonicCoil>,
+    hcoil: Option<&EdgeCoil>,
     status: &mut MetricStatus,
 ) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = &case.mesh.bulk[e.0 as usize];
@@ -1905,16 +2112,35 @@ fn edge_points(
             let a_im = mv(&sole[1], &pt.w);
             let a_re = mv(&sole[0], &pt.w);
             if let Some(hc) = hcoil {
-                // A massive coil: `-j omega A`, then `- localV grad W`
-                // (no `grad V`).
-                let gw = mv(&hc.wbase, &pt.dbasis[..n]);
+                // A massive coil or a foil winding: `-j omega A`, then
+                // `- localV grad W` (no `grad V`), the foil's W vector with
+                // `Coil Use W Vector`.
+                let (local_v, gw) = match &hc.foil {
+                    Some(f) => {
+                        let gw = match &f.wvec {
+                            Some(Some(v)) => {
+                                let mut w = [0.0; 3];
+                                for (c, wc) in w.iter_mut().enumerate() {
+                                    for k in 0..n {
+                                        *wc += pt.basis[k] * v[k][c];
+                                    }
+                                }
+                                w
+                            }
+                            Some(None) => [0.0; 3],
+                            None => mv(&hc.wbase, &pt.dbasis[..n]),
+                        };
+                        (foil_local_v(f, &pt.basis[..n]), gw)
+                    }
+                    None => (hc.v, mv(&hc.wbase, &pt.dbasis[..n])),
+                };
                 for c in 0..3 {
                     ef[0][c] = omega * a_im[c];
                     ef[1][c] = -omega * a_re[c];
                 }
                 for c in 0..3 {
-                    ef[0][c] -= hc.v[0] * gw[c];
-                    ef[1][c] -= hc.v[1] * gw[c];
+                    ef[0][c] -= local_v[0] * gw[c];
+                    ef[1][c] -= local_v[1] * gw[c];
                 }
             } else {
                 let g_re = mv(&solv[0], &pt.dbasis[..np]);
@@ -1926,12 +2152,55 @@ fn edge_points(
             }
         } else if let Some(ps) = &psol_e {
             // The real transient case (CalcFields.F90:1592-1600): `E =
-            // -MATMUL(PSOL(np+1:nd), WBasis)`, then `- grad V`.
+            // -MATMUL(PSOL(np+1:nd), WBasis)`, then `- grad V`, in a
+            // massive coil `- localV grad W` instead.
             let a = mv(ps, &pt.w);
-            let g = mv(&solv[0], &pt.dbasis[..np]);
-            for c in 0..3 {
-                ef[0][c] = -a[c];
-                ef[0][c] -= g[c];
+            if let Some(st) = hcoil.and_then(|h| h.stranded.as_ref()) {
+                // A stranded coil: `I N_j wvec / CMat_ip(3,3)`, `wvec` the
+                // W vector or the normalized `-grad W`.
+                let mut wvec = [0.0; 3];
+                match &st.wvec {
+                    Some(Some(v)) => {
+                        for (c, wc) in wvec.iter_mut().enumerate() {
+                            for k in 0..n {
+                                *wc += pt.basis[k] * v[k][c];
+                            }
+                        }
+                    }
+                    Some(None) => {}
+                    None => {
+                        let gw = mv(&hcoil.expect("a coil").wbase, &pt.dbasis[..n]);
+                        let norm = (gw[0] * gw[0] + gw[1] * gw[1] + gw[2] * gw[2]).sqrt();
+                        for c in 0..3 {
+                            wvec[c] = -gw[c] / norm;
+                        }
+                    }
+                }
+                let c33 = dot(&st.c33, &pt.basis[..n]);
+                if c33 == 0.0 {
+                    return Err(unsupported("a stranded coil of zero conductivity (the circuit current density of ItoJCoeff)"));
+                }
+                for c in 0..3 {
+                    ef[0][c] = 0.0 + st.current * st.n_j * wvec[c] / c33;
+                }
+            } else if let Some(hc) = hcoil {
+                // localV: a massive coil's, or a foil winding's polynomial
+                // at `coilthickness * SUM(alpha * Basis)`.
+                let local_v = match &hc.foil {
+                    Some(f) => foil_local_v(f, &pt.basis[..n])[0],
+                    None => hc.v[0],
+                };
+                let gw = mv(&hc.wbase, &pt.dbasis[..n]);
+                for c in 0..3 {
+                    ef[0][c] = -a[c];
+                    ef[0][c] -= local_v * gw[c];
+                }
+            } else {
+                let g = mv(&solv[0], &pt.dbasis[..np]);
+                for c in 0..3 {
+                    ef[0][c] = -a[c];
+                    ef[0][c] -= g[c];
+                }
             }
         } else if np > 0 {
             let g = mv(&solv[0], &pt.dbasis[..np]);
