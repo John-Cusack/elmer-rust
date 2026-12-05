@@ -560,8 +560,15 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
     let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
-    if loaded.model.simulation.logical("single mesh") == Some(true) {
+    // `Extruded Mesh Slices` turns a Single Mesh job into a partitioned run
+    // of the ranks' slices (MeshExtrudeSlices: `Mesh_out % SingleMesh =
+    // .FALSE.`).
+    let slices = np > 1 && loaded.model.simulation.logical("extruded mesh slices") == Some(true);
+    if loaded.model.simulation.logical("single mesh") == Some(true) && !slices {
         return run_single_mesh(loaded, &*ex, log);
+    }
+    if slices && loaded.model.simulation.logical("single mesh") != Some(true) {
+        return Err(SolverError::fatal("MeshExtrudeSlices", "This routine expects either Mesh Modulo or Single Mesh!"));
     }
     let reloads = loaded.reloads;
     let mut model = loaded.model;
@@ -598,7 +605,15 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     }
 
     let scale = model.simulation.real("coordinate scaling").unwrap_or(1.0);
-    let mut mesh = agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?;
+    let mut mesh = if slices {
+        let local = load_mesh(&loaded.mesh_dir, 0, 1, scale).and_then(|base| {
+            let slice = elmer_run::case::extrude_slice(&mut model, &base, rank, np)?;
+            Ok(ParMesh::from_slice(&slice, rank, np))
+        });
+        agree(&*ex, local)?
+    } else {
+        agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?
+    };
     // `Solver i :: Mesh = "<name>"`: this rank's piece of each solver mesh
     // under the Mesh DB directory (LoadModel's solver meshes).
     let mut solver_meshes: Vec<(String, ParMesh)> = Vec::new();
