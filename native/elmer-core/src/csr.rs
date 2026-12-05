@@ -36,6 +36,11 @@ impl<T: Scalar> LinearOperator<T> for CsrMatrix<T> {
         self.ncols
     }
 
+    /// `y = A x` as a plain left-to-right row sum. This is not Elmer's
+    /// product: `CRS_MatrixVectorMultiply` (CRSMatrix.F90:1648) splits each
+    /// row into partial sums, so a Krylov solve meant to match Elmer must
+    /// multiply through the Elmer product (`elmer_solver`'s `ElmerMatvec` /
+    /// `crs_matrix_vector_multiply`), not through this.
     fn apply(&self, x: &[T], y: &mut [T]) {
         for (i, yi) in y.iter_mut().enumerate().take(self.nrows) {
             let mut s = T::zero();

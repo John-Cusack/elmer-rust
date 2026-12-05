@@ -3494,6 +3494,50 @@ fn element_metric(
 // EdgeElementInfo (Piola version)
 // ---------------------------------------------------------------------------
 
+#[path = "edge_second.rs"]
+mod second;
+
+/// The reference basis of the second kind and degree 2 (`b`, `Curl b`
+/// before the Piola transformation) on the p reference triangle (12
+/// functions) or tetrahedron (30).
+fn second_reference(code: u16, gindex: &[i64], uvw: [f64; 3]) -> Result<EdgeEval, String> {
+    let n = (code % 100) as usize;
+    if gindex.len() < n {
+        return Err("gindex shorter than the node count".into());
+    }
+    let [u, v, w] = uvw;
+    match code {
+        303 => Ok(second::triangle(u, v, gindex)),
+        504 => Ok(second::tetra(u, v, w, gindex)),
+        _ => Err(format!("Second Kind Basis on element type {code}")),
+    }
+}
+
+/// `EdgeElementInfo( ..., SecondFamily = .TRUE., BasisDegree = 2,
+/// ApplyPiolaTransform = .TRUE. )` (ElemInfo.F90:4198) on a 303 or 504
+/// element: the Nedelec basis of the second kind and its curl after the
+/// Piola transformation, with the p-reference nodal `Basis` and `dBasisdx`
+/// as [`edge_element_info_nodal`] returns them.
+pub fn edge_element_info_second(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    cdim: usize,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let code = etype.0;
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    if cdim < element_dim(code) {
+        return Err("coordinate dimension smaller than the element dimension".into());
+    }
+    let ev = second_reference(code, gindex, uvw)?;
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    piola_transform(code, &nodes[..n], cdim, ev, basis, dl)
+}
+
 /// Number of H(curl) basis functions of `EdgeElementInfo` (`DOFs`).
 pub fn edge_dofs(etype: ElementType, degree: u8) -> Result<usize, String> {
     let second = match degree {
@@ -3861,8 +3905,35 @@ pub fn edge_element_info_trace(
     if nodes.len() < n {
         return Err("fewer nodal coordinates than element nodes".into());
     }
+    let ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    trace_map(code, nodes, uvw, ev)
+}
+
+/// [`edge_element_info_trace`] of the degree-2 Nedelec basis of the second
+/// kind on a triangle (`SecondFamily = .TRUE.`, `BasisDegree = 2`), as
+/// `SolveLocalFaceDOFs` (DefUtils.F90:7395) asks for it.
+pub fn edge_element_info_trace_second(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let code = etype.0;
+    if code != 303 {
+        return Err(format!("edge element type {code} has no second-kind tangential trace mapping"));
+    }
+    if nodes.len() < 3 {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let ev = second_reference(code, gindex, uvw)?;
+    trace_map(code, nodes, uvw, ev)
+}
+
+/// The tangential trace mapping of [`edge_element_info_trace`] applied to
+/// the reference basis `ev` of a surface element.
+fn trace_map(code: u16, nodes: &[[f64; 3]], uvw: [f64; 3], mut ev: EdgeEval) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let n = (code % 100) as usize;
     let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
-    let mut ev = edge_basis_reference(etype, degree, gindex, uvw)?;
     let mut lf = [[0.0f64; 3]; 2];
     for (i, col) in lf.iter_mut().enumerate() {
         for (c, x) in col.iter_mut().enumerate() {
