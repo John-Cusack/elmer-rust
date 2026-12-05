@@ -116,11 +116,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false, kept: None, complex_matrix: false }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true, kept: None, complex_matrix: false }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -174,9 +174,6 @@ pub struct WhitneyAv {
     harmonic: bool,
     /// The system kept by `Constant System`.
     kept: Option<crate::piola::ConstantSystem>,
-    /// `Solver % Matrix % COMPLEX`: set by the first `SolveLinearSystem`
-    /// of the harmonic solver (see [`crate::harmonic::HarmonicInputs::complex_matrix`]).
-    complex_matrix: bool,
 }
 
 impl Case {
@@ -277,7 +274,7 @@ impl Solver for WhitneyAv {
             None => None,
         };
         if self.harmonic {
-            return solve_harmonic(ctx, &case, order.as_deref(), &mut self.complex_matrix);
+            return solve_harmonic(ctx, &case, order.as_deref());
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
@@ -332,7 +329,7 @@ impl Solver for WhitneyAv {
 /// previous one. The fixing potential is solved at the first iteration
 /// (`JFixSolve`) and then enters the source term. The Newton switch only
 /// matters for H-B curves, which are refused.
-fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>, complex_matrix: &mut bool) -> Result<(), SolverError> {
+fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -> Result<(), SolverError> {
     const CALLER: &str = "WhitneyAVHarmonicSolver";
     let id = ctx.solver_id();
     let sp = ctx.params().clone();
@@ -361,6 +358,9 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>, c
     let (re, im) = crate::harmonic::components(&sp)?;
     let ev_re = edge_values_of(ctx, &re, &[3, 4])?;
     let ev_im = edge_values_of(ctx, &im, &[3, 4])?;
+    // `Solver % Matrix % COMPLEX`, the solver slot's (see
+    // [`crate::harmonic::HarmonicInputs::complex_matrix`]).
+    let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("running solver has a slot");
     for i in 1..=max_iter {
         let inputs = crate::harmonic::HarmonicInputs {
             current: &current,
@@ -368,10 +368,13 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>, c
             prev: prev.as_deref(),
             jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
             edge_values: [ev_re.as_ref(), ev_im.as_ref()],
-            complex_matrix: *complex_matrix,
+            complex_matrix: ctx.sim.slots[ix].matrix_complex,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
-        *complex_matrix = true;
+        // SolveLinearSystem (SolveCore.F90:1254-1261) with `Linear System
+        // Complex` True, which `_Init` adds (WhitneyAVHarmonicSolver.F90:77;
+        // False is refused): set unless `Linear System Skip Complex`.
+        ctx.sim.slots[ix].matrix_complex = sp.logical("linear system skip complex") != Some(true);
         let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
         store_solution(ctx, true, order, v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
         if let Some((perm, re, im)) = s.jfix {
