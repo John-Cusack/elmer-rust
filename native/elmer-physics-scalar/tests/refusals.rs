@@ -72,10 +72,11 @@ fn statelec_refusals() {
         ),
         "Relative Permittivity Im",
     );
-    refused(
-        model(ELSTAT, &[], &mat, &[("Electric Infinity BC", t.clone())], 1),
-        "Electric Infinity BC",
-    );
+    // StatElecSolver_init: the old keyword is fatal.
+    match setup(model(ELSTAT, &[], &mat, &[("Infinity BC", t.clone())], 1)) {
+        Err(SolverError::Fatal { msg, .. }) => assert!(msg.contains("Electric Infinity BC"), "{msg}"),
+        other => panic!("expected Fatal, got {other:?}"),
+    }
     refused(
         model(ELSTAT, &[("Legacy Assembly", t.clone())], &mat, &[], 1),
         "legacy assembly",
