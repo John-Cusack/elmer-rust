@@ -1246,6 +1246,20 @@ pub fn run_case_with_meshes(
     run_case_meshes(case, solver_meshes, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
+/// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`
+/// on the model's solver sections, as the serial run applies them before
+/// the variables exist; a partitioned run calls it too.
+pub fn vectorhelmholtz_init_sections(model: &mut Model) {
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vectorhelmholtz::is_section(p)) {
+        elmer_physics_magneto::vectorhelmholtz::init_section(p);
+    }
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::vectorhelmholtz::is_calc_section(&model.solvers[i]) {
+            elmer_physics_magneto::vectorhelmholtz::calc_init_section(model, i);
+        }
+    }
+}
+
 fn run_case_meshes(
     case: Case<'_>,
     solver_meshes: Vec<(String, Box<dyn MeshView>)>,
@@ -1394,14 +1408,7 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vhnodal::is_section(p)) {
         elmer_physics_magneto::vhnodal::init_section(p);
     }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vectorhelmholtz::is_section(p)) {
-        elmer_physics_magneto::vectorhelmholtz::init_section(p);
-    }
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::vectorhelmholtz::is_calc_section(&model.solvers[i]) {
-            elmer_physics_magneto::vectorhelmholtz::calc_init_section(&mut model, i);
-        }
-    }
+    vectorhelmholtz_init_sections(&mut model);
     for i in 0..model.solvers.len() {
         if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
             elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
