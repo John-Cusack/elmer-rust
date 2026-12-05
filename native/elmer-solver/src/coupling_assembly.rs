@@ -850,8 +850,10 @@ pub(crate) fn fsi_coupling_assembly(inp: &FsiInput<'_>) -> Result<Coupling, Solv
                             a_fs.add(ifluid + 1, js, 0.0);
                         } else {
                             let js = sdofs * ps + k;
-                            // "Ensure correct matrix structure" (:7807).
-                            a_fs.add(ifluid, js, if free_f { -mult_fs * val * 0.001 } else { 0.0 });
+                            // "Ensure correct matrix structure" (:7810):
+                            // `-MultFS*val*0.001`, a default-kind REAL(4)
+                            // literal widened to 1.0000000474974513e-3.
+                            a_fs.add(ifluid, js, if free_f { -mult_fs * val * f64::from(0.001f32) } else { 0.0 });
                         }
                     }
                 } else {
