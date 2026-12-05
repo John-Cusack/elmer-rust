@@ -464,10 +464,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     if logical(&psp, "eigen analysis") == Some(true) || psp.get("matrix multiplier name").is_some() {
         return Err(unsupported("an eigen or topology-optimisation target"));
     }
-    // Transient: the Piola target only (its WhitneyAVSolver refuses all but
-    // the first-order time derivative, `pSolver % TimeOrder == 1`).
-    if transient && !(t.hcurl && crate::piola::is_piola(&psp)) {
-        return Err(unsupported("a transient run"));
+    // A transient edge target: the Piola one only (its WhitneyAVSolver
+    // refuses all but the first-order time derivative, `pSolver % TimeOrder
+    // == 1`). Transient nodal targets are checked below.
+    if transient && t.hcurl && !crate::piola::is_piola(&psp) {
+        return Err(unsupported("a transient run of a non-Piola edge target"));
     }
     let axi = match ctx.simulation_params().string("coordinate system").map(elmer_core::normalize_key) {
         None => false,
@@ -497,11 +498,12 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         return Err(unsupported(format!("a target variable of {vdofs} components")));
     }
     let real = vdofs == 1;
-    // A transient target: a real nodal one of first order in time, PSOL =
-    // (SOL - SOL(tstep=-1)) / dt (CalcFields.F90:1151-1155).
-    if transient {
-        if t.hcurl || !real {
-            return Err(unsupported("a transient run of an edge-element or harmonic target"));
+    // A transient target: an edge-element one (above), or a real nodal one
+    // of first order in time, PSOL = (SOL - SOL(tstep=-1)) / dt
+    // (CalcFields.F90:1151-1155).
+    if transient && !t.hcurl {
+        if !real {
+            return Err(unsupported("a transient run of a harmonic nodal target"));
         }
         let order = ctx.sim.slots.iter().find(|s| s.id == t.index).map_or(0, |s| s.time_order);
         if order != 1 {
