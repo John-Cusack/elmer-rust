@@ -102,9 +102,11 @@ pub(crate) fn periodic_flip(mesh: &dyn MeshView, m: &InterfaceMesh) -> Result<Ve
         .collect()
 }
 
-/// `TangentDirections( Normal, Tangent1 )` without `Tangent2`:
-/// `(n_y, -n_x, 0)` normalised, so that `(t, n)` is a right-handed frame
-/// (the call with both tangents takes `(-n_y, n_x, 0)` instead).
+/// `TangentDirections( Normal, Tangent1 )` without `Tangent2`
+/// (ElementUtils.F90:2634-2670, the "2D tangent only" branch):
+/// `(n_y, -n_x, 0)` normalised, so that `(t, n)` is a right-handed frame.
+/// The call with both tangents takes `(-n_y, n_x, 0)` (or `(0, -n_z,
+/// n_y)`) instead; that branch is `elmer_solver::tangent_directions`.
 fn tangent_direction(n: [f64; 3]) -> [f64; 3] {
     let t = [n[1], -n[0], 0.0];
     let s = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
@@ -488,6 +490,8 @@ fn normal_weak(
         if s.flip1[ind] {
             normal = normal.map(|v| -v);
         }
+        // TangentDirections( Normal, Tangent, Tangent2 ), the two-tangent
+        // branch (ElementUtils.F90:2634-2670).
         let (t1, t2) = elmer_solver::tangent_directions(normal);
         let to_nt = |c: [f64; 3]| [dot(t1, c), dot(t2, c), dot(normal, c)];
         for c in nodes.iter_mut() {

@@ -154,6 +154,12 @@ pub trait SolverDofs: Send + Sync {
     fn max_edge_face_dofs(&self) -> (usize, usize) {
         (0, 0)
     }
+    /// `Mesh % Faces(face) % BDOFs` of the 0-based mesh face `face`: its
+    /// face dofs. 0 by default.
+    fn face_bdofs(&self, face: u32) -> usize {
+        let _ = face;
+        0
+    }
     /// `GaussPoints(Face)` of the mesh edge between `nodes` when the
     /// layout gives it p definitions; `None` for the nodal rule.
     fn edge_rule(&self, nodes: [u32; 2]) -> Option<Result<Vec<QuadPoint>, String>> {
@@ -678,13 +684,16 @@ pub struct Backends {
 /// the mesh edges of the layout `dofs`.
 pub trait ConformingEdges: Send + Sync {
     /// `map` (the node map) grown to Elmer's `Ndeg` dof indexes with the
-    /// edge entries of every `Conforming BC` boundary, chains resolved.
+    /// edge and face entries of every `Conforming BC` boundary, chains
+    /// resolved. `solver` is the section of the solver whose layout it is
+    /// (`EdgeElementStyle` of the face basis, `ConformingFacePerm`).
     fn extend(
         &self,
         model: &Model,
         mesh: &dyn MeshView,
         dofs: &dyn SolverDofs,
         map: &crate::conforming::ConformingMap,
+        solver: &dyn elmer_core::Params,
         log: &dyn Logger,
     ) -> Result<crate::conforming::ConformingMap, SolverError>;
 }
