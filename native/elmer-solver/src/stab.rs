@@ -169,15 +169,16 @@ mod tests {
         // Node 2 has no slot: element 1 keeps its load-time values, element
         // 0 takes the moved nodes, without UseLongEdge.
         stab.displaced(&moved, Some(&[0, 1, NO_DOF]));
-        let s0 = stab.source(ElemId(0)).unwrap();
-        assert_eq!((s0.coords[1], s0.long_edge, s0.stabilize), ([1.5, 0.0, 0.0], false, true));
-        let s1 = stab.source(ElemId(1)).unwrap();
-        assert_eq!((s1.coords[1], s1.long_edge), ([1.0, 0.0, 0.0], true));
+        let Some(StabSource::Computed { coords, long_edge, stabilize }) = stab.source(ElemId(0)) else { panic!() };
+        assert_eq!((coords[1], long_edge, stabilize), ([1.5, 0.0, 0.0], false, true));
+        let Some(StabSource::Computed { coords, long_edge, .. }) = stab.source(ElemId(1)) else { panic!() };
+        assert_eq!((coords[1], long_edge), ([1.0, 0.0, 0.0], true));
         // Every node: both recomputed.
         stab.displaced(&moved, None);
-        assert_eq!(stab.source(ElemId(1)).unwrap().coords[1], [1.5, 0.0, 0.0]);
+        let Some(StabSource::Computed { coords, .. }) = stab.source(ElemId(1)) else { panic!() };
+        assert_eq!(coords[1], [1.5, 0.0, 0.0]);
         // Skip Mesh Stabilization: none to recompute from.
         let skipped = MeshStab { stabilize: true, elems: vec![None; 2] };
-        assert!(skipped.source(ElemId(0)).is_none());
+        assert!(matches!(skipped.source(ElemId(0)), Some(StabSource::Unset)));
     }
 }
