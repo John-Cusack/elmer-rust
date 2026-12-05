@@ -10,6 +10,8 @@
 //! boundaries, the Newton and the Picard linearisation.
 //! Factors are computed once, on the first solve, from the emissivities
 //! and geometry of that moment (the Fortran's `FirstTime` call).
+//! With `Radiosity Model` (or `Spectral Model`) the view factors feed the
+//! radiosities of `crate::radiosity` instead of Gebhart factors.
 
 use std::collections::HashMap;
 
@@ -48,7 +50,7 @@ fn element_area_axis(a: [f64; 3], b: [f64; 3]) -> Result<f64, SolverError> {
 /// `ElementArea` (ElementUtils.F90:3346) of a boundary element in Cartesian
 /// coordinates: `SUM detJ s` over `GaussPoints(Element)`, `cdim` the
 /// coordinate system dimension.
-fn element_area_cart(code: u16, xyz: &[[f64; 3]], cdim: usize) -> Result<f64, SolverError> {
+pub(crate) fn element_area_cart(code: u16, xyz: &[[f64; 3]], cdim: usize) -> Result<f64, SolverError> {
     let fe = |e: elmer_fe::FeError| SolverError::fatal("ElementArea", e.to_string());
     let def = elmer_fe::element_type(code).map_err(fe)?;
     let ip = elmer_fe::gauss_points(elmer_core::ElementType(code), None).map_err(fe)?;
@@ -66,7 +68,7 @@ fn element_area_cart(code: u16, xyz: &[[f64; 3]], cdim: usize) -> Result<f64, So
 /// point, without the orientation check: for a line `(-y_u, x_u)`, for a
 /// surface `x_u x x_v`, both over the square root of the metric's
 /// determinant.
-fn normal_vector(code: u16, xyz: &[[f64; 3]]) -> Result<[f64; 3], SolverError> {
+pub(crate) fn normal_vector(code: u16, xyz: &[[f64; 3]]) -> Result<[f64; 3], SolverError> {
     let def = elmer_fe::element_type(code).map_err(|e| SolverError::fatal("NormalVector", e.to_string()))?;
     let n = def.n_nodes;
     let (u, v) = if code / 100 == 3 { (1.0 / 3.0, 1.0 / 3.0) } else { (0.0, 0.0) };
@@ -101,7 +103,7 @@ fn normal_vector(code: u16, xyz: &[[f64; 3]]) -> Result<[f64; 3], SolverError> {
 }
 
 /// `DirectedNormalVector`'s centre of an element: `SUM(x) / k`.
-fn centre(xyz: &[[f64; 3]]) -> [f64; 3] {
+pub(crate) fn centre(xyz: &[[f64; 3]]) -> [f64; 3] {
     let k = xyz.len() as f64;
     [0, 1, 2].map(|c| {
         let mut s = 0.0;
@@ -399,11 +401,13 @@ pub(crate) struct DiffuseGray {
     /// a partitioned run, those imported from the others.
     radiating: Vec<ElemId>,
     topology_done: bool,
+    /// `Radiosity Model`: the radiosities replace the Gebhart factors.
+    radiosity: Option<crate::radiosity::Radiosity>,
 }
 
 /// `TabulateBoundaryAverages`: element means of the emissivity, the
 /// absorptivity and the reflectivity of a radiating boundary element.
-fn optical(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64, f64), SolverError> {
+pub(crate) fn optical(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64, f64), SolverError> {
     let n = ctx.mesh.element(e).nodes.len() as f64;
     let mean = |v: Option<Vec<f64>>| v.map(|v| v.iter().sum::<f64>() / n);
     let bc = ctx.bc_params(e);
@@ -433,8 +437,14 @@ fn optical(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64, f64), SolverErro
 
 /// `TabulateEmissivity`'s reflectivity, `1 - absorptivity - transmissivity`.
 fn reflectivity_for_factors(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64), SolverError> {
-    let n = ctx.mesh.element(e).nodes.len() as f64;
-    let mean = |v: Option<Vec<f64>>| v.map(|v| v.iter().sum::<f64>() / n);
+    let (emis, abso, trans) = tabulate_emissivity(ctx, e, &["Absorptivity"])?;
+    Ok((emis, 1.0 - abso - trans))
+}
+
+/// The list `TabulateEmissivity` reads the optical properties of boundary
+/// element `e` from: its condition when that has an `Emissivity`, else the
+/// material of the first parent (Left, then Right) that has one.
+fn emissivity_list<'a>(ctx: &'a SolverCtx<'_>, e: ElemId, caller: &str) -> Result<&'a elmer_core::ParamMap, SolverError> {
     let mut list = ctx.bc_params(e).filter(|b| b.get("Emissivity").is_some());
     if list.is_none() {
         for parent in ctx.mesh.element(e).parents.into_iter().flatten() {
@@ -445,19 +455,35 @@ fn reflectivity_for_factors(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64)
             }
         }
     }
-    let Some(list) = list else {
-        return Err(SolverError::fatal(
-            "TabulateEmissivity",
-            "Emissivity list not associated!".to_string(),
-        ));
-    };
+    list.ok_or_else(|| SolverError::fatal(caller, "Emissivity list not associated!".to_string()))
+}
+
+/// `TabulateEmissivity` (and the `ListGetReal` branch of
+/// `TabulateSpectralEmissivity`) for boundary element `e`: the element
+/// means of the emissivity, of the absorptivity (the first of `abs_keys`
+/// given, else the emissivity) and of the transmissivity (zero when not
+/// given), at the current values of the variables.
+pub(crate) fn tabulate_emissivity(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    abs_keys: &[&str],
+) -> Result<(f64, f64, f64), SolverError> {
+    let n = ctx.mesh.element(e).nodes.len() as f64;
+    let mean = |v: Option<Vec<f64>>| v.map(|v| v.iter().sum::<f64>() / n);
+    let list = emissivity_list(ctx, e, "TabulateEmissivity")?;
     let get = |key: &str| -> Result<Option<f64>, SolverError> {
         Ok(mean(ctx.real_at_nodes(list, key, e)?))
     };
     let emis = get("Emissivity")?.unwrap_or(0.0);
     let trans = get("Transmissivity")?.unwrap_or(0.0);
-    let abso = get("Absorptivity")?.unwrap_or(emis);
-    Ok((emis, 1.0 - abso - trans))
+    let mut abso = None;
+    for key in abs_keys {
+        abso = get(key)?;
+        if abso.is_some() {
+            break;
+        }
+    }
+    Ok((emis, abso.unwrap_or(emis), trans))
 }
 
 /// `GetParentInfo`: the body of a parent, the last node not on the boundary
@@ -531,6 +557,10 @@ impl DiffuseGray {
         }
         // GetBodyRadiationSurfaceInfo counts a `Radiator BC` boundary among
         // the radiation surfaces too, which the factors here do not.
+        let (radiosity, _) = crate::radiosity::model_flags(ctx.params());
+        if radiosity && parallel {
+            return Err(unsupported("the radiosity model in a partitioned run"));
+        }
         if bnd.iter().any(|&e| crate::radiators::is_radiator_bc(ctx, e) && !is_diffuse_gray(ctx, e)) {
             return Err(unsupported(
                 "a Radiator BC boundary without diffuse gray radiation next to diffuse gray radiation",
@@ -560,10 +590,11 @@ impl DiffuseGray {
                 return Err(unsupported(&format!("solver keyword \"{key}\"")));
             }
         }
-        if ctx
-            .params()
-            .string("radiation: Linear System Solver")
-            .is_some_and(|s| s.eq_ignore_ascii_case("iterative"))
+        if !radiosity
+            && ctx
+                .params()
+                .string("radiation: Linear System Solver")
+                .is_some_and(|s| s.eq_ignore_ascii_case("iterative"))
         {
             return Err(unsupported("an iterative solver for the Gebhart factors"));
         }
@@ -575,6 +606,10 @@ impl DiffuseGray {
                 .map_or(1, |k| k.max(1) as usize)
         };
         let max_body = radiating.iter().map(|&e| body_of(e)).max().unwrap_or(1);
+        if radiosity && max_body > 1 {
+            return Err(unsupported("the radiosity model with more than one Radiation Boundary"));
+        }
+        let mut radio = None;
 
         // RadiationFactors rewrites `mesh.nodes` as `(i7,i3,3f20.12)` for the
         // `ViewFactors` program (`Update Factors Geometry`, default on when
@@ -776,6 +811,10 @@ impl DiffuseGray {
                 .enumerate()
                 .map(|(i, r)| r.into_iter().map(|(j, v)| (j, rel_areas[i] * v)).collect())
                 .collect();
+            if radiosity {
+                radio = Some(crate::radiosity::Radiosity::new(ctx, surfaces, rows, rel_areas)?);
+                continue;
+            }
             let (mut emis, mut refl) = (Vec::with_capacity(n), Vec::with_capacity(n));
             for &e in &surfaces {
                 let (em, re) = reflectivity_for_factors(ctx, e)?;
@@ -843,7 +882,13 @@ impl DiffuseGray {
             factors,
             radiating,
             topology_done: false,
+            radiosity: radio,
         }))
+    }
+
+    /// The radiosity model, when `Radiosity Model` (or `Spectral Model`) is on.
+    pub(crate) fn radiosity_mut(&mut self) -> Option<&mut crate::radiosity::Radiosity> {
+        self.radiosity.as_mut()
     }
 
     /// The list-matrix rows `MakeListMatrix` adds for the factors
@@ -873,7 +918,8 @@ impl DiffuseGray {
     /// `UpdateMatrixTopologyWithFactors`: the couplings between the nodes of
     /// every radiating element and those of the elements it sees.
     pub(crate) fn extend_topology(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
-        if self.topology_done {
+        // RadiationFactors leaves the matrix alone with the radiosity model.
+        if self.topology_done || self.radiosity.is_some() {
             return Ok(());
         }
         let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -915,6 +961,9 @@ impl DiffuseGray {
         stefan: f64,
         radiators: Option<&crate::radiators::Radiators>,
     ) -> Result<(), SolverError> {
+        if let Some(r) = &self.radiosity {
+            return r.assemble(ctx, basis, quad, e, newton, stefan);
+        }
         let fact = &self.factors[&e.0];
         let el = ctx.mesh.element(e);
         let n = el.nodes.len();
@@ -1133,7 +1182,7 @@ pub(crate) fn temps4(ctx: &SolverCtx<'_>, elems: &[ElemId]) -> Result<HashMap<u3
     Ok(out)
 }
 
-fn add_entry(a: &mut CsrMatrix<f64>, row: usize, col: usize, v: f64) -> Result<(), SolverError> {
+pub(crate) fn add_entry(a: &mut CsrMatrix<f64>, row: usize, col: usize, v: f64) -> Result<(), SolverError> {
     let (lo, hi) = (a.row_ptr[row], a.row_ptr[row + 1]);
     match a.col_idx[lo..hi].binary_search(&(col as u32)) {
         Ok(p) => {
