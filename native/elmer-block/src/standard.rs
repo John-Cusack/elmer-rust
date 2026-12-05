@@ -125,8 +125,10 @@ fn update_rhs(sys: &BlockSystem, i: usize, b: &[f64], x: &[f64], rhs: &mut [f64]
     let mut t = vec![0.0; rhs.len()];
     let cols = (0..sys.nblocks()).filter(|&j| j != i).chain(std::iter::once(i));
     for j in cols {
-        let Some(a) = sys.block(i, j) else { continue };
-        elmer_sparse::spmv(a, &x[sys.range(j)], &mut t);
+        if sys.block(i, j).is_none() {
+            continue;
+        }
+        sys.matvec(i, j, &x[sys.range(j)], &mut t);
         for (r, v) in rhs.iter_mut().zip(&t) {
             *r -= v;
         }

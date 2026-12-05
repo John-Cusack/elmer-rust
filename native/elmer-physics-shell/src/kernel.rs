@@ -48,6 +48,9 @@ pub(crate) struct KernelInput<'a> {
     pub local_sol: &'a [f64],
     /// Gauss points of the 404 element: `(u, v, s)`.
     pub points: &'a [(f64, f64, f64)],
+    /// `MassAssembly` (a transient, eigen or harmonic system): the nodal
+    /// `Density` and `Rayleigh Damping Alpha`.
+    pub mass: Option<(&'a [f64], &'a [f64])>,
 }
 
 /// The element's local system: `Stiff`, `Force` and the load part
@@ -56,6 +59,8 @@ pub(crate) struct KernelOutput {
     pub stiff: Vec<f64>,
     pub force: Vec<f64>,
     pub rhs_force: Vec<f64>,
+    /// `Mass` and `Damp` of `MassAssembly`, rotated as `Stiff` is.
+    pub mass: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 type Mat = Vec<Vec<f64>>;
@@ -425,6 +430,7 @@ pub(crate) fn shell_local_matrix(
     let mut stiff = vec![0.0f64; DOFS * DOFS];
     let mut force = vec![0.0f64; DOFS];
     let mut rhs_force = vec![0.0f64; DOFS];
+    let mut mass = inp.mass.map(|_| (vec![0.0f64; DOFS * DOFS], vec![0.0f64; DOFS * DOFS]));
     let xs = [nodes[0][0], nodes[1][0], nodes[2][0], nodes[3][0]];
     let ys = [nodes[0][1], nodes[1][1], nodes[2][1], nodes[3][1]];
     let ld = o.large_deflection;
@@ -1029,6 +1035,28 @@ pub(crate) fn shell_local_matrix(
             }
         }
 
+        // ShellSolver.F90:4576-4601: the mass matrix without bubbles.
+        if let (Some((rho, damping)), Some((mm, dd))) = (inp.mass, mass.as_mut()) {
+            let rho0 = interp(rho, &basis);
+            let damp_coef = interp(damping, &basis);
+            for k in 0..3 {
+                let w = match k {
+                    0 => 1.0 / a11 * h * rho0 * s.sqrt_det_a * det_j * sq,
+                    1 => 1.0 / a22 * h * rho0 * s.sqrt_det_a * det_j * sq,
+                    _ => h * rho0 * s.sqrt_det_a * det_j * sq,
+                };
+                for i in 0..ND {
+                    for j in 0..ND {
+                        let (r, c) = (i * M + k, j * M + k);
+                        mm[r * DOFS + c] += basis[i] * basis[j] * w;
+                        dd[r * DOFS + c] += damp_coef * basis[i] * basis[j] * w;
+                        let (r, c) = (i * M + 3 + k, j * M + 3 + k);
+                        mm[r * DOFS + c] += h * h / 12.0 * basis[i] * basis[j] * w;
+                    }
+                }
+            }
+        }
+
         // The normal pressure.
         if ld {
             let comp = |k: usize| -> [f64; ND] { std::array::from_fn(|p| prev[p * M + k]) };
@@ -1076,27 +1104,32 @@ pub(crate) fn shell_local_matrix(
         }
     }
 
-    // Stiff = Q^T (Stiff Q), Force = Q^T Force.
-    let mut sq_ = vec![0.0f64; DOFS * DOFS];
-    for i in 0..DOFS {
-        for j in 0..DOFS {
-            let mut acc = 0.0;
-            for k in 0..DOFS {
-                acc += stiff[i * DOFS + k] * q[k * DOFS + j];
+    // Stiff = Q^T (Stiff Q), Force = Q^T Force; Mass and Damp as Stiff.
+    let qt_a_q = |a: &[f64]| -> Vec<f64> {
+        let mut sq_ = vec![0.0f64; DOFS * DOFS];
+        for i in 0..DOFS {
+            for j in 0..DOFS {
+                let mut acc = 0.0;
+                for k in 0..DOFS {
+                    acc += a[i * DOFS + k] * q[k * DOFS + j];
+                }
+                sq_[i * DOFS + j] = acc;
             }
-            sq_[i * DOFS + j] = acc;
         }
-    }
-    let mut out = vec![0.0f64; DOFS * DOFS];
-    for i in 0..DOFS {
-        for j in 0..DOFS {
-            let mut acc = 0.0;
-            for k in 0..DOFS {
-                acc += q[k * DOFS + i] * sq_[k * DOFS + j];
+        let mut out = vec![0.0f64; DOFS * DOFS];
+        for i in 0..DOFS {
+            for j in 0..DOFS {
+                let mut acc = 0.0;
+                for k in 0..DOFS {
+                    acc += q[k * DOFS + i] * sq_[k * DOFS + j];
+                }
+                out[i * DOFS + j] = acc;
             }
-            out[i * DOFS + j] = acc;
         }
-    }
+        out
+    };
+    let out = qt_a_q(&stiff);
+    let mass = mass.map(|(m, d)| (qt_a_q(&m), qt_a_q(&d)));
     let rot = |f: &[f64]| -> Vec<f64> {
         (0..DOFS)
             .map(|i| {
@@ -1114,5 +1147,74 @@ pub(crate) fn shell_local_matrix(
         stiff: out,
         force,
         rhs_force,
+        mass,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flat unit-square plate: the translational mass of `MassAssembly`
+    /// sums to `rho h A` per component, the rotational one to `h^2/12`
+    /// of that (ShellSolver.F90:4576-4601).
+    #[test]
+    fn plate_mass_sums_to_rho_h_area() {
+        let (nu, nv) = crate::geom::geometry_nodes().unwrap();
+        let mut patch = [[0.0f64; 2]; MAX_PATCH_NODES];
+        for k in 0..MAX_PATCH_NODES {
+            patch[k] = [0.5 * nu[k], 0.5 * nv[k]];
+        }
+        let frame = Frame {
+            e1: [1.0, 0.0, 0.0],
+            e2: [0.0, 1.0, 0.0],
+            e3: [0.0, 0.0, 1.0],
+            o: [0.0; 3],
+            taylor: [0.0; 6],
+            planar: true,
+            umbilical: false,
+            patch,
+        };
+        let g = 1.0 / 3.0f64.sqrt();
+        let points = [(-g, -g, 1.0), (g, -g, 1.0), (g, g, 1.0), (-g, g, 1.0)];
+        let (h, rho) = (0.1, 2.0);
+        let opts = KernelOpts {
+            large_deflection: false,
+            nonlinear_bending: true,
+            shear_alpha: 1.0,
+            membrane_alpha: 0.0,
+            stretch_alpha: 0.0,
+            benchmark: false,
+        };
+        let four = |v: f64| [v; 4];
+        let (t, nu_, e, p, r, d) = (four(h), four(0.3), four(1.0e9), four(0.0), four(rho), four(0.0));
+        let sol = [0.0f64; DOFS];
+        let input = |mass| KernelInput {
+            thickness: &t,
+            poisson: &nu_,
+            youngs: &e,
+            pressure: &p,
+            local_sol: &sol,
+            points: &points,
+            mass,
+        };
+        let out = shell_local_matrix(&frame, &input(Some((&r[..], &d[..]))), &opts).unwrap();
+        let (m, damp) = out.mass.unwrap();
+        let sum = |c0: usize| -> f64 {
+            let mut s = 0.0;
+            for c in c0..c0 + 3 {
+                for i in 0..ND {
+                    for j in 0..ND {
+                        s += m[(i * M + c) * DOFS + j * M + c];
+                    }
+                }
+            }
+            s
+        };
+        let total = rho * h;
+        assert!((sum(0) - 3.0 * total).abs() < 1e-12 * total);
+        assert!((sum(3) - 3.0 * total * h * h / 12.0).abs() < 1e-12 * total);
+        assert!(damp.iter().all(|&x| x == 0.0));
+        assert!(shell_local_matrix(&frame, &input(None), &opts).unwrap().mass.is_none());
+    }
 }

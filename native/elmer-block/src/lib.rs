@@ -43,7 +43,7 @@ pub use inner::{ElmerInner, InnerSolver, InnerStats};
 pub use operator::BlockOperator;
 pub use precond::{BlockPreconditioner, InnerRecord, PrecBlock, PrecSettings};
 pub use solve::{
-    block_solve, block_solve_system, block_solve_with, comp_norm, BlockOptions, BlockReport, OuterScaling,
+    block_monolithic_system, block_solve, block_solve_system, block_solve_with, monolithic_matrix, comp_norm, BlockOptions, BlockReport, OuterScaling,
 };
 pub use split::{BlockLayout, BlockSystem};
 

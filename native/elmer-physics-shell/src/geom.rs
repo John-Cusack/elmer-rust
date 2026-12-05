@@ -284,7 +284,7 @@ pub(crate) struct Frame {
 
 /// The node coordinates of the 416 geometry element as
 /// `LinesOfCurvatureFrame` sets them (`NodeU(5:16)`, `NodeV(5:16)`).
-fn geometry_nodes() -> Result<([f64; 16], [f64; 16]), ShellError> {
+pub(crate) fn geometry_nodes() -> Result<([f64; 16], [f64; 16]), ShellError> {
     let def = element_type(416).map_err(|e| ShellError::Fatal(e.to_string()))?;
     let mut nu = [0.0f64; 16];
     let mut nv = [0.0f64; 16];
