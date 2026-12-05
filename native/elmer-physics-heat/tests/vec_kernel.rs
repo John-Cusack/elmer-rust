@@ -6,7 +6,7 @@ mod support;
 use elmer_core::{ElementType, LocalSystem};
 use elmer_physics_heat::{
     heat_bulk_local, heat_bulk_local_vec, CompressModel, Compressibility, Conductivity,
-    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, Stabilization,
+    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, PhaseChange, Stabilization,
 };
 use support::{TestBasis, TestQuadrature};
 
@@ -249,4 +249,45 @@ fn joule_heat_from_the_potential_gradient() {
     for f in &out.force {
         assert!((f - 2.0 / 6.0).abs() < 1e-14, "{f}");
     }
+}
+
+/// Phase Change Model Spatial 2 (PhaseChangeAddVec): the latent heat
+/// capacity adds to `rho*cp` in the transient mass. The fallback is the
+/// interpolated nodal capacity, so it gives the mass of that heat
+/// capacity; the gradient ratio `|grad H| / |grad T|` of a linear `T = x`
+/// and `H = 5x` is 5 everywhere; with no temperature gradient it adds
+/// nothing. The
+/// per-point kernel refuses phase change.
+#[test]
+fn phase_change_adds_the_latent_heat_capacity() {
+    let mut cfg = HeatBulkConfig::new(2);
+    cfg.transient = true;
+    let base = HeatMaterialAtNodes {
+        conductivity: Some(Conductivity::Scalar(vec![1.0; 4])),
+        density: Some(vec![1.0; 4]),
+        ..Default::default()
+    };
+    let mass = |mat: &HeatMaterialAtNodes| {
+        let mut out = LocalSystem::zeros(0);
+        heat_bulk_local_vec(&TestBasis, &TestQuadrature, QUAD, &quad(), mat, &cfg, &mut out).unwrap();
+        out.mass.unwrap()
+    };
+    let with_cp = |cp: Vec<f64>| HeatMaterialAtNodes { heat_capacity: Some(cp), ..base.clone() };
+    let fallback = HeatMaterialAtNodes { phase_change: Some(PhaseChange::Fallback { cp: varying(3.0) }), ..base.clone() };
+    agree(&mass(&fallback), &mass(&with_cp(varying(3.0))));
+
+    let x: Vec<f64> = quad().iter().map(|p| p[0]).collect();
+    let gradient = HeatMaterialAtNodes {
+        phase_change: Some(PhaseChange::Gradient { temperature: x.clone(), enthalpy: x.iter().map(|t| 5.0 * t).collect() }),
+        ..base.clone()
+    };
+    agree(&mass(&gradient), &mass(&with_cp(vec![5.0; 4])));
+    let flat = HeatMaterialAtNodes {
+        phase_change: Some(PhaseChange::Gradient { temperature: vec![0.0; 4], enthalpy: x }),
+        ..base.clone()
+    };
+    assert!(mass(&flat).iter().all(|m| *m == 0.0));
+
+    let mut out = LocalSystem::zeros(0);
+    assert!(heat_bulk_local(&TestBasis, &TestQuadrature, QUAD, &quad(), &fallback, &cfg, &mut out).is_err());
 }

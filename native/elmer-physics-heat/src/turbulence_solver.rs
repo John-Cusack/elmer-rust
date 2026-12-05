@@ -1002,7 +1002,7 @@ impl SaSolver {
             let dist = local_solution(ctx, "wall distance", &nodes);
             let supg = if stabilize {
                 let (m_k, h_k) =
-                    elmer_fe::stab_param(el.etype, &xyz, dim, long_edge).map_err(|m| SolverError::fatal(SA, m.to_string()))?;
+                    { let st = ctx.stab_element(e, dim); elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge) }.map_err(|m| SolverError::fatal(SA, m.to_string()))?;
                 Some((h_k, m_k))
             } else {
                 None
@@ -1129,7 +1129,7 @@ impl SstSolver {
             let pressure = local_solution(ctx, "pressure", &nodes);
             let supg = if stabilize {
                 let (m_k, h_k) =
-                    elmer_fe::stab_param(el.etype, &xyz, dim, long_edge).map_err(|m| SolverError::fatal(SST, m.to_string()))?;
+                    { let st = ctx.stab_element(e, dim); elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge) }.map_err(|m| SolverError::fatal(SST, m.to_string()))?;
                 Some((h_k, m_k))
             } else {
                 None

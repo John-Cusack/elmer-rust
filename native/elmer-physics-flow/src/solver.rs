@@ -1097,8 +1097,7 @@ impl Solver for FlowSolver {
                 // ElementDiameter (mK stays zero).
                 // The stored ones: computed where the nodes were when last
                 // recomputed (Simulation::displace_stab).
-                let stab_xyz = ctx.sim.stab_coords(e).unwrap_or(&xyz[..]);
-                let (mk, hk) = elmer_fe::stab_param(el.etype, stab_xyz, dim, long_edge)
+                let (mk, hk) = { let st = ctx.stab_element(e, dim); elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge) }
                     .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                 let stab = StabParams {
                     hk: hk * h_scale,

@@ -725,15 +725,22 @@ impl<'a> SolverCtx<'a> {
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
     }
 
-    /// The coordinates of bulk element `e`'s nodes as its stored
-    /// stabilization parameters (`Element % hK`, `StabilizationMK`) see
-    /// them: [`Simulation::stab_coords`] when its nodes moved without the
-    /// parameters being recomputed, else the current ones.
-    pub fn stab_xyz(&self, e: ElemId) -> Vec<[f64; 3]> {
-        match self.sim.stab_coords(e) {
-            Some(c) => c.to_vec(),
-            None => self.mesh.element(e).nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+    /// What the stored stabilization parameters (`Element % hK`,
+    /// `Element % StabilizationMK`) of bulk element `e` were computed from:
+    /// the input element for a copy made by MeshExtrude
+    /// ([`Simulation::stab_source`]), else the element itself, at the
+    /// coordinates it was last computed at ([`Simulation::stab_coords`]) or
+    /// its present ones, in `dim` dimensions.
+    pub fn stab_element(&self, e: ElemId, dim: usize) -> crate::sim::StabSource {
+        if let Some(s) = self.sim.stab_source(e) {
+            return s.clone();
         }
+        let el = self.mesh.element(e);
+        let xyz = match self.sim.stab_coords(e) {
+            Some(c) => c.to_vec(),
+            None => el.nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+        };
+        crate::sim::StabSource { etype: el.etype, xyz, cdim: dim }
     }
 
     /// Makes `e` the `Model % CurrentElement` user functions see
@@ -1311,6 +1318,11 @@ impl<'a> SolverCtx<'a> {
         }
         slot.time_order = k;
         let m = if k == 2 { 7 } else { slot.order };
+        if !slot.prev_mirrors.is_empty() && slot.prev_mirrors.len() != m {
+            return Err(SolverError::Unsupported(
+                "Transient Restart of a solver whose init changes the Time Derivative Order".into(),
+            ));
+        }
         if let Some(id) = slot.variable {
             let v = self.sim.vars.by_id_mut(id);
             v.prev_values = vec![vec![0.0; v.values.len()]; m];

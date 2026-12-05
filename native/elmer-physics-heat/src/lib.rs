@@ -75,7 +75,7 @@ pub use factor_mesh::{FACTORS_MESH_KEY, SNAPSHOT_FILE};
 pub use elmer_fe::ElementInfoVec;
 pub use material::{
     CompressModel, Compressibility, Conductivity, HeatBcAtNodes, HeatBcConstants, HeatBoundaryConfig, InfinityBc,
-    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, Stabilization,
+    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, PhaseChange, Stabilization,
 };
 pub use preflight::{check_supported, HeatSections, PROCEDURE};
 pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, HeatSolver};
