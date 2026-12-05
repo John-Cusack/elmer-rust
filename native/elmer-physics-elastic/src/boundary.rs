@@ -49,42 +49,51 @@ pub struct StressBoundaryInput<'a> {
     pub pseudo_traction: bool,
 }
 
-/// `NormalVector(Boundary, Nodes, u, v)` (ElementGeometry.F90:634) before its
-/// direction check, in its arithmetic: the tangents `dx/du`, `dx/dv` as
-/// `DOT_PRODUCT(dLBasisdx, x)` of the nodal derivatives, then a line in 2-D
-/// gives `(-dydu, dxdu) / SQRT(dxdu**2 + dydu**2)` and a face in 3-D the
-/// cross product times `1 / SQRT(Auu*Avv - Auv*Auv)` of the metric. The
-/// result is a unit vector only to rounding, which `MetricTerm` carries.
-fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], uvw: [f64; 3], edim: usize) -> Result<[f64; 3], StressError> {
-    let def = elmer_fe::element_type(etype.0).map_err(|e| StressError::Basis(e.to_string()))?;
+/// `NormalVector(Boundary, Nodes, u, v)` (ElementGeometry.F90:634-751)
+/// before its orientation check: of a line in a 2-D mesh `(-dy/du, dx/du,
+/// 0) / SQRT(dx/du**2 + dy/du**2)`, of a surface `dx/du x dx/dv` times
+/// `1/SQRT(Auu*Avv - Auv*Auv)`, the tangents `DOT_PRODUCT`s of the local
+/// derivatives (`NodalFirstDerivatives`) with the nodes. `None` for other
+/// elements and where Elmer would divide by zero.
+pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64) -> Option<[f64; 3]> {
+    let def = elmer_fe::element_type(etype.0).ok()?;
     let n = def.n_nodes;
-    let mut dl = vec![[0.0; 3]; n];
-    elmer_fe::basis::nodal_first_derivatives(def, uvw[0], uvw[1], 0.0, &mut dl);
-    let dot = |c: usize, a: usize| (0..n).fold(0.0, |s, k| s + dl[k][c] * xyz[k][a]);
-    if edim == 1 {
-        let (dxdu, dydu) = (dot(0, 0), dot(0, 1));
-        let deta = dxdu * dxdu + dydu * dydu;
-        if deta <= 0.0 {
-            return Ok([0.0; 3]);
+    if xyz.len() < n {
+        return None;
+    }
+    let mut dl = vec![[0.0f64; 3]; n];
+    let dot = |dl: &[[f64; 3]], k: usize, c: usize| (0..n).fold(0.0, |acc, i| acc + dl[i][k] * xyz[i][c]);
+    match def.dim {
+        1 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, 0.0, 0.0, &mut dl);
+            let (dxdu, dydu) = (dot(&dl, 0, 0), dot(&dl, 0, 1));
+            let det = dxdu * dxdu + dydu * dydu;
+            if det <= 0.0 {
+                return None;
+            }
+            let det = 1.0 / det.sqrt();
+            Some([-dydu * det, dxdu * det, 0.0])
         }
-        let deta = 1.0 / deta.sqrt();
-        return Ok([-dydu * deta, dxdu * deta, 0.0]);
+        2 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            let (dxdu, dydu, dzdu) = (dot(&dl, 0, 0), dot(&dl, 0, 1), dot(&dl, 0, 2));
+            let (dxdv, dydv, dzdv) = (dot(&dl, 1, 0), dot(&dl, 1, 1), dot(&dl, 1, 2));
+            let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+            let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+            let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+            let a = auu * avv - auv * auv;
+            if a <= 0.0 {
+                return None;
+            }
+            let det = 1.0 / a.sqrt();
+            Some([
+                (dydu * dzdv - dydv * dzdu) * det,
+                (dxdv * dzdu - dxdu * dzdv) * det,
+                (dxdu * dydv - dxdv * dydu) * det,
+            ])
+        }
+        _ => None,
     }
-    let (dxdu, dydu, dzdu) = (dot(0, 0), dot(0, 1), dot(0, 2));
-    let (dxdv, dydv, dzdv) = (dot(1, 0), dot(1, 1), dot(1, 2));
-    let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
-    let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
-    let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
-    let det = auu * avv - auv * auv;
-    if det <= 0.0 {
-        return Err(StressError::Basis("degenerate boundary element".into()));
-    }
-    let deta = 1.0 / det.sqrt();
-    Ok([
-        (dydu * dzdv - dydv * dzdu) * deta,
-        (dxdv * dzdu - dxdu * dzdv) * deta,
-        (dxdu * dydv - dxdv * dydu) * deta,
-    ])
 }
 
 /// Boundary element force and spring matrix. Overwrites `out`.
@@ -182,7 +191,8 @@ fn boundary_impl(
         // LocalBoundaryMatrix (ElasticSolve.F90:5499-5505), small displacements:
         // `RefNormal = NormalVector(Element, Nodes, u, v, .TRUE.)`, `Normal`
         // the same (CofDefG = I) and `MetricTerm = SQRT(SUM(Normal**2))`.
-        let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw, edim)?;
+        let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw[0], qp.uvw[1])
+            .ok_or_else(|| StressError::Basis("degenerate boundary element".into()))?;
         if (0..3).map(|a| dcoord[a] * normal[a]).sum::<f64>() > 0.0 {
             for v in &mut normal {
                 *v = -*v;

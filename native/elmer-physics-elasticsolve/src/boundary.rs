@@ -51,64 +51,13 @@ pub struct BoundaryInput<'a> {
     pub stride: usize,
 }
 
-/// Unit normal at a point from the tangential gradients the basis returns:
-/// `sum_k x_k (x) grad N_k` is the projector onto the tangent space.
-fn normal_from_projector(xyz: &[[f64; 3]], dbasis_dx: &[[f64; 3]], cdim: usize) -> Result<[f64; 3], ElasticError> {
-    let mut proj = [[0.0; 3]; 3];
-    for (x, d) in xyz.iter().zip(dbasis_dx) {
-        for a in 0..3 {
-            for b in 0..3 {
-                proj[a][b] += x[a] * d[b];
-            }
-        }
-    }
-    let mut nn = [[0.0; 3]; 3];
-    for a in 0..cdim {
-        for b in 0..cdim {
-            nn[a][b] = if a == b { 1.0 } else { 0.0 } - proj[a][b];
-        }
-    }
-    // For an element of dimension cdim - 1, nn is the rank-one n n^T.
-    let c = (0..cdim).max_by(|&a, &b| nn[a][a].partial_cmp(&nn[b][b]).unwrap()).unwrap();
-    let d = nn[c][c];
-    if d <= 0.0 {
-        return Err(ElasticError::Basis("degenerate boundary element".into()));
-    }
-    let inv = 1.0 / d.sqrt();
-    let mut n = [0.0; 3];
-    for a in 0..cdim {
-        n[a] = nn[a][c] * inv;
-    }
-    Ok(n)
-}
-
-/// The unit normal of a boundary element at a point, unoriented: on a
-/// linear line in 2-D `NormalVector`'s own arithmetic (ElementGeometry.F90:
-/// `(-dydu, dxdu) / SQRT(dxdu**2 + dydu**2)` with `dN/du = (-1/2, 1/2)`),
-/// otherwise [`normal_from_projector`].
-fn boundary_normal(
-    etype: elmer_core::ElementType,
-    xyz: &[[f64; 3]],
-    dbasis_dx: &[[f64; 3]],
-    cdim: usize,
-) -> Result<[f64; 3], ElasticError> {
-    if cdim == 2 && etype.0 == 202 {
-        let du = [-0.5, 0.5];
-        let (mut dxdu, mut dydu) = (0.0, 0.0);
-        for k in 0..2 {
-            dxdu += du[k] * xyz[k][0];
-        }
-        for k in 0..2 {
-            dydu += du[k] * xyz[k][1];
-        }
-        let det = dxdu * dxdu + dydu * dydu;
-        if det <= 0.0 {
-            return Err(ElasticError::Basis("degenerate boundary element".into()));
-        }
-        let det = 1.0 / det.sqrt();
-        return Ok([-dydu * det, dxdu * det, 0.0]);
-    }
-    normal_from_projector(xyz, dbasis_dx, cdim)
+/// The unit normal of a boundary element at a point, unoriented:
+/// `NormalVector(Element, Nodes, u, v, .TRUE.)` (ElasticSolve.F90:5499),
+/// [`elmer_physics_elastic::normal_vector`]; the orientation is applied
+/// by the caller.
+fn boundary_normal(etype: elmer_core::ElementType, xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<[f64; 3], ElasticError> {
+    elmer_physics_elastic::normal_vector(etype, xyz, uvw[0], uvw[1])
+        .ok_or_else(|| ElasticError::Basis("degenerate boundary element".into()))
 }
 
 /// Boundary element force and spring matrix. Overwrites `out`.
@@ -168,7 +117,7 @@ pub fn elastic_boundary_local_p(
     let mut be = BasisEval::default();
     basis.eval(inp.etype, inp.xyz, centre_uvw, &mut be).map_err(ElasticError::Basis)?;
     let centre: [f64; 3] = std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
-    let n_centre = boundary_normal(inp.etype, inp.xyz, &be.dbasis_dx, cdim)?;
+    let n_centre = boundary_normal(inp.etype, inp.xyz, centre_uvw)?;
     let flip = (0..3).map(|a| (inp.parent.center[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
     let sign = if flip { -1.0 } else { 1.0 };
 
@@ -183,7 +132,7 @@ pub fn elastic_boundary_local_p(
             s *= r;
         }
 
-        let mut ref_normal = boundary_normal(inp.etype, inp.xyz, &be.dbasis_dx, cdim)?;
+        let mut ref_normal = boundary_normal(inp.etype, inp.xyz, qp.uvw)?;
         for v in &mut ref_normal {
             *v *= sign;
         }
