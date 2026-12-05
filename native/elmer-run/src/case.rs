@@ -19,7 +19,7 @@ use elmer_pdofs::PDofsBackend;
 use crate::motion::MovableMesh;
 use crate::output::{is_result_output, prepare_vtu_output, MappedTags};
 use elmer_mortar::{generate_conforming_map, generate_periodic_projectors, PeriodicAssembly, ProjectorEnv};
-use elmer_mesh_levels::{extrude, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
+use elmer_mesh_levels::{extrude_with_sources, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
 use elmer_mesh_ops::{create_discont_mesh_halo, increase_element_order, read_target_names, MeshOpsError};
 
 /// A parsed case and its mesh.
@@ -344,6 +344,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `SSTKOmega_Init0` / `_Init`: likewise.
         if is(params, elmer_physics_heat::SST_PROCEDURE) {
             elmer_physics_heat::sst_solver_defaults(params, serendipity, transient);
+        }
+        // `FluxSolver_Init` of a DG solver: its variables on the DG indexes.
+        if is(params, elmer_physics_flux::PROCEDURE) {
+            elmer_physics_flux::dg_init_section(params, cdim);
         }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
@@ -913,7 +917,14 @@ pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView, halo: Option<&[bool]
 /// the identity. `None` when the mesh is used as loaded.
 /// `discont_perm` is set to `Mesh % DiscontPerm` when `CreateDiscontMesh`
 /// split the mesh and no later transform renumbered its nodes.
-fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Option<Vec<u32>>) -> Result<Option<LevelsMesh>, SolverError> {
+/// `stab_sources` gets the extruded elements that carry an input element's
+/// stabilization parameters ([`elmer_solver::StabSource`]).
+fn transform_mesh(
+    model: &mut Model,
+    mesh: &dyn MeshView,
+    discont_perm: &mut Option<Vec<u32>>,
+    stab_sources: &mut std::collections::HashMap<u32, elmer_solver::StabSource>,
+) -> Result<Option<LevelsMesh>, SolverError> {
     let err = |e: MeshLevelsError| match e {
         MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
         MeshLevelsError::Invalid(m) => SolverError::fatal("LoadModel", m),
@@ -970,7 +981,19 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
         return Ok(split);
     };
     *discont_perm = None;
-    let extruded = extrude(&MappedTags::new(current, model), &opts).map_err(err)?;
+    let (extruded, sources) = extrude_with_sources(&MappedTags::new(current, model), &opts).map_err(err)?;
+    for (e, src) in sources.iter().enumerate() {
+        let Some(src) = src else { continue };
+        let el = current.element(*src);
+        stab_sources.insert(
+            e as u32,
+            elmer_solver::StabSource {
+                etype: el.etype,
+                xyz: el.nodes.iter().map(|&k| current.coord(k)).collect(),
+                cdim: current.dim(),
+            },
+        );
+    }
     identity_targets(model);
     Ok(Some(extruded))
 }
@@ -1265,7 +1288,8 @@ fn run_case_meshes(
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
     }
     let mut discont_perm: Option<Vec<u32>> = None;
-    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm)?;
+    let mut stab_sources = std::collections::HashMap::new();
+    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm, &mut stab_sources)?;
     // ReadSurfaceDirector: ShellSolver's `Mesh % Name/mesh.director`.
     // ParticleOutputSolver writes next to the mesh (`SolverOutputDirectory(
     // ..., UseMeshDir = .TRUE. )`).
@@ -1408,6 +1432,10 @@ fn run_case_meshes(
         }
     }
     let mut sim = Simulation::new(model);
+    // A multigrid split renumbers the extruded elements.
+    if mg_fine.is_none() {
+        sim.set_stab_sources(stab_sources);
+    }
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
     for (name, m) in solver_meshes {
         sim.add_solver_mesh(&name, Arc::from(m));

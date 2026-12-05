@@ -76,6 +76,21 @@ pub fn boundary_normal(
     e: ElemId,
     uv: [f64; 2],
 ) -> Result<[f64; 3], SolverError> {
+    boundary_normal_out_body(mesh, model, e, uv, 0)
+}
+
+/// [`boundary_normal`] with `BoundaryInfo % OutBody` = `out_body` (the
+/// BC's `Normal Target Body`, MapBodiesAndBCs; 0 for none). With it,
+/// CheckNormalDirection (ElementGeometry.F90:476-488, 556-563) measures
+/// from the parent that is not of body `out_body` (the left one of two
+/// when neither is) and turns the normal to point into body `out_body`.
+pub fn boundary_normal_out_body(
+    mesh: &dyn MeshView,
+    model: &Model,
+    e: ElemId,
+    uv: [f64; 2],
+    out_body: usize,
+) -> Result<[f64; 3], SolverError> {
     let el = mesh.element(e);
     let x: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
     let (u, v) = (uv[0], uv[1]);
@@ -133,9 +148,10 @@ pub fn boundary_normal(
     let nn = x.len() as f64;
     let point: [f64; 3] = std::array::from_fn(|a| x.iter().fold(0.0, |s, xi| s + xi[a] / nn));
     let [left, right] = el.parents;
+    let body = |p: ElemId| model.body_of_tag(mesh.element(p).tag);
     let parent = match (left, right) {
+        (Some(l), Some(r)) if out_body > 0 => Some(if body(l) == Some(out_body) { r } else { l }),
         (Some(l), Some(r)) => {
-            let body = |p: ElemId| model.body_of_tag(mesh.element(p).tag);
             match body(l).cmp(&body(r)) {
                 std::cmp::Ordering::Greater => Some(l),
                 std::cmp::Ordering::Less => Some(r),
@@ -162,7 +178,8 @@ pub fn boundary_normal(
             pe.nodes[..corners].iter().map(|&nn| mesh.coord(nn)[a]).sum::<f64>() / corners as f64
         });
         let d: f64 = (0..3).map(|a| (c[a] - point[a]) * n[a]).sum();
-        if d > 0.0 {
+        let is_out = out_body > 0 && body(p) == Some(out_body);
+        if (d > 0.0) != is_out {
             n = n.map(|c| -c);
         }
     }

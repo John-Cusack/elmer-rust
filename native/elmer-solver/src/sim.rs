@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use elmer_core::{
-    normalize_key, Communicator, CsrMatrix, ElemId, FieldKind, Logger, MeshView, ParamMap, Params, Value, NO_DOF,
+    normalize_key, Communicator, CsrMatrix, ElemId, ElementType, FieldKind, Logger, MeshView, ParamMap, Params, Value, NO_DOF,
 };
 use elmer_expr::MatcEngine;
 
@@ -183,6 +183,13 @@ pub struct SolverSlot {
     pub order: usize,
     /// `Solver % DoneTime`: timesteps initialised so far.
     pub done_time: usize,
+    /// The `<name> PrevValues<k>` variables of `Transient Restart`
+    /// (CreateTimeDerivativeVariables, MainUtils.F90:2286-2302): Elmer
+    /// points them at the history columns `PrevValues(:,k)`; here they are
+    /// copies, refreshed from the history before a solver runs and before
+    /// the results are saved ([`Simulation::sync_prev_value_variables`]),
+    /// and read back into it by a restart.
+    pub prev_mirrors: Vec<VarId>,
     /// `Element % PropertyData` of the Adams-Bashforth / Adams-Moulton
     /// local schemes: per element, the residual and force of the last
     /// predictor.
@@ -274,6 +281,7 @@ impl SolverSlot {
             time_order: 0,
             order: 1,
             done_time: 0,
+            prev_mirrors: Vec::new(),
             adams: Default::default(),
             times_visited: 0,
             linear_solves: 0,
@@ -494,6 +502,9 @@ pub struct Simulation {
     /// here the coordinates they were last computed at
     /// ([`Simulation::displace_stab`], [`Simulation::stab_coords`]).
     stab_frozen: std::collections::HashMap<u32, Vec<[f64; 3]>>,
+    /// The elements whose `Element % hK` and `StabilizationMK` were copied
+    /// from another mesh's element ([`StabSource`]).
+    stab_source: std::collections::HashMap<u32, StabSource>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
     pub(crate) p_ndeg_parts: Option<(usize, usize)>,
@@ -612,7 +623,33 @@ fn modulo(a: f64, p: f64) -> f64 {
     }
 }
 
+/// The element of another mesh whose `Element % hK` and
+/// `Element % StabilizationMK` an element carries: `MeshExtrude` copies the
+/// input element into its side boundaries and BC planes (`Elem_out =
+/// Elem_in`, MeshExtrusion.F90:793 and 920) and nothing computes them again
+/// for the extruded mesh, so they stay `StabParam` of the input element
+/// (`MeshStabParams` at `LoadModel`, ModelDescription.F90:3446).
+#[derive(Clone, Debug)]
+pub struct StabSource {
+    pub etype: ElementType,
+    /// The input element's node coordinates, in its node order.
+    pub xyz: Vec<[f64; 3]>,
+    /// `CoordinateSystemDimension()` of the input mesh.
+    pub cdim: usize,
+}
+
 impl Simulation {
+    /// The input element `e`'s stored `hK` and `StabilizationMK`
+    /// were copied from ([`StabSource`]); `None` when they are its own.
+    pub fn stab_source(&self, e: ElemId) -> Option<&StabSource> {
+        self.stab_source.get(&e.0)
+    }
+
+    /// Records the [`StabSource`] of the elements that have one.
+    pub fn set_stab_sources(&mut self, sources: std::collections::HashMap<u32, StabSource>) {
+        self.stab_source = sources;
+    }
+
     /// The coordinates bulk element `e`'s stored `hK` and `StabilizationMK`
     /// were computed at, in the element's node order, when its nodes have
     /// moved since; `None` when they are the current ones.
@@ -665,6 +702,7 @@ impl Simulation {
             dg_indexes: None,
             p_coords: None,
             stab_frozen: Default::default(),
+            stab_source: Default::default(),
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
@@ -988,6 +1026,9 @@ impl Simulation {
             let built = self.build_slot(i, mr.get(), Some(registry), !after_restart);
             self.enter_mesh(0);
             if let Some(mut slot) = built? {
+                if m != 0 && !slot.prev_mirrors.is_empty() {
+                    return Err(SolverError::Unsupported("Transient Restart of a solver on its own mesh".into()));
+                }
                 slot.mesh_ix = m;
                 self.slots.push(slot);
             }
@@ -1104,7 +1145,52 @@ impl Simulation {
             }
         }
         self.add_exported_variables(&slot, mesh, apply_ics)?;
+        self.add_prev_value_variables(&mut slot)?;
         Ok(Some(slot))
+    }
+
+    /// `Transient Restart` of a transient solver (CreateTimeDerivativeVariables,
+    /// MainUtils.F90:2286-2302): for each history column `k` a variable
+    /// `<name> PrevValues<k>` with the variable's dofs and permutation and
+    /// the components `<component> PrevValues<k>` (`VarSuffix`).
+    fn add_prev_value_variables(&mut self, slot: &mut SolverSlot) -> Result<(), SolverError> {
+        if slot.time_order == 0 || slot.params.logical("transient restart") != Some(true) {
+            return Ok(());
+        }
+        let Some(id) = slot.variable else { return Ok(()) };
+        let v = self.vars.by_id(id);
+        if v.prev_values.is_empty() {
+            return Ok(());
+        }
+        let (name, kind, dofs, perm, n) = (v.name.clone(), v.kind, v.dofs, v.perm.clone(), v.values.len());
+        let comps = self.vars.component_names(id);
+        for k in 1..=v.prev_values.len() {
+            let suffix = format!("PrevValues{k}");
+            let comp_names: Vec<String> =
+                if dofs > 1 { comps.iter().map(|c| format!("{c} {suffix}")).collect() } else { Vec::new() };
+            let mut nv = Variable::new(&format!("{name} {suffix}"), kind, dofs, perm.clone(), vec![0.0; n]);
+            nv.secondary = true;
+            slot.prev_mirrors.push(self.vars.add_with_components(nv, &comp_names)?);
+        }
+        Ok(())
+    }
+
+    /// The `<name> PrevValues<k>` variables of each solver with `Transient
+    /// Restart`, from the history columns they stand for.
+    pub fn sync_prev_value_variables(&mut self) {
+        for slot in &self.slots {
+            if slot.prev_mirrors.is_empty() || slot.mesh_ix != self.meshes.active {
+                continue;
+            }
+            let Some(id) = slot.variable else { continue };
+            for (k, &m) in slot.prev_mirrors.iter().enumerate() {
+                let Some(col) = self.vars.by_id(id).prev_values.get(k).cloned() else { continue };
+                let dst = self.vars.by_id_mut(m);
+                if dst.values.len() == col.len() {
+                    dst.values = col;
+                }
+            }
+        }
     }
 
     /// `<var> Derivative` for `Calculate Derivative` (or `Nonlinear
@@ -1186,6 +1272,26 @@ impl Simulation {
                     let mut v = Variable::new(&spec.name, FieldKind::Global, spec.dofs, None, vec![0.0; spec.dofs]);
                     v.output = spec.output;
                     self.vars.add_with_components(v, &spec.components)?;
+                }
+                // `InheritVarType` (MainUtils.F90:1942): without a type flag
+                // the field of a DG solver is on its DG permutation too.
+                FieldKind::Nodal if !nodal_flag && slot.variable.is_some_and(|id| self.vars.by_id(id).kind == FieldKind::Dg) => {
+                    if apply_ics && self.model.initial_conditions.iter().any(|ic| {
+                        ic.get(&spec.name).is_some() || spec.components.iter().any(|c| ic.get(c).is_some())
+                    }) {
+                        return Err(SolverError::Unsupported(format!(
+                            "initial condition of the DG exported variable {}",
+                            spec.name
+                        )));
+                    }
+                    let perm = slot.perm.clone().expect("a DG solver variable has a permutation");
+                    let n = perm.iter().filter(|&&s| s != NO_DOF).count();
+                    let mut v = Variable::new(&spec.name, FieldKind::Dg, spec.dofs, Some(perm), vec![0.0; n * spec.dofs]);
+                    v.output = spec.output;
+                    self.vars.add_with_components(v, &spec.components)?;
+                }
+                FieldKind::Nodal if nodal_flag && slot.variable.is_some_and(|id| self.vars.by_id(id).kind == FieldKind::Dg) => {
+                    return Err(SolverError::Unsupported(format!("-nodal exported variable {} of a DG solver", spec.name)));
                 }
                 FieldKind::Nodal => {
                     let perm: Arc<[u32]> = match &slot.perm {
@@ -2147,6 +2253,7 @@ impl Simulation {
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
+        self.sync_prev_value_variables();
         if self.meshes.is_empty() {
             return self.solver_activate_on(ix, dt, transient, mesh, log, comm);
         }

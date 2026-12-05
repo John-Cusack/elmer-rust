@@ -116,6 +116,25 @@ pub struct HeatMaterialAtNodes {
     /// `Joule Heat = True` in the body force, with the field it is computed
     /// from; `None` adds no Joule heat.
     pub joule_heat: Option<JouleHeat>,
+    /// `Phase Change Model = Spatial 2` (`PhaseChangeElementSetup`); `None`
+    /// adds no latent heat.
+    pub phase_change: Option<PhaseChange>,
+}
+
+/// The latent heat capacity of `Phase Change Model = Spatial 2`, from
+/// `PhaseChangeElementSetup` (HeatSolve.F90:1588-1689): what
+/// `PhaseChangeAddVec` (:1784-1817) adds to `TmpVec` (`rho*cp`) at each
+/// integration point of a transient or convected element.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhaseChange {
+    /// `UseGradient` (the nodal temperatures span more than `AEPS`):
+    /// `sqrt(|grad H|^2 / |grad T|^2)` where `|grad T|^2 > TINY`, from the
+    /// nodal temperatures and enthalpies.
+    Gradient { temperature: Vec<f64>, enthalpy: Vec<f64> },
+    /// A near-isothermal element: the nodal `FallbackCp` (the derivative of
+    /// `Enthalpy`, or `Density` times that of `Specific Enthalpy`),
+    /// interpolated.
+    Fallback { cp: Vec<f64> },
 }
 
 /// The Joule heat `JouleHeat` (Differentials.F90:284) computes at each

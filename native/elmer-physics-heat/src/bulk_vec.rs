@@ -7,7 +7,7 @@ use crate::bulk::{check_nodal_inputs, interp_diag, interp_full, reset};
 use crate::error::HeatError;
 use crate::linear_forms::{grad_u_dot_grad_u, grad_u_dot_u, u_dot_f, u_dot_v};
 use crate::material::{
-    CompressModel, Conductivity, HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, Stabilization,
+    CompressModel, Conductivity, HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, PhaseChange, Stabilization,
 };
 
 /// [`crate::heat_bulk_local`] in the summation order of `LocalMatrixVec`
@@ -224,6 +224,45 @@ pub fn heat_bulk_local_vec(
                 rho_cp = (0..ngp).map(|t| cp[t] * rho[t]).collect();
                 pressure_work = Some((vec![1.0; ngp], p));
             }
+        }
+    }
+
+    // Phase Change Model (PhaseChangeAddVec, HeatSolve.F90:1361-1366,
+    // 1784-1817): the latent heat capacity adds to TmpVec, after the
+    // compressibility model.
+    if convected || transient {
+        match &mat.phase_change {
+            Some(PhaseChange::Gradient { temperature, enthalpy }) => {
+                for t in 0..ngp {
+                    let (mut enth_sq, mut temp_sq) = (0.0, 0.0);
+                    for i in 0..dim {
+                        let mut g = 0.0;
+                        for p in 0..n {
+                            g += enthalpy[p] * grad(t, p, i);
+                        }
+                        enth_sq += g * g;
+                        let mut g = 0.0;
+                        for p in 0..n {
+                            g += temperature[p] * grad(t, p, i);
+                        }
+                        temp_sq += g * g;
+                    }
+                    if temp_sq > f64::MIN_POSITIVE {
+                        rho_cp[t] += (enth_sq / temp_sq).sqrt();
+                    }
+                }
+            }
+            // MATMUL( Basis(1:ngp,1:n), FallbackCp(1:n) ).
+            Some(PhaseChange::Fallback { cp }) => {
+                for t in 0..ngp {
+                    let mut s = 0.0;
+                    for p in 0..n {
+                        s += bas[t * nf + p] * cp[p];
+                    }
+                    rho_cp[t] += s;
+                }
+            }
+            None => {}
         }
     }
 
