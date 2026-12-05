@@ -26,6 +26,7 @@ mod config;
 mod gcr;
 mod idrs;
 mod mprgp;
+mod output;
 mod ops;
 mod rng;
 mod scalar;
