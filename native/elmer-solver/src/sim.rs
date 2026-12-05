@@ -2111,7 +2111,7 @@ impl Simulation {
         let mr = self.mesh_ref(m, mesh);
         self.enter_mesh(m);
         let r = self
-            .refresh_mesh_copies(mr.get(), mesh, log)
+            .refresh_mesh_copies_for(mr.get(), mesh, log, Some(ix))
             .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);

@@ -44,6 +44,7 @@ pub mod mortar;
 mod motion;
 mod elec_force;
 mod fluidic_force;
+mod free_surface_reduced;
 mod flow_amr;
 mod gmsh_reader;
 mod openfoam;
