@@ -19,7 +19,7 @@ use elmer_pdofs::PDofsBackend;
 use crate::motion::MovableMesh;
 use crate::output::{is_result_output, prepare_vtu_output, MappedTags};
 use elmer_mortar::{generate_conforming_map, generate_periodic_projectors, PeriodicAssembly, ProjectorEnv};
-use elmer_mesh_levels::{extrude, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
+use elmer_mesh_levels::{extrude, extrude_reduced, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
 use elmer_mesh_ops::{create_discont_mesh_halo, increase_element_order, read_target_names, MeshOpsError};
 
 /// A parsed case and its mesh.
@@ -973,6 +973,57 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     let extruded = extrude(&MappedTags::new(current, model), &opts).map_err(err)?;
     identity_targets(model);
     Ok(Some(extruded))
+}
+
+/// `MeshExtrude` (MeshExtrusion.F90:425-1121) of one partition, `None`
+/// without `Extruded Mesh` keywords: the serial extrusion of the rank's
+/// piece with the parallel maxima of `max` ([`extrude_reduced`]). Refused alongside: `Preserve Baseline` (the
+/// baseline copies get no `GElementIndex`), `Extruded Mesh Name` (a mesh
+/// written per partition), `Coordinate Scaling` and `Extruded Mesh Slices`
+/// (see [`extrude_slice`]).
+pub fn extrude_partition(model: &mut Model, mesh: &dyn MeshView, max: &mut dyn FnMut(i32) -> i32) -> Result<Option<ExtrudedPartition>, SolverError> {
+    const CALLER: &str = "MeshExtrude";
+    let sim = &model.simulation;
+    if !sim.0.keys().any(|k| k.starts_with("extruded mesh")) {
+        return Ok(None);
+    }
+    for k in ["preserve baseline", "extruded mesh slices"] {
+        if sim.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("{k} of a partitioned mesh")));
+        }
+    }
+    for k in ["extruded mesh name", "coordinate scaling"] {
+        if sim.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("{k} with an extruded partitioned mesh")));
+        }
+    }
+    let err = |e: MeshLevelsError| match e {
+        MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
+        MeshLevelsError::Invalid(m) => SolverError::fatal(CALLER, m),
+    };
+    let mut density = |t: f64| mesh_density(&model.simulation, t);
+    let Some(opts) = ExtrudeOptions::from_params(&model.simulation, mesh.dim(), Some(&mut density)).map_err(err)? else {
+        return Ok(None);
+    };
+    let mapped = MappedTags::new(mesh, model);
+    let out = extrude_reduced(&mapped, &opts, max).map_err(err)?;
+    let nb = mesh.n_bulk();
+    let kept: Vec<usize> = (0..mesh.n_boundary()).filter(|&b| mapped.element(elmer_core::ElemId((nb + b) as u32)).tag != 0).collect();
+    for (i, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Target Bodies", Value::Integer(vec![i as i32 + 1]));
+    }
+    for (i, bc) in model.boundary_conditions.iter_mut().enumerate() {
+        bc.insert("Target Boundaries", Value::Integer(vec![i as i32 + 1]));
+    }
+    Ok(Some(ExtrudedPartition { mesh: out, layers: opts.layers(), kept }))
+}
+
+/// [`extrude_partition`]'s mesh, its number of element layers and the old
+/// boundary elements it extrudes (those with a BC), in order.
+pub struct ExtrudedPartition {
+    pub mesh: LevelsMesh,
+    pub layers: usize,
+    pub kept: Vec<usize>,
 }
 
 /// One rank's share of `MeshExtrudeSlices` (MeshExtrusion.F90:1122) in a

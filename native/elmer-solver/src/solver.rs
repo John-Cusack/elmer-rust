@@ -2701,10 +2701,18 @@ impl<'a> SolverCtx<'a> {
         // Multiplier Name`), the initial guess of the next solve.
         // SolveCore.F90:5688-5693: the multipliers of the constraint rows,
         // or the AddMatrix's rows past the system's (the circuit unknowns).
+        // HaveRestrictionMatrix (SolveCore.F90:3064-3087) reduces over the
+        // ranks of a partitioned run: one without constraint rows of its own
+        // still solves with restrictions, and exports none (j = 0).
+        let any_constraints = sim.backends.collection.as_ref().map(|_| {
+            let mut any = [if slot.constraints.is_some() || slot.own_constraints.is_some() { 1.0 } else { 0.0 }];
+            comm.max_f64(&mut any);
+            any[0] != 0.0
+        });
         let restriction_rows = match (slot.constraints.as_ref().or(slot.own_constraints.as_ref()), slot.add_matrix.as_ref()) {
             (Some(c), _) => Some(c.matrix.nrows),
             (None, Some(add)) => Some(add.matrix.nrows.saturating_sub(sys.matrix.nrows)),
-            (None, None) => None,
+            (None, None) => (any_constraints == Some(true)).then_some(0),
         };
         let mult: Option<(crate::VarId, Vec<f64>)> = match restriction_rows {
             Some(m) if slot.params.logical("export lagrange multiplier") == Some(true) => {
@@ -2824,14 +2832,12 @@ impl<'a> SolverCtx<'a> {
         let no_rows;
         let local = match (local, &sim.backends.collection) {
             (local, Some(_)) => {
-                let mut any = [if local.is_some() { 1.0 } else { 0.0 }];
-                comm.max_f64(&mut any);
                 no_rows = crate::constraints::ConstraintMatrix {
                     matrix: elmer_core::CsrMatrix { nrows: 0, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None },
                     rhs: Vec::new(),
                     inv_perm: Vec::new(),
                 };
-                local.or((any[0] != 0.0).then_some(&no_rows))
+                local.or((any_constraints == Some(true)).then_some(&no_rows))
             }
             (local, None) => local,
         };

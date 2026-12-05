@@ -209,6 +209,15 @@ fn real(p: &ParamMap, k: &str) -> Result<Option<f64>, MeshLevelsError> {
 /// largest of them. BC indices past the sif's BC count need the dummy BCs
 /// `AppendMissingBCs` adds; that is the caller's model, not the mesh.
 pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshLevelsError> {
+    extrude_reduced(mesh, opts, &mut |x| x)
+}
+
+/// [`extrude`] of one partition: `max` is the `MPI_ALLREDUCE(MPI_MAX)` the
+/// Fortran applies in parallel to the largest body index, the largest old
+/// BC index and the largest side-boundary BC index (MeshExtrusion.F90:578-601,
+/// 822-825), in that order, so the planes get the same BC indices on every
+/// rank.
+pub fn extrude_reduced(mesh: &dyn MeshView, opts: &ExtrudeOptions, max: &mut dyn FnMut(i32) -> i32) -> Result<Mesh, MeshLevelsError> {
     let mut old = Mesh::from_view(mesh);
     let n = old.coords.len();
     let nb = old.n_bulk;
@@ -238,14 +247,14 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
             .find(|&k| i < opts.bc_layers[k])
             .unwrap_or(n_bc_layers) as i32
     };
-    let max_body = old.bulk().iter().map(|e| e.tag).max().unwrap_or(0).max(0);
-    let max_bid0 = old
+    let max_body = max(old.bulk().iter().map(|e| e.tag).max().unwrap_or(0).max(0));
+    let max_bid0 = max(old
         .boundary()
         .iter()
         .map(|e| e.tag)
         .max()
         .unwrap_or(0)
-        .max(0);
+        .max(0));
 
     let mut elements = Vec::new();
     for i in 0..=in_levels {
@@ -314,7 +323,7 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
         }
     }
 
-    let bcoffset = max_bid;
+    let bcoffset = max(max_bid);
     let mut baseline0 = 0;
     for (k, &level) in opts.bc_layers.iter().enumerate() {
         let k = k + 1;

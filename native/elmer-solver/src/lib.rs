@@ -84,7 +84,7 @@ pub use assembly::ElmerAssembly;
 pub use elmer_saveio;
 /// User functions and the current element they see, for solver crates.
 pub use elmer_expr;
-pub use restart::{load_restart, restart};
+pub use restart::{load_restart, restart, restart_partitioned};
 /// The dense symmetric eigensolver (`DSYEV`) and the eigen analysis, for
 /// solver crates that depend on this one only.
 pub use elmer_eigen;
