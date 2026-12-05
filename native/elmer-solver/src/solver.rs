@@ -3187,6 +3187,27 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].system.as_mut()
     }
 
+    /// `CalculateLoads(Solver, Solver % Matrix, x, ..., UseBulkValues =
+    /// .FALSE.)`'s `A x - b` of the assembled system: in a partitioned run
+    /// of a nodal solver every copy of a shared dof gets its owner's load
+    /// (SolveCore.F90:419-490). `None` without a system. Collective in
+    /// parallel.
+    pub fn system_loads(&self, x: &[f64]) -> Result<Option<Vec<f64>>, SolverError> {
+        let Some(sys) = self.system() else { return Ok(None) };
+        let n = sys.matrix.nrows;
+        let x = x.get(..n).ok_or_else(|| SolverError::fatal("CalculateLoads", "a solution shorter than its system"))?;
+        let ndeg = self.sim.slots[self.slot].variable.map_or(1, |id| self.sim.vars.by_id(id).dofs);
+        if let Some(y) = self.sim.parallel_nodal_loads(self.slot, &sys.matrix.values, ndeg, x, &sys.rhs[..n])? {
+            return Ok(Some(y));
+        }
+        let mut r = vec![0.0; n];
+        elmer_core::LinearOperator::apply(&sys.matrix, x, &mut r);
+        for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
+            *ri -= bi;
+        }
+        Ok(Some(r))
+    }
+
     /// Tells the assembly backend that the solver extended its system's
     /// pattern ([`AssemblyBackend::pattern_changed`](crate::AssemblyBackend::pattern_changed)).
     pub fn system_pattern_changed(&self) {

@@ -745,6 +745,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // `Apply Mortar BCs`: each rank's constraint rows from its own boundary
     // elements, numbered by SetupExtraDOFs ([`ParCollect`]).
     elmer_run::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &|_| false)?;
+    // `Apply Contact BCs`: each rank's contact projectors from its own
+    // boundary elements (MortarUtils.F90:1938-1942, 3529-3531).
+    elmer_run::case::install_contact(&mut sim, &case_dir, coords.dim);
     for slot in &mut sim.slots {
         if slot.variable.is_some() {
             prepare_slot(&mut slot.params);

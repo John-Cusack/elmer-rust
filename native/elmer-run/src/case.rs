@@ -1246,6 +1246,14 @@ pub fn run_case_with_meshes(
     run_case_meshes(case, solver_meshes, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
+/// Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact)
+/// when a solver asks for it; a partitioned run installs it too.
+pub fn install_contact(sim: &mut Simulation, case_dir: &Path, dim: usize) {
+    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
+        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.to_path_buf(), dim));
+    }
+}
+
 fn run_case_meshes(
     case: Case<'_>,
     solver_meshes: Vec<(String, Box<dyn MeshView>)>,
@@ -1423,10 +1431,7 @@ fn run_case_meshes(
         sim.backends.assembly = Some(Box::new(periodic));
     }
     sim.backends.conforming = conforming.map(Arc::new);
-    // Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact).
-    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
-        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.clone(), coords.dim));
-    }
+    install_contact(&mut sim, &case_dir, coords.dim);
     sim.set_matc(Rc::new(SifMatc));
     for (name, value) in globals.iter().chain(&env.globals) {
         sim.vars.set_scalar(name, *value);
