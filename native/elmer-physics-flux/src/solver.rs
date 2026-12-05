@@ -32,6 +32,7 @@ pub fn install_fe(provider: FeProvider) -> bool {
 pub fn register(registry: &mut SolverRegistry) {
     registry.register(PROCEDURE.0, PROCEDURE.1, factory);
     crate::divergence::register(registry);
+    crate::vorticity::register(registry);
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`FluxSolver`]. Fails
