@@ -203,6 +203,12 @@ pub struct SolverSlot {
     /// assemblies: the last `DefaultFinishBulkAssembly` snapshot (`Constant
     /// Bulk System` and friends reuse it).
     pub(crate) saved_bulk: Option<(Vec<f64>, Vec<f64>)>,
+    /// `Nonlinear Timestepping`: `A % BulkValues`, `A % BulkRHS` of
+    /// DefaultFinishAssembly's `CopyBulkMatrix` (the assembled system before
+    /// the time terms and the Dirichlet conditions), and `A % BulkResidual`
+    /// that InitializeTimestep makes of them and the last solution.
+    pub(crate) nlts_bulk: Option<(Vec<f64>, Vec<f64>)>,
+    pub(crate) bulk_residual: Option<Vec<f64>>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -284,6 +290,8 @@ impl SolverSlot {
             instance: None,
             asm: Default::default(),
             saved_bulk: None,
+            nlts_bulk: None,
+            bulk_residual: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
@@ -1585,6 +1593,11 @@ impl Simulation {
             (None, None) => node_order_perm(mesh, layout_active),
         };
         let mut perm = perm;
+        // MainUtils.F90:1344-1353: nonlinear timestepping needs the global
+        // matrices for time integration.
+        if slot.params.logical("nonlinear timestepping") == Some(true) {
+            slot.params.insert("Use Global Mass Matrix", Value::Logical(true));
+        }
         if conforming {
             // MainUtils: conforming BCs enforce `Use Global Mass Matrix`.
             slot.params.insert("Use Global Mass Matrix", Value::Logical(true));
@@ -1881,6 +1894,25 @@ impl Simulation {
             hi[0].copy_from_slice(&lo[i - 1]);
         }
         v.prev_values[0].copy_from_slice(&v.values);
+        // SolverBasics.F90:2796-2813: `Nonlinear Timestepping` keeps the
+        // previous step's residual `BulkValues x - BulkRHS`.
+        let slot = &self.slots[ix];
+        if slot.params.logical("nonlinear timestepping") == Some(true) && slot.done_time > 1 {
+            let (Some((bulk, brhs)), Some(sys)) = (slot.nlts_bulk.as_ref(), slot.system.as_ref()) else {
+                return Err(SolverError::fatal("InitializeTimestep", "BulkValues should be associated!"));
+            };
+            let x = &self.vars.by_id(id).values;
+            let a = &sys.matrix;
+            let mut r = vec![0.0; a.nrows];
+            for (i, ri) in r.iter_mut().enumerate() {
+                let mut s = 0.0;
+                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    s += bulk[k] * x[a.col_idx[k] as usize];
+                }
+                *ri = s - brhs[i];
+            }
+            self.slots[ix].bulk_residual = Some(r);
+        }
         Ok(())
     }
 
