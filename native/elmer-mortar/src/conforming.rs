@@ -8,9 +8,8 @@
 //!
 //! The nodes are mapped at load ([`generate_conforming_map`]); the edges
 //! (`ConformingEdgePerm`) when a solver with edge dofs first needs them
-//! ([`extend_conforming_map`]), on the mesh edges of its dof layout. The
-//! face permutation (`ConformingFacePerm`, a mesh with face dofs) is not
-//! ported.
+//! ([`extend_conforming_map`]), on the mesh edges of its dof layout, and
+//! with them the face dofs of a Piola basis (`ConformingFacePerm`).
 
 use elmer_core::{Params, Value, NO_DOF};
 use elmer_solver::conforming::ConformingMap;
@@ -19,7 +18,7 @@ use elmer_core::{ElemId, MeshView};
 
 use crate::interface::{create_interface_meshes, create_interface_meshes_faces, map_interface_coordinate, FaceOf, InterfaceMesh};
 use crate::overlay::overlay_interface_meshes;
-use crate::projector::ProjectorEnv;
+use crate::projector::{FaceEdgeBasis, ProjectorEnv};
 use crate::MortarError;
 
 const CALLER: &str = "PeriodicPermutation";
@@ -237,12 +236,21 @@ fn conforming_node_perm(
 /// The mesh edges a solver's dof layout gives [`extend_conforming_map`]:
 /// `Mesh % NumberOfEdges`, `Mesh % MaxEdgeDOFs` and `Mesh % MaxFaceDOFs`,
 /// each edge's `NodeIndexes` (0-based) and `Find_Face` of a boundary
-/// element.
+/// element; for the face dofs (`ConformingFacePerm`) `Mesh %
+/// NumberOfFaces`, the mesh face of a boundary element with its `BDOFs`,
+/// the face's edge basis and `EdgeElementStyle`'s `BasisDegree`.
 pub struct ConformingEdgeMesh<'a> {
     pub edge_nodes: &'a [[u32; 2]],
     pub max_edge_dofs: usize,
     pub max_face_dofs: usize,
     pub face_of: FaceOf<'a>,
+    pub n_faces: usize,
+    /// `Find_Face`'s `ElementIndex` (0-based) and `BDOFs`.
+    pub face_index: &'a dyn Fn(ElemId) -> Option<(u32, usize)>,
+    /// `EdgeElementInfo( Face, ..., ApplyPiolaTransform = .TRUE. )`;
+    /// `None` refuses a mesh with face dofs.
+    pub face_basis: Option<FaceEdgeBasis<'a>>,
+    pub basis_degree: usize,
 }
 
 /// `PeriodicPermutation`'s edge part (`DoEdges`, MortarUtils.F90:8730-8828)
@@ -253,10 +261,13 @@ pub struct ConformingEdgeMesh<'a> {
 /// edge entries' chains are then resolved as `GeneratePeriodicProjectors`
 /// resolves all (MortarUtils.F90:8893-8907); the node entries are left as
 /// they are. `DoEdges` needs edge dofs in a 3D mesh and coordinate system,
-/// and no `Projector Skip Edges`.
+/// and no `Projector Skip Edges`. A mesh with face dofs then pairs them
+/// too (`ConformingFacePerm`), and their chains are resolved with the
+/// edges'.
 ///
-/// Refused: a mesh with face dofs (`ConformingFacePerm`) and more than one
-/// dof per edge (`Gradient Basis Functions`).
+/// Refused: more than one dof per edge (`Gradient Basis Functions`), face
+/// dofs without a face basis or with `MaxFaceDOFs` other than 2 (the
+/// Fortran numbers them `2*(face-1)+j`).
 pub fn extend_conforming_map(
     env: &ProjectorEnv<'_>,
     edges: &ConformingEdgeMesh<'_>,
@@ -265,7 +276,8 @@ pub fn extend_conforming_map(
     let n0 = env.mesh.n_nodes();
     let n_edges = edges.edge_nodes.len();
     let edofs = edges.max_edge_dofs;
-    let n = n0 + edofs * n_edges;
+    let nf0 = n0 + edofs * n_edges;
+    let n = nf0 + edges.max_face_dofs * edges.n_faces;
     // 1-based partners, 0 where none, as the Fortran tables.
     let mut perm = vec![0usize; n];
     let mut flip = vec![false; n];
@@ -285,10 +297,11 @@ pub fn extend_conforming_map(
         if flag(bc, "projector skip edges") || !do_mesh {
             continue;
         }
-        if edges.max_face_dofs > 0 {
-            return Err(MortarError::Unsupported(
-                "Conforming BC on a mesh with face dofs (ConformingFacePerm)".into(),
-            ));
+        if edges.max_face_dofs > 0 && (edges.face_basis.is_none() || edges.max_face_dofs != 2) {
+            return Err(MortarError::Unsupported(format!(
+                "Conforming BC on a mesh with {} face dofs per face without the lowest-order Piola face basis (ConformingFacePerm)",
+                edges.max_face_dofs
+            )));
         }
         if edofs > 1 {
             return Err(MortarError::Unsupported(
@@ -337,8 +350,12 @@ pub fn extend_conforming_map(
             overlay_interface_meshes(&b1, &mut b2, bc, env.log)?;
         }
         conforming_edge_perm(env, &b1, &b2, edges.edge_nodes, n0, edofs, &mut perm, &mut flip, anti)?;
+        if edges.max_face_dofs > 0 {
+            conforming_face_perm(env, &b1, &b2, edges, nf0, &mut perm, &mut flip, radial, anti)?;
+        }
     }
-    // The chains of the edge entries (an edge entry only points to one).
+    // The chains of the edge and face entries (each only points to one of
+    // its kind).
     let (mut noconf, mut nocyclic) = (0usize, 0usize);
     for i in n0..n {
         let j = perm[i];
@@ -368,6 +385,218 @@ pub fn extend_conforming_map(
         flip,
         edges_done: true,
     })
+}
+
+/// `CreateFaceCenters` (in `ConformingFacePerm`): the mean `x` and `y` of
+/// each interface element's nodes in the interface coordinates.
+fn create_face_centers(b: &InterfaceMesh) -> Vec<[f64; 2]> {
+    (0..b.n_elements())
+        .map(|e| {
+            let el = b.element(ElemId(e as u32));
+            let n = el.nodes.len() as f64;
+            let (mut x, mut y) = (0.0, 0.0);
+            for &k in el.nodes {
+                x += b.coords[k as usize][0];
+                y += b.coords[k as usize][1];
+            }
+            [x / n, y / n]
+        })
+        .collect()
+}
+
+/// `CheckFaceBasisDirections` (MortarUtils.F90:9947-10085) with `kmax =
+/// 0`, as the Fortran runs it, and two face dofs: the face's edge basis at
+/// its centre (`EdgeElementInfo` with the Piola transform at `uvw = 0`) on
+/// both faces (`xyz` and global nodes `gi` each), each turned by
+/// `ATAN2(x, y)` of its node centroid when `radial` and normalised; face
+/// dof `i` of the first face takes the face dof `j` of the second whose
+/// basis has the inner product `+1` (`swap = j`) or `-1` (`swap = -j`)
+/// with it, to `1e-2`. `edofs` is the face's edge dofs (one per node).
+fn check_face_basis_directions(
+    basis: FaceEdgeBasis<'_>,
+    faces: [(&[[f64; 3]], &[i64]); 2],
+    edofs: usize,
+    radial: bool,
+) -> Result<[i32; 2], MortarError> {
+    let caller = "ConformingFacePerm";
+    let mut eb: [Vec<[f64; 3]>; 2] = [Vec::new(), Vec::new()];
+    for (side, (xyz, gi)) in faces.into_iter().enumerate() {
+        let n = xyz.len() as f64;
+        let r2 = xyz.iter().fold([0.0; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]).map(|c| c / n);
+        let code = match xyz.len() {
+            3 => 303,
+            4 => 404,
+            k => return Err(MortarError::Unsupported(format!("{caller}: a mesh face of {k} nodes"))),
+        };
+        let (mut w, _) = basis(code, xyz, gi, [0.0; 3]).map_err(|e| MortarError::Fatal(format!("{caller}: {e}")))?;
+        if w.len() < edofs + 2 {
+            return Err(MortarError::Fatal(format!(
+                "{caller}: the face basis has {} functions, not {}",
+                w.len(),
+                edofs + 2
+            )));
+        }
+        w.truncate(edofs + 2);
+        let phi = r2[0].atan2(r2[1]);
+        for v in w.iter_mut() {
+            if radial {
+                let (x1, y1) = (v[0], v[1]);
+                v[0] = phi.cos() * x1 - phi.sin() * y1;
+                v[1] = phi.sin() * x1 + phi.cos() * y1;
+            }
+            let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if s > f64::EPSILON {
+                *v = v.map(|c| c / s);
+            }
+        }
+        eb[side] = w;
+    }
+    let mut swap = [0i32; 2];
+    for (i, sw) in swap.iter_mut().enumerate() {
+        let a = eb[0][edofs + i];
+        for j in 0..2 {
+            let b = eb[1][edofs + j];
+            let s = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            if (s - 1.0).abs() < 1.0e-2 {
+                *sw = j as i32 + 1;
+                break;
+            } else if (s + 1.0).abs() < 1.0e-2 {
+                *sw = -(j as i32 + 1);
+                break;
+            }
+        }
+    }
+    if swap[0].abs() + swap[1].abs() != 3 {
+        return Err(MortarError::Fatal(format!("{caller}: Could not ensure face edge basis directions")));
+    }
+    Ok(swap)
+}
+
+/// `ConformingFacePerm` (MortarUtils.F90:9758-10114): each element of `b1`
+/// takes the element of `b2` with the nearest centre in the interface `x`
+/// and `y` (the first at the smallest squared distance); a face on both
+/// sides keeps its dofs. A pair whose face has two dofs (`BDOFs`) maps
+/// them by [`check_face_basis_directions`], flipped where the bases run
+/// opposite ways, or with `anti` where they run the same way.
+///
+/// The Fortran's `CheckFaceBasisDirections` also checks one edge of a
+/// face without face dofs; that only counts flips for a message and is
+/// not ported.
+#[allow(clippy::too_many_arguments)]
+fn conforming_face_perm(
+    env: &ProjectorEnv<'_>,
+    b1: &InterfaceMesh,
+    b2: &InterfaceMesh,
+    edges: &ConformingEdgeMesh<'_>,
+    nf0: usize,
+    perm: &mut [usize],
+    flip: &mut [bool],
+    radial: bool,
+    anti: bool,
+) -> Result<(), MortarError> {
+    let caller = "ConformingFacePerm";
+    env.log.info(caller, "Creating permutation to eliminate conforming face DOFs", 8);
+    if edges.n_faces == 0 || edges.max_face_dofs == 0 {
+        return Ok(());
+    }
+    let (nofaces, nofacesm) = (b1.n_elements(), b2.n_elements());
+    if nofaces == 0 || nofacesm == 0 {
+        return Ok(());
+    }
+    let Some(basis) = edges.face_basis else {
+        return Err(MortarError::Unsupported(format!("{caller}: face dofs without a face basis")));
+    };
+    if edges.basis_degree > 1 {
+        return Err(MortarError::Unsupported(format!(
+            "{caller}: Cannot yet handle higher-order basis (CheckFaceBasisDirections)"
+        )));
+    }
+    let face_of = |b: &InterfaceMesh, e: usize| {
+        (edges.face_index)(b.parent(e)).ok_or_else(|| {
+            MortarError::Fatal(format!("{caller}: boundary element {} has no mesh face", b.parent(e).0 + 1))
+        })
+    };
+    let fx = create_face_centers(b1);
+    env.log.info(caller, &format!("Number of faces in slave mesh: {nofaces}"), 10);
+    let fxm = create_face_centers(b2);
+    env.log.info(caller, &format!("Number of faces in master mesh: {nofacesm}"), 10);
+    let mut periodic = vec![usize::MAX; nofaces];
+    let mut used = vec![false; nofacesm];
+    let (mut same, mut double) = (0usize, 0usize);
+    let mut max_min = 0.0f64;
+    for (i1, c1) in fx.iter().enumerate() {
+        let mut min = f64::MAX;
+        let mut mini = 0;
+        for (i2, c2) in fxm.iter().enumerate() {
+            let ss = (c1[0] - c2[0]).powi(2) + (c1[1] - c2[1]).powi(2);
+            if ss < min {
+                min = ss;
+                mini = i2;
+            }
+        }
+        if face_of(b1, i1)?.0 == face_of(b2, mini)?.0 {
+            same += 1;
+            continue;
+        }
+        if used[mini] {
+            double += 1;
+        } else {
+            used[mini] = true;
+        }
+        periodic[i1] = mini;
+        max_min = max_min.max(min);
+    }
+    env.log.info(
+        caller,
+        &format!("Maximum minimum deviation in face centers:{:12.4E}", max_min.sqrt()),
+        8,
+    );
+    if same > 0 {
+        env.log.info(caller, &format!("Number of faces are the same: {same}"), 8);
+    }
+    if double > 0 {
+        return Err(MortarError::Fatal(format!(
+            "{caller}: This is not conforming! Number of faces used twice: {double} (out of {nofaces})"
+        )));
+    }
+    let mut minus = 0usize;
+    for (e, &em) in periodic.iter().enumerate() {
+        if em == usize::MAX {
+            continue;
+        }
+        let (eind, fdofs) = face_of(b1, e)?;
+        let (eindm, _) = face_of(b2, em)?;
+        if fdofs != 2 {
+            continue;
+        }
+        let nodes = (edges.face_of)(b1.parent(e)).map(|f| f.0);
+        let nodes_m = (edges.face_of)(b2.parent(em)).map(|f| f.0);
+        let (Some(nodes), Some(nodes_m)) = (nodes, nodes_m) else {
+            return Err(MortarError::Fatal(format!("{caller}: a boundary element without its mesh face")));
+        };
+        let edofs = nodes.len() * edges.max_edge_dofs;
+        let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| env.mesh.coord(k)).collect();
+        let xyz_m: Vec<[f64; 3]> = nodes_m.iter().map(|&k| env.mesh.coord(k)).collect();
+        let gi: Vec<i64> = nodes.iter().map(|&k| i64::from(k)).collect();
+        let gim: Vec<i64> = nodes_m.iter().map(|&k| i64::from(k)).collect();
+        let swap = check_face_basis_directions(basis, [(&xyz, &gi), (&xyz_m, &gim)], edofs, radial)?;
+        for (j, &sw) in swap.iter().enumerate() {
+            let i0 = nf0 + 2 * eind as usize + j;
+            flip[i0] = anti != (sw < 0);
+            perm[i0] = nf0 + 2 * eindm as usize + sw.unsigned_abs() as usize;
+        }
+        minus += swap.iter().filter(|&&s| s < 0).count();
+    }
+    if minus == 0 {
+        env.log.info(caller, "All faces in conforming projector have consistent sign!", 8);
+    } else {
+        env.log.info(
+            caller,
+            &format!("Flipped sign of {minus} (out of {}) face projectors", 2 * nofaces),
+            6,
+        );
+    }
+    Ok(())
 }
 
 /// `GetEdgeMap` of the triangle and the quadrilateral (0-based).
@@ -546,4 +775,42 @@ fn conforming_edge_perm(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in face basis: four zero edge functions, then the two face
+    /// functions along the face's first and second sides, each oriented
+    /// from the lower to the higher global node.
+    fn sides(_code: u16, xyz: &[[f64; 3]], gi: &[i64], _uvw: [f64; 3]) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+        let dir = |a: usize, b: usize| {
+            let (p, q) = if gi[a] < gi[b] { (a, b) } else { (b, a) };
+            std::array::from_fn(|c| xyz[q][c] - xyz[p][c])
+        };
+        let mut w = vec![[0.0; 3]; 4];
+        w.push(dir(0, 1));
+        w.push(dir(1, 2));
+        Ok((w, Vec::new()))
+    }
+
+    #[test]
+    fn face_dofs_pair_by_their_basis_directions_across_a_radial_interface() {
+        // A face in the plane y = 0 (x > 0) and its copy turned by 90
+        // degrees into x = 0 (y > 0): `ATAN2(x, y)` turns both onto the
+        // same reference plane.
+        let f1 = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 1.0], [1.0, 0.0, 1.0]];
+        let f2 = f1.map(|p| [0.0, p[0], p[2]]);
+        let g = [0i64, 1, 2, 3];
+        let s = check_face_basis_directions(&sides, [(&f1, &g), (&f2, &g)], 4, true).unwrap();
+        assert_eq!(s, [1, 2]);
+        // The second face numbered backwards along its first side: that
+        // face dof runs the other way.
+        let gr = [1i64, 0, 2, 3];
+        let s = check_face_basis_directions(&sides, [(&f1, &g), (&f2, &gr)], 4, true).unwrap();
+        assert_eq!(s, [-1, 2]);
+        // Without the radial turn the bases are orthogonal: not conforming.
+        assert!(check_face_basis_directions(&sides, [(&f1, &g), (&f2, &g)], 4, false).is_err());
+    }
 }

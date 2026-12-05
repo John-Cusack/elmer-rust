@@ -2639,6 +2639,20 @@ impl<'a> SolverCtx<'a> {
     /// `first` itself (`SetDirichletPoint` before `DefaultDirichletBCs`):
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
+        // DefUtils.F90:6326 and 6662-6726: `release <var> {e}` takes the
+        // edge DOFs of a BC's faces out of every Dirichlet condition. Not
+        // ported.
+        if let Some(var) = self.variable_name() {
+            let key = format!("release {} {{e}}", var.to_ascii_lowercase());
+            let released = self.sim.model.boundary_conditions.iter().any(|bc| {
+                bc.0.keys().any(|k| k.starts_with(&key) && bc.logical(k) == Some(true))
+            });
+            if released {
+                return Err(SolverError::Unsupported(format!(
+                    "'{key}': releasing edge DOFs from Dirichlet conditions (DefaultDirichletBCs ReleaseDir)"
+                )));
+            }
+        }
         self.default_finish_boundary_assembly()?;
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and

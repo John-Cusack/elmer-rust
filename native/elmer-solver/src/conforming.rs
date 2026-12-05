@@ -284,6 +284,10 @@ impl SolverDofs for ConformingDofs {
         self.inner.max_edge_face_dofs()
     }
 
+    fn face_bdofs(&self, face: u32) -> usize {
+        self.inner.face_bdofs(face)
+    }
+
     fn edge_rule(&self, nodes: [u32; 2]) -> Option<Result<Vec<QuadPoint>, String>> {
         self.inner.edge_rule(nodes)
     }
