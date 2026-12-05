@@ -441,7 +441,7 @@ pub struct LinearSolverRegistry {
 
 /// Preconditioners IterSolve knows (IterSolve.F90:1074-1093) that are not
 /// ported: refused instead of IterSolve's unknown-name fallback to none.
-const KNOWN_UNPORTED_PRECONDITIONERS: &[&str] = &["bilu", "multigrid", "vanka", "auxiliary space solver", "slave", "circuit"];
+const KNOWN_UNPORTED_PRECONDITIONERS: &[&str] = &["bilu", "multigrid", "vanka", "auxiliary space solver", "slave"];
 
 /// A linear solver selected from the solver section.
 pub enum LinearSolverChoice {

@@ -51,6 +51,7 @@ mod statelec;
 mod statelec_solver;
 pub mod normal_solver;
 pub mod ode_solver;
+pub mod poisson_solver;
 pub mod wave_solver;
 pub mod statelec_boundary;
 
@@ -94,6 +95,7 @@ pub fn register(registry: &mut SolverRegistry) {
     statcurrent_solver::register(registry);
     helmholtz_solver::register(registry);
     ode_solver::register(registry);
+    poisson_solver::register(registry);
     wave_solver::register(registry);
     normal_solver::register(registry);
     // `VectorHelmholtz_Dummy` (VectorHelmholtz.F90:1394): an empty body. It
