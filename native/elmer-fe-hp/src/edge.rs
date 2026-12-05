@@ -276,8 +276,8 @@ fn d_brick_nodal_p_basis(node: usize, u: f64, v: f64, w: f64) -> [f64; 3] {
 // Face orientation helpers (ElemInfo.F90)
 // ---------------------------------------------------------------------------
 
-/// `SquareFaceDofsOrdering`: returns `(I1, I2, D1, D2)`.
-fn square_face_dofs_ordering(ind: &[i64]) -> (usize, usize, f64, f64) {
+/// `SquareFaceDofsOrdering`: returns `(I1, I2, D1, D2)` (1-based `I`).
+pub fn square_face_dofs_ordering(ind: &[i64]) -> (usize, usize, f64, f64) {
     let k = if ind[0] < ind[1] { 1 } else { 2 };
     let l = if ind[3] < ind[2] { 4 } else { 3 };
     let a = if ind[k - 1] > ind[l - 1] { l } else { k };
