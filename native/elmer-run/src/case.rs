@@ -549,6 +549,29 @@ fn install_level_set_timestep(sim: &mut Simulation, mesh: &dyn MeshView, dim: us
     register(&sim.backends.udfs, model, live, Arc::new(SifMatc), udfs);
 }
 
+/// `HarmonicSignals.F90`'s `Source`, when a Body Force names it: bound to
+/// the keyword that does, since the function reads `Body Force 1` under
+/// that keyword's namespace (`ListGetActiveName`), which the registry
+/// cannot tell it. Several keywords naming it are refused.
+fn install_harmonic_signals(sim: &mut Simulation) -> Result<(), SolverError> {
+    use elmer_physics_magneto::harmonic_signals::{keywords_naming, Source, PROCEDURE};
+    let names = keywords_naming(&sim.model.body_forces);
+    let Some(name) = names.first() else { return Ok(()) };
+    if names.len() > 1 {
+        return Err(SolverError::Unsupported(format!(
+            "HarmonicSignals Source named by several keywords ({}): the active keyword name",
+            names.join(", ")
+        )));
+    }
+    let bf = sim.model.body_forces.first().cloned().unwrap_or_default();
+    let source = Source::new(&bf, name).map_err(|m| SolverError::fatal("source", m))?;
+    for into in [&*sim.backends.udfs, elmer_expr::UdfRegistry::global()] {
+        let s = source.clone();
+        into.register_fortran(PROCEDURE.0, PROCEDURE.1, elmer_expr::Udf::Node(Arc::new(move |_node, args: &[f64]| s.value(args.first().copied().unwrap_or(0.0)))));
+    }
+    Ok(())
+}
+
 /// Refuses solver sections this build cannot run: `Simulation` skips a
 /// procedure missing from the registry, which would drop a solver silently.
 /// `Exec Solver = Never` sections are exempt. Then refuses the model
@@ -1499,6 +1522,7 @@ fn run_case_meshes(
     }
     install_statelec_boundary(&mut sim, mesh);
     install_level_set_timestep(&mut sim, mesh, coords.dim);
+    install_harmonic_signals(&mut sim)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
     // solvers' and the Simulation's `Restart File` under `Mesh % Name`,
     // then the Dirichlet initialisation (in `restart`).
