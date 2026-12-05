@@ -211,16 +211,26 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
     }
 
-    /// The coordinates of `node` that `MeshStabParams` computed `Element %
-    /// hK` and `Element % StabilizationMK` from: the solver mesh's at load
-    /// or at its last adaptive change ([`Simulation`]'s `stab_coords`), the
-    /// current ones when none were kept for a mesh of this size.
-    pub fn stab_coord(&self, node: u32) -> [f64; 3] {
+    /// What `Element % hK` and `Element % StabilizationMK` of element `e`
+    /// of the solver's mesh were computed from ([`crate::stab`]): `None`
+    /// when they never were (`Skip Mesh Stabilization`).
+    pub fn element_stab_source(&self, e: ElemId) -> Result<Option<crate::stab::StabSource<'_>>, SolverError> {
         let m = self.sim.slots[self.slot].mesh_ix;
-        match self.sim.stab_coords.get(m) {
-            Some(c) if c.len() == self.mesh.n_nodes() => c[node as usize],
-            _ => self.mesh.coord(node),
-        }
+        let stab = self
+            .sim
+            .stab
+            .get(m)
+            .filter(|s| s.n_elements() == self.mesh.n_bulk() + self.mesh.n_boundary())
+            .ok_or_else(|| SolverError::fatal("MeshStabParams", "no stabilization parameters for the solver's mesh"))?;
+        Ok(stab.source(e))
+    }
+
+    /// `DisplaceMesh( Solver % Mesh, .., 1, Perm, .. )`'s recomputation of
+    /// `Element % hK` and `Element % StabilizationMK` ([`crate::stab`]),
+    /// after the caller moved the nodes; `perm` `None` for every node.
+    pub fn stab_after_displace(&mut self, perm: Option<&[u32]>) {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        self.sim.stab_displaced(m, self.mesh, perm);
     }
 
     pub fn primary(&self) -> Option<FieldRef<'_>> {
@@ -964,12 +974,17 @@ impl<'a> SolverCtx<'a> {
                     let base: Vec<[f64; 3]> = (0..self.mesh.n_nodes() as u32).map(|n| self.mesh.coord(n)).collect();
                     let x = crate::node_mover::displaced(&base, &values, 1.0, &perm, dofs);
                     m(&x);
+                    // DisplaceMesh(.., 1, ..) recomputes Element % hK.
+                    self.stab_after_displace(Some(&perm));
                     Some((m, x, values, perm, dofs))
                 }
                 None if values.iter().any(|&v| v != 0.0) => {
                     return Err(SolverError::Unsupported("Displace Mesh At Init without the runner's node mover".into()));
                 }
-                None => None,
+                None => {
+                    self.stab_after_displace(Some(&perm));
+                    None
+                }
             }
         } else {
             None

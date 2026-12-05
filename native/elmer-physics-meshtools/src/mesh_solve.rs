@@ -36,8 +36,10 @@ fn unsupported(what: &str) -> SolverError {
 }
 
 /// `DisplaceMesh(Mesh, Update, sgn, Perm, DOFs)`: `x += sgn * u` at every
-/// node with a slot, the first `dofs` coordinates.
-fn displace(ctx: &SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
+/// node with a slot, the first `dofs` coordinates; with `sgn = 1` the
+/// elements' `hK` and `StabilizationMK` are recomputed at the moved nodes
+/// (`StabRecomp`'s default).
+fn displace(ctx: &mut SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
     let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
     let dofs = f.dofs;
     let old = coords_of(ctx.mesh);
@@ -56,7 +58,12 @@ fn displace(ctx: &SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
             *x += sgn * f.values[dofs * k + d];
         }
     }
-    apply_coords(CALLER, &old, &new)
+    let perm = f.perm.map(<[u32]>::to_vec);
+    apply_coords(CALLER, &old, &new)?;
+    if sgn > 0.0 {
+        ctx.stab_after_displace(perm.as_deref());
+    }
+    Ok(())
 }
 
 /// `Mesh Velocity` of a transient run (MeshSolve.F90:370-430), first

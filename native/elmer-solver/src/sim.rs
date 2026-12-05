@@ -471,12 +471,9 @@ pub struct Simulation {
     pub(crate) adaptive: crate::remesh::AdaptiveMeshes,
     /// Solver-specific meshes and their variable lists ([`crate::multimesh`]).
     pub(crate) meshes: crate::multimesh::Meshes,
-    /// The node coordinates of each mesh (index 0 the first, `m` solver
-    /// mesh `m`) as `MeshStabParams` saw them: at load (ModelDescription.F90:3444-3448)
-    /// and on an adaptive new mesh (MainUtils.F90:544). `Element % hK` and
-    /// `Element % StabilizationMK` come from these, however the nodes move
-    /// later ([`SolverCtx::stab_coord`](crate::SolverCtx::stab_coord)).
-    pub(crate) stab_coords: Vec<Arc<[[f64; 3]]>>,
+    /// `Element % hK` and `Element % StabilizationMK` of each mesh (index 0
+    /// the first, `m` solver mesh `m`), [`crate::stab`].
+    pub(crate) stab: Vec<crate::stab::MeshStab>,
     /// Set by a caller that runs [`crate::restart`] after [`Self::setup`]:
     /// the Dirichlet initialisation of `SetInitialConditions` then waits for
     /// the restart (InitCond, Restart, then the boundary values), so a
@@ -627,7 +624,7 @@ impl Simulation {
             p_element_nodes: None,
             adaptive: Default::default(),
             meshes: Default::default(),
-            stab_coords: Vec::new(),
+            stab: Vec::new(),
             restart_follows: false,
             circuits: Default::default(),
             zirka: Default::default(),
@@ -904,14 +901,13 @@ impl Simulation {
         if n_ext > 0 {
             log.info(MAP, &format!("\"Default External BC\" count: {}", crate::fortran_fmt::i2s(n_ext as i64)), 6);
         }
-        // MeshStabParams of every mesh at load.
-        self.stab_coords = (0..=self.solver_meshes().len())
+        // MeshStabParams of every mesh at load (ModelDescription.F90:3444-3448).
+        self.stab = (0..=self.solver_meshes().len())
             .map(|m| {
                 let mr = self.mesh_ref(m, mesh);
-                let g = mr.get();
-                (0..g.n_nodes() as u32).map(|n| g.coord(n)).collect()
+                self.mesh_stab_params(m, mr.get())
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         // `Restart Before Initial Conditions`: the initial conditions and
         // the Dirichlet initialisation wait for the restart
         // ([`Simulation::initial_conditions_after_restart`]).
