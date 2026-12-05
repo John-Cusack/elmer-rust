@@ -923,19 +923,6 @@ impl Solver for StressSolver {
         if eigen && (transient || harmonic && flags.any()) {
             return Err(unsupported("harmonic analysis with stress postprocessing, or an eigen or harmonic analysis in a transient run"));
         }
-        // The projection solves after an iterative eigen solve run without the
-        // ILU they ask for: no factorization is made for the projection matrix,
-        // so CRS_LUSolve (CRS_LU.F90) falls back to the scaled diagonal, which
-        // means IterSolve.F90:1108 saw `No Precondition Recompute` left set by
-        // ArpackEigenSolve (EigenSolve.F90, not ported here).
-        if eigen
-            && flags.any()
-            && ctx.params().string("linear system solver").is_some_and(|m| elmer_core::normalize_key(m) != "direct")
-        {
-            return Err(unsupported(
-                "stress postprocessing after an iterative eigen solve (the preconditioner state ArpackEigenSolve leaves)",
-            ));
-        }
         if harmonic {
             // StressSolve.F90:1339: `LOAD_im` from `Stress Bodyforce i im` and
             // `Stress Pressure im`; only zero imaginary loads are ported
