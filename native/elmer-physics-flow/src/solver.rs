@@ -453,7 +453,10 @@ fn noslip_walls(ctx: &mut SolverCtx<'_>, comps: &[String], dim: usize) {
 /// an `Equation = Navier-Stokes` solver filled with 1e-6, which initial
 /// conditions then overwrite. elmer-solver creates it zeroed, so the values
 /// no `Initial Condition` sets (the same element walk as its
-/// `apply_initial_conditions`) get Elmer's start value here.
+/// `apply_initial_conditions`) get Elmer's start value here. With `Restart
+/// Before Initial Conditions` the initial conditions come later, over the
+/// values the restart leaves (`initial_conditions_after_restart`), so every
+/// value starts at 1e-6, as Elmer's do.
 fn navier_stokes_init_value(ctx: &mut SolverCtx<'_>, comps: &[String]) -> Result<(), SolverError> {
     const INIT_VALUE: f64 = 1.0e-6;
     let is_ns = ctx
@@ -468,7 +471,8 @@ fn navier_stokes_init_value(ctx: &mut SolverCtx<'_>, comps: &[String]) -> Result
     let perm = ctx.primary().and_then(|f| f.perm.map(|p| p.to_vec()));
     let mut set = vec![false; n];
     let mut slots = Vec::new();
-    let elems: Vec<ElemId> = ctx.active_elements().collect();
+    let ics_later = ctx.sim.model.simulation.logical("restart before initial conditions") == Some(true);
+    let elems: Vec<ElemId> = if ics_later { Vec::new() } else { ctx.active_elements().collect() };
     for e in elems {
         let Some(ic) = ctx.body_params(e).and_then(|b| b.initial_condition) else { continue };
         // Initial conditions set the nodes only; the edge, face and bubble

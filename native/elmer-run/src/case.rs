@@ -196,6 +196,9 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if crate::gmsh_reader::is_section(params) {
             crate::gmsh_reader::init_section(params);
         }
+        if elmer_solver::mesh2mesh::is_section(params) {
+            elmer_solver::mesh2mesh::init_section(params);
+        }
         // `LevelSetIntegrate_init`: its scalar `LevelsetIntegVar`.
         if elmer_physics_advdiff::level_set::is_integrate_section(params) {
             elmer_physics_advdiff::level_set::integrate_defaults(params);

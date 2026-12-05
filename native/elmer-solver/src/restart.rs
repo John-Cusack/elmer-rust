@@ -19,9 +19,15 @@
 //! the Simulation's then restarts the first mesh unless a solver did. The
 //! Simulation's file is not read into the solver meshes.
 //!
-//! Refused: variables the file holds but the case lacks (`Restart Create
-//! Variables`), `Restart File Cycle`, `Transient Restart`, integration-point
-//! variables, `Restart File Number` and `Meshes To Restart`.
+//! A one-component field the file holds with a permutation but the mesh
+//! lacks is created (`Restart Create Variables`, true by default): zero
+//! values of the file's field size and an empty permutation of its
+//! permutation size, which the loading fills from the file's (`NewPerm`).
+//!
+//! Refused: creating a variable of several components, without a
+//! permutation, or with a `[...]` component list; `Restart File Cycle`,
+//! `Transient Restart`, integration-point variables, `Restart File Number`
+//! and `Meshes To Restart`.
 
 use std::path::Path;
 
@@ -29,7 +35,7 @@ use elmer_core::{normalize_key, FieldKind, Logger, MeshView, ParamMap, Params, N
 use elmer_saveio::result::{read_result, PermRecord, ResultFile};
 
 use crate::sim::Simulation;
-use crate::variable::VarHandle;
+use crate::variable::{VarHandle, Variable};
 use crate::SolverError;
 
 const LOAD: &str = "LoadRestartFile";
@@ -127,6 +133,10 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
         listed.push((normalize_key(v), target));
     }
     let mut found = vec![false; listed.len()];
+    // ModelDescription.F90:4434: `Restart Create Variables`, true by default.
+    let create = res.logical("restart create variables").unwrap_or(true);
+    // The variables created here, whose empty permutation the loading fills.
+    let mut created: Vec<String> = Vec::new();
     // The variable a file name loads into, if any (`LoadThis`, `NewName`).
     let mut target_of = |name: &str| -> Option<String> {
         if listed.is_empty() {
@@ -155,9 +165,16 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
             scalar_target.insert(base.clone(), Some(new.clone()));
         }
         let Some(handle) = sim.vars.resolve(&new) else {
-            return Err(SolverError::Unsupported(format!(
-                "LoadRestartFile: creating variable {new} (absent from the case)"
-            )));
+            if !create {
+                // `LoadThis = .FALSE.`: the values are skipped.
+                if h.dofs == 1 {
+                    scalar_target.insert(base, None);
+                }
+                continue;
+            }
+            create_variable(sim, h, &base, &new, log)?;
+            created.push(new);
+            continue;
         };
         let (dofs, size, perm_size) = match handle {
             VarHandle::Primary(id) => {
@@ -209,7 +226,7 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
         log.info(LOAD, &format!("Reading variables on timestep: {}", step.timestep), 4);
         for rec in &step.vars {
             let Some(Some(new)) = scalar_target.get(&rec.name) else { continue };
-            load_one(sim, rf, ix, &rec.name, new, &rec.perm)?;
+            load_one(sim, rf, ix, &rec.name, new, &rec.perm, created.contains(new))?;
         }
     } else if k != 0 {
         log.warn(LOAD, "Did not find data at the requested point");
@@ -223,8 +240,28 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
     Ok(())
 }
 
-/// The values of file variable `name` of step `ix` into case variable `new`.
-fn load_one(sim: &mut Simulation, rf: &ResultFile, ix: usize, name: &str, new: &str, perm: &PermRecord) -> Result<(), SolverError> {
+/// `ALLOCATE( Var )` and `VariableAdd` of a file variable the mesh lacks
+/// (ModelDescription.F90:4746-4818): `Values(FieldSize) = 0` and, with a
+/// permutation, `Perm(PermSize) = 0`, under the file's name (`FullName`,
+/// or `Target Variable i`). Only one-component fields with a permutation
+/// are ported.
+fn create_variable(sim: &mut Simulation, h: &elmer_saveio::result::VarHeader, base: &str, new: &str, log: &dyn Logger) -> Result<(), SolverError> {
+    if h.dofs != 1 || h.perm_size == 0 || h.name.contains('[') || base.starts_with("flow solution") {
+        return Err(SolverError::Unsupported(format!(
+            "LoadRestartFile: creating variable {new} ({} components, permutation size {})",
+            h.dofs, h.perm_size
+        )));
+    }
+    log.info(LOAD, &format!("Creating variable: {new}"), 6);
+    let perm: std::sync::Arc<[u32]> = vec![NO_DOF; h.perm_size].into();
+    sim.vars.add(Variable::new(new, FieldKind::Nodal, 1, Some(perm), vec![0.0; h.field_size]))?;
+    Ok(())
+}
+
+/// The values of file variable `name` of step `ix` into case variable `new`;
+/// `created` when [`create_variable`] made it, so its empty permutation is
+/// set from the file's (`NewPerm`, ModelDescription.F90:4990-5007).
+fn load_one(sim: &mut Simulation, rf: &ResultFile, ix: usize, name: &str, new: &str, perm: &PermRecord, created: bool) -> Result<(), SolverError> {
     let f = rf
         .restart_field(ix, name)
         .map_err(|e| SolverError::fatal(LOAD, e.to_string()))?
@@ -245,7 +282,22 @@ fn load_one(sim: &mut Simulation, rf: &ResultFile, ix: usize, name: &str, new: &
     }
     let size = var.values.len() / stride;
     let vperm = var.perm.clone();
-    if vperm.as_ref().is_some_and(|p| p.iter().all(|&s| s == NO_DOF)) {
+    let new_perm = vperm.as_ref().is_some_and(|p| p.iter().all(|&s| s == NO_DOF));
+    if new_perm && created {
+        // `Var % Perm(j) = k; Var % Values(k) = Val`.
+        let mut p = vperm.as_deref().expect("a permutation").to_vec();
+        for ((&node, &slot), &val) in f.node.iter().zip(&f.slot).zip(&f.values) {
+            let (node, slot) = (node as usize, slot as usize);
+            if node >= p.len() || slot >= size {
+                continue;
+            }
+            p[node] = slot as u32;
+            var.values[slot] = val;
+        }
+        var.perm = Some(p.into());
+        return Ok(());
+    }
+    if new_perm {
         return Err(SolverError::Unsupported("LoadRestartFile: a variable without any dof (new Perm)".into()));
     }
     for ((&node, &slot), &val) in f.node.iter().zip(&f.slot).zip(&f.values) {
@@ -327,5 +379,36 @@ mod tests {
         let sim = run(Some("Other"));
         assert_eq!(sim.vars.get("other").unwrap().values, vec![6.0, 5.0]);
         assert_eq!(sim.vars.get("temperature").unwrap().values, vec![0.0, 0.0]);
+    }
+
+    /// A file field the mesh lacks is created (`Restart Create Variables`
+    /// defaults to true) and its permutation is the file's (`NewPerm`);
+    /// with `Restart Create Variables = False` it is skipped.
+    #[test]
+    fn absent_variables_are_created_with_the_file_permutation() {
+        let rf = ResultFile {
+            header: ResultHeader { format: ResultFormat::Ascii, started_at: String::new(), vars: vec![header("tempa", 2)], n_nodes: 2 },
+            steps: vec![StepRecord {
+                saved_count: 1,
+                timestep: 1,
+                time: 1.0,
+                vars: vec![VarRecord { name: "tempa".into(), perm: PermRecord::Table { size: 2, entries: vec![(1, 2), (2, 1)] }, values: vec![3.0, 4.0] }],
+            }],
+        };
+        let mut sim = Simulation::new(Model::default());
+        load_restart(&mut sim, &rf, 0, &ParamMap::default(), &NullLogger).unwrap();
+        let v = sim.vars.get("tempa").unwrap();
+        assert_eq!(v.values, vec![4.0, 3.0]);
+        assert_eq!(v.perm.as_deref(), Some(&[1u32, 0][..]));
+        let mut res = ParamMap::default();
+        res.insert("Restart Create Variables", Value::Logical(false));
+        let mut sim = Simulation::new(Model::default());
+        load_restart(&mut sim, &rf, 0, &res, &NullLogger).unwrap();
+        assert!(sim.vars.get("tempa").is_none());
+        // A field of several components is not created.
+        let mut rf2 = rf.clone();
+        rf2.header.vars[0].dofs = 2;
+        let mut sim = Simulation::new(Model::default());
+        assert!(matches!(load_restart(&mut sim, &rf2, 0, &ParamMap::default(), &NullLogger), Err(SolverError::Unsupported(_))));
     }
 }

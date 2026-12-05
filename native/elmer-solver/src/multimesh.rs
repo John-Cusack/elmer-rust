@@ -17,7 +17,10 @@
 //! first) and interpolated again before a solver of its mesh runs once the
 //! field's own solver has changed it (`Var % Valid`). The copies the
 //! reading mesh needs are those its solvers' Dirichlet conditions depend
-//! on; a cross-mesh dependency elsewhere is not found, as before.
+//! on; a cross-mesh dependency elsewhere is not found, as before. A field
+//! lives on the mesh of the solver whose `Variable` it is, or else whose
+//! nodal scalar `Exported Variable` it is. Mesh2MeshSolver
+//! ([`crate::mesh2mesh`]) maps into a copy and makes it valid.
 //!
 //! The same mesh projector and interpolation as the mesh change of
 //! [`crate::remesh`] (`elmer-interp`).
@@ -56,12 +59,34 @@ pub(crate) struct Meshes {
     /// Mesh `m` is `list[m - 1]`.
     list: Vec<SolverMesh>,
     /// The variable list of each mesh but the active one, by mesh index.
-    parked: Vec<Option<VariableStore>>,
+    pub(crate) parked: Vec<Option<VariableStore>>,
     pub(crate) active: usize,
     copies: Vec<Copy>,
     /// The `Output File` writer of each solver mesh, by `m - 1`.
     writers: Vec<Option<Box<dyn SaveCurrent>>>,
     projectors: HashMap<(usize, usize), Projector>,
+    /// The mapping of the Mesh2MeshSolver visit that just ran.
+    pub(crate) mesh2mesh: Option<crate::mesh2mesh::Request>,
+}
+
+/// The mesh a solver's `Mesh` keyword names, as LoadModel reads it
+/// (ModelDescription.F90:3187-3196): a leading `-single ` is dropped (the
+/// whole mesh is read; in a serial run that is how every mesh is read) and
+/// the rest is one mesh directory under the Mesh DB. `None` for the forms
+/// not ported: `-part n` and a directory followed by a mesh name.
+pub fn solver_mesh_name(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let t = t.strip_prefix("-single ").map(str::trim).unwrap_or(t);
+    (t.split_whitespace().count() == 1 && !t.starts_with('-')).then_some(t)
+}
+
+/// Whether a solver section's `Exported Variable n` is the nodal scalar
+/// field `name`.
+fn exports(params: &elmer_core::ParamMap, name: &str) -> bool {
+    (1..)
+        .map_while(|l| params.string(&format!("exported variable {l}")).map(|t| (l, t)))
+        .filter_map(|(l, t)| crate::sim::parse_variable_spec(t, params.integer(&format!("exported variable {l} dofs"))).ok())
+        .any(|spec| spec.name == name && spec.dofs == 1 && spec.kind == FieldKind::Nodal)
 }
 
 /// A slot's mesh: the run's first mesh, borrowed, or a solver mesh.
@@ -114,8 +139,8 @@ impl Simulation {
     /// The mesh index of a solver section: 0 without `Mesh`, else the
     /// solver mesh of that name.
     pub(crate) fn mesh_index_of(&self, params: &elmer_core::ParamMap) -> Result<usize, SolverError> {
-        let Some(name) = params.string("mesh") else { return Ok(0) };
-        let name = name.trim();
+        let Some(text) = params.string("mesh") else { return Ok(0) };
+        let name = solver_mesh_name(text).unwrap_or(text.trim());
         self.meshes
             .list
             .iter()
@@ -184,7 +209,9 @@ impl Simulation {
         let mut wanted: Vec<String> = Vec::new();
         // The fields an output solver of this mesh names (`Scalar Field n`,
         // `Vector Field n` of ResultOutputSolver, `Variable n` of SaveData).
-        for slot in self.slots.iter().filter(|s| s.mesh_ix == m) {
+        // Mesh2MeshSolver's `Variable i` are fields of its own mesh only
+        // (`VariableGet( ThisMesh % Variables, Name, ThisOnly = .TRUE. )`).
+        for slot in self.slots.iter().filter(|s| s.mesh_ix == m && !crate::mesh2mesh::is_section(&s.params)) {
             for (k, v) in &slot.params.0 {
                 let mut w = k.rsplitn(2, ' ');
                 let (Some(num), Some(head)) = (w.next(), w.next()) else { continue };
@@ -235,11 +262,16 @@ impl Simulation {
             if self.vars.resolve(&name).is_some() {
                 continue;
             }
-            // The mesh the field lives on: a solver's own variable there.
-            let source = self.slots.iter().find_map(|s| {
-                let spec = crate::sim::parse_variable_spec(s.params.string("variable")?, s.params.integer("variable dofs")).ok()?;
-                (spec.name == name || spec.components.contains(&name)).then_some(s.mesh_ix)
-            });
+            // The mesh the field lives on: a solver's own variable there,
+            // else one of its exported variables (a nodal scalar one).
+            let source = self
+                .slots
+                .iter()
+                .find_map(|s| {
+                    let spec = crate::sim::parse_variable_spec(s.params.string("variable")?, s.params.integer("variable dofs")).ok()?;
+                    (spec.name == name || spec.components.contains(&name)).then_some(s.mesh_ix)
+                })
+                .or_else(|| self.slots.iter().find(|s| exports(&s.params, &name)).map(|s| s.mesh_ix));
             let Some(source) = source.filter(|&s| s != m) else { continue };
             let dofs = {
                 let store = self.meshes.parked[source].as_ref().expect("parked");
@@ -414,6 +446,16 @@ impl Simulation {
         }
     }
 
+    /// `Var % Valid = .TRUE.` for the copy of `name` on mesh `m`: its
+    /// values were just mapped there (Mesh2MeshSolver).
+    pub(crate) fn validate_mesh_copy(&mut self, m: usize, name: &str) {
+        for c in &mut self.meshes.copies {
+            if c.mesh == m && c.name == name {
+                c.stale = false;
+            }
+        }
+    }
+
     /// After slot `ix` ran: its field's copies on other meshes are stale
     /// (`InvalidateVariable`).
     pub(crate) fn invalidate_mesh_copies(&mut self, ix: usize) {
@@ -443,6 +485,12 @@ impl Simulation {
             }),
             None => self.slots.iter().find(|s| s.mesh_ix == m && s.variable == Some(id)),
         };
+        // A copy of an exported variable: `Var % Solver` of the exporting
+        // solver, which VariableGet hands to the copy.
+        let slot = slot.or_else(|| {
+            let c = self.meshes.copies.iter().find(|c| c.mesh == m && &c.name == name)?;
+            self.slots.iter().find(|s| s.mesh_ix == c.source && exports(&s.params, &c.name))
+        });
         slot.and_then(|s| self.model.solvers.get(s.id - 1)).and_then(|p| p.string("equation")).map(elmer_core::normalize_key)
     }
 
@@ -483,5 +531,19 @@ impl Simulation {
             saved?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solver_mesh_names() {
+        assert_eq!(solver_mesh_name(" mesh_coarse "), Some("mesh_coarse"));
+        assert_eq!(solver_mesh_name("-single rect"), Some("rect"));
+        assert_eq!(solver_mesh_name("-part 2 rect"), None);
+        assert_eq!(solver_mesh_name("dir name"), None);
+        assert_eq!(solver_mesh_name("-single dir name"), None);
     }
 }
