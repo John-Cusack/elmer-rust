@@ -2419,6 +2419,22 @@ impl Simulation {
         Ok(())
     }
 
+    /// `Variable % Solver` of an exported variable: the id of the first
+    /// solver (in section order, the one whose `VariableAdd` created it)
+    /// with an `Exported Variable n` of that name; `None` when none exports it.
+    pub fn exporting_solver(&self, name: &str) -> Option<usize> {
+        let want = normalize_key(name);
+        self.slots.iter().find_map(|slot| {
+            (1..)
+                .map_while(|l| slot.params.string(&format!("exported variable {l}")).map(|t| (l, t)))
+                .any(|(l, t)| {
+                    parse_variable_spec(t, slot.params.integer(&format!("exported variable {l} dofs")))
+                        .is_ok_and(|spec| normalize_key(&spec.name) == want)
+                })
+                .then_some(slot.id)
+        })
+    }
+
     /// `DefaultSlaveSolvers(Solver, name)` (DefUtils.F90:3750): every solver
     /// listed in slot `master`'s `key` (`Slave Solvers`, `Nonlinear Pre
     /// Solvers`, `Nonlinear Post Solvers`) is activated with the current
