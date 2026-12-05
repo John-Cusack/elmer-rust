@@ -48,6 +48,7 @@ mod fluidic_force;
 mod flow_amr;
 mod gmsh_reader;
 mod openfoam;
+mod openfoam_fit;
 mod saveprojection;
 pub mod follow;
 mod energy_release;
