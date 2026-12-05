@@ -40,7 +40,9 @@ fn unsupported(what: &str) -> SolverError {
 }
 
 /// `DisplaceMesh(Mesh, Update, sgn, Perm, DOFs)`: `x += sgn * u` at every
-/// node with a slot, the first `dofs` coordinates.
+/// node with a slot, the first `dofs` coordinates; with `sgn = 1` the
+/// elements' `hK` and `StabilizationMK` are recomputed at the moved nodes
+/// (`StabRecomp`'s default).
 fn displace(ctx: &mut SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
     let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
     let (values, perm, dofs) = (f.values.to_vec(), f.perm.map(|p| p.to_vec()), f.dofs);
@@ -74,11 +76,11 @@ fn displace_by(
             *x += sgn * values[dofs * k + d];
         }
     }
-    let has = |k: u32| perm.is_none_or(|p| p.get(k as usize).is_some_and(|&s| s != NO_DOF));
-    let recompute: Option<&dyn Fn(u32) -> bool> = if sgn > 0.0 && stab { Some(&has) } else { None };
-    let m = ctx.mesh_ix();
-    ctx.sim.displace_stab(m, ctx.mesh, &new, recompute);
-    apply_coords(CALLER, &old, &new)
+    apply_coords(CALLER, &old, &new)?;
+    if sgn > 0.0 && stab {
+        ctx.stab_after_displace(perm);
+    }
+    Ok(())
 }
 
 /// The `Displacement` field MeshSolve combines with (`StressSol`), and

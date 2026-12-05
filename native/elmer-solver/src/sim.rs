@@ -487,14 +487,6 @@ pub struct Simulation {
     /// curved boundary ([`crate::follow_p::follow_p_curvature`]) and a p
     /// MeshSolve adds its displacement to them (`DisplaceMesh`).
     pub p_coords: Option<Vec<[f64; 3]>>,
-    /// `Element % hK` and `Element % StabilizationMK` are stored: computed
-    /// at mesh load ([`Self::stab_coords`]) and again only by a
-    /// `DisplaceMesh` that moves the nodes forward with `StabRecomp`, for
-    /// the bulk elements all of whose nodes it moves. Those elements,
-    /// keyed by mesh index and element, keep here the coordinates they
-    /// were recomputed at ([`Simulation::displace_stab`],
-    /// [`Simulation::stab_element_coords`]).
-    pub(crate) stab_recomputed: std::collections::HashMap<(usize, u32), Vec<[f64; 3]>>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
     pub(crate) p_ndeg_parts: Option<(usize, usize)>,
@@ -507,12 +499,9 @@ pub struct Simulation {
     pub(crate) adaptive: crate::remesh::AdaptiveMeshes,
     /// Solver-specific meshes and their variable lists ([`crate::multimesh`]).
     pub(crate) meshes: crate::multimesh::Meshes,
-    /// The node coordinates of each mesh (index 0 the first, `m` solver
-    /// mesh `m`) as `MeshStabParams` saw them: at load (ModelDescription.F90:3444-3448)
-    /// and on an adaptive new mesh (MainUtils.F90:544). `Element % hK` and
-    /// `Element % StabilizationMK` come from these, however the nodes move
-    /// later, unless a `DisplaceMesh` recomputed them (`stab_recomputed`).
-    pub(crate) stab_coords: Vec<Arc<[[f64; 3]]>>,
+    /// `Element % hK` and `Element % StabilizationMK` of each mesh (index 0
+    /// the first, `m` solver mesh `m`), [`crate::stab`].
+    pub(crate) stab: Vec<crate::stab::MeshStab>,
     /// Set by a caller that runs [`crate::restart`] after [`Self::setup`]:
     /// the Dirichlet initialisation of `SetInitialConditions` then waits for
     /// the restart (InitCond, Restart, then the boundary values), so a
@@ -620,43 +609,6 @@ fn modulo(a: f64, p: f64) -> f64 {
 }
 
 impl Simulation {
-    /// The coordinates bulk element `e` of mesh `mesh_ix` had when
-    /// `MeshStabParams` last computed its `hK` and `StabilizationMK`, in the
-    /// element's node order: where a `DisplaceMesh` recomputed them, else
-    /// at load (or the mesh's adaptive change), else, for a mesh none were
-    /// kept for, the current ones.
-    pub fn stab_element_coords(&self, mesh_ix: usize, mesh: &dyn MeshView, e: ElemId) -> Vec<[f64; 3]> {
-        if let Some(c) = self.stab_recomputed.get(&(mesh_ix, e.0)) {
-            return c.clone();
-        }
-        let nodes = mesh.element(e).nodes;
-        match self.stab_coords.get(mesh_ix) {
-            Some(c) if c.len() == mesh.n_nodes() => nodes.iter().map(|&k| c[k as usize]).collect(),
-            _ => nodes.iter().map(|&k| mesh.coord(k)).collect(),
-        }
-    }
-
-    /// The stored stabilization parameters across a `DisplaceMesh`
-    /// (MeshBasics.F90:5680) of mesh `mesh_ix` moving the nodes to `new`.
-    /// With `recompute` (`sgn == 1` and `StabRecomp`) a bulk element whose
-    /// nodes all have a slot (`recompute(node)`) gets them anew from `new`;
-    /// every other bulk element keeps the ones it had.
-    pub fn displace_stab(
-        &mut self,
-        mesh_ix: usize,
-        mesh: &dyn MeshView,
-        new: &[[f64; 3]],
-        recompute: Option<&dyn Fn(u32) -> bool>,
-    ) {
-        let Some(has) = recompute else { return };
-        for e in 0..mesh.n_bulk() as u32 {
-            let nodes = mesh.element(ElemId(e)).nodes;
-            if nodes.iter().all(|&k| has(k)) {
-                self.stab_recomputed.insert((mesh_ix, e), nodes.iter().map(|&k| new[k as usize]).collect());
-            }
-        }
-    }
-
     pub fn new(model: Model) -> Self {
         let mut vars = VariableStore::new();
         for g in GLOBALS {
@@ -679,7 +631,6 @@ impl Simulation {
             reference: ReferenceTally::default(),
             dg_indexes: None,
             p_coords: None,
-            stab_recomputed: Default::default(),
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
@@ -702,7 +653,7 @@ impl Simulation {
             p_element_nodes: None,
             adaptive: Default::default(),
             meshes: Default::default(),
-            stab_coords: Vec::new(),
+            stab: Vec::new(),
             restart_follows: false,
             circuits: Default::default(),
             zirka: Default::default(),
@@ -991,14 +942,13 @@ impl Simulation {
         if n_ext > 0 {
             log.info(MAP, &format!("\"Default External BC\" count: {}", crate::fortran_fmt::i2s(n_ext as i64)), 6);
         }
-        // MeshStabParams of every mesh at load.
-        self.stab_coords = (0..=self.solver_meshes().len())
+        // MeshStabParams of every mesh at load (ModelDescription.F90:3444-3448).
+        self.stab = (0..=self.solver_meshes().len())
             .map(|m| {
                 let mr = self.mesh_ref(m, mesh);
-                let g = mr.get();
-                (0..g.n_nodes() as u32).map(|n| g.coord(n)).collect()
+                self.mesh_stab_params(m, mr.get())
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         // `Restart Before Initial Conditions`: the initial conditions and
         // the Dirichlet initialisation wait for the restart
         // ([`Simulation::initial_conditions_after_restart`]).

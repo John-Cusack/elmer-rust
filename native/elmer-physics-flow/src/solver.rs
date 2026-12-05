@@ -101,12 +101,6 @@ pub struct FlowSolver {
     /// Force` of each element's Body Force, kept from the previous element
     /// when its body has none.
     magnetic: bool,
-    /// The node coordinates at `init` and `(Element % hK, Element %
-    /// StabilizationMK)` of the bulk elements, by element number, as
-    /// `MeshStabParams` sets them at mesh load (ModelDescription.F90:3446),
-    /// for the stabilized cylindrical assembly, which reads them unscaled
-    /// (NavierStokesCylindrical.F90:233-234). See [`element_stab`].
-    load_stab: Option<LoadStab>,
 }
 
 impl Default for FlowSolver {
@@ -121,7 +115,6 @@ impl Default for FlowSolver {
             compute_free: false,
             potential: None,
             magnetic: false,
-            load_stab: None,
         }
     }
 }
@@ -364,19 +357,6 @@ fn check_bc(bc: &ParamMap, _var_name: &str) -> Result<(), SolverError> {
     Ok(())
 }
 
-/// `Mesh % Stabilize` (MeshStabParams, MeshBasics.F90:2338): only when some
-/// solver asks for stabilization by keyword does Elmer fill
-/// `Element % StabilizationMK`; otherwise mK stays zero and FlowSolve's
-/// default "stabilized" method assembles with Tau = Delta = 0.
-fn mesh_stabilize(ctx: &SolverCtx<'_>) -> bool {
-    ctx.sim.model.solvers.iter().any(|p| {
-        let method = p.string("stabilization method").map(elmer_core::normalize_key);
-        flag(Some(p), "stabilize")
-            || matches!(method.as_deref(), Some("vms") | Some("stabilized"))
-            || flag(Some(p), "pressure stabilization")
-    })
-}
-
 /// The coordinate system FlowSolve assembles in: `None` for cartesian,
 /// `Some(swirl)` for NavierStokesCylindricalCompose, `true` in `Cylindric
 /// Symmetric` (a swirl velocity as the third component), `false` in `Axi
@@ -391,60 +371,22 @@ fn cylindric(ctx: &SolverCtx<'_>) -> Result<Option<bool>, SolverError> {
     }
 }
 
-/// The node coordinates at mesh load and the bulk elements' `(Element %
-/// hK, Element % StabilizationMK)` then.
-type LoadStab = (Vec<[f64; 3]>, Vec<(f64, f64)>);
-
-/// `(Element % hK, Element % StabilizationMK)` at coordinates `xyz`:
-/// `StabParam` with `Mesh % Stabilize`, else `ElementDiameter` and a zero
-/// `StabilizationMK`.
-fn stab_at(ctx: &SolverCtx<'_>, etype: elmer_core::ElementType, xyz: &[[f64; 3]], long_edge: bool) -> Result<(f64, f64), SolverError> {
-    if mesh_stabilize(ctx) {
-        let (mk, hk) = elmer_fe::stab_param(etype, xyz, ctx.mesh.dim(), long_edge)
-            .map_err(|m| SolverError::fatal("MeshStabParams", m.to_string()))?;
+/// `(Element % hK, Element % StabilizationMK)` of element `e`, as the
+/// framework keeps them ([`elmer_solver::stab`]): `StabParam` with `Mesh %
+/// Stabilize`, else `ElementDiameter` and a zero `StabilizationMK`, at the
+/// coordinates and with the `UseLongEdge` of their last computation.
+fn element_stab(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64), SolverError> {
+    let el = ctx.mesh.element(e);
+    let src = ctx
+        .element_stab_source(e)?
+        .ok_or_else(|| unsupported("Skip Mesh Stabilization (Element % hK left unset; Types.F90 not available)"))?;
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| src.coords[k as usize]).collect();
+    if src.stabilize {
+        let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, ctx.mesh.dim(), src.long_edge)
+            .map_err(|m| SolverError::fatal("StabParam", m.to_string()))?;
         Ok((hk, mk))
     } else {
-        Ok((elmer_fe::element_diameter(etype, xyz, long_edge), 0.0))
-    }
-}
-
-/// `MeshStabParams` (MeshBasics.F90:2373-2386) over the bulk elements at
-/// the current coordinates, with `Stabilization Use Longest Element Edge`,
-/// and those coordinates.
-fn mesh_stab_params(ctx: &SolverCtx<'_>) -> Result<LoadStab, SolverError> {
-    let long_edge = flag(Some(ctx.simulation_params()), "stabilization use longest element edge");
-    let coords = (0..ctx.mesh.n_nodes() as u32).map(|k| ctx.mesh.coord(k)).collect();
-    let stab = (0..ctx.mesh.n_bulk() as u32)
-        .map(|e| {
-            let el = ctx.mesh.element(ElemId(e));
-            stab_at(ctx, el.etype, &node_xyz(ctx.mesh, el.nodes), long_edge)
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((coords, stab))
-}
-
-/// `Element % hK` and `StabilizationMK` of bulk element `e` at `xyz`: the
-/// mesh-load values while its nodes are where they were then, else those
-/// of `DisplaceMesh( .., sgn = 1, .. )` (MeshBasics.F90, after the node
-/// update), which recomputes them at the moved nodes without `UseLongEdge`
-/// for each bulk element whose nodes all move with the update (MeshSolve).
-/// Not followed: an element only some of whose nodes a displacement moves
-/// keeps its stale values in Elmer; here it gets the moved ones.
-fn element_stab(
-    ctx: &SolverCtx<'_>,
-    load: Option<&LoadStab>,
-    e: ElemId,
-    xyz: &[[f64; 3]],
-) -> Result<(f64, f64), SolverError> {
-    let el = ctx.mesh.element(e);
-    let (coords, stab) = load
-        .filter(|(c, t)| c.len() == ctx.mesh.n_nodes() && t.len() == ctx.mesh.n_bulk())
-        .ok_or_else(|| unsupported("stabilized cylindrical FlowSolve after a mesh change (Element % hK)"))?;
-    let moved = el.nodes.iter().zip(xyz).any(|(&k, x)| coords[k as usize] != *x);
-    match stab.get(e.0 as usize) {
-        Some(&s) if !moved => Ok(s),
-        Some(_) => stab_at(ctx, el.etype, xyz, false),
-        None => Err(SolverError::fatal(CALLER, format!("bulk element {} beyond the mesh", e.0))),
+        Ok((elmer_fe::element_diameter(el.etype, &xyz, src.long_edge), 0.0))
     }
 }
 
@@ -669,9 +611,6 @@ impl Solver for FlowSolver {
         if ctx.variable("mesh velocity").is_some() && ctx.solver_dofs().is_some() {
             return Err(unsupported("Mesh Velocity on p elements"));
         }
-        if coords.is_some() && self.load_stab.is_none() {
-            self.load_stab = Some(mesh_stab_params(ctx)?);
-        }
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut bodies = Vec::new();
         for e in elems {
@@ -750,8 +689,6 @@ impl Solver for FlowSolver {
         };
         let h_scale = p.real("h scale").unwrap_or(1.0);
         let stabilize_flag = stabilization_method(&p);
-        let long_edge = flag(Some(ctx.simulation_params()), "stabilization use longest element edge");
-        let stabilize_mesh = mesh_stabilize(ctx);
         let nonlinear_tol = p.real("nonlinear system convergence tolerance").unwrap_or(0.0);
         let newton_tol = p.real("nonlinear system newton after tolerance").unwrap_or(0.0);
         let newton_ubound = p.real("nonlinear system newton max tolerance");
@@ -1013,7 +950,9 @@ impl Solver for FlowSolver {
                         if ctx.solver_dofs().is_some() {
                             return Err(unsupported("stabilized cylindrical FlowSolve on p elements"));
                         }
-                        let (hk, mk) = element_stab(ctx, self.load_stab.as_ref(), e, &xyz)?;
+                        // Element % hK and StabilizationMK, unscaled
+                        // (NavierStokesCylindrical.F90:233-234).
+                        let (hk, mk) = element_stab(ctx, e)?;
                         let stab = StabParams { hk, mk };
                         let rule = quad.gauss_points(el.etype, None);
                         let inp = CylindricBulkInput {
@@ -1070,17 +1009,10 @@ impl Solver for FlowSolver {
                     continue;
                 }
 
-                // MeshStabParams: StabParam with Mesh % Stabilize, else only
-                // ElementDiameter (mK stays zero), on the coordinates the
-                // element had when they were last computed: at load, or
-                // where a DisplaceMesh recomputed them.
-                let stab_xyz = ctx.stab_element_coords(e);
-                let (mk, hk) = elmer_fe::stab_param(el.etype, &stab_xyz, dim, long_edge)
-                    .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
-                let stab = StabParams {
-                    hk: hk * h_scale,
-                    mk: if stabilize_mesh { mk } else { 0.0 },
-                };
+                // Element % hK * hScale and Element % StabilizationMK
+                // (NavierStokes.F90:323-324).
+                let (hk, mk) = element_stab(ctx, e)?;
+                let stab = StabParams { hk: hk * h_scale, mk };
                 let inp = FlowBulkInput {
                     etype: el.etype,
                     xyz: &xyz,
