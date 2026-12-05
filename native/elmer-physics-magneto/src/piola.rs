@@ -380,7 +380,7 @@ pub(crate) fn material_magnetization(ctx: &SolverCtx<'_>, material: &ParamMap, e
 /// constant `name` array, else the components `name 1..3` evaluated at the
 /// nodes (with their dependencies, `time` included). `None` when the
 /// section gives none.
-pub(crate) fn nodal_vector(ctx: &SolverCtx<'_>, section: &ParamMap, name: &str, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+pub fn nodal_vector(ctx: &SolverCtx<'_>, section: &ParamMap, name: &str, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
     let n = ctx.mesh.element(e).nodes.len();
     if section.get(name).is_some() {
         return Ok(const_vector(section, name).map_err(magneto)?.map(|m| vec![m; n]));
@@ -680,8 +680,38 @@ pub(crate) fn edge_info_cdim(
             elmer_fe::basis::nodal_first_derivatives(def, uvw[0], uvw[1], uvw[2], &mut d);
             edge_element_info_geometry(ElementType(808), xyz, &gindex[..8], uvw, degree, cdim, b, d).map_err(fatal)
         }
+        // A 6-node background triangle of the second-order basis
+        // (ElementDescription.F90 EdgeElementInfo, `n == 6`): the Lagrange
+        // interpolation basis on the p-approximation reference element.
+        306 if degree == 2 => {
+            let (b, d) = triangle6_p_basis(uvw[0], uvw[1]);
+            edge_element_info_geometry(ElementType(303), xyz, &gindex[..3], uvw, degree, cdim, b, d).map_err(fatal)
+        }
         _ => edge_element_info_nodal(etype, xyz, gindex, uvw, degree, cdim).map_err(fatal),
     }
+}
+
+/// `Basis(1:6)` and `dLBasisdx(1:6,1:2)` of a 306 element on the
+/// p-reference triangle, as EdgeElementInfo writes them out.
+fn triangle6_p_basis(u: f64, v: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let s3 = 3.0f64.sqrt();
+    let b = vec![
+        (3.0 * (u * u) + v * (-s3 + v) + u * (-3.0 + 2.0 * s3 * v)) / 6.0,
+        (3.0 * (u * u) + v * (-s3 + v) + u * (3.0 - 2.0 * s3 * v)) / 6.0,
+        (v * (-s3 + 2.0 * v)) / 3.0,
+        (3.0 - 3.0 * (u * u) - 2.0 * s3 * v + v * v) / 3.0,
+        (2.0 * (s3 + s3 * u - v) * v) / 3.0,
+        (-2.0 * v * (-s3 + s3 * u + v)) / 3.0,
+    ];
+    let d = vec![
+        [-0.5 + u + v / s3, (-s3 + 2.0 * s3 * u + 2.0 * v) / 6.0, 0.0],
+        [0.5 + u - v / s3, (-s3 - 2.0 * s3 * u + 2.0 * v) / 6.0, 0.0],
+        [0.0, -(1.0 / s3) + (4.0 * v) / 3.0, 0.0],
+        [-2.0 * u, (-2.0 * (s3 - v)) / 3.0, 0.0],
+        [(2.0 * v) / s3, (2.0 * (s3 + s3 * u - 2.0 * v)) / 3.0, 0.0],
+        [(-2.0 * v) / s3, (-2.0 * (-s3 + s3 * u + 2.0 * v)) / 3.0, 0.0],
+    ];
+    (b, d)
 }
 
 /// `DefaultDirichletBCs` for `<var> {e}`: the slots of the boundary face's

@@ -143,6 +143,9 @@ pub struct SolverCtx<'a> {
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
     pub(crate) slot: usize,
+    /// The run's first mesh while this solver runs on a solver mesh of
+    /// its own ([`SolverCtx::main_mesh`]).
+    first: Option<&'a dyn MeshView>,
 }
 
 /// A local system of `n` rows over `slots` slots: `dofs` rows per slot.
@@ -162,7 +165,53 @@ impl<'a> SolverCtx<'a> {
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
     ) -> Self {
-        Self { sim, mesh, log, comm, slot }
+        Self { sim, mesh, log, comm, slot, first: None }
+    }
+
+    /// The context of a solver on a solver mesh (`mesh`), with `first` the
+    /// run's first mesh.
+    pub(crate) fn with_first_mesh(mut self, first: Option<&'a dyn MeshView>) -> Self {
+        self.first = first;
+        self
+    }
+
+    /// `Model % Meshes` seen from a solver on a solver mesh of its own
+    /// (`Solver % Mesh`, DistributeSource's `GlobalMesh`): the run's first
+    /// mesh, its variable list and the solvers on it, read-only. `None` for
+    /// a solver on the first mesh. Its variables change only through
+    /// [`Self::set_main_mesh_values`].
+    pub fn main_mesh(&self) -> Option<crate::multimesh::MainMesh<'_>> {
+        let mesh = self.first?;
+        let vars = self.sim.meshes.parked_vars(0)?;
+        Some(crate::multimesh::MainMesh { mesh, vars, slots: &self.sim.slots })
+    }
+
+    /// `VariableGet( Model % Meshes % Variables, name ) % Values = values`
+    /// from a solver on a solver mesh: the values of an existing variable
+    /// of the run's first mesh, replaced whole (same length; its `Perm`
+    /// stays).
+    pub fn set_main_mesh_values(&mut self, name: &str, values: Vec<f64>) -> Result<(), SolverError> {
+        if self.first.is_none() {
+            return Err(SolverError::fatal("set_main_mesh_values", "the solver runs on the first mesh"));
+        }
+        let store = self
+            .sim
+            .meshes
+            .parked_vars_mut(0)
+            .ok_or_else(|| SolverError::fatal("set_main_mesh_values", "the first mesh's variables are not parked"))?;
+        let id = store
+            .id(&elmer_core::normalize_key(name))
+            .ok_or_else(|| SolverError::fatal("set_main_mesh_values", format!("no variable {name} on the first mesh")))?;
+        let v = store.by_id_mut(id);
+        if v.values.len() != values.len() {
+            return Err(SolverError::fatal(
+                "set_main_mesh_values",
+                format!("{name} has {} values, not {}", v.values.len(), values.len()),
+            ));
+        }
+        v.values = values;
+        v.values_changed = true;
+        Ok(())
     }
 
     /// 1-based Elmer solver id.
