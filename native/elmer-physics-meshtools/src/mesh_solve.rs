@@ -10,9 +10,13 @@
 //! `MeshSolver_Init`. On p elements the element maps with the p dofs'
 //! coordinates (`GetElementNodes`), the bubbles are held at zero (`nb ==
 //! 0`: identity rows) and the update moves those coordinates too
-//! (`DisplaceMesh` over every dof of the permutation). Refused: `Compute
-//! Mesh Velocity Order`, the boundary terms and transient runs on p
-//! elements, and a `Displacement` field to combine with (the `TPerm` path).
+//! (`DisplaceMesh` over every dof of the permutation). With a `Displacement`
+//! field (and neither `Ignore Displacement` nor `Skip Displace Mesh`) the
+//! mesh update moves only the nodes the displacement does not (`TPerm`), and
+//! the displacement is taken off the mesh for the solve and put back after
+//! it. Refused: `Compute Mesh Velocity Order`, the boundary terms and
+//! transient runs on p elements, a `Displacement` field on p elements or
+//! with other dofs than the mesh update.
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
@@ -37,26 +41,90 @@ fn unsupported(what: &str) -> SolverError {
 
 /// `DisplaceMesh(Mesh, Update, sgn, Perm, DOFs)`: `x += sgn * u` at every
 /// node with a slot, the first `dofs` coordinates.
-fn displace(ctx: &SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
+fn displace(ctx: &mut SolverCtx<'_>, sgn: f64) -> Result<(), SolverError> {
     let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
-    let dofs = f.dofs;
+    let (values, perm, dofs) = (f.values.to_vec(), f.perm.map(|p| p.to_vec()), f.dofs);
+    displace_by(ctx, &values, perm.as_deref(), dofs, sgn, true)
+}
+
+/// `DisplaceMesh(Mesh, Update, sgn, Perm, DOFs, StabRecomp)` (MeshBasics.F90)
+/// with the update and permutation given: nodes past the permutation
+/// (`MIN(SIZE(Perm), SIZE(Mesh % Nodes % x))`) and those without a slot
+/// stay. Moving forward with `stab` recomputes the stored stabilization
+/// parameters of the bulk elements all of whose nodes have a slot.
+fn displace_by(
+    ctx: &mut SolverCtx<'_>,
+    values: &[f64],
+    perm: Option<&[u32]>,
+    dofs: usize,
+    sgn: f64,
+    stab: bool,
+) -> Result<(), SolverError> {
     let old = coords_of(ctx.mesh);
     let mut new = old.clone();
     for (i, c) in new.iter_mut().enumerate() {
-        let k = match f.perm {
-            Some(p) => {
-                if p[i] == NO_DOF {
-                    continue;
-                }
-                p[i] as usize
-            }
+        let k = match perm {
+            Some(p) => match p.get(i) {
+                Some(&k) if k != NO_DOF => k as usize,
+                _ => continue,
+            },
             None => i,
         };
         for (d, x) in c.iter_mut().enumerate().take(dofs.min(3)) {
-            *x += sgn * f.values[dofs * k + d];
+            *x += sgn * values[dofs * k + d];
         }
     }
+    let has = |k: u32| perm.is_none_or(|p| p.get(k as usize).is_some_and(|&s| s != NO_DOF));
+    let recompute: Option<&dyn Fn(u32) -> bool> = if sgn > 0.0 && stab { Some(&has) } else { None };
+    ctx.sim.displace_stab(ctx.mesh, &old, &new, recompute);
     apply_coords(CALLER, &old, &new)
+}
+
+/// The `Displacement` field MeshSolve combines with (`StressSol`), and
+/// `TPerm`: the mesh update's permutation without the nodes the
+/// displacement has (MeshSolve.F90:178-181).
+struct Combined {
+    values: Vec<f64>,
+    perm: Option<Vec<u32>>,
+    dofs: usize,
+    tperm: Vec<u32>,
+}
+
+/// `StressSol` and `TPerm` (MeshSolve.F90:154-181); `None` without a
+/// `Displacement` variable or with `Ignore Displacement`.
+fn combined(ctx: &SolverCtx<'_>, ignore: bool) -> Result<Option<Combined>, SolverError> {
+    if ignore {
+        return Ok(None);
+    }
+    let Some(st) = ctx.variable("displacement") else { return Ok(None) };
+    let mesh = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+    // TPerm indexes MeshUpdate with the displacement's DOFs (STDOFs).
+    if st.dofs != mesh.dofs {
+        return Err(unsupported("a Displacement field with other dofs than the mesh update"));
+    }
+    let n = ctx.mesh.n_nodes();
+    let mperm: Vec<u32> = match mesh.perm {
+        Some(p) => p.to_vec(),
+        None => (0..n as u32).collect(),
+    };
+    let tperm = mperm
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            let s = st.perm.map_or(i as u32, |q| q.get(i).copied().unwrap_or(NO_DOF));
+            if s != NO_DOF && m != NO_DOF {
+                NO_DOF
+            } else {
+                m
+            }
+        })
+        .collect();
+    Ok(Some(Combined {
+        values: st.values.to_vec(),
+        perm: st.perm.map(|q| q.to_vec()),
+        dofs: st.dofs,
+        tperm,
+    }))
 }
 
 /// `Mesh Velocity` of a transient run (MeshSolve.F90:370-430), first
@@ -238,11 +306,21 @@ impl Solver for MeshSolver {
         let skip = p.logical("skip displace mesh") == Some(true);
         let displace_first = p.logical("first time non-zero") == Some(true);
         let ignore = p.logical("ignore displacement") == Some(true);
-        if !skip && !ignore && ctx.sim.vars.get("displacement").is_some() {
-            return Err(unsupported("a Displacement field to combine with (TPerm)"));
+        let stress = if skip { None } else { combined(ctx, ignore)? };
+        if stress.is_some() && pmode {
+            return Err(unsupported("a Displacement field to combine with on p elements"));
         }
         if skip {
             ctx.info("MeshSolver", "Skipping the displacement of mesh!", 5);
+        } else if let Some(st) = &stress {
+            // MeshSolve.F90:183-186: the previous update on TPerm, then the
+            // displacement, every time.
+            if self.visited || displace_first {
+                let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+                let upd = f.values.to_vec();
+                displace_by(ctx, &upd, Some(&st.tperm), st.dofs, -1.0, true)?;
+            }
+            displace_by(ctx, &st.values, st.perm.as_deref(), st.dofs, -1.0, true)?;
         } else if self.visited || displace_first {
             displace(ctx, -1.0)?;
         }
@@ -400,7 +478,14 @@ impl Solver for MeshSolver {
         if transient {
             mesh_velocity(ctx, dt, !self.visited)?;
         }
-        if !skip {
+        if let Some(st) = &stress {
+            // MeshSolve.F90:434-435.
+            let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+            let upd = f.values.to_vec();
+            displace_by(ctx, &upd, Some(&st.tperm), st.dofs, 1.0, true)?;
+            // `.FALSE.`: the stored stabilization parameters stay.
+            displace_by(ctx, &st.values, st.perm.as_deref(), st.dofs, 1.0, false)?;
+        } else if !skip {
             displace(ctx, 1.0)?;
         }
         self.visited = true;
