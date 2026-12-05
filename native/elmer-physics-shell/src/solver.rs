@@ -1,5 +1,5 @@
 //! The `ShellSolver` procedure: `ShellSolver_Init0` and the solver of
-//! ShellSolver.F90:154 for quadrilateral shells described by the mesh
+//! ShellSolver.F90:154 for triangular and quadrilateral shells described by the mesh
 //! (the blending surface of the element normals and the curved edges).
 
 use std::collections::HashMap;
@@ -669,9 +669,10 @@ struct ElementGeometry {
     frame: Frame,
 }
 
-/// `NormalVector( Element, Nodes, Check=.TRUE. )` of a four-node face: the
-/// unit normal at the centre, turned away from the parent body
-/// (`CheckNormalDirection`).
+/// `NormalVector( Element, Nodes, Check=.TRUE. )` of a three- or four-node
+/// face: the unit normal at the centre (`(1/3, 1/3)` of a triangle,
+/// ElementGeometry.F90:744-755), turned away from the parent body
+/// (`CheckNormalDirection`, the boundary's centre likewise).
 fn checked_normal(ctx: &SolverCtx<'_>, e: ElemId) -> Result<V3, SolverError> {
     let mesh = ctx.mesh;
     let el = mesh.element(e);
@@ -679,8 +680,9 @@ fn checked_normal(ctx: &SolverCtx<'_>, e: ElemId) -> Result<V3, SolverError> {
         element_type(el.etype.0).map_err(|m| SolverError::fatal("NormalVector", m.to_string()))?;
     let n = el.nodes.len();
     let xyz: Vec<V3> = el.nodes.iter().map(|&k| mesh.coord(k)).collect();
+    let (u0, v0) = if el.etype.0 / 100 == 3 { (1.0 / 3.0, 1.0 / 3.0) } else { (0.0, 0.0) };
     let mut d = vec![[0.0f64; 3]; n];
-    nodal_first_derivatives(def, 0.0, 0.0, 0.0, &mut d);
+    nodal_first_derivatives(def, u0, v0, 0.0, &mut d);
     let col = |k: usize, c: usize| -> f64 {
         let mut s = 0.0;
         for i in 0..n {
@@ -701,7 +703,7 @@ fn checked_normal(ctx: &SolverCtx<'_>, e: ElemId) -> Result<V3, SolverError> {
     ];
     // The boundary's centre.
     let mut basis = vec![0.0f64; n];
-    nodal_basis(def, 0.0, 0.0, 0.0, &mut basis);
+    nodal_basis(def, u0, v0, 0.0, &mut basis);
     let centre = |pts: &[V3], b: &[f64]| -> V3 {
         let mut c = [0.0f64; 3];
         for k in 0..3 {
@@ -773,9 +775,10 @@ fn checked_normal(ctx: &SolverCtx<'_>, e: ElemId) -> Result<V3, SolverError> {
     Ok(normal)
 }
 
-/// The geometry of every active quadrilateral: `GetElementalDirector`
-/// (the face normal at every node), `CheckSurfaceOrientation`,
-/// `CreateCurvedEdges`, `AverageDirector` and the lines-of-curvature frame.
+/// The geometry of every active triangle and quadrilateral:
+/// `GetElementalDirector` (the face normal at every node),
+/// `CheckSurfaceOrientation`, `CreateCurvedEdges`, `AverageDirector` and the
+/// lines-of-curvature frame.
 fn element_geometry(
     ctx: &SolverCtx<'_>,
     elems: &[ElemId],
@@ -784,17 +787,19 @@ fn element_geometry(
     let mut out = HashMap::new();
     for &e in elems {
         let el = ctx.mesh.element(e);
-        if el.etype.0 != 404 {
+        // CreateCurvedEdges: three- and four-node background elements only.
+        if el.etype.0 != 404 && el.etype.0 != 303 {
             return Err(unsupported(&format!(
                 "background element type {}",
                 el.etype.0
             )));
         }
-        let nodes: [V3; 4] = std::array::from_fn(|i| ctx.mesh.coord(el.nodes[i]));
-        let dirs: [V3; 4] = match directors {
+        let n = el.nodes.len();
+        let nodes: Vec<V3> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let dirs: Vec<V3> = match directors {
             Some(map) => {
-                let mut d = [[0.0f64; 3]; 4];
-                for i in 0..4 {
+                let mut d = vec![[0.0f64; 3]; n];
+                for i in 0..n {
                     d[i] = *map.get(&el.nodes[i]).ok_or_else(|| {
                         SolverError::fatal(
                             "ReadSurfaceDirector",
@@ -804,7 +809,7 @@ fn element_geometry(
                 }
                 d
             }
-            None => [checked_normal(ctx, e)?; 4],
+            None => vec![checked_normal(ctx, e)?; n],
         };
         // CheckSurfaceOrientation: the directors on one side of the face.
         let e1 = {
@@ -816,10 +821,12 @@ fn element_geometry(
             let nr = norm(&v);
             [v[0] / nr, v[1] / nr, v[2] / nr]
         };
+        // From node 1 to 3 on a triangle, 2 to 3 on a quadrilateral.
+        let i = if n == 3 { 0 } else { 1 };
         let e2 = [
-            nodes[2][0] - nodes[1][0],
-            nodes[2][1] - nodes[1][1],
-            nodes[2][2] - nodes[1][2],
+            nodes[2][0] - nodes[i][0],
+            nodes[2][1] - nodes[i][1],
+            nodes[2][2] - nodes[i][2],
         ];
         let e3 = cross(e1, e2);
         let nr = norm(&e3);
@@ -831,12 +838,13 @@ fn element_geometry(
                 "Director data does not define a unique upper/lower surface.",
             ));
         }
-        // CreateCurvedEdges: the Hermite curves of the four edges.
-        let pairs = [(0usize, 1usize), (1, 2), (3, 2), (0, 3)];
-        let edge: [[f64; 6]; 4] = std::array::from_fn(|k| {
-            let (i, j) = pairs[k];
-            hermite_form(nodes[i], nodes[j], dirs[i], dirs[j])
-        });
+        // CreateCurvedEdges: the Hermite curves of the edges
+        // (ShellSolver.F90:1340-1395).
+        let pairs: &[(usize, usize)] = if n == 3 { &[(0, 1), (1, 2), (2, 0)] } else { &[(0, 1), (1, 2), (3, 2), (0, 3)] };
+        let edge: Vec<[f64; 6]> = pairs
+            .iter()
+            .map(|&(i, j)| hermite_form(nodes[i], nodes[j], dirs[i], dirs[j]))
+            .collect();
         // AverageDirector with the plate check.
         let mut d = [0.0f64; 3];
         for dir in &dirs {
@@ -844,7 +852,8 @@ fn element_geometry(
                 d[k] += dir[k];
             }
         }
-        let d = [1.0 / 4.0 * d[0], 1.0 / 4.0 * d[1], 1.0 / 4.0 * d[2]];
+        let c = 1.0 / n as f64;
+        let d = [c * d[0], c * d[1], c * d[2]];
         let eps = f32::EPSILON as f64;
         let mut plate = true;
         for dir in dirs.iter().skip(1) {
@@ -1206,6 +1215,9 @@ impl Solver for ShellSolver {
             .filter(|&e| matches!(ctx.mesh.element(e).etype.0 / 100, 3 | 4))
             .collect();
         let pv = pversion(&p);
+        if pv && shells.iter().any(|&e| ctx.mesh.element(e).etype.0 / 100 == 3) {
+            return Err(unsupported("triangles with p elements (ShellLocalMatrixCartesian)"));
+        }
         if opts.drilling.is_some() && (pv || !beams.is_empty()) {
             return Err(unsupported(
                 "Drilling DOFs with p elements or beam sections (ShellLocalMatrixCartesian, BeamStiffnessMatrix)",
@@ -1253,12 +1265,15 @@ impl Solver for ShellSolver {
             .fe
             .as_ref()
             .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
-        let points: Vec<(f64, f64, f64)> = fe
-            .quadrature
-            .gauss_points(elmer_core::ElementType(404), None)
-            .iter()
-            .map(|q| (q.uvw[0], q.uvw[1], q.weight))
-            .collect();
+        // `GaussPoints( BGElement )`: the default rule of each family.
+        let rule = |code: u16| -> Vec<(f64, f64, f64)> {
+            fe.quadrature
+                .gauss_points(elmer_core::ElementType(code), None)
+                .iter()
+                .map(|q| (q.uvw[0], q.uvw[1], q.weight))
+                .collect()
+        };
+        let (quad_points, tri_points) = (rule(404), rule(303));
 
         // SetSolidCouplingBCs: the solid is not solved meanwhile.
         let coupling = solid_coupling(ctx, &perm, &shells, directors.as_ref())?;
@@ -1331,7 +1346,7 @@ impl Solver for ShellSolver {
                         youngs: &youngs,
                         pressure: &pressure,
                         local_sol: &sol,
-                        points: &points,
+                        points: if nodes.len() == 3 { &tri_points } else { &quad_points },
                         mass: mass_data.as_ref().map(|(r, d)| (&r[..], &d[..])),
                     },
                     &opts,
@@ -1481,7 +1496,11 @@ impl Solver for ShellSolver {
                 let res = s.sqrt() / res0;
                 ctx.info(
                     CALLER,
-                    &format!("Residual for nonlinear iterate{:4} {res:e}", iter - 1),
+                    &format!(
+                        "Residual for nonlinear iterate{:4}{}",
+                        iter - 1,
+                        elmer_solver::fortran_fmt::es(res, 12, 3)
+                    ),
                     3,
                 );
                 if res < tol {
