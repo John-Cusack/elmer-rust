@@ -48,7 +48,6 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "electrodynamics model",
     "darwin model",
     "eigen analysis",
-    "use lagrange gauge",
     "use tree gauge",
     "helmholtz projection",
     "mass regularize epsilon",
@@ -97,9 +96,13 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     // `_Init0`'s own `n:1 e:1` / `n:0 e:1` (elmer-run sets it) for the
     // layout `Static Conductivity` picks.
     let element = sp.string("element").map(|e| e.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase());
-    let own = if static_conductivity(case, sp) { "n:1 e:1" } else { "n:0 e:1" };
-    if element.is_some_and(|e| e != own) {
+    // A sif's own `n:1 e:1` or `n:0 e:1` is taken as it is.
+    if element.is_some_and(|e| e != "n:1 e:1" && e != "n:0 e:1") {
         return Err(MagnetoError::unsupported("an explicit 'Element' definition"));
+    }
+    if sp.logical("use lagrange gauge") == Some(true) && static_conductivity(case, sp) {
+        // `b_Gauge + b_StaticCond`: no element type in WhitneyAVSolver_Init0.
+        return Err(MagnetoError::unsupported("the Lagrange gauge with Static Conductivity"));
     }
     let sim_type = case.simulation.string("simulation type").unwrap_or("steady state");
     if !sim_type.trim().to_ascii_lowercase().starts_with("steady") {
@@ -116,7 +119,7 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         return Err(MagnetoError::unsupported("Component sections (coils)"));
     }
     for bf in case.body_forces.iter().flatten() {
-        for k in ["angular velocity", "lorentz velocity", "local lagrange gauge", "current density multiplier"] {
+        for k in ["local lagrange gauge", "current density multiplier"] {
             if has_prefix(bf, k) {
                 return Err(MagnetoError::unsupported(format!("body force '{k}'")));
             }
@@ -137,11 +140,27 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     Ok(())
 }
 
-/// `Static Conductivity`, or implied by a boundary `Electric Current
-/// Density` (WhitneyAVSolver_Init0): the scalar potential is solved too.
+/// Whether the layout carries the nodal scalar potential: the `n:1` of the
+/// solver's `Element`, which `_Init0` sets from `Static Conductivity` unless
+/// the sif gives one, as `LocalMatrix` takes `np = n*MAXVAL(Def_Dofs(..,1))`.
+pub(crate) fn scalar_potential(case: &Case, sp: &ParamMap) -> bool {
+    let element = sp.string("element").map(|e| e.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase());
+    match element.as_deref() {
+        Some("n:1 e:1") => true,
+        Some("n:0 e:1") => false,
+        _ => static_conductivity(case, sp),
+    }
+}
+
+/// `Static Conductivity`, or implied by a moving material (an `Angular` or
+/// `Lorentz Velocity` body force) or a boundary `Electric Current Density`
+/// (WhitneyAVSolver_Init0, WhitneyAVSolver.F90:73-85).
 pub(crate) fn static_conductivity(case: &Case, sp: &ParamMap) -> bool {
     sp.logical("static conductivity")
-        .unwrap_or_else(|| case.bcs.iter().flatten().any(|bc| has_prefix(bc, "electric current density")))
+        .unwrap_or_else(|| {
+            case.body_forces.iter().flatten().any(|bf| has_prefix(bf, "angular velocity") || has_prefix(bf, "lorentz velocity"))
+                || case.bcs.iter().flatten().any(|bc| has_prefix(bc, "electric current density"))
+        })
 }
 
 /// `Fix Input Current Density`; in steady state it defaults to whether any
@@ -203,6 +222,10 @@ pub struct SteadyInputs<'a> {
     /// later ones subtract its gradient from the source (`JFixSolve =
     /// .FALSE.`, WhitneyAVSolver.F90:2266-2268).
     pub jfix_pot: Option<(&'a [u32], &'a [f64])>,
+    /// `VectorElementEdgeDOFs` of the `<var> {e}` values that are not a
+    /// constant zero, by the edge's sorted node pair: the integral of the
+    /// tangential component from the smaller to the larger global node.
+    pub edge_values: Option<&'a std::collections::HashMap<(u32, u32), f64>>,
 }
 
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
@@ -220,7 +243,7 @@ pub fn solve_steady_ext(
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
     }
-    let with_v = static_conductivity(case, sp);
+    let with_v = scalar_potential(case, sp);
     let var = elmer_core::normalize_key(sp.string("variable").unwrap_or("AV"));
     let var = var.split_whitespace().next().unwrap_or("av").to_string();
 
@@ -231,6 +254,21 @@ pub fn solve_steady_ext(
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
     let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
 
+    // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529) on the nodal DOFs.
+    let gauge = if sp.logical("use lagrange gauge") == Some(true) {
+        let pc = const_real(sp, "lagrange gauge penalization coefficient")?;
+        let pm = const_real(sp, "lagrange gauge penalization coefficient mass")?;
+        Some(local::Gauge {
+            coeff: const_real(sp, "lagrange gauge coefficient")?.unwrap_or(1.0),
+            penalize: (pc.is_some() || pm.is_some()).then(|| (pc.unwrap_or(0.0), pm.unwrap_or(0.0))),
+        })
+    } else {
+        None
+    };
+    if gauge.is_some() && !with_v {
+        return Err(MagnetoError::unsupported("the Lagrange gauge without nodal DOFs"));
+    }
+
     // Bulk assembly.
     for (k, &e) in lay.active.iter().enumerate() {
         let el = &case.mesh.bulk[e];
@@ -240,10 +278,13 @@ pub fn solve_steady_ext(
             .ok_or_else(|| MagnetoError::Input(format!("body {} has no material", el.body)))?;
         // `HasReluctivityFunction` (WhitneyAVSolver.F90:887).
         let has_function = crate::reluct::has_function(material);
-        let nu = if has_function { 0.0 } else { reluctivity(material, &case.constants)? };
+        // `HasHBCurve` (WhitneyAVSolver.F90:886).
+        let hb = crate::material::hb_curve(material)?;
+        let nu = if has_function || hb.is_some() { 0.0 } else { reluctivity(material, &case.constants)? };
         let sigma = conductivity(material)?;
         let mut load = [0.0; 7];
         let mut found_mag = false;
+        let mut motion: Option<local::Motion> = None;
         let current = inputs.current_density.get(e).and_then(|c| c.as_ref());
         if let Some(bf) = case.body_force(el.body) {
             if current.is_some() {
@@ -257,6 +298,14 @@ pub fn solve_steady_ext(
             }
             if let Some(v) = const_real(bf, "electric potential")? {
                 load[6] = v;
+            }
+            // HasAngularVelocity / HasLorentzVelocity (WhitneyAVSolver.F90:
+            // 2131-2135), constant over the element.
+            let omega = const_vector(bf, "angular velocity")?;
+            let lorentz = const_vector(bf, "lorentz velocity")?;
+            if omega.is_some() || lorentz.is_some() {
+                let at_nodes = |v: [f64; 3]| [vec![v[0]; nn], vec![v[1]; nn], vec![v[2]; nn]];
+                motion = Some(local::Motion { omega: omega.map(at_nodes), lorentz: lorentz.map(at_nodes) });
             }
         }
         let mut loads = vec![load; nn];
@@ -294,7 +343,7 @@ pub fn solve_steady_ext(
                 })
                 .collect()
         });
-        let loc = if has_function || jfix_pot.is_some() {
+        let loc = if has_function || hb.is_some() || jfix_pot.is_some() || gauge.is_some() || motion.is_some() {
             // `GetScalarLocalSolution(Aloc)`.
             let aloc: Vec<f64> = match inputs.prev {
                 Some(p) => lay.elem_dofs[k].iter().map(|&d| p[d as usize]).collect(),
@@ -305,7 +354,8 @@ pub fn solve_steady_ext(
                 f(e, t, basis, b)
             };
             let relfun: Option<&mut local::PointFunction<'_>> = if has_function { Some(&mut point) } else { None };
-            local::bulk_matrix_ext(el.code, &xyz, &gindex, np, &co, relfun, &aloc, inputs.newton_eps, jfix_pot.as_deref())?
+            let ext = local::ElemExtras { hb: hb.as_ref(), gauge, motion: motion.as_ref() };
+            local::bulk_matrix_ext(el.code, &xyz, &gindex, np, &co, relfun, &aloc, inputs.newton_eps, jfix_pot.as_deref(), &ext)?
         } else {
             local::bulk_matrix(el.code, &xyz, &gindex, np, &co)?
         };
@@ -397,17 +447,34 @@ pub fn solve_steady_ext(
             }
         }
         if has_prefix(bc, &edge_key) {
-            for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&edge_key)) {
-                if const_real(bc, k)? != Some(0.0) {
+            let mut zero = true;
+            for (k, v) in bc.0.iter().filter(|(k, _)| k.starts_with(&edge_key)) {
+                if !matches!(v, elmer_core::Value::Real { rows: 1, cols: 1, data } if data[0] == 0.0) {
+                    zero = false;
+                }
+                if !zero && inputs.edge_values.is_none() {
                     return Err(MagnetoError::unsupported(format!("a nonzero edge Dirichlet value '{k}'")));
                 }
             }
             if !is_active(b.parents[0]) && !is_active(b.parents[1]) {
                 continue;
             }
+            if !zero && b.code / 100 != 3 {
+                return Err(MagnetoError::unsupported(format!("a nonzero '{edge_key}' on element type {}", b.code)));
+            }
             if let Some(eids) = lay.edges.of_element(b.code, &b.nodes) {
-                for e in eids {
-                    fixed[n_nodal + e as usize] = Some(0.0);
+                let pairs = crate::topology::edge_map(b.code / 100);
+                for (e, &[i, j]) in eids.into_iter().zip(pairs) {
+                    let v = if zero {
+                        0.0
+                    } else {
+                        let key = (b.nodes[i].min(b.nodes[j]), b.nodes[i].max(b.nodes[j]));
+                        *inputs
+                            .edge_values
+                            .and_then(|m| m.get(&key))
+                            .ok_or_else(|| MagnetoError::Input(format!("no '{edge_key}' value of an edge")))?
+                    };
+                    fixed[n_nodal + e as usize] = Some(v);
                 }
             }
         }
@@ -445,9 +512,9 @@ pub fn solve_steady_ext(
         (Some(p), None) => p.to_vec(),
         (None, _) => vec![0.0; n],
     };
-    for &(r, v) in &list {
-        x[r as usize] = v;
-    }
+    // The initial guess is the variable as it stands: Elmer stores the
+    // Dirichlet values in `A % Dvalues` only (DefUtils.F90:6878,
+    // BoundaryConditionUtils.F90:163), not in the solution vector.
     solve_linear(sp, &mut a, &mut rhs, &mut x)?;
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use elmer_core::{ElemId, ElementBasis, FieldKind, ParamMap, Params, Quadrature, Value, NO_DOF};
+use elmer_core::{ElemId, ElementBasis, FieldKind, ParamMap, Params, Quadrature, NO_DOF};
 use elmer_solver::{SolverCtx, SolverError, Variable};
 
 use crate::common::slot_mut;
@@ -263,10 +263,8 @@ pub(crate) fn postprocess(
             &format!("Total {}: {total:12.3E}", spec.total_key),
             6,
         );
-        ctx.sim
-            .model
-            .simulation
-            .insert(spec.total_key, Value::real(total));
+        // `ListAddConstReal`: Elmer's lists keep the order of first addition.
+        elmer_solver::results::add_result(&mut ctx.sim.model.simulation, spec.total_key, total);
         // `DirichletDofsRange`: the range of the fixed values over every
         // rank (`ParallelReduction` min and max).
         let fixed = ctx.dirichlet_values()?;
@@ -280,14 +278,14 @@ pub(crate) fn postprocess(
         let pot_diff = if ends[0].is_finite() && ends[1].is_finite() { ends[0] + ends[1] } else { 0.0 };
         if pot_diff > f64::MIN_POSITIVE {
             if let Some(k) = spec.potential_difference_key {
-                ctx.sim.model.simulation.insert(k, Value::real(pot_diff));
+                elmer_solver::results::add_result(&mut ctx.sim.model.simulation, k, pot_diff);
             }
             let (key, v) = match spec.derived {
                 Derived::Capacitance(k) => (k, 2.0 * total / (pot_diff * pot_diff)),
                 Derived::Resistance(k) => (k, pot_diff * pot_diff / total),
             };
             ctx.info(caller, &format!("{key}: {v:12.3E}"), 6);
-            ctx.sim.model.simulation.insert(key, Value::real(v));
+            elmer_solver::results::add_result(&mut ctx.sim.model.simulation, key, v);
         }
         // `ParallelSumVector` of the weights and of each distributed field,
         // component by component, before the division.
@@ -350,10 +348,7 @@ pub(crate) fn postprocess(
         }
         if let Some(s) = factor {
             ctx.info(caller, &format!("Control Scaling: {s:12.3E}"), 4);
-            ctx.sim
-                .model
-                .simulation
-                .insert(spec.scaling_key, Value::real(s));
+            elmer_solver::results::add_result(&mut ctx.sim.model.simulation, spec.scaling_key, s);
             if let Some(p) = ctx.primary_mut() {
                 p.values.iter_mut().for_each(|v| *v *= s);
             }
@@ -409,10 +404,7 @@ pub(crate) fn postprocess(
                 &format!("Average body{} potential: {ave:12.5E}", i + 1),
                 7,
             );
-            ctx.sim.model.simulation.insert(
-                &format!("res: Average body{} potential", i + 1),
-                Value::real(ave),
-            );
+            elmer_solver::results::add_result(&mut ctx.sim.model.simulation, &format!("res: Average body{} potential", i + 1), ave);
         }
     }
     Ok(())

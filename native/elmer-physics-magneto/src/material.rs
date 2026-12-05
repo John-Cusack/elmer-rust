@@ -114,6 +114,58 @@ pub fn const_vector(p: &ParamMap, name: &str) -> Result<Option<[f64; 3]>, Magnet
     Ok(found.then_some(v))
 }
 
+
+/// A material's `H-B Curve` as `WhitneyAVSolver_Init` leaves it
+/// (WhitneyAVSolver.F90:291-304): the real `(n,2)` array turned into a
+/// dependence table by `ListRealArrayToDepReal` (Lists.F90:4018), `B` the
+/// first column and `H` the second, with cubic coefficients where `Cubic
+/// spline for H-B curve` is set and `n > 3`.
+pub struct HbCurve {
+    pub tv: Vec<f64>,
+    pub fv: Vec<f64>,
+    pub cubic: Option<Vec<f64>>,
+}
+
+impl HbCurve {
+    /// `ListGetFun(Material, 'h-b curve', x)`: `InterpolateCurve`.
+    pub fn h(&self, b: f64) -> f64 {
+        elmer_solver::elmer_expr::curve::interpolate_curve(&self.tv, &self.fv, b, self.cubic.as_deref())
+    }
+
+    /// Its `dFdx`: `DerivateCurve`.
+    pub fn dh(&self, b: f64) -> f64 {
+        elmer_solver::elmer_expr::curve::derivate_curve(&self.tv, &self.fv, b, self.cubic.as_deref())
+    }
+
+    /// `IntegrateCurve(TValues, FValues, CubicCoeff, 0, b)`; `None` where
+    /// Fortran's `Found` is false.
+    pub fn energy(&self, b: f64) -> Option<f64> {
+        elmer_solver::elmer_expr::curve::integrate_curve(&self.tv, &self.fv, self.cubic.as_deref(), Some(0.0), Some(b), None)
+    }
+}
+
+/// The [`HbCurve`] of a material, `None` without `H-B Curve`. Only the
+/// historical real array of two columns is taken.
+pub fn hb_curve(material: &ParamMap) -> Result<Option<HbCurve>, MagnetoError> {
+    if material.get("h-b curve").is_none() {
+        return Ok(None);
+    }
+    let Some((n, m, data)) = const_array(material, "h-b curve")? else {
+        return Ok(None);
+    };
+    if m != 2 {
+        return Err(MagnetoError::unsupported(format!("an H-B Curve of {m} columns")));
+    }
+    let tv: Vec<f64> = (0..n).map(|i| data[i * m]).collect();
+    let fv: Vec<f64> = (0..n).map(|i| data[i * m + 1]).collect();
+    if !elmer_solver::elmer_expr::curve::is_strictly_increasing(&tv) {
+        return Err(MagnetoError::Input("ListRealArrayToDepReal: Values x in > H-B Curve < not monotonically ordered!".into()));
+    }
+    let cubic = (n > 3 && material.logical("cubic spline for h-b curve") == Some(true))
+        .then(|| elmer_solver::elmer_expr::curve::cubic_spline(&tv, &fv, false));
+    Ok(Some(HbCurve { tv, fv, cubic }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

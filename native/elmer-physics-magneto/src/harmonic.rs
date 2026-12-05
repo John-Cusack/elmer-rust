@@ -82,7 +82,7 @@ fn angular_frequency(case: &Case, sp: &ParamMap, body: i32) -> Result<Option<f64
 }
 
 fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
-    for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable"]) {
+    for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable", "use lagrange gauge"]) {
         match sp.get(k) {
             None | Some(Value::Logical(false)) => {}
             Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVHarmonicSolver option '{k}'"))),
