@@ -1758,6 +1758,33 @@ impl<'a> SolverCtx<'a> {
         Ok((self.with_body_force_dirichlet(values)?, rows))
     }
 
+    /// The solver's `Extruded Child BC Zero`: the bodies' `Extruded Child
+    /// BCs` (MeshExtrudeSlices), whose boundary elements SetDirichletBoundaries
+    /// sets to zero (BoundaryConditionUtils.F90:664-700). A boundary
+    /// element's tag is its `Constraint` on the extruded mesh, whose BC
+    /// targets are the identity. `special`: a solver whose element dofs are
+    /// not its nodes, or that has an n-t system, refused.
+    fn child_bc_zero(&self, special: bool) -> Result<Option<Vec<i32>>, SolverError> {
+        const CALLER: &str = "SetDirichletBoundaries";
+        if self.sim.slots[self.slot].params.logical("extruded child bc zero") != Some(true) {
+            return Ok(None);
+        }
+        if special {
+            return Err(SolverError::Unsupported("Extruded Child BC Zero of a solver with non-nodal dofs or an n-t system".into()));
+        }
+        self.info(CALLER, "Setting extruded BCs (start & end) to zero!", 10);
+        let mut child = Vec::new();
+        for body in &self.sim.model.bodies {
+            if let Some(Value::Integer(v)) = body.get("extruded child bcs") {
+                child.extend(v.iter().take(2));
+            }
+        }
+        if child.is_empty() {
+            return Err(SolverError::fatal(CALLER, "No \"Extruded Child BCs\" to set"));
+        }
+        Ok(Some(child))
+    }
+
     /// DefaultDirichletBCs over the components (`DOF` outer, the boundary
     /// elements inner, as SetDirichletBoundaries is called per component).
     /// On the nodes of the solver's own n-t system, a boundary condition
@@ -1828,6 +1855,7 @@ impl<'a> SolverCtx<'a> {
         // Boundary elements whose p edge dofs take a procedure's values
         // (`LocalBcBDOFs`, after the nodal values).
         let mut pending: Vec<(ElemId, usize, String)> = Vec::new();
+        let child_zero = self.child_bc_zero(layout.is_some() || nt.is_some())?;
         for (k, key) in &keys {
             for &e in &order {
                 let bc = self.bc_params(e).expect("boundary_elements filters on BC");
@@ -1896,6 +1924,22 @@ impl<'a> SolverCtx<'a> {
                         }
                         _ => {
                             fixed.insert((offset + s * v.dofs + k) as u32, x);
+                        }
+                    }
+                }
+            }
+            // `Extruded Child BC Zero` (BoundaryConditionUtils.F90:664-700):
+            // after the BCs, every node of a boundary element of a child BC.
+            if let Some(child) = &child_zero {
+                let nb = self.mesh.n_bulk();
+                for t in nb..nb + self.mesh.n_boundary() {
+                    let el = self.mesh.element(ElemId(t as u32));
+                    if !child.contains(&el.tag) {
+                        continue;
+                    }
+                    for &n in el.nodes {
+                        if let Some(s) = v.slot(n) {
+                            fixed.insert((offset + s * v.dofs + k) as u32, 0.0);
                         }
                     }
                 }

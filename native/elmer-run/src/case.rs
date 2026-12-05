@@ -971,8 +971,40 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     };
     *discont_perm = None;
     let extruded = extrude(&MappedTags::new(current, model), &opts).map_err(err)?;
+    if opts.slices {
+        set_extruded_child_bcs(model, &extruded, current.n_bulk())?;
+    }
     identity_targets(model);
     Ok(Some(extruded))
+}
+
+/// `Extruded Child BCs` of MeshExtrudeSlices (MeshExtrusion.F90:1504-1579,
+/// 1628-1658): every body's bottom and top plane BCs, -1 for a body without
+/// elements. `MeshExtrude` sets none. The planes are the last two blocks of
+/// one element per base bulk element (`nb`), the base layer's bulk
+/// elements first.
+fn set_extruded_child_bcs(model: &mut Model, out: &LevelsMesh, nb: usize) -> Result<(), SolverError> {
+    let len = out.elements.len();
+    if len < 3 * nb {
+        return Err(SolverError::fatal("MeshExtrudeSlices", "no bottom and top planes"));
+    }
+    let max_body = out.elements[..nb].iter().map(|e| e.tag).max().unwrap_or(0).max(0) as usize;
+    // `ChildBCs(2*max_body)` read for every body.
+    if model.bodies.len() > max_body {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices with a Body past the mesh's largest body index".into()));
+    }
+    let mut child = vec![-1; 2 * max_body];
+    for (i, el) in out.elements[..nb].iter().enumerate() {
+        if el.tag > 0 {
+            let b = el.tag as usize - 1;
+            child[2 * b] = out.elements[len - 2 * nb + i].tag;
+            child[2 * b + 1] = out.elements[len - nb + i].tag;
+        }
+    }
+    for (b, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Extruded Child BCs", Value::Integer(child[2 * b..2 * b + 2].to_vec()));
+    }
+    Ok(())
 }
 
 /// A geometric multigrid solver's mesh hierarchy: with `Linear System
@@ -1263,6 +1295,14 @@ fn run_case_meshes(
     // MeshExtrudeSlices gives each rank its own share of the layers.
     if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
+    }
+    // `Extruded Mesh Name`: MeshExtrude and MeshExtrudeSlices write the
+    // extruded mesh there (WriteMeshToDisk, MeshIO.F90, not staged). No
+    // result of the run reads it: the meshes are loaded before the
+    // extrusion and a later RUN block keeps them. It is not written.
+    let sim = &model.simulation;
+    if sim.get("extruded mesh name").is_some() && (sim.get("extruded mesh levels").is_some() || sim.get("extruded mesh layers").is_some()) {
+        log.warn("MeshExtrude", "Extruded Mesh Name: the extruded mesh is not written (WriteMeshToDisk is not ported)");
     }
     let mut discont_perm: Option<Vec<u32>> = None;
     let transformed = transform_mesh(&mut model, mesh, &mut discont_perm)?;
@@ -1622,5 +1662,61 @@ mod job_globals_tests {
     fn parallel_slices_need_single_mesh() {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
+    }
+}
+
+#[cfg(test)]
+mod extruded_child_bcs_tests {
+    use super::*;
+    use elmer_core::ElementType;
+    use elmer_mesh_levels::Element;
+
+    /// The unit square as two triangles of bodies 1 and 2.
+    fn square() -> LevelsMesh {
+        let tri = |nodes: Vec<u32>, tag| Element { etype: ElementType(303), nodes, tag, parents: [None, None] };
+        LevelsMesh {
+            dim: 2,
+            coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            elements: vec![tri(vec![0, 1, 2], 1), tri(vec![0, 2, 3], 2)],
+            n_bulk: 2,
+        }
+    }
+
+    fn model(bodies: usize, slices: bool) -> Model {
+        let mut model = Model::default();
+        model.simulation.insert("Extruded Mesh Levels", Value::Integer(vec![3]));
+        if slices {
+            model.simulation.insert("Extruded Mesh Slices", Value::Logical(true));
+        }
+        for b in 1..=bodies {
+            let mut body = ParamMap::new();
+            body.insert("Target Bodies", Value::Integer(vec![b as i32]));
+            model.bodies.push(body);
+        }
+        model
+    }
+
+    #[test]
+    fn slices_name_each_body_its_planes() {
+        let mut m = model(2, true);
+        let out = transform_mesh(&mut m, &square(), &mut None).unwrap().unwrap();
+        // The bottom planes are BCs 1 and 2, the top ones 3 and 4.
+        assert_eq!(m.bodies[0].get("extruded child bcs"), Some(&Value::Integer(vec![1, 3])));
+        assert_eq!(m.bodies[1].get("extruded child bcs"), Some(&Value::Integer(vec![2, 4])));
+        let tags: Vec<i32> = out.elements[out.n_bulk..].iter().map(|e| e.tag).collect();
+        assert_eq!(&tags[tags.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mesh_extrude_sets_none() {
+        let mut m = model(2, false);
+        transform_mesh(&mut m, &square(), &mut None).unwrap().unwrap();
+        assert!(m.bodies.iter().all(|b| b.get("extruded child bcs").is_none()));
+    }
+
+    #[test]
+    fn a_body_past_the_mesh_is_refused() {
+        let mut m = model(3, true);
+        assert!(matches!(transform_mesh(&mut m, &square(), &mut None), Err(SolverError::Unsupported(_))));
     }
 }
