@@ -937,84 +937,7 @@ impl PMesh {
             };
             return Ok((em[..ne].to_vec(), fem));
         }
-        let (em, fem): (&[[usize; 2]], &[&[usize]]) = match code / 100 {
-            2 => (&[[1, 2]], &[]),
-            3 => (&[[1, 2], [2, 3], [3, 1]], &[]),
-            4 => (&[[1, 2], [2, 3], [3, 4], [4, 1]], &[]),
-            5 => (
-                &[[1, 2], [2, 3], [3, 1], [1, 4], [2, 4], [3, 4]],
-                &[&[1, 2, 3], &[1, 5, 4], &[2, 6, 5], &[3, 4, 6]],
-            ),
-            6 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [3, 4],
-                    [4, 1],
-                    [1, 5],
-                    [2, 5],
-                    [3, 5],
-                    [4, 5],
-                ],
-                &[
-                    &[1, 2, 3, 4],
-                    &[1, 6, 5],
-                    &[2, 7, 6],
-                    &[3, 8, 7],
-                    &[4, 5, 8],
-                ],
-            ),
-            7 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [1, 3],
-                    [4, 5],
-                    [5, 6],
-                    [6, 4],
-                    [1, 4],
-                    [2, 5],
-                    [3, 6],
-                ],
-                &[
-                    &[1, 2, 3],
-                    &[4, 5, 6],
-                    &[1, 8, 4, 7],
-                    &[2, 9, 5, 8],
-                    &[3, 7, 6, 9],
-                ],
-            ),
-            8 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [4, 3],
-                    [1, 4],
-                    [5, 6],
-                    [6, 7],
-                    [8, 7],
-                    [5, 8],
-                    [1, 5],
-                    [2, 6],
-                    [3, 7],
-                    [4, 8],
-                ],
-                &[
-                    &[1, 2, 3, 4],
-                    &[5, 6, 7, 8],
-                    &[1, 10, 5, 9],
-                    &[2, 11, 6, 10],
-                    &[3, 12, 7, 11],
-                    &[4, 9, 8, 12],
-                ],
-            ),
-            _ => {
-                return Err(Error::Unsupported(format!(
-                    "FindMeshEdges3D: element type {code}"
-                )))
-            }
-        };
-        Ok((em.to_vec(), fem.iter().map(|r| r.to_vec()).collect()))
+        linear_edge_maps(code)
     }
 
     /// `FindMeshEdges3D`: edges numbered in first-visit order over bulk then
@@ -1069,6 +992,29 @@ impl PMesh {
                 }
             }
             self.elements[i].edges = idx;
+        }
+        // A partitioned mesh's edge table in global edge order
+        // (`SParEdgeNumbering`, SParIterComm.F90:1290-1330): the element
+        // and face edge indexes follow.
+        if let Some(keys) = self.edge_keys.as_ref().filter(|k| k.len() == edges.len()) {
+            let mut order: Vec<usize> = (0..edges.len()).collect();
+            order.sort_by_key(|&i| keys[i]);
+            let mut new_index = vec![0u32; edges.len()];
+            for (k, &i) in order.iter().enumerate() {
+                new_index[i] = k as u32;
+            }
+            let mut slots: Vec<Option<MeshEdge>> = edges.into_iter().map(Some).collect();
+            edges = order.iter().map(|&i| slots[i].take().expect("a permutation")).collect();
+            for el in &mut self.elements {
+                for e in &mut el.edges {
+                    *e = new_index[*e as usize];
+                }
+            }
+            for f in &mut self.faces {
+                for e in f.edges.iter_mut().filter(|e| **e != u32::MAX) {
+                    *e = new_index[*e as usize];
+                }
+            }
         }
         self.edges = edges;
         self.fix_face_edges();
@@ -1480,6 +1426,117 @@ pub fn effective_bubble_p(code: u16, p: i32, bdofs: usize, serendipity: bool) ->
     p
 }
 
+/// The edge map (1-based local end nodes) and face edge map (1-based local
+/// edges per face) of `FindMeshEdges3D`'s own tables, for an element
+/// without p definitions.
+fn linear_edge_maps(code: u16) -> Result<EdgeMaps, Error> {
+    let (em, fem): (&[[usize; 2]], &[&[usize]]) = match code / 100 {
+        2 => (&[[1, 2]], &[]),
+        3 => (&[[1, 2], [2, 3], [3, 1]], &[]),
+        4 => (&[[1, 2], [2, 3], [3, 4], [4, 1]], &[]),
+        5 => (
+            &[[1, 2], [2, 3], [3, 1], [1, 4], [2, 4], [3, 4]],
+            &[&[1, 2, 3], &[1, 5, 4], &[2, 6, 5], &[3, 4, 6]],
+        ),
+        6 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [3, 4],
+                [4, 1],
+                [1, 5],
+                [2, 5],
+                [3, 5],
+                [4, 5],
+            ],
+            &[
+                &[1, 2, 3, 4],
+                &[1, 6, 5],
+                &[2, 7, 6],
+                &[3, 8, 7],
+                &[4, 5, 8],
+            ],
+        ),
+        7 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [1, 3],
+                [4, 5],
+                [5, 6],
+                [6, 4],
+                [1, 4],
+                [2, 5],
+                [3, 6],
+            ],
+            &[
+                &[1, 2, 3],
+                &[4, 5, 6],
+                &[1, 8, 4, 7],
+                &[2, 9, 5, 8],
+                &[3, 7, 6, 9],
+            ],
+        ),
+        8 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [4, 3],
+                [1, 4],
+                [5, 6],
+                [6, 7],
+                [8, 7],
+                [5, 8],
+                [1, 5],
+                [2, 6],
+                [3, 7],
+                [4, 8],
+            ],
+            &[
+                &[1, 2, 3, 4],
+                &[5, 6, 7, 8],
+                &[1, 10, 5, 9],
+                &[2, 11, 6, 10],
+                &[3, 12, 7, 11],
+                &[4, 9, 8, 12],
+            ],
+        ),
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "FindMeshEdges3D: element type {code}"
+            )))
+        }
+    };
+    Ok((em.to_vec(), fem.iter().map(|r| r.to_vec()).collect()))
+}
+
+/// The edges of a 3D mesh whose elements have no p definitions, in the
+/// order `FindMeshEdges3D` creates them: first visit over the bulk, then
+/// the boundary elements, each through its edge map; each edge as its
+/// first visitor's local end nodes. A partitioned run numbers these
+/// (`SParEdgeNumbering`) and hands the numbers back as
+/// [`MeshView::edge_order`].
+pub fn first_visit_edges_3d(mesh: &dyn MeshView) -> Result<Vec<[u32; 2]>, Error> {
+    let mut table: Vec<Vec<(u32, u32)>> = vec![Vec::new(); mesh.n_nodes()];
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    for i in 0..mesh.n_bulk() + mesh.n_boundary() {
+        let el = mesh.element(ElemId(i as u32));
+        if el.etype.0 < 200 {
+            continue;
+        }
+        let (em, _) = linear_edge_maps(el.etype.0)?;
+        for &[a, b] in &em {
+            let (na, nb) = (el.nodes[a - 1], el.nodes[b - 1]);
+            let (n1, n2) = if na < nb { (na, nb) } else { (nb, na) };
+            if !table[n1 as usize].iter().any(|&(n, _)| n == n2) {
+                table[n1 as usize].push((n2, edges.len() as u32));
+                edges.push([na, nb]);
+            }
+        }
+    }
+    Ok(edges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,6 +1595,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One wedge 0-1-2/3-4-5 with its bottom triangle as a boundary
+    /// element, listed 2-1-0.
+    struct OneWedge {
+        wedge: Vec<u32>,
+        bottom: Vec<u32>,
+    }
+
+    impl MeshView for OneWedge {
+        fn dim(&self) -> usize {
+            3
+        }
+        fn n_nodes(&self) -> usize {
+            6
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [f64::from(node % 3), 0.0, f64::from(node / 3)]
+        }
+        fn n_bulk(&self) -> usize {
+            1
+        }
+        fn n_boundary(&self) -> usize {
+            1
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            if e.0 == 0 {
+                ElementRef { etype: ElementType(706), nodes: &self.wedge, tag: 1, parents: [None, None] }
+            } else {
+                ElementRef { etype: ElementType(303), nodes: &self.bottom, tag: 1, parents: [Some(ElemId(0)), None] }
+            }
+        }
+    }
+
+    #[test]
+    fn first_visit_edges_follow_the_wedge_edge_map() {
+        let mesh = OneWedge { wedge: vec![0, 1, 2, 3, 4, 5], bottom: vec![2, 1, 0] };
+        let edges = first_visit_edges_3d(&mesh).unwrap();
+        // The wedge's nine edges as its edge map lists them (1-3, not 3-1);
+        // the boundary triangle adds none.
+        assert_eq!(edges, vec![[0, 1], [1, 2], [0, 2], [3, 4], [4, 5], [5, 3], [0, 3], [1, 4], [2, 5]]);
     }
 
     fn prepare(def: &str, f: &mut MatcDegree<'_>) -> (PMesh, ElementDefs) {
