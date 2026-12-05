@@ -1664,6 +1664,7 @@ impl<'a> SolverCtx<'a> {
         let Some(id) = self.sim.slots[self.slot].variable else {
             return Ok(Vec::new());
         };
+        self.refuse_curve_rows()?;
         let values = self.dirichlet_values_of(id, 0)?;
         self.with_body_force_dirichlet(values)
     }
@@ -2367,6 +2368,7 @@ impl<'a> SolverCtx<'a> {
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
         self.plane_rows()?;
         self.lumped_rows()?;
+        self.curve_rows()?;
         self.friction_boundaries()?;
         let sim = &mut *self.sim;
         let backend = sim

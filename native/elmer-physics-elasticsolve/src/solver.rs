@@ -1074,6 +1074,12 @@ impl Solver for ElasticSolver {
         if ctx.params().get("time derivative order").is_none() {
             ctx.set_time_derivative_order(2)?;
         }
+        // ElasticSolver_Init (ElasticSolve.F90:181, `ListAddNewLogical`):
+        // `Displace Mesh At Init`, so DefaultInitialize takes the n-t
+        // normals on the mesh moved by the current displacement.
+        if ctx.params().get("displace mesh at init").is_none() {
+            ctx.params_mut().insert("Displace Mesh At Init", Value::Logical(true));
+        }
         // The postprocessing fields share the displacement's permutation.
         let flags = post_flags(ctx);
         if flags.any() {
