@@ -23,7 +23,7 @@ use elmer_solver::elmer_eigen::Complex64;
 use elmer_solver::linsys::{pair_up, solve_complex_iterative, to_complex};
 use elmer_solver::SolverError;
 
-use crate::backend::{dist_err, scaling_of};
+use crate::backend::{dist_err, scaling_of, RankAlone};
 use crate::context::RankContext;
 
 /// One neighbour's interface block: its rank, complex row pointers, owned
@@ -254,8 +254,13 @@ pub(crate) fn complex_solve(
     let b_own = pair_up(&layout.sum_to_owned(ex, &bsc));
     let mut x_own = pair_up(&layout.gather_owned(x));
     let op = ComplexOperator { split: &split, ex };
-    let comm: &dyn elmer_core::Communicator = ex;
-    let r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm).and_then(|stats| {
+    // SolveCore.F90:1644-1660: with nothing shared the serial IterSolver
+    // runs on each rank's own system (the inside block is all of it, and
+    // the product exchanges nothing), with the rank's own norms.
+    let alone = RankAlone(ex.rank());
+    let unshared = ctx.nothing_shared(a);
+    let comm: &dyn elmer_core::Communicator = if unshared { &alone } else { ex };
+    let mut r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm).and_then(|stats| {
         // IterSolve.F90:1652-1659.
         let abort = p.logical("linear system abort not converged").unwrap_or(true);
         if abort && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
@@ -263,6 +268,14 @@ pub(crate) fn complex_solve(
         }
         Ok(stats)
     });
+    if unshared {
+        // One rank's Fatal ends the run on all of them.
+        let mut any = [if r.is_err() { 1.0 } else { 0.0 }];
+        ex.max_f64(&mut any);
+        if any[0] != 0.0 && r.is_ok() {
+            r = Err(SolverError::fatal("IterSolve", "Numerical Error: failed on another rank."));
+        }
+    }
     let xr: Vec<f64> = x_own.iter().flat_map(|z| [z.re, z.im]).collect();
     layout.owned_to_local(ex, &xr, x);
     if let Some((d, rhs_scaling)) = scaling {
