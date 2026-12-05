@@ -29,21 +29,31 @@
 //! system `DefaultDirichletBCs` left, its real dofs at one and imaginary
 //! ones at zero, and its lumped matrix is complex.
 //!
+//! With `Constraint Modes EM Wave` (VectorHelmholtz's S matrix) the modes
+//! are the runs of the `Run Control` loop (`Run Control Constraint Modes`,
+//! or the section's `Constraint Modes Analysis`): run `n` keeps only port
+//! `n`'s load, the outgoing waves at every port (`BoundaryWaveFlux` of the
+//! solver's edge basis) make row `n` of the lumped matrix, and ElmerSolver
+//! normalizes and prints it after the loop ([`finalize_run_control`]).
+//!
 //! Refused: modes set by `mode <n>: <component>` conditions, `Single` and
-//! mode directions without `Frozen` (and `Frozen` without `rhs`), the `EM
-//! Wave` and `Coils` variants, complex systems other than the lumped
-//! Dirichlet modes, modes over components, the external loops (`Nonlinear
-//! System`, `Steady State` and `Run Control Constraint Modes`), symmetric
-//! Dirichlet elimination and p fluxes.
+//! mode directions without `Frozen` (and `Frozen` without `rhs`), the
+//! `Coils` variant, `EM Wave` without the `Run Control` loop (or with the
+//! Gauss law), the loop without `EM Wave`, complex systems other than the
+//! lumped Dirichlet modes, modes over components, the `Nonlinear System`
+//! and `Steady State` external loops, symmetric Dirichlet elimination and p
+//! fluxes.
 //! In a partitioned run each mode's flux row is summed over the ranks
 //! (`CommunicateConstraintModesFluxes`) and the lowest rank writes the file.
 
 use std::collections::BTreeMap;
 
-use elmer_core::{ParamMap, Params, Value};
+use elmer_core::{Communicator, Logger, MeshView, ParamMap, Params, Value};
+use num_complex::Complex64;
 
 use crate::error::SolverError;
 use crate::fortran_fmt::i2s;
+use crate::sim::Simulation;
 use crate::solver::SolverCtx;
 
 const CALLER: &str = "SetConstraintModesBoundaries";
@@ -60,6 +70,58 @@ pub(crate) struct Modes {
     /// `Constraint Modes Analysis Frozen`: the solve is the standard one and
     /// the modes are solved by [`frozen_modes`] from `DefaultFinish`.
     pub frozen: bool,
+    /// `Constraint Modes EM Wave`, under the `Run Control` loop.
+    pub em_wave: bool,
+}
+
+/// What `BoundaryWaveFlux(Model, Mesh, MasterEntities, Avar, InFlux,
+/// PortImp, PortBC)` (LumpingUtils.F90:1802) gives: its result and its two
+/// output arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct WaveFlux {
+    /// `OutFlux`.
+    pub out: Complex64,
+    /// `InFlux`.
+    pub in_flux: Complex64,
+    /// `PortImp`.
+    pub imp: Complex64,
+}
+
+/// `BoundaryWaveFlux` over the boundary conditions `masters` (1-based),
+/// `PortBC` the last argument. It integrates the solver's field on its own
+/// (edge) basis, so the solver registers it ([`SolverCtx::set_wave_flux`]).
+pub type WaveFluxFn = fn(&SolverCtx<'_>, &[usize], bool) -> Result<WaveFlux, SolverError>;
+
+/// `Solver % Lumped` (`LumpedModel_t`) as the EM-wave modes fill it, one
+/// row per run.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lumped {
+    no_modes: usize,
+    c: Vec<Vec<f64>>,
+    c_im: Vec<Vec<f64>>,
+    crhs: Vec<f64>,
+    crhs_im: Vec<f64>,
+    imp_re: Vec<f64>,
+    imp_im: Vec<f64>,
+    cnt_modes: usize,
+}
+
+/// The EM-wave normalization data of `FinalizeLumpedMatrix`: `Lumped %
+/// CRhs`, `% ImpRe` and `% ImpIm`.
+struct EmWave<'a> {
+    crhs: &'a [f64],
+    imp_re: &'a [f64],
+    imp_im: &'a [f64],
+}
+
+/// `ExternalLoop` of the `Run Control` loop: `Run Control Constraint
+/// Modes`, or `Constraint Modes Analysis` in the `Run Control` section.
+fn run_control_loop(p: &ParamMap, control: &ParamMap) -> bool {
+    p.logical("run control constraint modes") == Some(true) || control.logical("constraint modes analysis") == Some(true)
+}
+
+fn em_wave(p: &ParamMap) -> bool {
+    p.logical("constraint modes em wave") == Some(true)
 }
 
 /// A solver's "compute a lumped matrix" flag, which its `_init` expands
@@ -182,13 +244,10 @@ fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         }
     }
     for k in [
-        "constraint modes em wave",
         "constraint modes coils",
         "nonlinear system constraint modes",
         "steady state constraint modes",
-        "run control constraint modes",
         "consider p fluxes",
-        "constraint modes constant matrix",
         "linear system symmetric",
         "eigen analysis",
         "solve adjoint equation",
@@ -197,6 +256,33 @@ fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     ] {
         if p.logical(k) == Some(true) {
             return Err(SolverError::Unsupported(format!("Constraint Modes Analysis with {k}")));
+        }
+    }
+    // The `Run Control` loop numbers only the EM-wave modes here, and those
+    // need it (the driver's `LinSysMode` branch of them is not ported).
+    let external = run_control_loop(p, &ctx.sim.control);
+    if em_wave(p) {
+        if !external {
+            return Err(SolverError::Unsupported("Constraint Modes EM Wave without the Run Control loop".into()));
+        }
+        if p.logical("use gauss law") == Some(true) {
+            return Err(SolverError::Unsupported("Constraint Modes EM Wave with Use Gauss Law".into()));
+        }
+        if p.logical("linear system complex") != Some(true) {
+            return Err(SolverError::Unsupported("Constraint Modes EM Wave of a real system".into()));
+        }
+    } else if external {
+        return Err(SolverError::Unsupported("Run Control constraint modes without Constraint Modes EM Wave".into()));
+    }
+    // `Constraint Modes Constant Matrix` (SolveCore.F90:3220-3290): under
+    // the external loop it leaves `Linear System Refactorize` as it was, and
+    // `Linear System Free Factorization` at a value never set.
+    if p.logical("constraint modes constant matrix") == Some(true) {
+        if !external {
+            return Err(SolverError::Unsupported("Constraint Modes Constant Matrix without the Run Control loop".into()));
+        }
+        if p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "direct") {
+            return Err(SolverError::Unsupported("Constraint Modes Constant Matrix with a direct solver".into()));
         }
     }
     let m = &ctx.sim.model;
@@ -210,7 +296,7 @@ fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     // Complex systems: only the lumped modes of the plain driver branch
     // (SolveCore.F90:4176-4190), not the rhs, frozen or capacitance ones.
     if p.logical("linear system complex") == Some(true) {
-        if p.logical("constraint modes lumped") != Some(true) {
+        if p.logical("constraint modes lumped") != Some(true) && !em_wave(p) {
             return Err(SolverError::Unsupported("Constraint Modes Analysis with linear system complex without Constraint Modes Lumped".into()));
         }
         for k in ["constraint modes rhs", "constraint modes analysis frozen", "calculate capacitance matrix", "constraint modes single"] {
@@ -297,7 +383,11 @@ pub(crate) fn set_boundaries(ctx: &mut SolverCtx<'_>, fixed: &mut BTreeMap<u32, 
             m.boundary_conditions.iter().any(|b| b.get("constraint mode direction").is_some())
         }
     };
-    let rhs_mode = ctx.params().logical("constraint modes rhs") == Some(true);
+    // `EmWaveMode` makes the modes loads and lumped (RhsMode, LumpedMode);
+    // its `ConstraintModesWeights` are never read, so they are not formed.
+    let em = em_wave(ctx.params());
+    let external = run_control_loop(ctx.params(), &ctx.sim.control);
+    let rhs_mode = ctx.params().logical("constraint modes rhs") == Some(true) && !em;
     // `ComplexMode` (BoundaryConditionUtils.F90:2933): a complex mode is a
     // (real, imaginary) dof pair, so `NoModes = NDOFS * j / Ncomplex`.
     let complex = ctx.params().logical("linear system complex") == Some(true);
@@ -416,7 +506,7 @@ pub(crate) fn set_boundaries(ctx: &mut SolverCtx<'_>, fixed: &mut BTreeMap<u32, 
     }
     // Lumped: a mode per boundary and component; otherwise every mode dof
     // is a mode of its own, in row order.
-    let count = if ctx.params().logical("constraint modes lumped") == Some(true) {
+    let count = if em || ctx.params().logical("constraint modes lumped") == Some(true) {
         if single {
             active
         } else {
@@ -434,17 +524,21 @@ pub(crate) fn set_boundaries(ctx: &mut SolverCtx<'_>, fixed: &mut BTreeMap<u32, 
     // Rhs modes are loads, not constraints; neither are the modes of a
     // complex system, which the driver constrains one at a time
     // (BoundaryConditionUtils.F90:3105).
-    if !(rhs_mode || complex) {
+    if !(rhs_mode || em || complex) {
         for (r, &k) in index.iter().enumerate() {
             if k != 0 {
                 fixed.insert(r as u32, 0.0);
             }
         }
     }
-    // `Var % ConstraintModes`, allocated and zeroed (no external loop).
-    ctx.sim.vars.by_id_mut(id).constraint_modes = vec![vec![0.0; nrows]; count as usize];
+    // `Var % ConstraintModes`, allocated and zeroed, without an external
+    // loop; with one `Var % NumberOfConstraintModes` stays unset and no mode
+    // is kept.
+    if !external {
+        ctx.sim.vars.by_id_mut(id).constraint_modes = vec![vec![0.0; nrows]; count as usize];
+    }
     let frozen = frozen(ctx);
-    ctx.sim.slots[ctx.slot].cmodes = Some(Modes { index, count: count as usize, weights, frozen });
+    ctx.sim.slots[ctx.slot].cmodes = Some(Modes { index, count: count as usize, weights, frozen, em_wave: em });
     Ok(())
 }
 
@@ -511,6 +605,9 @@ pub(crate) fn frozen_modes(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
 pub(crate) fn solve_modes(ctx: &mut SolverCtx<'_>, modes: Modes) -> Result<f64, SolverError> {
     const DRIVER: &str = "ConstraintModesDriver";
     ctx.info(DRIVER, &format!("Number of constraint modes is: {}", i2s(modes.count as i64)), 8);
+    if modes.em_wave {
+        return solve_mode_em_wave(ctx, &modes);
+    }
     if ctx.params().logical("linear system complex") == Some(true) {
         return solve_modes_complex(ctx, modes);
     }
@@ -712,7 +809,7 @@ fn solve_modes_complex(ctx: &mut SolverCtx<'_>, modes: Modes) -> Result<f64, Sol
         restore(ctx);
     }
     if r.is_ok() && fluxes {
-        finalize_complex(ctx, lumped);
+        finalize_complex(ctx, lumped, None);
     }
     let params = &mut ctx.sim.slots[ctx.slot].params;
     match skip {
@@ -720,6 +817,204 @@ fn solve_modes_complex(ctx: &mut SolverCtx<'_>, modes: Modes) -> Result<f64, Sol
         None => params.0.remove("skip zero rhs test"),
     };
     r.map(|_| norm)
+}
+
+/// The EM-wave branch of `ConstraintModesDriver` under the `Run Control`
+/// loop (`LinSysMode = .FALSE.`; SolveCore.F90:4083-4100, 4149-4159,
+/// 4241-4300): the mode `Nmode` is the loop's `run`. The system as
+/// `DefaultDirichletBCs` left it (`A0`, `b0`, `ConstrainedDOF0`) keeps only
+/// this mode's load on the mode dofs (`IsComplex` and `RhsMode`: the other
+/// modes' entries are zero); after the solve `EMWaveFluxes` gives the row
+/// (`StoreLumpedFluxes` keeps it in `Solver % Lumped`) and the system is put
+/// back. `FinalizeLumpedMatrix` waits for the end of the loop.
+fn solve_mode_em_wave(ctx: &mut SolverCtx<'_>, modes: &Modes) -> Result<f64, SolverError> {
+    const DRIVER: &str = "ConstraintModesDriver";
+    // `Nmode = NINT(pVar % Values(1))`.
+    let run = ctx.scalar("run").ok_or_else(|| SolverError::fatal(DRIVER, "no 'run' variable for the Run Control constraint modes"))?;
+    let nmode = run.round() as i32;
+    if nmode < 1 || nmode as usize > modes.count {
+        return Err(SolverError::fatal(DRIVER, format!("run {} has no constraint mode of the {}", nmode, modes.count)));
+    }
+    let wave_flux = ctx.sim.slots[ctx.slot]
+        .wave_flux
+        .ok_or_else(|| SolverError::Unsupported("Constraint Modes EM Wave of a solver without BoundaryWaveFlux".into()))?;
+    let (a0, b0) = {
+        let sys = ctx.sim.slots[ctx.slot]
+            .system
+            .as_ref()
+            .ok_or_else(|| SolverError::fatal(DRIVER, "no assembled system"))?;
+        (sys.matrix.values.clone(), sys.rhs.clone())
+    };
+    let constrained0 = ctx.sim.slots[ctx.slot].asm.constrained.clone();
+    ctx.info(DRIVER, &format!("Setting up constrained mode: {}", i2s(i64::from(nmode))), 6);
+    if let Some(sys) = ctx.sim.slots[ctx.slot].system.as_mut() {
+        for (r, &k) in modes.index.iter().enumerate() {
+            if k == 2 * nmode - 1 || k == 2 * nmode {
+                sys.rhs[r] = b0[r];
+            } else if k > 0 {
+                sys.rhs[r] = 0.0;
+            }
+        }
+    }
+    let params = &mut ctx.sim.slots[ctx.slot].params;
+    let skip = params.get("skip zero rhs test").cloned();
+    params.insert("Skip Zero Rhs Test", Value::Logical(true));
+    let r = ctx.solve_system().and_then(|norm| {
+        ctx.info(DRIVER, &format!("Mode {} computed, doing some postprocessing", i2s(i64::from(nmode))), 10);
+        // `NMode <= Var % NumberOfConstraintModes`: none is kept under the
+        // external loop.
+        ctx.info(DRIVER, "Computing lumped fluxes", 8);
+        let (row, row_im, in_flux, in_imp) = em_wave_fluxes(ctx, modes.count, nmode, wave_flux)?;
+        store_lumped_fluxes(ctx, modes.count, nmode as usize, row, row_im, in_flux, in_imp);
+        Ok(norm)
+    });
+    let slot = &mut ctx.sim.slots[ctx.slot];
+    if let Some(sys) = slot.system.as_mut() {
+        sys.matrix.values.copy_from_slice(&a0);
+        sys.rhs.copy_from_slice(&b0);
+    }
+    slot.asm.constrained = constrained0;
+    let params = &mut slot.params;
+    match skip {
+        Some(v) => params.insert("Skip Zero Rhs Test", v),
+        None => params.0.remove("skip zero rhs test"),
+    };
+    // `Constraint Modes Constant Matrix`, from SolveSystem: the matrix is
+    // left constant for the next mode of the same solve, which an external
+    // loop has none of; the keywords come back as `Constant Matrix = False`
+    // and `Refactorize` as it was (`LFact`).
+    if params.logical("constraint modes constant matrix") == Some(true) {
+        let lfact = params.logical("linear system refactorize").unwrap_or(true);
+        params.insert("Linear System Constant Matrix", Value::Logical(false));
+        params.insert("Linear System Refactorize", Value::Logical(lfact));
+    }
+    r
+}
+
+/// `EMWaveFluxes` (SolveCore.F90:4354-4408): for each port the boundary
+/// conditions with `Constraint Mode = port`, `BoundaryWaveFlux` over them as
+/// the row entry; this mode's port gives `InFlux` and the impedance.
+fn em_wave_fluxes(
+    ctx: &SolverCtx<'_>,
+    count: usize,
+    nmode: i32,
+    wave_flux: WaveFluxFn,
+) -> Result<(Vec<f64>, Vec<f64>, Complex64, Complex64), SolverError> {
+    ctx.info("ConstraintModesDriver", "Using <Ej,Ej> for lumping", 10);
+    let (mut row, mut row_im) = (vec![0.0; count], vec![0.0; count]);
+    let (mut in_flux, mut in_imp) = (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
+    for port in 1..=count {
+        let masters: Vec<usize> = ctx
+            .sim
+            .model
+            .boundary_conditions
+            .iter()
+            .enumerate()
+            .filter(|(_, bc)| bc.integer("constraint mode") == Some(port as i32))
+            .map(|(j, _)| j + 1)
+            .collect();
+        if masters.is_empty() {
+            return Err(SolverError::fatal("BoundaryWaveFlux", format!("no boundary condition has Constraint Mode = {port}")));
+        }
+        let w = wave_flux(ctx, &masters, port as i32 == nmode)?;
+        row[port - 1] = w.out.re;
+        row_im[port - 1] = w.out.im;
+        if port as i32 == nmode {
+            in_flux = w.in_flux;
+            in_imp = w.imp;
+        }
+    }
+    Ok((row, row_im, in_flux, in_imp))
+}
+
+/// `StoreLumpedFluxes` (SolveCore.F90:3526-3609) with the EM-wave
+/// arguments: row `imode` (1-based) of `Solver % Lumped`, allocated at the
+/// first call.
+fn store_lumped_fluxes(
+    ctx: &mut SolverCtx<'_>,
+    no_modes: usize,
+    imode: usize,
+    row: Vec<f64>,
+    row_im: Vec<f64>,
+    rhs: Complex64,
+    imp: Complex64,
+) {
+    const STORE: &str = "StoreLumpedFluxes";
+    ctx.info(STORE, "Storing lumped fluxes", 10);
+    if ctx.sim.slots[ctx.slot].lumped.is_none() {
+        ctx.info(STORE, &format!("Allocating lumped model of size: {}", i2s(no_modes as i64)), 5);
+        ctx.info(STORE, "Storing lumped fluxes imaginary", 20);
+        let z = vec![0.0; no_modes];
+        ctx.sim.slots[ctx.slot].lumped = Some(Lumped {
+            no_modes,
+            c: vec![z.clone(); no_modes],
+            c_im: vec![z.clone(); no_modes],
+            crhs: z.clone(),
+            crhs_im: z.clone(),
+            imp_re: z.clone(),
+            imp_im: z,
+            cnt_modes: 0,
+        });
+    }
+    let Some(l) = ctx.sim.slots[ctx.slot].lumped.as_mut() else { return };
+    let i = imode - 1;
+    let n = l.no_modes.min(row.len());
+    l.c[i][..n].copy_from_slice(&row[..n]);
+    l.c_im[i][..n].copy_from_slice(&row_im[..n]);
+    l.crhs[i] = rhs.re;
+    l.crhs_im[i] = rhs.im;
+    l.imp_re[i] = imp.re;
+    l.imp_im[i] = imp.im;
+    l.cnt_modes = imode;
+}
+
+/// ElmerSolver.F90:684-702: after the first run of the `Run Control` loop,
+/// `NumberOfConstraintModes` of the first solver that has modes and whose
+/// modes the loop numbers (`Run Control Constraint Modes`, or the section's
+/// `Constraint Modes Analysis`).
+pub fn run_control_mode_count(sim: &Simulation) -> Option<usize> {
+    sim.slots
+        .iter()
+        .filter_map(|s| s.cmodes.as_ref().map(|m| (s, m.count)))
+        .find(|(s, j)| *j > 0 && run_control_loop(&s.params, &sim.control))
+        .map(|(_, j)| j)
+}
+
+/// ElmerSolver.F90:706-715: after the `Run Control` loop,
+/// `FinalizeLumpedMatrix` of each solver with constraint modes that the
+/// loop numbered.
+pub fn finalize_run_control(
+    sim: &mut Simulation,
+    mesh: &dyn MeshView,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<(), SolverError> {
+    const FIN: &str = "FinalizeLumpedMatrix";
+    for ix in 0..sim.slots.len() {
+        let s = &sim.slots[ix];
+        if !s.cmodes.as_ref().is_some_and(|m| m.count > 0) || !run_control_loop(&s.params, &sim.control) {
+            continue;
+        }
+        let mut ctx = SolverCtx::new(sim, ix, mesh, log, comm);
+        ctx.info(FIN, "Finalizing lumped matrix", 8);
+        let l = ctx.sim.slots[ix]
+            .lumped
+            .take()
+            .ok_or_else(|| SolverError::fatal(FIN, "We should not be here without the lumped system!"))?;
+        if l.cnt_modes != l.no_modes {
+            return Err(SolverError::fatal(
+                FIN,
+                format!("Trying to deduce {} rows with {} lines of data!", i2s(l.no_modes as i64), i2s(l.cnt_modes as i64)),
+            ));
+        }
+        if !em_wave(ctx.params()) {
+            return Err(SolverError::Unsupported("FinalizeLumpedMatrix of Run Control modes other than EM Wave".into()));
+        }
+        let rows: Vec<(Vec<f64>, Vec<f64>)> = l.c.iter().cloned().zip(l.c_im.iter().cloned()).collect();
+        finalize_complex(&mut ctx, rows, Some(EmWave { crhs: &l.crhs, imp_re: &l.imp_re, imp_im: &l.imp_im }));
+        ctx.sim.slots[ix].lumped = Some(l);
+    }
+    Ok(())
 }
 
 /// `ConstraintModesFluxes` (complex): `A_bulk x` read as complex pairs at
@@ -759,21 +1054,66 @@ fn flux_row_complex(ctx: &SolverCtx<'_>, modes: &Modes, n: i32) -> Result<(Vec<f
     Ok((re, im))
 }
 
-/// `FinalizeLumpedMatrix` (complex, no EM wave): the symmetrised pair of
+/// `FinalizeLumpedMatrix` (complex): with `em` the S-parameter
+/// normalization by the sources (`Skip Normalize Fluxes`, `Enforce Unity
+/// Rowsum`) and minus one on the diagonal; then the symmetrised pair of
 /// matrices, printed as pairs; the file gets the real part, `_im`, `_abs`
-/// and `_angle` the rest, with the row sums of squares as the
-/// `Normalization checksum`; the norm sums both parts.
-fn finalize_complex(ctx: &mut SolverCtx<'_>, rows: Vec<(Vec<f64>, Vec<f64>)>) {
+/// and `_angle` the rest (and `_Z` the port impedances of `em`), with the
+/// row sums of squares as the `Normalization checksum`; the norm sums both
+/// parts.
+fn finalize_complex(ctx: &mut SolverCtx<'_>, rows: Vec<(Vec<f64>, Vec<f64>)>, em: Option<EmWave<'_>>) {
     const FIN: &str = "FinalizeLumpedMatrix";
-    ctx.info(FIN, "Finalizing lumped matrix", 8);
+    if em.is_none() {
+        ctx.info(FIN, "Finalizing lumped matrix", 8);
+    }
     let n = rows.len();
     let (mut cr, mut ci): (Vec<Vec<f64>>, Vec<Vec<f64>>) = rows.into_iter().unzip();
+    let es = |v: f64| crate::fortran_fmt::es(v, 17, 9);
+    if let Some(em) = &em {
+        let p = ctx.params();
+        let fix_it = p.logical("enforce unity rowsum") == Some(true);
+        let no_normalize = p.logical("skip normalize fluxes") == Some(true);
+        // `InfoActive(20)`: the messages carry the level instead.
+        ctx.info(FIN, "Showing matrix before normalization!", 20);
+        for i in 0..n {
+            for j in 0..n {
+                ctx.info(FIN, &format!("{:>3}{:>3}{}{}", i + 1, j + 1, es(cr[i][j]), es(ci[i][j])), 20);
+            }
+        }
+        for (i, &c) in em.crhs.iter().enumerate().take(n) {
+            let msg = format!(" Normalization vector {}:{}", i2s(i as i64 + 1), elmer_saveio::fortran::list_real(c));
+            ctx.info(FIN, msg.trim_end(), 20);
+        }
+        if !no_normalize {
+            for i in 0..n {
+                for j in 0..n {
+                    let nrm = (em.crhs[j] * em.crhs[i]).sqrt();
+                    cr[i][j] /= nrm;
+                    ci[i][j] /= nrm;
+                }
+            }
+        }
+        if fix_it {
+            for i in 0..n {
+                let s: f64 = (0..n).map(|j| cr[i][j] * cr[i][j] + ci[i][j] * ci[i][j]).sum();
+                let nrm = 2.0 * cr[i][i] / s;
+                for j in 0..n {
+                    cr[i][j] *= nrm;
+                    ci[i][j] *= nrm;
+                }
+                let msg = format!(" Fixing Multiplier {}:{}", i2s(i as i64 + 1), elmer_saveio::fortran::list_real(nrm));
+                ctx.info(FIN, msg.trim_end(), 6);
+            }
+        }
+        for (i, row) in cr.iter_mut().enumerate() {
+            row[i] -= 1.0;
+        }
+    }
     let p = ctx.params();
     let symmetric = p
         .logical("constraint modes fluxes symmetric")
         .or_else(|| p.logical("constraint modes matrix symmetric"))
         == Some(true);
-    let es = |v: f64| crate::fortran_fmt::es(v, 17, 9);
     if symmetric {
         ctx.info(FIN, "Enforcing symmetry of reduced system!", 8);
         for i in 0..n {
@@ -811,12 +1151,19 @@ fn finalize_complex(ctx: &mut SolverCtx<'_>, rows: Vec<(Vec<f64>, Vec<f64>)>) {
         };
         let deg = 180.0 / std::f64::consts::PI;
         let checksum: Vec<f64> = (0..n).map(|i| (0..n).map(|j| cr[i][j] * cr[i][j] + ci[i][j] * ci[i][j]).sum()).collect();
-        let outputs = [
+        let mut outputs = vec![
             (file.clone(), lines(&|i, j| cr[i][j])),
             (format!("{file}_im"), lines(&|i, j| ci[i][j])),
             (format!("{file}_abs"), lines(&|i, j| (cr[i][j] * cr[i][j] + ci[i][j] * ci[i][j]).sqrt())),
             (format!("{file}_angle"), lines(&|i, j| deg * ci[i][j].atan2(cr[i][j]))),
         ];
+        // `Lumped % ImpRe` associated: the port impedances.
+        if let Some(em) = &em {
+            let z: String = (0..n)
+                .map(|i| elmer_saveio::fortran::list_real(em.imp_re[i]) + &elmer_saveio::fortran::list_real(em.imp_im[i]) + "\n")
+                .collect();
+            outputs.push((format!("{file}_Z"), z));
+        }
         for (name, text) in outputs {
             if let Err(e) = std::fs::write(&name, text) {
                 ctx.warn(FIN, &format!("could not write {name}: {e}"));

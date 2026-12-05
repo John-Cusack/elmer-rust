@@ -20,6 +20,9 @@ pub struct LoadedCase {
     /// The meshes solvers name with `Mesh` (`Model % Meshes` after the
     /// first), by name.
     pub solver_meshes: Vec<(String, Box<dyn MeshView>)>,
+    /// The `Run Control` section and its loop state
+    /// ([`crate::run_control`]).
+    pub control: Option<crate::run_control::RunControl>,
 }
 
 /// The `.sif` parser and mesh reader (S1's `elmer-sif` and `elmer-mesh`).
@@ -57,7 +60,7 @@ impl Engine for NativeEngine {
             case_dir: loaded.case_dir,
             mesh_dir: loaded.mesh_dir,
         };
-        match crate::case::run_case_with_meshes(case, loaded.solver_meshes, log, &SerialComm) {
+        match crate::case::run_case_with_control(case, loaded.solver_meshes, loaded.control, log, &SerialComm) {
             // Fortran exits 0 whatever the reference verdict; TEST.PASSED carries it.
             Ok(_) => EngineOutcome::Done(ExitCode::Pass),
             Err(
