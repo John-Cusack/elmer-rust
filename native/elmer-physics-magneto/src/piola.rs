@@ -40,6 +40,7 @@
 //! Current Density` over more than one nonlinear iteration and the options
 //! [`crate::steady`] refuses.
 
+use std::collections::HashMap;
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_fe_hp::edge::{edge_element_info_geometry, edge_element_info_nodal};
 use elmer_fe_hp::face::{BRICK_FACE_MAP, TETRA_FACE_MAP};
@@ -712,13 +713,19 @@ fn thin_line_matrix(
 /// followed by its parent's matching edge. `LocalMatrixThinLine` goes to
 /// `DefaultUpdateEquations` and, transient, `DefaultUpdateMass`.
 ///
-/// `EdgeElementInfo` takes the basis's sign from `FaceElementOrientation`
-/// of the edge's parent: the edge function points from the smaller to the
-/// larger global node number, as the bulk elements' edge functions do.
+/// The basis's sign is [`thin_line_orientation`]'s.
 fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<(), SolverError> {
     let key = "thin line crossection area";
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
     let mut slots = Vec::new();
+    let mut lines = Vec::new();
+    for &b in &boundary {
+        let el = ctx.mesh.element(b);
+        if el.etype.0 == 202 && ctx.bc_params(b).is_some_and(|bc| bc.get(key).is_some()) {
+            lines.push([el.nodes[0], el.nodes[1]]);
+        }
+    }
+    let orientation = if lines.is_empty() { HashMap::new() } else { thin_line_orientation(ctx, &lines)? };
     for b in boundary {
         let Some(bc) = ctx.bc_params(b).cloned() else { continue };
         if bc.get(key).is_none() {
@@ -749,7 +756,12 @@ fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<()
             return Err(SolverError::fatal("DoSolve", "Thin Line Conductivity not found!"));
         };
         let xyz = [ctx.mesh.coord(nodes[0]), ctx.mesh.coord(nodes[1])];
-        let reverse = ctx.node_gid(nodes[1]) < ctx.node_gid(nodes[0]);
+        let key2 = (nodes[0].min(nodes[1]), nodes[0].max(nodes[1]));
+        let Some(&(first, rev)) = orientation.get(&key2) else {
+            return Err(unsupported("a thin line on no edge of a bulk element"));
+        };
+        // EdgeBasis(1,1) = -/+0.5 along the mesh edge's own node order.
+        let reverse = rev ^ (first != nodes[0]);
         let (stiff, mass) = thin_line_matrix(&xyz, reverse, &area, &cond, nd)?;
         let ls = LocalSystem { n: nd, stiff, mass: None, damp: None, force: vec![0.0; nd] };
         ctx.default_update(&ls, b)?;
@@ -758,6 +770,67 @@ fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+/// A thin line's mesh edge, keyed by its sorted nodes: the edge's first
+/// stored node and the parent face's `ReverseSign`.
+type LineOrientation = HashMap<(u32, u32), (u32, bool)>;
+
+/// The orientation `EdgeElementInfo` gives the trace basis of a thin line
+/// (ElemInfo.F90:4714-4747), keyed by the line's sorted nodes: the mesh
+/// edge's first stored node and `ReverseSign(ActiveFaceId)`. The edge
+/// function is `-/+0.5` along the edge's node order in its reference
+/// element, the sign taken from the edge's `BoundaryInfo % Left`.
+///
+/// `FindMeshEdges3D` (MeshBasics.F90:4558) creates an edge at the first
+/// element (bulk first) whose edge map holds it, storing its nodes in that
+/// element's `TetraEdgeMap` order; with `Mesh % Faces` found first
+/// (`FindMeshEdges`), the same element's first face holding the edge in
+/// `TetraFaceEdgeMap` order becomes `Left`. That face was created by the
+/// same element (`FindMeshFaces3D`, MeshBasics.F90:4135), nodes in its
+/// `TetraFaceMap` order, and `FixFaceEdges` puts the edge of face nodes
+/// `(k, k+1)` at `EdgeIndexes(k)`, so `PickActiveFace` returns that `k` and
+/// `FaceElementOrientation` (ElemInfo.F90:3720, triangle) reverses where
+/// node `k+1` has the smaller global index. Only a linear tetrahedron as
+/// the creating element is ported.
+fn thin_line_orientation(ctx: &SolverCtx<'_>, lines: &[[u32; 2]]) -> Result<LineOrientation, SolverError> {
+    // FindMeshFaces3D's TetraFaceMap and FindMeshEdges3D's TetraFaceEdgeMap
+    // (the first face, in face order, holding each edge).
+    const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    const FIRST_FACE: [usize; 6] = [0, 0, 0, 1, 1, 2];
+    let mut want: HashMap<(u32, u32), Option<(u32, bool)>> =
+        lines.iter().map(|&[a, b]| ((a.min(b), a.max(b)), None)).collect();
+    let mut left = want.len();
+    let emap = edge_map(5);
+    for i in 0..ctx.mesh.n_bulk() {
+        if left == 0 {
+            break;
+        }
+        let p = ctx.mesh.element(ElemId(i as u32));
+        let fam = p.etype.0 / 100;
+        let pairs: Vec<(u32, u32)> = edge_map(fam).iter().filter(|m| m[1] < p.nodes.len()).map(|m| (p.nodes[m[0]], p.nodes[m[1]])).collect();
+        for (k, &(n1, n2)) in pairs.iter().enumerate() {
+            let Some(slot) = want.get_mut(&(n1.min(n2), n1.max(n2))) else { continue };
+            if slot.is_some() {
+                continue;
+            }
+            if p.etype.0 != 504 {
+                return Err(unsupported(format!("a thin line whose mesh edge is created by element type {}", p.etype.0)));
+            }
+            let first = p.nodes[emap[k][0]];
+            let f = FACES[FIRST_FACE[k]].map(|j| p.nodes[j]);
+            let j = (0..3)
+                .find(|&j| {
+                    let (u, v) = (f[j], f[(j + 1) % 3]);
+                    (u, v) == (n1, n2) || (v, u) == (n1, n2)
+                })
+                .ok_or_else(|| SolverError::fatal(CALLER, "thin line edge not on its parent face"))?;
+            let rev = ctx.node_gid(f[(j + 1) % 3]) < ctx.node_gid(f[j]);
+            *slot = Some((first, rev));
+            left -= 1;
+        }
+    }
+    Ok(want.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect())
 }
 
 /// `ConstrainUnused`: rows with a zero diagonal become identity rows.
