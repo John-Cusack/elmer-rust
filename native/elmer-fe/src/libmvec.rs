@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// Port of glibc's libmvec (sysdeps/x86_64/fpu/multiarch/svml_d_pow2_core_sse4.S
-// and svml_d_tanh2_core_sse4.S, with their __svml_dpow_data and
-// __svml_dtanh_data tables, Intel SVML), LGPL-2.1-or-later.
-//! glibc libmvec's two-lane `pow` and `tanh`, `_ZGVbN2vv_pow` and
-//! `_ZGVbN2v_tanh`, as their SSE4.1 variants (`svml_d_pow2_core_sse4.S`,
-//! `svml_d_tanh2_core_sse4.S`, Intel SVML) evaluate each lane, with their
+// Port of glibc's libmvec (sysdeps/x86_64/fpu/multiarch/svml_d_pow2_core_sse4.S,
+// svml_d_tanh2_core_sse4.S and svml_d_atan22_core_sse4.S, with their
+// __svml_dpow_data, __svml_dtanh_data and __svml_datan2_data tables, Intel
+// SVML), LGPL-2.1-or-later.
+//! glibc libmvec's two-lane `pow`, `tanh` and `atan2`, `_ZGVbN2vv_pow`,
+//! `_ZGVbN2v_tanh` and `_ZGVbN2vv_atan2`, as their SSE4.1 variants
+//! (`svml_d_pow2_core_sse4.S`, `svml_d_tanh2_core_sse4.S`,
+//! `svml_d_atan22_core_sse4.S`, Intel SVML) evaluate each lane, with their
 //! tables.
 //!
 //! gfortran reaches them through `math-vector-fortran.h`, which declares
@@ -35,6 +37,15 @@
 //! shifted by the interval's centre (`TANH_TAB`), the sign put back; no
 //! FMA either. A lane whose `|x|` is 2^1023 or more, infinite or NaN takes
 //! the scalar `tanh`.
+//!
+//! `atan2(y, x)`: the quotient of the smaller of `|x|`, `|y|` by the larger
+//! (negated, with pi/2 added afterwards, when `|y|` is the larger), its
+//! arctangent as `s + s*t*P(t)`, `t = s*s`, `P` of degree 18, then the
+//! signs and pi put back by bit operations and one addition; no reciprocal
+//! estimate, no FMA. A lane with either part's magnitude below 2^-1020 or
+//! of 2^993 or more (zero, subnormal, huge, infinite or NaN) is special:
+//! with a zero part and neither part NaN the routine builds the result
+//! from the quadrant, otherwise it takes the scalar `atan2`.
 
 /// `pow` over the points of a vectorized loop: `x[t]**y[t]` for each pair
 /// of points through [`svml_pow`], a last odd point through scalar `pow`.
@@ -165,6 +176,76 @@ pub fn svml_tanh(x: f64) -> f64 {
     let y = r * p + d(c[0]);
     d(y.to_bits() | (bits & 0x8000_0000_0000_0000))
 }
+
+/// `atan2` over the points of a loop vectorized `width` points at a time
+/// (2, or 4 when the loop also stores 4-byte integers): `atan2(y[t], x[t])`
+/// through [`svml_atan2`] for the first `n - n % width` points, the rest
+/// (the scalar epilogue) through scalar `atan2`.
+pub fn atan2_vec_loop(y: &[f64], x: &[f64], width: usize) -> Vec<f64> {
+    let v = y.len() - y.len() % width;
+    (0..y.len()).map(|t| if t < v { svml_atan2(y[t], x[t]) } else { y[t].atan2(x[t]) }).collect()
+}
+
+/// One lane of `_ZGVbN2vv_atan2`: `atan2(y, x)`.
+pub fn svml_atan2(y: f64, x: f64) -> f64 {
+    const SIGN: u64 = 0x8000_0000_0000_0000;
+    const PI: u64 = 0x4009_21fb_5444_2d18;
+    const PIO2: u64 = 0x3ff9_21fb_5444_2d18;
+    let (ax, ay) = (x.abs(), y.abs());
+    // cmpnltpd: |y| not below |x| (or unordered) takes a = -|x|, b = |y|
+    // and pi/2; otherwise a = |y|, b = |x| and +0.
+    let m = ay.partial_cmp(&ax) != Some(std::cmp::Ordering::Less);
+    let (a, b, pio2) = if m { (-ax, ay, d(PIO2)) } else { (ay, ax, 0.0) };
+    let s = a / b;
+    let t = s * s;
+    let mut p = d(ATAN2_POLY[0]);
+    for &c in &ATAN2_POLY[1..] {
+        p = p * t + d(c);
+    }
+    let r = s + t * p * s;
+    let r = d((r + pio2).to_bits() | (x.to_bits() & SIGN));
+    // cmplepd: + pi when x <= 0.
+    let pi_x = if x <= 0.0 { d(PI) } else { 0.0 };
+    let r = d((r + pi_x).to_bits() | (y.to_bits() & SIGN));
+    // The high words less 0x80300000, not above -0x2300000 (as int32): both
+    // parts' magnitudes in [2^-1020, 2^993).
+    let special = |v: f64| hi(v).wrapping_sub(0x8030_0000) as i32 >= 0xfdd0_0000u32 as i32;
+    if !special(ax) && !special(ay) {
+        return r;
+    }
+    if (ax == 0.0 || ay == 0.0) && !x.is_nan() && !y.is_nan() {
+        // A zero part: the quadrant's angle, +pi when x has its sign bit
+        // set and is not above zero.
+        let q = if b == 0.0 { 0.0 } else { pio2 };
+        let q = d(q.to_bits() | (x.to_bits() & SIGN));
+        let pi_neg = if x.is_sign_negative() { pi_x } else { 0.0 };
+        return d((q + pi_neg).to_bits() | (y.to_bits() & SIGN));
+    }
+    y.atan2(x)
+}
+
+/// `P` of [`svml_atan2`], highest degree first (`__svml_datan2_data`).
+static ATAN2_POLY: [u64; 19] = [
+    0xbef4_fdb5_37ab_c7a3,
+    0x3f2c_ed0a_3666_5209,
+    0xbf52_e67c_9395_4c23,
+    0x3f6f_5a1d_ae82_afb3,
+    0xbf82_b2ec_618e_4bad,
+    0x3f91_4f4c_6611_16a5,
+    0xbf9a_5e83_b081_f69c,
+    0x3fa1_6998_0cb6_ad4f,
+    0xbfa4_efa2_e563_c1bc,
+    0x3fa7_ec0f_bc50_683b,
+    0xbfaa_d261_eaa0_9954,
+    0x3fae_1749_bd61_2dcf,
+    0xbfb1_1084_0094_35e0,
+    0x3fb3_b12a_4929_5651,
+    0xbfb7_45d0_09ba_da94,
+    0x3fbc_71c7_07f7_d5b5,
+    0xbfc2_4924_91ee_55c7,
+    0x3fc9_9999_9997_ee34,
+    0xbfd5_5555_5555_53c5,
+];
 
 /// `log2(e) / (1 + j/1024)` to a short mantissa, for the mantissa's table
 /// point `j` (`__svml_dpow_data` + 0x2dc0).
@@ -1383,5 +1464,56 @@ mod tests {
         assert_eq!(v[0].to_bits(), 0x3fe97b0e1acbf98e);
         assert_eq!(v[1].to_bits(), 0x3fe97b0e1acbf98e);
         assert_eq!(v[2].to_bits(), x[2].tanh().to_bits());
+    }
+
+    /// Cases where libmvec's `_ZGVbN2vv_atan2` (glibc 2.39, SSE4.1) and the
+    /// scalar `atan2` round apart, one per octant, the expected bits taken
+    /// from the former (which `svml_atan2` matched on 15e6 sampled lanes and
+    /// every pair of 30 special values).
+    #[test]
+    fn atan2_rounds_as_libmvec() {
+        let cases: [(u64, u64, u64); 8] = [
+            (0xbff188ebb8590e00, 0xc0126d30ae98a270, 0xc00743a656589e56),
+            (0x3f8c7eb0d7903c00, 0x407d8c5beb559404, 0x3efedbf4d80a9b9a),
+            (0xbf39fc72dd13d021, 0x3f1ed0275fede042, 0xbff48592bad84cf3),
+            (0xbff0000000000000, 0xbfa45754fd6cc200, 0xbff9c4a01690f264),
+            (0x4008000000000000, 0xbf7f3500a91c1ccd, 0x3ff92c62530556c5),
+            (0x4042f3cb37de8d44, 0x3f5ad40102b42ccd, 0x3ff921ce080042c9),
+            (0xbf1eb8eacc14872b, 0x4047a0b86d42123c, 0xbec4cddecf94ad50),
+            (0x3fa3cec29f659c00, 0xbff886a4a489a3e0, 0x4008ee4e15c26504),
+        ];
+        for (y, x, want) in cases {
+            assert_eq!(svml_atan2(h(y), h(x)).to_bits(), want, "atan2({:e}, {:e})", h(y), h(x));
+            assert_ne!(h(y).atan2(h(x)).to_bits(), want);
+        }
+    }
+
+    /// Zero, huge, tiny, infinite and NaN lanes.
+    #[test]
+    fn atan2_special_lanes() {
+        let pi = std::f64::consts::PI;
+        assert_eq!(svml_atan2(0.0, 0.0).to_bits(), 0);
+        assert_eq!(svml_atan2(-0.0, 0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(svml_atan2(0.0, -0.0), pi);
+        assert_eq!(svml_atan2(-0.0, -3.0), -pi);
+        assert_eq!(svml_atan2(2.0, 0.0), pi / 2.0);
+        assert_eq!(svml_atan2(0.0, f64::NEG_INFINITY), pi);
+        assert!(svml_atan2(f64::NAN, 1.0).is_nan());
+        for (y, x) in [(1.0, f64::INFINITY), (f64::INFINITY, -1.0), (1.0e300, 3.0), (5.0e-324, 1.0), (1.0, 1.0e-310)] {
+            assert_eq!(svml_atan2(y, x).to_bits(), y.atan2(x).to_bits(), "atan2({y:e}, {x:e})");
+        }
+    }
+
+    /// The first `n - n % width` points through the vector routine, the
+    /// rest through scalar `atan2`.
+    #[test]
+    fn atan2_epilogue_is_scalar() {
+        let (y, x) = ([h(0x4008000000000000); 7], [h(0xbf7f3500a91c1ccd); 7]);
+        let (vector, scalar) = (0x3ff92c62530556c5, y[0].atan2(x[0]).to_bits());
+        let bits = |w| atan2_vec_loop(&y, &x, w).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(2), [vector, vector, vector, vector, vector, vector, scalar]);
+        assert_eq!(bits(4), [vector, vector, vector, vector, scalar, scalar, scalar]);
+        // A triangle's three corners never reach the 4-wide vector loop.
+        assert!(atan2_vec_loop(&y[..3], &x[..3], 4).iter().all(|v| v.to_bits() == scalar));
     }
 }
