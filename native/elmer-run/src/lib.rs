@@ -42,6 +42,7 @@ pub mod matc;
 pub mod mesh_db;
 pub mod mortar;
 mod motion;
+mod nodal_size;
 mod elec_force;
 mod fluidic_force;
 mod free_surface_reduced;

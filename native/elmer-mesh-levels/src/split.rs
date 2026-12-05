@@ -92,6 +92,38 @@ const BRICK: [[P; 8]; 8] = [
 /// `FollowCurvedBoundary` (callers refuse `Follow * Boundary` BCs; see
 /// [`mesh_levels`]).
 pub fn split_mesh_equal(mesh: &dyn MeshView) -> Result<Mesh, MeshLevelsError> {
+    split_mesh_equal_h(mesh, None)
+}
+
+/// `InterpolateInElement2D( Element, x, u, v )` (ElementBasis.F90:815) of
+/// a 404: its basis `1 u v uv` (elements.def), each node's polynomial
+/// summed term by term, nodes with a zero value skipped.
+fn interpolate_404(x: [f64; 4], u: f64, v: f64) -> f64 {
+    // Coefficients of 1, u, v, uv per node (exact quarters).
+    const C: [[f64; 4]; 4] = [
+        [0.25, -0.25, -0.25, 0.25],
+        [0.25, 0.25, -0.25, -0.25],
+        [0.25, 0.25, 0.25, 0.25],
+        [0.25, -0.25, 0.25, -0.25],
+    ];
+    let mut y = 0.0;
+    for (c, &xn) in C.iter().zip(&x) {
+        if xn != 0.0 {
+            // Coeff(i) * u**p(i) * v**q(i), left to right.
+            let s = 0.0 + c[0] + c[1] * u + c[2] * v + c[3] * u * v;
+            y += s * xn;
+        }
+    }
+    y
+}
+
+/// `SplitMeshEqual(Mesh, h)` (MeshSplit.F90:52): with the nodal element
+/// size `h` of the old nodes (`Mesh Keep Grading`), each new edge node
+/// divides its edge in the ratio of the end sizes (MeshSplit.F90:170-181)
+/// and a quad's centre sits where the graded edge nodes put it (:221-235).
+/// Graded quadrilateral faces of 3D elements and brick centres
+/// (`InterpolateInElement3D`, :193-210, :240-264) are refused.
+pub fn split_mesh_equal_h(mesh: &dyn MeshView, h: Option<&[f64]>) -> Result<Mesh, MeshLevelsError> {
     let old = Mesh::from_view(mesh);
     if old.bulk().iter().any(|e| e.etype.family() == 6) {
         return Err(MeshLevelsError::Unsupported(
@@ -128,14 +160,57 @@ pub fn split_mesh_equal(mesh: &dyn MeshView) -> Result<Mesh, MeshLevelsError> {
     let mean3 = |nodes: &[u32]| [mean(nodes, 0), mean(nodes, 1), mean(nodes, 2)];
     let mut coords = Vec::with_capacity(node_cnt);
     coords.extend_from_slice(&old.coords);
-    coords.extend(topo.edges.iter().map(|e| mean3(e)));
-    coords.extend(topo.faces.iter().filter(|f| f.len() == 4).map(|f| mean3(f)));
-    coords.extend(
-        old.bulk()
-            .iter()
-            .filter(|e| matches!(e.etype.family(), 4 | 8))
-            .map(|e| mean3(&e.nodes)),
-    );
+    if let Some(h) = h {
+        if h.len() != n_old {
+            return Err(MeshLevelsError::Invalid(format!(
+                "nodal element size of {} values for {n_old} nodes",
+                h.len()
+            )));
+        }
+        if face_node.iter().any(Option::is_some) || old.bulk().iter().any(|e| e.etype.family() == 8) {
+            return Err(MeshLevelsError::Unsupported(
+                "Mesh Keep Grading on meshes with quadrilateral faces".into(),
+            ));
+        }
+        // `xh` of the edge nodes.
+        let mut xh = Vec::with_capacity(n_edges);
+        for e in &topo.edges {
+            let (a, b) = (e[0] as usize, e[1] as usize);
+            let (h1, h2) = (h[a], h[b]);
+            let r = 1.0 / (1.0 + h1 / h2);
+            let c = |k: usize| r * old.coords[a][k] + (1.0 - r) * old.coords[b][k];
+            coords.push([c(0), c(1), c(2)]);
+            xh.push(r * h1 + (1.0 - r) * h2);
+        }
+        for (i, el) in old.bulk().iter().enumerate() {
+            if el.etype.family() != 4 {
+                continue;
+            }
+            if el.etype.0 != 404 {
+                return Err(MeshLevelsError::Unsupported(format!(
+                    "Mesh Keep Grading on elements of type {}",
+                    el.etype.0
+                )));
+            }
+            let ed = &topo.element_edges[i];
+            let ratio = |a: usize, b: usize| 2.0 / (1.0 + xh[ed[a] as usize] / xh[ed[b] as usize]) - 1.0;
+            let (r, s) = (ratio(1, 3), ratio(2, 0));
+            let x = |k: usize| {
+                let v = [0, 1, 2, 3].map(|n| old.coords[el.nodes[n] as usize][k]);
+                interpolate_404(v, r, s)
+            };
+            coords.push([x(0), x(1), x(2)]);
+        }
+    } else {
+        coords.extend(topo.edges.iter().map(|e| mean3(e)));
+        coords.extend(topo.faces.iter().filter(|f| f.len() == 4).map(|f| mean3(f)));
+        coords.extend(
+            old.bulk()
+                .iter()
+                .filter(|e| matches!(e.etype.family(), 4 | 8))
+                .map(|e| mean3(&e.nodes)),
+        );
+    }
 
     let mut elements = Vec::new();
     let mut children = vec![Vec::new(); old.n_bulk];
@@ -376,7 +451,7 @@ pub fn mesh_levels(
 }
 
 /// `PrepareMesh` options that rework a freshly built mesh again.
-pub(crate) fn check_prepare_mesh(simulation: &ParamMap) -> Result<(), MeshLevelsError> {
+pub fn check_prepare_mesh(simulation: &ParamMap) -> Result<(), MeshLevelsError> {
     for key in [
         "split mesh quads",
         "increase element order",

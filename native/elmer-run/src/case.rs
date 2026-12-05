@@ -919,7 +919,13 @@ pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView, halo: Option<&[bool]
 /// the identity. `None` when the mesh is used as loaded.
 /// `discont_perm` is set to `Mesh % DiscontPerm` when `CreateDiscontMesh`
 /// split the mesh and no later transform renumbered its nodes.
-fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Option<Vec<u32>>) -> Result<Option<LevelsMesh>, SolverError> {
+fn transform_mesh(
+    model: &mut Model,
+    mesh: &dyn MeshView,
+    discont_perm: &mut Option<Vec<u32>>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<Option<LevelsMesh>, SolverError> {
     let err = |e: MeshLevelsError| match e {
         MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
         MeshLevelsError::Invalid(m) => SolverError::fatal("LoadModel", m),
@@ -955,6 +961,14 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
             *discont_perm = None;
         }
         Some(crate::follow::follow_levels(discont, model)?)
+    } else if model.simulation.logical("mesh keep grading") == Some(true)
+        && model.simulation.integer("mesh levels").unwrap_or(1) > 1
+    {
+        // ModelDescription.F90:3071-3075: each split graded by the nodal
+        // element size of the mesh it splits.
+        let cdim = coordinate_system(model, discont)?.dim;
+        *discont_perm = None;
+        Some(crate::nodal_size::graded_mesh_levels(discont, &model.simulation, cdim, log, comm)?)
     } else {
         let split = mesh_levels(discont, &model.simulation, &model.boundary_conditions).map_err(err)?;
         if split.is_some() {
@@ -1271,7 +1285,7 @@ fn run_case_meshes(
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
     }
     let mut discont_perm: Option<Vec<u32>> = None;
-    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm)?;
+    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm, log, comm)?;
     // ReadSurfaceDirector: ShellSolver's `Mesh % Name/mesh.director`.
     // ParticleOutputSolver writes next to the mesh (`SolverOutputDirectory(
     // ..., UseMeshDir = .TRUE. )`).
