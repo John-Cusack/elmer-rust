@@ -53,9 +53,9 @@ pub use bulk::{
     flow_bulk_local, spalart_allmaras_viscosity, sst_viscosity, Discretization, FlowBulkInput, KeViscosity, SstViscosity,
     StabParams,
 };
-pub use cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
+pub use cylindric::{cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBulkInput};
 pub use error::FlowError;
-pub use solver::{factory, install_fe, register, FeProvider, FlowSolver};
+pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, FlowSolver};
 
 /// Registry entry: `Procedure = "FlowSolve" "FlowSolver"`.
 pub const REGISTRY_ENTRY: (&str, &str) = ("FlowSolve", "FlowSolver");

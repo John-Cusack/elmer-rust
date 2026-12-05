@@ -227,6 +227,83 @@ pub fn ns_condensate(n: usize, nb: usize, dim: usize, local: &mut LocalSystem) -
     if nb == 0 {
         return Ok(());
     }
+    ns_condensate_kbb(n, nb, dim, local).map(|_| ())
+}
+
+/// `NSCondensateTransient( N, Nb, dim, dt, M, K, F, xprev, x, BubblePrev,
+/// BubbleCur )` (MatrixAssembly.F90:843-909): implicit Euler on the whole
+/// `(dim+1)*(n+nb)` block (`K += M/dt`, `F += MATMUL(M, xlfull)/dt`,
+/// `xlfull` being `xprev` at the retained dofs, `bubble_prev` at the bubble
+/// velocities and zero at the bubbles' pressure slots), then
+/// [`ns_condensate`]. `xprev` and `x` are the retained dofs in local order
+/// (`(dim+1)*p + i`), `bubble_prev` the `dim*nb` bubble velocities of the
+/// previous timestep. Returns `BubbleCur = MATMUL(Kbb^-1, Fb - MATMUL(Kbl,
+/// xl))`, `xl` being `x`.
+#[allow(clippy::too_many_arguments)]
+pub fn ns_condensate_transient(
+    n: usize,
+    nb: usize,
+    dim: usize,
+    dt: f64,
+    local: &mut LocalSystem,
+    xprev: &[f64],
+    x: &[f64],
+    bubble_prev: &[f64],
+) -> Result<Vec<f64>, FlowError> {
+    if nb == 0 {
+        return Ok(Vec::new());
+    }
+    let c = dim + 1;
+    let nt = c * (n + nb);
+    let nl = c * n;
+    let nbd = nb * dim;
+    if local.n != nt || xprev.len() != nl || x.len() != nl || bubble_prev.len() != nbd {
+        return Err(FlowError::Unsupported("NSCondensateTransient: inconsistent local sizes".into()));
+    }
+    let Some(mass) = local.mass.take() else {
+        return Err(FlowError::Unsupported("NSCondensateTransient: a transient element without a mass matrix".into()));
+    };
+    let bdofs: Vec<usize> = (0..nb).flat_map(|p| (0..dim).map(move |i| c * p + i + nl)).collect();
+    let mut xlfull = vec![0.0; nt];
+    xlfull[..nl].copy_from_slice(xprev);
+    for (q, &b) in bdofs.iter().enumerate() {
+        xlfull[b] = bubble_prev[q];
+    }
+    for (k, m) in local.stiff.iter_mut().zip(&mass) {
+        *k += m / dt;
+    }
+    for r in 0..nt {
+        let mut s = 0.0;
+        for col in 0..nt {
+            s += mass[r * nt + col] * xlfull[col];
+        }
+        local.force[r] += s / dt;
+    }
+    // Fb - MATMUL(Kbl, xl) before the condensation overwrites K and F.
+    let rb: Vec<f64> = bdofs
+        .iter()
+        .map(|&b| {
+            let mut s = 0.0;
+            for col in 0..nl {
+                s += local.stiff[b * nt + col] * x[col];
+            }
+            local.force[b] - s
+        })
+        .collect();
+    let kbb = ns_condensate_kbb(n, nb, dim, local)?;
+    Ok((0..nbd)
+        .map(|i| {
+            let mut s = 0.0;
+            for (j, r) in rb.iter().enumerate() {
+                s += kbb[i + j * nbd] * r;
+            }
+            s
+        })
+        .collect())
+}
+
+/// [`ns_condensate`] for `nb > 0`, returning `Kbb^-1` (column-major).
+fn ns_condensate_kbb(n: usize, nb: usize, dim: usize, local: &mut LocalSystem) -> Result<Vec<f64>, FlowError> {
     let c = dim + 1;
     let m = local.n;
     let nl = c * n;
@@ -284,5 +361,5 @@ pub fn ns_condensate(n: usize, nb: usize, dim: usize, local: &mut LocalSystem) -
     local.force = force;
     local.mass = None;
     local.damp = None;
-    Ok(())
+    Ok(kbb)
 }
