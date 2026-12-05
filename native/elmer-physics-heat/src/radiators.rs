@@ -121,11 +121,17 @@ pub(crate) fn symmetry_planes(ctx: &SolverCtx<'_>) -> Result<Vec<(usize, f64)>, 
 impl Radiators {
     /// Computes the factors when a `Radiator BC` is present.
     pub(crate) fn setup(ctx: &SolverCtx<'_>, bnd: &[ElemId]) -> Result<Option<Self>, SolverError> {
-        let radiating: Vec<ElemId> = bnd
+        // The Radiators program runs on the whole mesh: in a partitioned run
+        // the surfaces imported by RadiationParallelMeshDistribute too, by
+        // global element id (the serial order). Only the own ones assemble.
+        let foreign: Vec<ElemId> = ctx.foreign_boundary_elements().filter(|&e| is_radiator_bc(ctx, e)).collect();
+        let mut radiating: Vec<ElemId> = bnd
             .iter()
             .copied()
             .filter(|&e| is_radiator_bc(ctx, e))
+            .chain(foreign.iter().copied())
             .collect();
+        radiating.sort_by_key(|&e| ctx.element_gid(e));
         if radiating.is_empty() {
             return Ok(None);
         }
@@ -177,8 +183,12 @@ impl Radiators {
         // mesh was rewritten after it (crate::factor_mesh): the factors
         // only; the areas keep the mesh's own order.
         let order = FactorOrder::load(ctx)?;
+        let parallel = ctx.comm.size() > 1;
+        if parallel && !symmetry_planes(ctx)?.is_empty() {
+            return Err(SolverError::Unsupported("\"Viewfactor Symmetry\" planes with radiators in a partitioned run".into()));
+        }
         if ctx.mesh.dim() == 2 {
-            return Self::setup_2d(ctx, &radiating, order.as_ref(), &sources, powers).map(Some);
+            return Self::setup_2d(ctx, &radiating, &foreign, order.as_ref(), &sources, powers).map(Some);
         }
 
         let mut open = false;
@@ -205,6 +215,35 @@ impl Radiators {
             });
         }
         let n_orig = specs.len();
+        // The orientation of each surface from its parents. An imported
+        // surface has none here: its own partition orients it, and the
+        // ranks sum the orientations (each surface has one owner).
+        let orient = |s: &Spec| -> Result<([f64; 3], f64), SolverError> {
+            // NormalVector at the element's centre, as ExtractMeshInfo
+            // takes it.
+            let nrm = crate::radiation::normal_vector(if s.nodes.len() == 3 { 303 } else { 404 }, &s.nodes)?;
+            let k = s.nodes.len() as f64;
+            let centre = [0, 1, 2].map(|i| s.nodes.iter().map(|p| p[i]).sum::<f64>() / k);
+            let dir = surface_direction(
+                nrm,
+                centre,
+                s.left.map(|l| l.0),
+                s.right.map(|r| r.0),
+                s.target,
+                (s.left.is_some_and(|l| l.1), s.right.is_some_and(|r| r.1)),
+            )
+            .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+            Ok((nrm, if dir > 0.0 { 1.0 } else { -1.0 }))
+        };
+        let mut dirs = vec![0.0; n_orig];
+        for (k, s) in specs.iter().enumerate() {
+            if !foreign.contains(&radiating[k]) {
+                dirs[k] = orient(s)?.1;
+            }
+        }
+        if parallel {
+            ctx.comm.sum_f64(&mut dirs);
+        }
 
         let planes = symmetry_planes(ctx)?;
         let mut all = specs.clone();
@@ -215,21 +254,13 @@ impl Radiators {
 
         let surfaces: Vec<RadiatorSurface> = all
             .iter()
-            .map(|s| {
-                // NormalVector at the element's centre, as ExtractMeshInfo
-                // takes it.
-                let nrm = crate::radiation::normal_vector(if s.nodes.len() == 3 { 303 } else { 404 }, &s.nodes)?;
-                let k = s.nodes.len() as f64;
-                let centre = [0, 1, 2].map(|i| s.nodes.iter().map(|p| p[i]).sum::<f64>() / k);
-                let dir = surface_direction(
-                    nrm,
-                    centre,
-                    s.left.map(|l| l.0),
-                    s.right.map(|r| r.0),
-                    s.target,
-                    (s.left.is_some_and(|l| l.1), s.right.is_some_and(|r| r.1)),
-                )
-                .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+            .enumerate()
+            .map(|(k, s)| {
+                let (nrm, dir) = if k < n_orig {
+                    (crate::radiation::normal_vector(if s.nodes.len() == 3 { 303 } else { 404 }, &s.nodes)?, dirs[k])
+                } else {
+                    orient(s)?
+                };
                 Ok(RadiatorSurface {
                     nodes: s.nodes.clone(),
                     normal: if dir > 0.0 { nrm } else { nrm.map(|c| -c) },
@@ -311,6 +342,7 @@ impl Radiators {
     fn setup_2d(
         ctx: &SolverCtx<'_>,
         radiating: &[ElemId],
+        foreign: &[ElemId],
         order: Option<&FactorOrder>,
         sources: &[Radiator],
         powers: Vec<f64>,
@@ -358,34 +390,42 @@ impl Radiators {
             open |= bc.logical("Radiation Boundary Open") == Some(true);
             let fnodes = factor_nodes(ctx, order, e)?;
             let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-            let left = parent_info(ctx, el.parents[0], el.nodes);
-            let right = parent_info(ctx, el.parents[1], el.nodes);
-            let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
             let nrm = crate::radiation::normal_vector(202, &xyz)?;
-            let dir = surface_direction(
-                nrm,
-                crate::radiation::centre(&xyz),
-                left.map(|l| l.0),
-                right.map(|r| r.0),
-                target,
-                (left.is_some_and(|l| l.1), right.is_some_and(|r| r.1)),
-            )
-            .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
-            specs.push((fnodes, if dir > 0.0 { nrm } else { nrm.map(|c| -c) }));
+            // An imported surface is oriented by its own partition (below).
+            let mut dir = 0.0;
+            if !foreign.contains(&e) {
+                let left = parent_info(ctx, el.parents[0], el.nodes);
+                let right = parent_info(ctx, el.parents[1], el.nodes);
+                let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
+                let d = surface_direction(
+                    nrm,
+                    crate::radiation::centre(&xyz),
+                    left.map(|l| l.0),
+                    right.map(|r| r.0),
+                    target,
+                    (left.is_some_and(|l| l.1), right.is_some_and(|r| r.1)),
+                )
+                .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+                dir = if d > 0.0 { 1.0 } else { -1.0 };
+            }
+            specs.push((fnodes, nrm, dir));
         }
-        // ExtractMeshInfo: the nodes of the surfaces in node order.
+        let mut dirs: Vec<f64> = specs.iter().map(|s| s.2).collect();
+        if ctx.comm.size() > 1 {
+            ctx.comm.sum_f64(&mut dirs);
+        }
+        // ExtractMeshInfo: the nodes of the surfaces in (global) node order.
         let mut used: Vec<u32> = specs.iter().flat_map(|s| s.0.iter().copied()).collect();
-        used.sort_unstable();
+        used.sort_unstable_by_key(|&k| ctx.node_gid(k));
         used.dedup();
+        let index: HashMap<u32, usize> = used.iter().enumerate().map(|(i, &k)| (k, i)).collect();
         let coord: Vec<[f64; 3]> = used.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let surfaces: Vec<CartSurface> = specs
             .iter()
-            .map(|(nodes, normal)| CartSurface {
-                nodes: nodes
-                    .iter()
-                    .map(|k| used.binary_search(k).expect("a node of the surfaces"))
-                    .collect(),
-                normal: *normal,
+            .zip(&dirs)
+            .map(|((nodes, normal, _), &dir)| CartSurface {
+                nodes: nodes.iter().map(|k| index[k]).collect(),
+                normal: if dir > 0.0 { *normal } else { normal.map(|c| -c) },
             })
             .collect();
         let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
