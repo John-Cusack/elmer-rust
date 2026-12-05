@@ -52,6 +52,7 @@ pub mod follow;
 mod energy_release;
 pub use motion::{MotionGuard, MovableMesh};
 pub mod result_file;
+pub mod run_control;
 pub mod output;
 pub mod sif;
 mod stl;
