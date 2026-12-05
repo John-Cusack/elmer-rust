@@ -51,6 +51,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(lib, entry, crate::turbulence_solver::sa_factory);
     let (lib, entry) = crate::SST_PROCEDURE;
     registry.register(lib, entry, crate::turbulence_solver::sst_factory);
+    let (lib, entry) = crate::KO_PROCEDURE;
+    registry.register(lib, entry, crate::turbulence_solver::ko_factory);
     let (lib, entry) = crate::DISTANCE1_PROCEDURE;
     registry.register(lib, entry, crate::distance::distance1_factory);
 }

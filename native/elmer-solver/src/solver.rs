@@ -3119,6 +3119,54 @@ impl<'a> SolverCtx<'a> {
             (None, None) => &mut sys.rhs[..n],
         };
 
+        // SolveCore.F90:1318-1340: with a lumped mass matrix (`Matrix %
+        // Lumped`, MainUtils.F90:2686) a first-order `Runge-Kutta` or
+        // `Explicit Euler` step is diagonal: x(i) = b(i) / A(i,i) where the
+        // diagonal is nonzero, and the variable's norm is that of x.
+        // SolveLinearSystem returns there, before the loads, ComputeChange
+        // and the rest of the solve.
+        if p.logical("lumped mass matrix") == Some(true) && slot.time_order == 1 {
+            let method = p
+                .string("timestepping method")
+                .or_else(|| sim.model.simulation.string("timestepping method"))
+                .map(normalize_key);
+            if matches!(method.as_deref(), Some("runge-kutta") | Some("explicit euler")) {
+                if ca.is_some() || residual_mode || need_prev || eliminate || anderson.is_some() || (slot.nt.is_some() && p.logical("back rotate n-t solution").unwrap_or(true)) {
+                    return Err(SolverError::Unsupported(
+                        "the lumped explicit solve with constraints, residual mode, relaxation, EliminateDirichlet, acceleration or n-t rotation".into(),
+                    ));
+                }
+                if comm.size() > 1 {
+                    return Err(SolverError::Unsupported("the lumped explicit solve in parallel (ParallelSumVector)".into()));
+                }
+                let a = &sys.matrix;
+                for (i, xi) in var.values[..n].iter_mut().enumerate() {
+                    let k = match &a.diag {
+                        Some(d) => Some(d[i]),
+                        None => (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i),
+                    };
+                    let d = k.map(|k| a.values[k]).ok_or_else(|| SolverError::fatal("SolveLinearSystem", "matrix row without a diagonal"))?;
+                    if d.abs() != 0.0 {
+                        *xi = b[i] / d;
+                    }
+                }
+                var.values_changed = true;
+                // `Norm = ComputeNorm(Solver, n, x)`, which is `x % Norm`
+                // (DefaultSolve passes it to SolveSystem).
+                let spec = crate::norm::NormSpec::from_params(p, var.dofs);
+                let (vals, m) = crate::norm::select_norm_entries(&spec, &var.values[..n], n, var.perm.as_deref(), mesh.n_nodes(), log);
+                var.conv.norm = crate::norm::compute_norm(&spec, &vals, m, comm);
+                if let Some(b) = block_plan {
+                    sim.finish_block_solve(b);
+                }
+                sim.slots[slot_ix].anderson = anderson;
+                sim.update_2nd_order(slot_ix, n)?;
+                sim.publish_live();
+                sim.run_slave_solvers(slot_ix, "Nonlinear Post Solvers", mesh, log, comm)?;
+                return Ok(sim.vars.by_id(id).conv.norm);
+            }
+        }
+
         // SolveCore.F90:1502-1527: b = 0 has only the trivial solution. In
         // residual mode that zeroes the solution too, as in Elmer: the
         // early return skips ComputeChange, which would add x0 back.

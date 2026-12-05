@@ -1627,7 +1627,14 @@ impl Simulation {
                 .or_else(|| self.model.simulation.integer("bdf order"))
                 .unwrap_or(2)
                 .clamp(1, 5) as usize,
-            "runge-kutta" => return Err(SolverError::Unsupported(format!("Timestepping Method = {method}"))),
+            // MainUtils.F90:1478-1480: `Runge-Kutta Order` of the
+            // Simulation (2 to 4), else 2. SolveEquations combines the
+            // stages for orders 2 and 4 only.
+            "runge-kutta" => match self.model.simulation.integer("runge-kutta order").unwrap_or(2) {
+                o @ (2 | 4) => o as usize,
+                3 => return Err(SolverError::Unsupported("Runge-Kutta Order = 3 (SolveEquations has no third-order stages)".into())),
+                o => return Err(SolverError::fatal("ListGetInteger", format!("Runge-Kutta Order = {o} outside [2,4]"))),
+            },
             m if m.starts_with("adams") => 2,
             _ => 1,
         };
@@ -2598,14 +2605,6 @@ impl Simulation {
                 }
             }
         }
-        if self
-            .model
-            .simulation
-            .string("timestepping method")
-            .is_some_and(|m| normalize_key(m) == "runge-kutta")
-        {
-            return Err(SolverError::Unsupported("Runge-Kutta timestepping".into()));
-        }
         let skip_first = |s: &SolverSlot| real_timestep == Some(1) && s.params.logical("skip first timestep") == Some(true);
 
         if phases.before {
@@ -2636,7 +2635,12 @@ impl Simulation {
         }
         let mut steady_reached = false;
         if phases.at {
-            steady_reached = self.solve_at_time(dt, transient, scanning, cmin, cmax, real_timestep, mesh, log, comm)?;
+            let rk = self.model.simulation.string("timestepping method").is_some_and(|m| normalize_key(m) == "runge-kutta");
+            steady_reached = if rk {
+                self.solve_at_time_rk(dt, transient, scanning, cmin, cmax, real_timestep, mesh, log, comm)?
+            } else {
+                self.solve_at_time(dt, transient, scanning, cmin, cmax, real_timestep, mesh, log, comm)?
+            };
         }
         if phases.after {
             log.info("SolveEquations", "Solvers after timestep", 12);
@@ -2694,6 +2698,175 @@ impl Simulation {
             log,
             comm,
         )?;
+        Ok(!transient && done.iter().all(|&d| d))
+    }
+
+    /// The `AtTime` part of `SolveEquations` with `Timestepping Method =
+    /// Runge-Kutta` (MainUtils.F90:3131-3268): `SolveCoupled` at the start
+    /// of the step gives each Runge-Kutta solver's (first-order, transient)
+    /// `k1 = x - x0`; from `x0 + 2 k1 / Order` a second `SolveCoupled` at
+    /// the end of the step (order 2) or the middle (order 4, with `dt/2`)
+    /// gives `k2`. Order 2 takes `x0 + (k1 + k2)/2` and leaves the largest
+    /// `||(k2 - k1)/2|| / Norm` as the Simulation's `Adaptive Error
+    /// Measure`; order 4 solves twice more for `k3` and `k4` and takes
+    /// `x0 + (k1 + 2 k2 + 2 k3 + k4)/6`. Every solver's norm is then that
+    /// of its values.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_at_time_rk(
+        &mut self,
+        dt: f64,
+        transient: bool,
+        scanning: bool,
+        cmin: i32,
+        cmax: i32,
+        real_timestep: Option<usize>,
+        mesh: &dyn MeshView,
+        log: &dyn Logger,
+        comm: &dyn Communicator,
+    ) -> Result<bool, SolverError> {
+        const SE: &str = "SolveEquations";
+        let test_divergence = self.model.simulation.logical("convergence control within iterations") == Some(true);
+        let after_converged: Vec<bool> = self
+            .slots
+            .iter()
+            .map(|s| s.params.logical("coupled system after others converged") == Some(true))
+            .collect();
+        log.info(SE, "Solvers in main iteration loop", 12);
+        let coupled = |s: &mut Self, dt: f64| {
+            s.solve_coupled(dt, transient, scanning, cmin, cmax, test_divergence, &after_converged, real_timestep, mesh, log, comm)
+        };
+        log.info(SE, "Using Runge-Kutta time-stepping", 12);
+        log.info(SE, "Runge-Kutta predictor step", 12);
+        // `sTime => TimeVar % Values(1)`.
+        let mut stime = self.vars.scalar("time").unwrap_or(0.0) - dt;
+        self.vars.set_scalar("time", stime);
+        coupled(self, dt)?;
+
+        let ns = self.slots.len();
+        // RKCoeff(i) % k1..k4 of the Runge-Kutta solvers.
+        let mut k: Vec<Option<[Vec<f64>; 4]>> = vec![None; ns];
+        let mut rk_order = 0;
+        for (i, ki) in k.iter_mut().enumerate() {
+            let s = &self.slots[i];
+            let Some(id) = s.variable.filter(|_| s.has_procedure()) else { continue };
+            let method = s
+                .params
+                .string("timestepping method")
+                .or_else(|| self.model.simulation.string("timestepping method"))
+                .map(normalize_key);
+            if !(transient && s.time_order == 1 && method.as_deref() == Some("runge-kutta")) {
+                continue;
+            }
+            log.info(SE, &format!("Solver {} is Runge-Kutta Solver", i2s(i as i64 + 1)), 12);
+            rk_order = s.order;
+            let v = self.vars.by_id_mut(id);
+            let prev = v
+                .prev_values
+                .first()
+                .ok_or_else(|| SolverError::fatal(SE, format!("Runge-Kutta solver {} has no previous values", i + 1)))?;
+            let k1: Vec<f64> = v.values.iter().zip(prev).map(|(x, p)| x - p).collect();
+            for ((x, p), k) in v.values.iter_mut().zip(prev).zip(&k1) {
+                *x = p + 2.0 * k / rk_order as f64;
+            }
+            v.values_changed = true;
+            let n = k1.len();
+            *ki = Some([k1, vec![0.0; n], vec![0.0; n], vec![0.0; n]]);
+        }
+        if k.iter().all(Option::is_none) {
+            return Err(SolverError::fatal(SE, "No Runge-Kutta after all in any Solver?"));
+        }
+        log.info(SE, &format!("Using Runge-Kutta Order: {}", i2s(rk_order as i64)), 12);
+
+        let mut dt = dt;
+        if rk_order == 4 {
+            dt /= 2.0;
+        }
+        stime += dt;
+        self.vars.set_scalar("time", stime);
+        let mut done = coupled(self, dt)?;
+
+        let mut rk2_err = 0.0_f64;
+        // The order-4 stages read every Runge-Kutta solver's k2.
+        let mut skipped = false;
+        for (i, ki) in k.iter_mut().enumerate() {
+            let Some(id) = self.slots[i].variable else { continue };
+            let Some([k1, k2, ..]) = ki.as_mut() else { continue };
+            let v = self.vars.by_id_mut(id);
+            let Some(prev) = v.prev_values.first() else { continue };
+            if v.conv.norm < 1.0e-20 {
+                skipped = true;
+                continue;
+            }
+            for ((k2, x), p) in k2.iter_mut().zip(&v.values).zip(prev) {
+                *k2 = x - p;
+            }
+            match rk_order {
+                2 => {
+                    let mut sq = 0.0;
+                    for (((x, p), a), b) in v.values.iter_mut().zip(prev).zip(k1.iter()).zip(k2.iter()) {
+                        *x = p + (a + b) / 2.0;
+                        sq += ((b - a) / 2.0).powi(2);
+                    }
+                    let mut red = [sq];
+                    comm.sum_f64(&mut red);
+                    rk2_err = rk2_err.max(red[0].sqrt() / v.conv.norm);
+                }
+                _ => {
+                    for ((x, p), b) in v.values.iter_mut().zip(prev).zip(k2.iter_mut()) {
+                        *x = p + *b;
+                        *b *= 2.0;
+                    }
+                }
+            }
+            v.values_changed = true;
+        }
+        // `||RK2 (Heun) - Explicit Euler||` for adaptive timestepping.
+        if rk_order == 2 {
+            self.model.simulation.insert("Adaptive Error Measure", Value::real(rk2_err));
+        }
+
+        if rk_order == 4 {
+            if skipped {
+                return Err(SolverError::Unsupported("fourth-order Runge-Kutta with a zero-norm solver (its k2 is undefined)".into()));
+            }
+            coupled(self, dt)?;
+            for (i, ki) in k.iter_mut().enumerate() {
+                let (Some(id), Some([_, _, k3, _])) = (self.slots[i].variable, ki.as_mut()) else { continue };
+                let v = self.vars.by_id_mut(id);
+                let prev = &v.prev_values[0];
+                for ((x, p), k3) in v.values.iter_mut().zip(prev).zip(k3.iter_mut()) {
+                    *k3 = 2.0 * (*x - p);
+                    *x = p + *k3;
+                }
+                v.values_changed = true;
+            }
+            stime += dt;
+            self.vars.set_scalar("time", stime);
+            dt *= 2.0;
+            done = coupled(self, dt)?;
+            for (i, ki) in k.iter_mut().enumerate() {
+                let (Some(id), Some([k1, k2, k3, k4])) = (self.slots[i].variable, ki.as_mut()) else { continue };
+                let v = self.vars.by_id_mut(id);
+                let prev = &v.prev_values[0];
+                for (j, (x, p)) in v.values.iter_mut().zip(prev).enumerate() {
+                    k4[j] = *x - p;
+                    *x = p + (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]) / 6.0;
+                }
+                v.values_changed = true;
+            }
+        }
+
+        // `Solver % Variable % Norm = ComputeNorm(Solver, n, Values)`.
+        let n_nodes = mesh.n_nodes();
+        for i in 0..ns {
+            let Some(id) = self.slots[i].variable else { continue };
+            if self.vars.by_id(id).values.is_empty() {
+                continue;
+            }
+            let norm = crate::change::steady_norm(&self.slots[i].params, self.vars.by_id(id), n_nodes, comm, log);
+            self.vars.by_id_mut(id).conv.norm = norm;
+        }
+        self.publish_live();
         Ok(!transient && done.iter().all(|&d| d))
     }
 

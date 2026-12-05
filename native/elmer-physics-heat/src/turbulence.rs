@@ -4,7 +4,8 @@
 //! V2FSolver.F90 (`V2FSolverLocalForms`), Cartesian coordinates, without
 //! SUPG; of Spalart-Allmaras.F90 (`SpalartAllmarasLocalForms`), one field,
 //! Cartesian, with its optional SUPG block; and of SSTKomega.F90
-//! (`SSTKOmegaLocalForms`), Cartesian, with its optional SUPG block.
+//! (`SSTKOmegaLocalForms`) and of Komega.F90 (`KOmegaLocalForms`),
+//! Cartesian, with their optional SUPG blocks.
 //!
 //! The others solve two interleaved fields per basis function: K and epsilon,
 //! V2 and F, or K and omega (odd local rows the first, even rows the second, as the
@@ -909,6 +910,176 @@ pub fn sst_bulk_local_vec(
     Ok(())
 }
 
+/// What Komega.F90's `LocalMatrixVec` reads for one bulk element, at its
+/// `n` nodes. A missing material keyword is `None`.
+#[derive(Clone, Copy)]
+pub struct KoBulkInput<'a> {
+    /// `CoordinateSystemDimension()`.
+    pub dim: usize,
+    /// `GetElementNOFDOFs` and `GetElementNOFBDOFs`: the basis has `nd + nb`
+    /// functions, the bubbles last.
+    pub nd: usize,
+    pub nb: usize,
+    /// A transient run: also build the mass matrix (and SUPG's
+    /// streamline-weighted mass).
+    pub want_mass: bool,
+    /// `Velocity 1..dim` of the flow solution.
+    pub velocity: &'a [[f64; 3]],
+    /// `Kinetic Energy` and `Kinetic Dissipation` (omega).
+    pub kinetic_energy: &'a [f64],
+    pub dissipation: &'a [f64],
+    pub density: Option<&'a [f64]>,
+    pub viscosity: Option<&'a [f64]>,
+    /// SUPG (`GetStabilizeFlag`): `Element % hK` and `Element %
+    /// StabilizationMK`.
+    pub supg: Option<(f64, f64)>,
+}
+
+/// Komega.F90's `LocalMatrixVec` (`KOmegaLocalForms`, :140-426) before the
+/// time discretization and the condensation: the `2 (nd + nb)` local
+/// system, K on the odd rows, omega on the even ones, two uncoupled blocks,
+/// Cartesian coordinates, with the optional SUPG block (both equations
+/// streamline-weighted by the flow velocity). `Tmu = rho K / max(omega,
+/// 1e-10)`, `Prod = 2 Tmu SUM(Strain*dVelodx)`; K: reaction `0.09 rho
+/// omega`, diffusion `mu + Tmu/2`, load `Prod`; omega: reaction `0.075 rho
+/// omega`, diffusion `mu + Tmu/2`, load `5/9 Prod omega / K`.
+pub fn ko_bulk_local_vec(
+    basis: &dyn ElementBasis,
+    quad: &dyn Quadrature,
+    etype: ElementType,
+    xyz: &[[f64; 3]],
+    inp: &KoBulkInput<'_>,
+    out: &mut LocalSystem,
+) -> Result<(), HeatError> {
+    let n = xyz.len();
+    let dim = inp.dim;
+    let ntot = inp.nd + inp.nb;
+    check("velocity", n, inp.velocity.len())?;
+    check("kinetic energy", n, inp.kinetic_energy.len())?;
+    check("kinetic dissipation", n, inp.dissipation.len())?;
+    check_opt("density", n, inp.density)?;
+    check_opt("viscosity", n, inp.viscosity)?;
+    if !(1..=3).contains(&dim) || ntot < n {
+        return Err(HeatError::Invalid(format!("KOmega: dim {dim}, {ntot} functions on {n} nodes")));
+    }
+    let pts = Points::eval(basis, quad, etype, xyz, ntot, dim)?;
+    let ngp = pts.ngp;
+    let (bas, dbas, w) = (&pts.bas, &pts.dbas, &pts.w);
+
+    let rho = pts.keyword(inp.density, 0.0);
+    let mu = pts.keyword(inp.viscosity, 0.0);
+    let (velo, dvdx) = pts.velocity(inp.velocity, dim);
+    let kv = pts.field(inp.kinetic_energy);
+    let ov = pts.field(inp.dissipation);
+
+    // :265-301, SigmaK = SigmaO = 2, Beta = 0.075, rGamma = 5/9. The strain
+    // and vorticity measures are computed there but not used further.
+    let (beta, sigma_k, sigma_o, r_gamma) = (0.075, 2.000, 2.000, 5.0 / 9.0);
+    let mut react_k = vec![0.0; ngp];
+    let mut react_o = vec![0.0; ngp];
+    let mut load_k = vec![0.0; ngp];
+    let mut load_o = vec![0.0; ngp];
+    let mut effmu1 = vec![0.0; ngp];
+    let mut effmu2 = vec![0.0; ngp];
+    for t in 0..ngp {
+        let g = &dvdx[t];
+        let mut strain = [[0.0; 3]; 3];
+        for i in 0..dim {
+            for k in 0..dim {
+                strain[i][k] = 0.5 * (g[i][k] + g[k][i]);
+            }
+        }
+        let tmu = rho[t] * kv[t] / ov[t].max(1.0e-10);
+        effmu1[t] = mu[t] + tmu / sigma_k;
+        effmu2[t] = mu[t] + tmu / sigma_o;
+        let mut prod = 0.0;
+        for i in 0..dim {
+            for j in 0..dim {
+                prod += strain[i][j] * g[i][j];
+            }
+        }
+        prod *= 2.0 * tmu;
+        react_k[t] = rho[t] * 0.09 * ov[t];
+        load_k[t] = prod;
+        react_o[t] = rho[t] * beta * ov[t];
+        load_o[t] = r_gamma * prod * ov[t] / kv[t];
+    }
+
+    let nn = ntot * ntot;
+    let (mut mass_k, mut stiff_k, mut force_k) = (vec![0.0; nn], vec![0.0; nn], vec![0.0; ntot]);
+    let (mut mass_o, mut stiff_o, mut force_o) = (vec![0.0; nn], vec![0.0; nn], vec![0.0; ntot]);
+    // :303-315, both equations convected by the flow velocity.
+    if inp.want_mass {
+        u_dot_v(ngp, ntot, bas, bas, w, &mut mass_k, Some(&rho));
+    }
+    u_dot_v(ngp, ntot, bas, bas, w, &mut stiff_k, Some(&react_k));
+    grad_u_dot_grad_u(ngp, ntot, dim, dbas, w, &mut stiff_k, &effmu1);
+    grad_u_dot_u(ngp, ntot, dim, dbas, bas, w, &mut stiff_k, &rho, &velo);
+    u_dot_f(ngp, ntot, bas, w, &load_k, &mut force_k);
+    if inp.want_mass {
+        u_dot_v(ngp, ntot, bas, bas, w, &mut mass_o, Some(&rho));
+    }
+    u_dot_v(ngp, ntot, bas, bas, w, &mut stiff_o, Some(&react_o));
+    grad_u_dot_grad_u(ngp, ntot, dim, dbas, w, &mut stiff_o, &effmu2);
+    grad_u_dot_u(ngp, ntot, dim, dbas, bas, w, &mut stiff_o, &rho, &velo);
+    u_dot_f(ngp, ntot, bas, w, &load_o, &mut force_o);
+
+    // :324-371, SUPG: one streamline-weighted test function, each
+    // equation's tau from its own effective viscosity.
+    if let Some((h_k, m_k)) = inp.supg {
+        let mut stream = vec![0.0; ngp * ntot];
+        for i in 0..dim {
+            for p in 0..ntot {
+                for t in 0..ngp {
+                    stream[t * ntot + p] += rho[t] * velo[t][i] * dbas[(i * ngp + t) * ntot + p];
+                }
+            }
+        }
+        let tau = |effmu: &[f64]| -> Vec<f64> {
+            (0..ngp)
+                .map(|t| {
+                    let mut s = 0.0;
+                    for i in 0..dim {
+                        s += velo[t][i] * velo[t][i];
+                    }
+                    let vnorm = s.sqrt();
+                    if vnorm > 0.0 && effmu[t] != 0.0 {
+                        let tau = (m_k * h_k * rho[t] * vnorm / (2.0 * effmu[t].abs())).min(1.0);
+                        h_k * tau / (2.0 * rho[t] * vnorm)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        let (tau_k, tau_o) = (tau(&effmu1), tau(&effmu2));
+        let tw: Vec<f64> = (0..ngp).map(|t| tau_k[t] * w[t]).collect();
+        u_dot_v(ngp, ntot, &stream, &stream, &tw, &mut stiff_k, None);
+        u_dot_f(ngp, ntot, &stream, &tw, &load_k, &mut force_k);
+        let tw: Vec<f64> = (0..ngp).map(|t| tau_o[t] * w[t]).collect();
+        u_dot_v(ngp, ntot, &stream, &stream, &tw, &mut stiff_o, None);
+        u_dot_f(ngp, ntot, &stream, &tw, &load_o, &mut force_o);
+        if inp.want_mass {
+            let tw: Vec<f64> = (0..ngp).map(|t| tau_k[t] * rho[t] * w[t]).collect();
+            u_dot_v(ngp, ntot, &stream, bas, &tw, &mut mass_k, None);
+            let tw: Vec<f64> = (0..ngp).map(|t| tau_o[t] * rho[t] * w[t]).collect();
+            u_dot_v(ngp, ntot, &stream, bas, &tw, &mut mass_o, None);
+        }
+    }
+
+    // :377-387, the blocks interleaved.
+    reset(out, 2 * ntot, inp.want_mass);
+    interleave(ntot, [(&stiff_k, 0, 0), (&stiff_o, 1, 1), (&[], 0, 1), (&[], 1, 0)], &mut out.stiff);
+    if let Some(m) = out.mass.as_mut() {
+        interleave(ntot, [(&mass_k, 0, 0), (&mass_o, 1, 1), (&[], 0, 1), (&[], 1, 0)], m);
+    }
+    for i in 0..ntot {
+        out.force[2 * i] = force_k[i];
+        out.force[2 * i + 1] = force_o[i];
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,6 +1643,56 @@ mod tests {
             assert!((s - 0.25 * 1.2 * 0.09 * 3.0).abs() < 1e-14, "{s}");
             let m: f64 = (0..4).map(|q| out.mass.as_ref().unwrap()[(2 * p + 1) * 8 + 2 * q + 1]).sum();
             assert!((m - 0.25 * 1.2).abs() < 1e-14, "{m}");
+        }
+    }
+
+    /// KOmega at rest with constant K and omega: two uncoupled symmetric
+    /// diffusion-reaction blocks (reactions 0.09 and 0.075 rho omega), no
+    /// production; in a shear flow the loads are `Prod` and `5/9 Prod
+    /// omega / K`, `Prod = 2 rho K / omega (du/dy)^2 / 2`.
+    #[test]
+    fn ko_blocks_at_rest_and_in_shear() {
+        let xyz = square();
+        let (k, o, rho, mu) = (vec![2.0e-3; 4], vec![3.0; 4], vec![1.2; 4], vec![1.0e-3; 4]);
+        let run = |v: &[[f64; 3]]| {
+            let inp = KoBulkInput {
+                dim: 2,
+                nd: 4,
+                nb: 0,
+                want_mass: true,
+                velocity: v,
+                kinetic_energy: &k,
+                dissipation: &o,
+                density: Some(&rho),
+                viscosity: Some(&mu),
+                supg: None,
+            };
+            let mut out = LocalSystem::zeros(0);
+            ko_bulk_local_vec(&ElementInfoVec { cdim: 2 }, &elmer_fe::ElmerQuadrature, ElementType(404), &xyz, &inp, &mut out)
+                .unwrap();
+            out
+        };
+        let out = run(&[[0.0; 3]; 4]);
+        let a = |i: usize, j: usize| out.stiff[i * 8 + j];
+        for p in 0..4 {
+            assert_eq!(out.force[2 * p], 0.0);
+            assert_eq!(out.force[2 * p + 1], 0.0);
+            for q in 0..4 {
+                assert_eq!(a(2 * p, 2 * q + 1), 0.0);
+                assert_eq!(a(2 * p + 1, 2 * q), 0.0);
+                assert!((a(2 * p + 1, 2 * q + 1) - a(2 * q + 1, 2 * p + 1)).abs() < 1e-15);
+            }
+            let sk: f64 = (0..4).map(|q| a(2 * p, 2 * q)).sum();
+            let so: f64 = (0..4).map(|q| a(2 * p + 1, 2 * q + 1)).sum();
+            assert!((sk - 0.25 * 1.2 * 0.09 * 3.0).abs() < 1e-14, "{sk}");
+            assert!((so - 0.25 * 1.2 * 0.075 * 3.0).abs() < 1e-14, "{so}");
+        }
+        // u = y: du/dy = 1, Strain:grad u = 1/2.
+        let out = run(&[[0.0; 3], [0.0; 3], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        let prod = 2.0 * (1.2 * 2.0e-3 / 3.0) * 0.5;
+        for p in 0..4 {
+            assert!((out.force[2 * p] - 0.25 * prod).abs() < 1e-15, "{}", out.force[2 * p]);
+            assert!((out.force[2 * p + 1] - 0.25 * 5.0 / 9.0 * prod * 3.0 / 2.0e-3).abs() < 1e-12);
         }
     }
 
