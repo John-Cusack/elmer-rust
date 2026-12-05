@@ -451,7 +451,7 @@ fn complex_jacobi(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w:
 /// `InternalComplexSGS(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:915) of
 /// a serial run: a forward then a backward relaxed Gauss-Seidel sweep over
 /// the complex rows, each row's sum `SUM x(col) * a` in column order.
-fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
+pub(crate) fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
     let diag = complex_diag(ac)?;
     let mut xc = pairs(x);
     let bc = pairs(b);

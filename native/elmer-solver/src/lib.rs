@@ -34,6 +34,7 @@ mod nt;
 pub use nt::{boundary_normal, boundary_normal_from_derivatives, tangent_directions};
 mod amg;
 mod pmg;
+mod slaveprec;
 mod constraint_modes;
 pub mod circuits;
 mod constraints;
