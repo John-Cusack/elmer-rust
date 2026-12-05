@@ -23,7 +23,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use elmer_core::{normalize_key, FieldKind, Logger, MeshView, Params, NO_DOF};
+use elmer_core::{FieldKind, Logger, MeshView, Params, NO_DOF};
 use elmer_solver::variable::{VarHandle, VarId};
 use elmer_solver::{Model, SaveCurrent, Simulation, SolverError};
 
@@ -58,10 +58,8 @@ fn unsupported(model: &Model) -> Option<String> {
         // is not saved (`Variable Output = False`): the other fields are
         // then written once per mode, as the real ones are.
         let complex_saved = p.logical("linear system complex") == Some(true) && p.logical("variable output") != Some(false);
-        if (p.logical("eigen analysis") == Some(true) || p.logical("harmonic analysis") == Some(true))
-            && (complex_saved || sim.string("simulation type").is_some_and(|t| !normalize_key(t).starts_with("steady")))
-        {
-            return Some("eigen or harmonic analysis of a complex system or over time steps".into());
+        if (p.logical("eigen analysis") == Some(true) || p.logical("harmonic analysis") == Some(true)) && complex_saved {
+            return Some("eigen or harmonic analysis of a complex system".into());
         }
     }
     None
@@ -291,7 +289,9 @@ impl ResultWriter {
 
 impl SaveCurrent for ResultWriter {
     /// `SaveCurrent` (ElmerSolver.F90:3701) for this mesh: each solver with
-    /// an eigen or harmonic analysis saves its modes, mode `j` as step `j`, and then
+    /// an eigen or harmonic analysis saves its modes, mode `j` as step `j`
+    /// when the run saves once (`TotalTimesteps == 1`), else the mode of
+    /// the current step (`MIN(CurrentStep, modes)`) as step `CurrentStep`, and then
     /// its variable holds zeros (`Var % Values = 0`); the usual save
     /// follows unless the last solver is an eigen one (the Fortran's
     /// `EigAnal` is whatever the last solver left).
@@ -309,9 +309,16 @@ impl SaveCurrent for ResultWriter {
             if var.eigen_vectors.is_empty() {
                 continue;
             }
-            for (j, mode) in var.eigen_vectors.iter().enumerate() {
-                let re: Vec<f64> = mode.iter().map(|z| z.re).collect();
-                self.save_one(sim, mesh, log, j as i32 + 1, Some((id, &re)))?;
+            if sim.saved_timesteps == 1 {
+                for (j, mode) in var.eigen_vectors.iter().enumerate() {
+                    let re: Vec<f64> = mode.iter().map(|z| z.re).collect();
+                    self.save_one(sim, mesh, log, j as i32 + 1, Some((id, &re)))?;
+                }
+            } else {
+                let step = sim.save_current_step;
+                let j = (step.max(1) as usize).min(var.eigen_vectors.len()) - 1;
+                let re: Vec<f64> = var.eigen_vectors[j].iter().map(|z| z.re).collect();
+                self.save_one(sim, mesh, log, step, Some((id, &re)))?;
             }
             zeroed = Some((id, vec![0.0; var.values.len()]));
         }
