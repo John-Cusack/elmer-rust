@@ -275,7 +275,7 @@ pub fn solve_steady_ext(
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
-    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
+    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n, None)?) } else { None };
 
     // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529) on the nodal DOFs.
     let gauge = if sp.logical("use lagrange gauge") == Some(true) {
@@ -396,7 +396,7 @@ pub fn solve_steady_ext(
         if let Some((perm, values)) = inputs.fixing_term.filter(|_| set(PRECOMPUTED[1])) {
             f.add_precomputed(perm, values)?;
         }
-        f.solve(case)?;
+        f.solve(case, None)?;
         for (k, &e) in lay.active.iter().enumerate() {
             let el = &case.mesh.bulk[e];
             let np = if with_v { el.nodes.len() } else { 0 };

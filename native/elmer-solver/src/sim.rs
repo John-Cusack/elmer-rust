@@ -504,6 +504,8 @@ pub struct Simulation {
     node_gids: Option<Arc<[u64]>>,
     /// `NeighbourList` of every node ([`Simulation::set_node_parts`]).
     node_parts: Option<Arc<[Vec<usize>]>>,
+    /// The faces with `FaceInterface` ([`Simulation::set_interface_faces`]).
+    interface_faces: Option<Arc<std::collections::HashSet<Vec<u32>>>>,
     /// ARPACK's saved state (`dgetv0`'s seed), kept across eigen solves as
     /// in one ElmerSolver process.
     pub(crate) arpack: elmer_eigen::arpack::saupd::Arpack,
@@ -724,6 +726,7 @@ impl Simulation {
             element_gids: None,
             node_gids: None,
             node_parts: None,
+            interface_faces: None,
             arpack: Default::default(),
             zarpack: Default::default(),
             extra_meshes: Vec::new(),
@@ -877,6 +880,18 @@ impl Simulation {
     /// [`Simulation::set_node_parts`]'s lists.
     pub fn node_parts(&self) -> Option<&[Vec<usize>]> {
         self.node_parts.as_deref()
+    }
+
+    /// The faces of a partitioned 3D mesh on the partition interface
+    /// (`ParallelInfo % FaceInterface`, from `SParFaceNumbering`), each as
+    /// its local nodes in ascending order.
+    pub fn set_interface_faces(&mut self, faces: Arc<std::collections::HashSet<Vec<u32>>>) {
+        self.interface_faces = Some(faces);
+    }
+
+    /// [`Simulation::set_interface_faces`]'s faces, `None` when not numbered.
+    pub fn interface_faces(&self) -> Option<&std::collections::HashSet<Vec<u32>>> {
+        self.interface_faces.as_deref()
     }
 
     /// [`Simulation::set_halo_elements`]'s flags, `None` without halo.

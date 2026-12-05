@@ -15,7 +15,7 @@ use elmer_core::{
     Params, Preconditioner, SolveStats, SolveStatus, Value,
 };
 use elmer_dist::{
-    dist_solve_kept, rhs_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
+    dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
     KeptPrecond,
 };
 use elmer_krylov::Huti;
@@ -55,7 +55,10 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     } else {
         DistSolveOptions::from_params(p)?
     };
-    opts.scaling = scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal");
+    // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
+    // Equilibration` before the scaling method.
+    opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
+    opts.scaling = opts.row_equilibration || (scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal"));
     Ok(opts)
 }
 
@@ -412,6 +415,10 @@ impl IterativeSolver<f64> for DistIterative {
     /// modes say, and `CalculateLoads` see them).
     fn after_solve(&mut self, a: &mut CsrMatrix<f64>, b: &mut [f64]) {
         if let Some((d, rhs_scaling)) = self.diag.take() {
+            if self.opts.row_equilibration {
+                row_round_trip(a, b, &d);
+                return;
+            }
             if d.len() == a.nrows {
                 scaling_round_trip(a, &d);
             }
@@ -449,7 +456,9 @@ pub(crate) fn itermethod_solve(
 
     let mut a = a.clone();
     let mut b = b.to_vec();
-    let (d, rhs_scaling) = if opts.scaling {
+    let (d, rhs_scaling) = if opts.scaling && opts.row_equilibration {
+        (row_equilibrate(ex, layout, &mut a, &mut b), 1.0)
+    } else if opts.scaling {
         scale_system(ex, layout, &mut a, &mut b, x)
     } else {
         (vec![1.0; n], 1.0)
@@ -468,9 +477,12 @@ pub(crate) fn itermethod_solve(
     let comm: &dyn elmer_core::Communicator = ex;
     let stats = solver.solve(&m.operator(ex), prec.as_ref(), &b_own, &mut x_own, comm)?;
     layout.owned_to_local(ex, &x_own, x);
-    for (xi, di) in x.iter_mut().zip(&d) {
-        // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
-        *xi = *xi * di * rhs_scaling;
+    // ReverseRowEquilibration leaves x as it is.
+    if !opts.row_equilibration {
+        for (xi, di) in x.iter_mut().zip(&d) {
+            // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
+            *xi = *xi * di * rhs_scaling;
+        }
     }
     Ok(stats)
 }
@@ -580,7 +592,9 @@ fn unshared_solve(
     }
     let mut a = a.clone();
     let mut b = b.to_vec();
-    let (d, rhs_scaling) = if opts.scaling {
+    let (d, rhs_scaling) = if opts.scaling && opts.row_equilibration {
+        (row_equilibrate(ex, layout, &mut a, &mut b), 1.0)
+    } else if opts.scaling {
         scale_system(ex, layout, &mut a, &mut b, x)
     } else {
         (vec![1.0; n], 1.0)
@@ -604,9 +618,12 @@ fn unshared_solve(
         }
     })();
     let stats = agreed(ex, local)?;
-    for (xi, di) in x.iter_mut().zip(&d) {
-        // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
-        *xi = *xi * di * rhs_scaling;
+    // ReverseRowEquilibration leaves x as it is.
+    if !opts.row_equilibration {
+        for (xi, di) in x.iter_mut().zip(&d) {
+            // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
+            *xi = *xi * di * rhs_scaling;
+        }
     }
     Ok((stats, opts.scaling.then_some((d, rhs_scaling))))
 }

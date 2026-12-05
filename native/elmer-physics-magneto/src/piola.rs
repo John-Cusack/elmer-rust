@@ -163,8 +163,10 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         _ => {}
     }
     if jfix_on(ctx, sp) {
-        if ctx.comm.size() > 1 {
-            return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) in parallel"));
+        // JfixBulkAssembly skips the halo elements (`PartIndex /= MyPe`),
+        // MarkOuterNodes their faces: not ported.
+        if ctx.comm.size() > 1 && ctx.sim.halo_elements().is_some() {
+            return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) with halo elements"));
         }
         // The later nonlinear iterations reuse the potential in the source
         // (`L - grad JFixPot`, WhitneyAVSolver.F90:2268): not ported.
@@ -998,17 +1000,30 @@ fn thin_line_orientation(ctx: &SolverCtx<'_>, lines: &[[u32; 2]]) -> Result<Line
     Ok(want.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect())
 }
 
-/// `ConstrainUnused`: rows with a zero diagonal become identity rows.
-/// With coil components they are also marked `ConstrainedDOF`, which the
+/// `ConstrainUnused`: rows with a zero diagonal (summed over the partitions
+/// in parallel) become identity rows. With coil components they are also marked `ConstrainedDOF`, which the
 /// circuit matrix merge of `DefaultSolve` reads.
 fn constrain_unused(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let mark = !ctx.sim.model.components.is_empty();
+    // In parallel the diagonal is summed over the partitions first
+    // (`ParallelSumVector`).
+    let mut d = {
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        let diag = a.diag.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
+        let d: Vec<f64> = diag.iter().map(|&k| a.values[k]).collect();
+        d
+    };
+    if ctx.comm.size() > 1 {
+        let mv = ctx.sim.backends.matvec.as_deref().ok_or_else(|| SolverError::NotWired("ParallelSumVector".into()))?;
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        mv.sum_shared(a, &mut d)?;
+    }
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     let a = &mut sys.matrix;
     let diag = a.diag.clone().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
     let mut rows = Vec::new();
     for r in 0..a.nrows {
-        if a.values[diag[r]] == 0.0 {
+        if d[r] == 0.0 {
             a.values[a.row_ptr[r]..a.row_ptr[r + 1]].fill(0.0);
             a.values[diag[r]] = 1.0;
             sys.rhs[r] = 0.0;
@@ -1072,7 +1087,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         let case = crate::case::Case::from_view(ctx.mesh, &ctx.sim.model);
         let ndeg = ctx.primary().and_then(|v| v.perm.map(|p| p.len())).unwrap_or(n_nodes + 1);
         let act: Vec<usize> = active.iter().map(|e| e.0 as usize).collect();
-        let f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg).map_err(magneto)?;
+        let interface = if ctx.comm.size() > 1 {
+            Some(ctx.sim.interface_faces().ok_or_else(|| {
+                unsupported("Fix Input Current Density in parallel without the face numbering (SParFaceNumbering)")
+            })?)
+        } else {
+            None
+        };
+        let f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg, interface).map_err(magneto)?;
+        // ParallelInitMatrix of the potential's nodal matrix.
+        if ctx.comm.size() > 1 {
+            let perm = elmer_solver::Perm { perm: f.perm.clone(), n_slots: f.matrix().nrows };
+            let asm = ctx.sim.backends.assembly.as_deref().ok_or_else(|| SolverError::NotWired("assembly backend".into()))?;
+            asm.pattern_changed(&perm, 1, f.matrix());
+        }
         Some((f, case))
     } else {
         None
@@ -1175,7 +1203,29 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
             if i == 1 {
                 if let Some((f, case)) = fix.as_mut() {
-                    f.solve(case).map_err(magneto)?;
+                    if ctx.comm.size() > 1 {
+                        let comm = ctx.comm;
+                        let sim = &*ctx.sim;
+                        let log = ctx.log;
+                        let max = |v: f64| {
+                            let mut x = [v];
+                            comm.max_f64(&mut x);
+                            x[0]
+                        };
+                        let dirichlet = |a: &mut elmer_core::CsrMatrix<f64>, b: &mut [f64], fixed: &[(u32, f64)], p: &ParamMap| {
+                            let asm = sim.backends.assembly.as_deref().ok_or_else(|| SolverError::NotWired("assembly backend".into()))?;
+                            asm.try_apply_dirichlet(a, b, fixed, p).map_err(crate::error::MagnetoError::from)
+                        };
+                        let solve = |p: &ParamMap, a: &mut elmer_core::CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]| {
+                            elmer_solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, p, a, b, x, None, log, comm)
+                                .map(|_| ())
+                                .map_err(crate::error::MagnetoError::from)
+                        };
+                        let par = crate::jfix::JfixPar { max: &max, dirichlet: &dirichlet, solve: &solve };
+                        f.solve(case, Some(&par)).map_err(magneto)?;
+                    } else {
+                        f.solve(case, None).map_err(magneto)?;
+                    }
                     for &e in &active {
                         ctx.element_slots(e, &mut slots);
                         let np = nodal.get(&e.0).copied().unwrap_or(0);
