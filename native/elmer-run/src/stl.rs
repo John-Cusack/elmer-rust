@@ -10,29 +10,11 @@
 //! facets, compared by `AscBinCompareNorm` into the solver's norm).
 //! Refused: `STL Separate BCs` and `STL Min/Max Entity`.
 
-use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use elmer_core::{ElemId, MeshView, ParamMap, Params};
+use elmer_solver::stl::{orient_facets, write_solid, Facet};
 use elmer_solver::{Solver, SolverCtx, SolverError};
-
-/// The values kept per facet: normal, three vertices, vote (`FacetVals`).
-type Facet = [f64; 13];
-
-/// gfortran `ESw.d`: `d.ddddddE+xx`, right-aligned, the sign of a
-/// negative zero kept.
-fn es(x: f64, w: usize, d: usize) -> String {
-    let s = format!("{:.*e}", d, x);
-    let (mant, exp) = s.split_once('e').expect("exponent");
-    let e: i32 = exp.parse().expect("exponent");
-    let body = if e.abs() >= 100 {
-        format!("{mant}{}{:03}", if e < 0 { '-' } else { '+' }, e.abs())
-    } else {
-        format!("{mant}E{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
-    };
-    format!("{body:>w$}")
-}
 
 /// `NormalVector( Boundary, Nodes [, Parent] )` of a surface element (no
 /// orientation check without `parent`).
@@ -99,113 +81,6 @@ fn normal(ctx: &SolverCtx<'_>, e: ElemId, parent: Option<ElemId>) -> Result<[f64
     Ok(nrm)
 }
 
-/// `OrientFacets`: consistent winding per connected patch, each patch
-/// turned to agree with the sum of its votes. Returns the facets reversed.
-fn orient_facets(f: &mut [Facet]) -> usize {
-    let nf = f.len();
-    if nf == 0 {
-        return 0;
-    }
-    let ie = [[0usize, 1], [1, 2], [2, 0]];
-    let mut cmin = [f[0][3], f[0][4], f[0][5]];
-    let mut cmax = cmin;
-    for fa in f.iter() {
-        for j in 0..3 {
-            for k in 0..3 {
-                let c = fa[3 * j + 3 + k];
-                cmin[k] = cmin[k].min(c);
-                cmax[k] = cmax[k].max(c);
-            }
-        }
-    }
-    let mut q = (0..3).map(|k| cmax[k] - cmin[k]).fold(f64::MIN, f64::max);
-    if q <= 0.0 {
-        q = 1.0;
-    }
-    q *= 1.0e-7;
-    // Vertices by their rounded position, numbered in first-seen order.
-    let mut verts: HashMap<[i64; 3], usize> = HashMap::new();
-    let mut vid = vec![[0usize; 3]; nf];
-    for (i, fa) in f.iter().enumerate() {
-        for j in 0..3 {
-            let key: [i64; 3] = std::array::from_fn(|k| ((fa[3 * j + 3 + k] - cmin[k]) / q).round() as i64);
-            let n = verts.len() + 1;
-            vid[i][j] = *verts.entry(key).or_insert(n);
-        }
-    }
-    let mut nbr = vec![[usize::MAX; 3]; nf];
-    let mut same = vec![[false; 3]; nf];
-    let mut edges: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
-    for i in 0..nf {
-        for j in 0..3 {
-            let (va, vb) = (vid[i][ie[j][0]], vid[i][ie[j][1]]);
-            let key = (va.min(vb), va.max(vb));
-            match edges.get(&key) {
-                None => {
-                    edges.insert(key, (i, j));
-                }
-                Some(&(k, l)) => {
-                    if nbr[k][l] == usize::MAX {
-                        nbr[i][j] = k;
-                        nbr[k][l] = i;
-                        let da = vid[i][ie[j][0]] < vid[i][ie[j][1]];
-                        let db = vid[k][ie[l][0]] < vid[k][ie[l][1]];
-                        same[i][j] = da == db;
-                        same[k][l] = same[i][j];
-                    }
-                }
-            }
-        }
-    }
-    let mut flip = vec![false; nf];
-    let mut visited = vec![false; nf];
-    for i in 0..nf {
-        if visited[i] {
-            continue;
-        }
-        let mut stack = vec![i];
-        visited[i] = true;
-        let mut comp = Vec::new();
-        while let Some(k) = stack.pop() {
-            comp.push(k);
-            for j in 0..3 {
-                let l = nbr[k][j];
-                if l == usize::MAX || visited[l] {
-                    continue;
-                }
-                flip[l] = same[k][j] != flip[k];
-                visited[l] = true;
-                stack.push(l);
-            }
-        }
-        let mut vote = 0.0;
-        for &k in &comp {
-            if flip[k] {
-                vote -= f[k][12];
-            } else {
-                vote += f[k][12];
-            }
-        }
-        if vote < 0.0 {
-            for &k in &comp {
-                flip[k] = !flip[k];
-            }
-        }
-    }
-    let mut rev = 0;
-    for (fa, &fl) in f.iter_mut().zip(&flip) {
-        if !fl {
-            continue;
-        }
-        rev += 1;
-        for k in 0..3 {
-            fa[k] = -fa[k];
-            fa.swap(3 + k, 9 + k);
-        }
-    }
-    rev
-}
-
 /// The ResultOutputSolver section with `STL Format`.
 pub struct StlSolver {
     pub params: ParamMap,
@@ -227,6 +102,11 @@ impl Solver for StlSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, _transient: bool) -> Result<(), SolverError> {
         if ctx.comm.size() > 1 {
             return Err(SolverError::Unsupported("STL output in parallel".into()));
+        }
+        // ResultOutputSolver saves every mesh in the list, each to the same
+        // file: an isosurface mesh's would replace this one's.
+        if ctx.sim.extra_meshes.iter().any(|m| m.geometry.is_some()) {
+            return Err(SolverError::Unsupported("STL output with an isosurface mesh in the mesh list".into()));
         }
         let file = self.params.string("stl filename").unwrap_or("mesh.stl").to_string();
         let nb = ctx.mesh.n_bulk();
@@ -300,7 +180,7 @@ impl Solver for StlSolver {
             if facets.is_empty() {
                 continue;
             }
-            orient_facets(&mut facets);
+            orient_facets(&mut facets, false);
             this[0] += 1.0;
             for fa in &facets {
                 this[1] += 1.0;
@@ -313,18 +193,7 @@ impl Solver for StlSolver {
                 this[4] += fa[4];
                 this[5] += fa[5];
             }
-            let _ = writeln!(out, "solid {name}");
-            for fa in &facets {
-                let _ = writeln!(out, "  facet normal{}{}{}", es(fa[0], 15, 6), es(fa[1], 15, 6), es(fa[2], 15, 6));
-                let _ = writeln!(out, "    outer loop");
-                for j in 0..3 {
-                    let v = &fa[3 * j + 3..3 * j + 6];
-                    let _ = writeln!(out, "      vertex{}{}{}", es(v[0], 15, 6), es(v[1], 15, 6), es(v[2], 15, 6));
-                }
-                let _ = writeln!(out, "    endloop");
-                let _ = writeln!(out, "  endfacet");
-            }
-            let _ = writeln!(out, "endsolid {name}");
+            write_solid(&mut out, &name, &facets);
         }
         std::fs::write(self.case_dir.join(&file), out).map_err(|e| SolverError::fatal("SaveSTLSurface", format!("{file}: {e}")))?;
         // ResultOutputSolver.F90:351: `Solver % Variable % Norm =
@@ -350,7 +219,7 @@ fn _mesh(_: &dyn MeshView) {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use elmer_solver::fortran_fmt::es;
 
     #[test]
     fn es_matches_gfortran() {

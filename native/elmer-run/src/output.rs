@@ -36,6 +36,12 @@ pub struct VtuOutput {
     /// variables that exist then, as VtuOutputSolver does (a solver may add
     /// one during the run, `Extruded Coordinate` say).
     auto_fields: Option<(bool, usize)>,
+    /// The last part of the mesh's name (`Mesh % Name` after its last `/`),
+    /// which prefixes the files when other meshes are written too.
+    mesh_name: String,
+    /// Whether the directory is an `Output Directory` rather than the
+    /// mesh's own.
+    given_dir: bool,
 }
 
 /// A ResultOutputSolver section that writes STL only.
@@ -159,10 +165,10 @@ pub fn prepare_vtu_output(
             opts = opts.with_geometry(geometry(model));
         }
         opts.mask_hits = mask_hits(model, &opts.mask_names);
-        let dir = match params
-            .string("output directory")
-            .or_else(|| model.simulation.string("output directory"))
-        {
+        let given = params.string("output directory").or_else(|| model.simulation.string("output directory"));
+        let given_dir = given.is_some();
+        let mesh_name = mesh_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = match given {
             Some(d) => case_dir.join(d),
             // An output on a solver mesh writes into that mesh's directory.
             None => match params.string("mesh") {
@@ -170,7 +176,7 @@ pub fn prepare_vtu_output(
                 None => mesh_dir.to_path_buf(),
             },
         };
-        outputs.push(VtuOutput { index, opts, dir, reference, mode_files, auto_fields: None });
+        outputs.push(VtuOutput { index, opts, dir, reference, mode_files, auto_fields: None, mesh_name, given_dir });
     }
     Ok(outputs)
 }
@@ -559,8 +565,173 @@ impl VtuSolver {
     }
 }
 
+impl VtuSolver {
+    /// What this output cannot write as ResultOutputSolver would when the
+    /// mesh list holds an isosurface mesh besides the main mesh (each mesh
+    /// is written by its own `VtuOutputSolver` call, ResultOutputSolver.F90:
+    /// 190-333): the mesh selection keywords, a solver mesh, the options
+    /// ported for one mesh only, and a field list of the section's own.
+    fn multi_mesh_refusal(&self, ctx: &SolverCtx<'_>) -> Option<String> {
+        let params = &ctx.sim.model.solvers[self.out.index];
+        for k in [
+            "save all meshes",
+            "save this mesh only",
+            "save solver mesh index",
+            "minimum mesh dimension",
+            "maximum mesh dimension",
+            "mesh name",
+            "output mesh level",
+            "mesh",
+        ] {
+            if params.get(k).is_some() {
+                return Some(format!("'{k}'"));
+            }
+        }
+        if ctx.sim.model.header.string("results directory").is_some_and(|d| !d.trim().is_empty()) {
+            return Some("a Results Directory".into());
+        }
+        let o = &self.out.opts;
+        if self.out.auto_fields.is_none() {
+            return Some("Scalar Field / Vector Field lists of the section".into());
+        }
+        if self.out.mode_files || self.out.reference.is_some() {
+            return Some("eigen or constraint mode files, or Reference Values".into());
+        }
+        if o.time_collection || o.part_collection || o.lagrange_degree > 0 || o.discontinuous_galerkin || o.discontinuous_bodies {
+            return Some("time or part collections, Lagrange points or discontinuous output".into());
+        }
+        if o.mask_names.iter().any(Option::is_some) {
+            return Some("a Mask Name".into());
+        }
+        None
+    }
+
+    /// `VtuOutputSolver` for each isosurface mesh after the main one
+    /// (ResultOutputSolver.F90:190-333): `<mesh>_<Output File Name>` in the
+    /// mesh's own directory (`SolverOutputDirectory(UseMeshDir)`, the
+    /// mesh's name in the working directory) unless an `Output Directory`
+    /// is given, the same file index, the fields `CreateListForSaving`
+    /// makes of the mesh's variables (its interpolants; none on an empty
+    /// mesh, whose dummies hold one value), no halo. In parallel partition 0
+    /// writes the `.pvtu` of the partitions that have nodes (`WritePvtuFile`
+    /// with `ActivePartition`), and a partition without nodes no piece.
+    #[allow(clippy::too_many_arguments)]
+    fn write_extra_meshes(
+        &mut self,
+        ctx: &SolverCtx<'_>,
+        opts: &VtuOptions,
+        base: &str,
+        index: i32,
+        naming: &VtuNaming,
+        time: f64,
+        step: usize,
+    ) -> Result<(), SolverError> {
+        for m in &ctx.sim.extra_meshes {
+            let Some(g) = &m.geometry else { continue };
+            let name = m.name.as_deref().unwrap_or_default();
+            let short = name.rsplit('/').next().unwrap_or(name);
+            let mut o = opts.clone();
+            o.output_file_name = format!("{short}_{base}");
+            o.partition_halo = None;
+            o.scalar_fields = if m.n_nodes > 0 { m.fields.iter().map(|f| f.0.clone()).collect() } else { Vec::new() };
+            o.scalar_complements = vec![None; o.scalar_fields.len()];
+            o.vector_fields = Vec::new();
+            o.vector_complements = Vec::new();
+            let dir = if self.out.given_dir { self.out.dir.clone() } else { PathBuf::from(name) };
+            std::fs::create_dir_all(&dir)?;
+            let view = ExtraView(g);
+            let fields = ExtraMeshFields { fields: &m.fields, n_nodes: m.n_nodes, time, step };
+            let part = if self.parts > 1 {
+                let mut active = vec![0.0; self.parts];
+                active[self.part] = if m.n_nodes > 0 { 1.0 } else { 0.0 };
+                ctx.comm.sum_f64(&mut active);
+                if self.part == 0 {
+                    let pvtu = dir.join(naming.file_name(&o.output_file_name, ".pvtu", index, None, false));
+                    let pieces: Vec<String> = (1..=self.parts)
+                        .filter(|&p| active[p - 1] > 0.0)
+                        .map(|p| naming.file_name(&o.output_file_name, ".vtu", index, Some(p), true))
+                        .collect();
+                    elmer_vtu::write_pvtu(&pvtu, &fields, &o, &pieces)?;
+                    self.written.lock().unwrap().push(pvtu);
+                }
+                Some(self.part + 1)
+            } else {
+                None
+            };
+            if let Some(bytes) = elmer_vtu::render_vtu(&view, &fields, &o, None)? {
+                let path = dir.join(naming.file_name(&o.output_file_name, ".vtu", index, part, false));
+                std::fs::write(&path, &bytes)?;
+                self.written.lock().unwrap().push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An isosurface mesh as the writer sees it: bulk elements only, their
+/// `BodyId` as the tag.
+struct ExtraView<'a>(&'a elmer_solver::cutfem::ExtraGeometry);
+
+impl MeshView for ExtraView<'_> {
+    fn dim(&self) -> usize {
+        self.0.dim
+    }
+    fn n_nodes(&self) -> usize {
+        self.0.coords.len()
+    }
+    fn coord(&self, node: u32) -> [f64; 3] {
+        self.0.coords[node as usize]
+    }
+    fn n_bulk(&self) -> usize {
+        self.0.elements.len()
+    }
+    fn n_boundary(&self) -> usize {
+        0
+    }
+    fn element(&self, e: ElemId) -> ElementRef<'_> {
+        let i = e.0 as usize;
+        ElementRef {
+            etype: elmer_core::ElementType(self.0.etype),
+            nodes: &self.0.elements[i],
+            tag: self.0.body[i],
+            parents: [None, None],
+        }
+    }
+}
+
+/// The nodal scalars of an isosurface mesh (its interpolants).
+struct ExtraMeshFields<'a> {
+    fields: &'a [(String, Vec<f64>, String)],
+    n_nodes: usize,
+    time: f64,
+    step: usize,
+}
+
+impl FieldSource for ExtraMeshFields<'_> {
+    fn fields(&self) -> Vec<FieldRef<'_>> {
+        if self.n_nodes == 0 {
+            return Vec::new();
+        }
+        self.fields.iter().map(|(name, values, _)| FieldRef { name, kind: FieldKind::Nodal, dofs: 1, perm: None, values }).collect()
+    }
+    fn time(&self) -> f64 {
+        self.time
+    }
+    fn step(&self) -> usize {
+        self.step
+    }
+}
+
 impl Solver for VtuSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // The other meshes in the list (`Model % Meshes`) with nodes and
+        // elements of their own: the isosurface meshes.
+        let multi = ctx.sim.extra_meshes.iter().any(|m| m.geometry.is_some());
+        if multi {
+            if let Some(why) = self.multi_mesh_refusal(ctx) {
+                return Err(SolverError::Unsupported(format!("VTU output of the main mesh and another (an isosurface mesh): {why}")));
+            }
+        }
         if self.out.mode_files {
             return self.write_mode_files(ctx);
         }
@@ -600,6 +771,12 @@ impl Solver for VtuSolver {
         }
         prepare_discontinuous(ctx, &mut owned)?;
         let mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        // VtuOutputSolver.F90:409-417: with more than one mesh to write
+        // (`Number of Output Meshes`) each file name starts with its mesh's.
+        let base = owned.output_file_name.clone();
+        if multi {
+            owned.output_file_name = format!("{}_{base}", self.out.mesh_name);
+        }
         let opts = &owned;
         let index = self.indexer.advance(opts);
         let naming = VtuNaming {
@@ -647,6 +824,10 @@ impl Solver for VtuSolver {
         let Some(reference) = self.out.reference else {
             elmer_vtu::write_vtu(&path, mapped, variables, opts)?;
             self.written.lock().unwrap().push(path);
+            if multi {
+                let (time, step) = (variables.time(), variables.step());
+                self.write_extra_meshes(ctx, opts, &base, index, &naming, time, step)?;
+            }
             return Ok(());
         };
         // `AscBinInitNorm` at each visit, then the sums of what this visit

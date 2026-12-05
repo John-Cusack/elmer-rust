@@ -347,14 +347,25 @@ impl ResultWriter {
     /// each was allocated for it, so `SaveResult` starts its file afresh,
     /// `<mesh directory><suffix>/<Output File>` beside the run's own: the
     /// header for the mesh's nodes and one save of its fields, each with
-    /// the identity Perm of `VariableAddVector`.
+    /// the identity Perm of `VariableAddVector`. A mesh with a name of its
+    /// own saves to `<name>/<Output File>` of the working directory
+    /// (ElmerSolver.F90 `SaveCurrent`: `Mesh % Name // '/' // OutputFile`);
+    /// when it is empty its fields have the one value and the zero Perm
+    /// entry of IsosurfaceSolver's dummy variables (Isosurface.F90:1130-1139).
     fn save_extra_meshes(&self, sim: &Simulation, step: i32, log: &dyn Logger) -> Result<(), SolverError> {
         let (Some(dir), Some(file)) = (self.path.parent(), self.path.file_name()) else { return Ok(()) };
         let Some(base) = dir.file_name().and_then(|n| n.to_str()) else { return Ok(()) };
         for m in &sim.extra_meshes {
-            let path = dir.with_file_name(format!("{base}{}", m.suffix)).join(file);
+            let path = match &m.name {
+                Some(name) => PathBuf::from(name).join(file),
+                None => dir.with_file_name(format!("{base}{}", m.suffix)).join(file),
+            };
             let mut w = ResultWriter { path, save_global: false, binary: self.binary, save_coordinates: false, rank: self.rank, saves_done: 0 };
-            let perms: Vec<Arc<[u32]>> = m.fields.iter().map(|_| (0..m.n_nodes as u32).collect()).collect();
+            let perms: Vec<Arc<[u32]>> = m
+                .fields
+                .iter()
+                .map(|_| if m.name.is_some() && m.n_nodes == 0 { Arc::from([NO_DOF]) } else { (0..m.n_nodes as u32).collect() })
+                .collect();
             let list: Vec<Entry<'_>> = m
                 .fields
                 .iter()

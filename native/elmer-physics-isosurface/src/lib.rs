@@ -1,29 +1,37 @@
-//! `IsosurfaceSolver` (fem/src/modules/Isosurface.F90), serial 2D meshes:
-//! the isolines of a nodal field at the `Isosurface Values`, built as
-//! Elmer builds them (the crossed bulk elements split into a temporal
-//! triangle mesh, its edges, a node on every edge the level crosses, a
-//! segment per crossed triangle). The solver's global variable and norm are
-//! the sum of the six sizes Elmer reports (mesh nodes and elements, temporal
-//! elements and edges, isoline nodes and elements).
+//! `IsosurfaceSolver` (fem/src/modules/Isosurface.F90): the isolines (2D)
+//! or isosurfaces (3D) of a nodal field at the `Isosurface Values`, built as
+//! Elmer builds them (the crossed elements, of the bodies or BCs with
+//! `Create Isosurface` if any, split into a temporal triangle or
+//! tetrahedron mesh, its edges, a node on every edge the level crosses, a
+//! segment or one or two triangles per crossed simplex, each triangle
+//! pointed up the gradient). The solver's global variable and norm are the
+//! sum of the six sizes Elmer reports (mesh nodes and elements, temporal
+//! elements and edges, isosurface nodes and elements).
 //!
+//! The isosurface mesh joins the meshes the outputs write (`Model %
+//! Meshes`) unless `Isomesh Output Active` is off: its `Output File` in
+//! `<Mesh Name>/` (default `isoline` / `isosurf`) with the `Isosurface
+//! Interpolant` fields, its VTU pieces ([`elmer_solver::cutfem::ExtraMesh`]).
+//! `Isosurface Fixed` keeps the mesh and remaps the fields (`ReMap`).
 //! `Save Gmsh Geo File` writes the isolines as Gmsh splines
-//! (`SaveGmshGeo2D`). The other uses of the isoline mesh are not produced
-//! here and are refused: `Save STL File`, `Isosurface Interpolant`
-//! fields on an isomesh that a `ResultOutputSolver` writes, 3D meshes
-//! (isosurfaces), `Create Isosurface` masks, `Moving Mesh`.
+//! (`SaveGmshGeo2D`), `Save STL File` the isosurface (`SaveSTLSurface`
+//! keeping the orientation). Refused: `Moving Mesh`, interpolants other
+//! than nodal scalars, a `Create Isosurface` that is not a constant
+//! logical, a Gmsh geo file of an isosurface.
 //!
-//! In a partitioned run every partition builds the isolines of its own
-//! elements, and the reported sizes count each mesh node, temporal edge and
-//! isoline node once, on its owner: an edge belongs to the lowest partition
-//! holding it (`IsoEdgeOwners`), an isoline node to the owner of its edge
-//! (`CountOwned`). The isoline nodes are numbered globally
-//! (`BuildIsoParallelInfo`) and the Gmsh file is written by partition 0 from
-//! the lines gathered there (`GatherGeoLines`). Refused there: halo
-//! elements.
+//! In a partitioned run every partition builds the isosurface of its own
+//! elements, empty if need be, and the reported sizes count each mesh node,
+//! temporal edge and isosurface node once, on its owner: an edge belongs to
+//! the lowest partition holding it (`IsoEdgeOwners`), an isosurface node to
+//! the owner of its edge (`CountOwned`). The isosurface nodes are numbered
+//! globally (`BuildIsoParallelInfo`); the Gmsh file is written by partition
+//! 0 from the lines gathered there (`GatherGeoLines`), the STL file from
+//! the facets gathered there. Refused there: halo elements.
 
 use std::collections::HashMap;
 
-use elmer_core::{all_gather_f64, ElemId, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{all_gather_f64, ElemId, FieldKind, MeshView, ParamMap, Params, Value, NO_DOF};
+use elmer_solver::stl::{orient_facets, write_solid, Facet};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 pub const PROCEDURE: (&str, &str) = ("Isosurface", "IsosurfaceSolver");
@@ -56,19 +64,36 @@ pub fn init_section(params: &mut ParamMap) {
 struct Isosurface {
     /// `SurfaceExist` and `SaveParTmp` for `Isosurface Fixed`.
     saved: Option<[i64; 6]>,
+    /// The isosurface mesh of the last creation, its name and interpolants,
+    /// for `Isosurface Fixed` (`ReMap`).
+    mesh: Option<(IsoLines, String, Vec<String>)>,
+    /// `calls`, for `Mesh Numbering`.
+    calls: usize,
 }
 
 fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("IsosurfaceSolver: {what}"))
 }
 
+/// `MaxInterpolants`.
+const MAX_INTERPOLANTS: usize = 32;
+
+/// What [`build`] came to.
+enum Built {
+    /// Out before the previous mesh is released (`GOTO 100` with no
+    /// isosurface variable or value): the previous mesh stays.
+    Kept,
+    /// Out after it, before a new one (no 2D or 3D elements).
+    Released,
+    /// The new mesh and its six sizes.
+    Made([i64; 6], Box<IsoLines>),
+}
+
 impl Solver for Isosurface {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let p = ctx.params();
-        for k in ["save stl file", "moving mesh"] {
-            if p.logical(k) == Some(true) {
-                return Err(unsupported(&format!("'{k}'")));
-            }
+        if p.logical("moving mesh") == Some(true) {
+            return Err(unsupported("'moving mesh'"));
         }
         if ctx.comm.size() > 1 {
             if ctx.sim.node_gids().is_none() || ctx.sim.node_parts().is_none() {
@@ -78,21 +103,12 @@ impl Solver for Isosurface {
                 return Err(unsupported("halo elements in a parallel run"));
             }
         }
-        if ctx.sim.model.boundary_conditions.iter().chain(&ctx.sim.model.body_forces).any(|s| s.get("create isosurface").is_some()) {
-            return Err(unsupported("'Create Isosurface' masks"));
+        // `GetLogical(..., 'Create Isosurface')` per element: only a plain
+        // logical is read here.
+        let model = &ctx.sim.model;
+        if model.boundary_conditions.iter().chain(&model.body_forces).any(|s| s.get("create isosurface").is_some() && s.logical("create isosurface").is_none()) {
+            return Err(unsupported("'Create Isosurface' other than a constant logical"));
         }
-        let output_active = p.logical("isomesh output active").unwrap_or(true);
-        let interpolants = p.0.keys().any(|k| k.starts_with("isosurface interpolant"));
-        let result_output = ctx.sim.model.solvers.iter().any(|s| {
-            elmer_solver::solver::procedure_of(s).is_some_and(|(_, e)| e.eq_ignore_ascii_case("resultoutputsolver"))
-        });
-        // An `Exec Solver = After All` isosurface comes after the last
-        // output of the time loop: no ResultOutputSolver sees its mesh.
-        let after_all = p.string("exec solver").is_some_and(|e| e.trim().eq_ignore_ascii_case("after all"));
-        if output_active && result_output && !after_all {
-            return Err(unsupported("an isoline mesh for ResultOutputSolver"));
-        }
-        let _ = interpolants; // interpolated onto the isomesh only, which nothing writes here
         Ok(())
     }
 
@@ -101,28 +117,44 @@ impl Solver for Isosurface {
         ctx.info(CALLER, "Determining the isosurface", 4);
         ctx.info(CALLER, "-------------------------------------", 4);
         let p = ctx.params().clone();
+        let owner = format!("solver {}", ctx.solver_id());
         let fixed = p.logical("isosurface fixed") == Some(true);
+        let mut created = None;
         let sizes = match (fixed, self.saved) {
             (true, Some(s)) => {
                 ctx.info(CALLER, "Remapping the fields", 4);
-                Some((reduce_sizes(ctx, s), None))
+                // ReMap: the fields again on the nodes as they are.
+                if let Some((iso, name, names)) = &self.mesh {
+                    let fields = interpolate(ctx, iso, names);
+                    let eq = p.string("equation").unwrap_or("").trim().to_string();
+                    if let Some(m) = ctx.sim.extra_meshes.iter_mut().find(|m| m.suffix == owner && m.name.as_deref() == Some(name)) {
+                        m.fields = names.iter().zip(fields).map(|(n, v)| (n.to_lowercase(), v, eq.clone())).collect();
+                    }
+                }
+                s
             }
             _ => match build(ctx, &p)? {
-                Some((mut s, iso)) => {
+                Built::Made(mut s, iso) => {
                     let gids = if ctx.comm.size() > 1 { Some(parallel_info(ctx, &iso, &mut s)?) } else { None };
                     self.saved = Some(s);
-                    let total = reduce_sizes(ctx, s);
-                    Some((total, Some((iso, gids))))
+                    let (name, names) = self.publish(ctx, &p, &owner, &iso)?;
+                    self.mesh = Some(((*iso).clone(), name, names));
+                    created = Some((iso, gids));
+                    s
                 }
-                None => None,
+                Built::Released => {
+                    // ReleaseIsoMesh.
+                    ctx.sim.extra_meshes.retain(|m| m.suffix != owner || m.name.is_none());
+                    self.saved = None;
+                    self.mesh = None;
+                    [0; 6]
+                }
+                Built::Kept => [0; 6],
             },
         };
         // `ParSizes`: the sizes summed over the partitions (collective).
-        let (sizes, iso) = match sizes {
-            Some((s, iso)) => (s, iso),
-            None => (reduce_sizes(ctx, [0; 6]), None),
-        };
-        if self.saved.is_some() {
+        let sizes = reduce_sizes(ctx, sizes);
+        if let Some((iso, gids)) = &created {
             let msg = [
                 ("Initial mesh has ", " nodes"),
                 ("Initial mesh has ", " elements"),
@@ -135,17 +167,21 @@ impl Solver for Isosurface {
             for (k, (a, b)) in msg.iter().enumerate() {
                 ctx.info("IsoSurfaceSolver", &format!("{a}{}{b}", sizes[k]), 4);
             }
-            if let Some((iso, gids)) = &iso {
-                if p.logical("save gmsh geo file") == Some(true) {
-                    match gids {
-                        Some(g) => {
-                            if let Some(all) = gather_geo_lines(ctx, iso, g)? {
-                                save_gmsh_geo(ctx, &p, &all)?;
-                            }
-                        }
-                        None => save_gmsh_geo(ctx, &p, iso)?,
-                    }
+            if p.logical("save gmsh geo file") == Some(true) {
+                if iso.dim == 3 {
+                    return Err(unsupported("'Save Gmsh Geo File' of an isosurface (3D)"));
                 }
+                match gids {
+                    Some(g) => {
+                        if let Some(all) = gather_geo_lines(ctx, iso, g)? {
+                            save_gmsh_geo(ctx, &p, &all)?;
+                        }
+                    }
+                    None => save_gmsh_geo(ctx, &p, iso)?,
+                }
+            }
+            if p.logical("save stl file") == Some(true) {
+                save_stl(ctx, &p, iso)?;
             }
         }
         // `Solver % Variable % Values = SUM(ParSizes)`, its norm too.
@@ -161,6 +197,100 @@ impl Solver for Isosurface {
         }
         Ok(())
     }
+}
+
+impl Isosurface {
+    /// The isosurface mesh's name (`Mesh Name`, else `isoline` / `isosurf`,
+    /// numbered with `Mesh Numbering`), its directory (`MakeDirectory`) and
+    /// the mesh in the list the outputs save (`Model % Meshes`, after the
+    /// previous one is released), with the interpolants as its fields
+    /// (CreateNodes, Isosurface.F90:1083-1320) when `Isomesh Output Active`.
+    /// Returns the name and the interpolants.
+    fn publish(&mut self, ctx: &mut SolverCtx<'_>, p: &ParamMap, owner: &str, iso: &IsoLines) -> Result<(String, Vec<String>), SolverError> {
+        let mut name = match p.string("mesh name") {
+            Some(n) => n.trim().to_string(),
+            None if iso.dim == 2 => "isoline".to_string(),
+            None => "isosurf".to_string(),
+        };
+        if p.logical("mesh numbering") == Some(true) {
+            self.calls += 1;
+            name = format!("{name}{}", self.calls);
+        }
+        std::fs::create_dir_all(&name).map_err(|e| SolverError::fatal(CALLER, format!("{name}: {e}")))?;
+        let names = interpolants(ctx, p)?;
+        ctx.sim.extra_meshes.retain(|m| m.suffix != owner || m.name.is_none());
+        if p.logical("isomesh output active").unwrap_or(true) {
+            let eq = p.string("equation").unwrap_or("").trim().to_string();
+            let fields = interpolate(ctx, iso, &names);
+            let elements: Vec<Vec<u32>> = if iso.dim == 3 {
+                iso.tris.iter().map(|t| t.iter().map(|&k| k as u32 - 1).collect()).collect()
+            } else {
+                iso.lines.iter().map(|t| t.iter().map(|&k| k as u32 - 1).collect()).collect()
+            };
+            ctx.sim.extra_meshes.push(elmer_solver::cutfem::ExtraMesh {
+                suffix: owner.to_string(),
+                name: Some(name.clone()),
+                n_nodes: iso.nodes.len(),
+                fields: names.iter().zip(fields).map(|(n, v)| (n.to_lowercase(), v, eq.clone())).collect(),
+                geometry: Some(elmer_solver::cutfem::ExtraGeometry {
+                    dim: iso.dim,
+                    coords: iso.nodes.clone(),
+                    etype: if iso.dim == 3 { 303 } else { 202 },
+                    elements,
+                    body: iso.elem_level.iter().map(|&l| l as i32).collect(),
+                }),
+            });
+        }
+        Ok((name, names))
+    }
+}
+
+/// `GetInterpolants`: `Isosurface Interpolant i`, else `Variable i`, up to
+/// the first missing name or variable. Refused: a variable other than a
+/// nodal scalar.
+fn interpolants(ctx: &SolverCtx<'_>, p: &ParamMap) -> Result<Vec<String>, SolverError> {
+    let mut names = Vec::new();
+    for i in 1..=MAX_INTERPOLANTS {
+        let Some(n) = p.string(&format!("isosurface interpolant {i}")).or_else(|| p.string(&format!("variable {i}"))) else { break };
+        let Some(v) = ctx.variable(n.trim()) else { break };
+        if v.dofs != 1 || v.kind != FieldKind::Nodal {
+            return Err(unsupported(&format!("interpolant {} other than a nodal scalar", n.trim())));
+        }
+        names.push(n.trim().to_string());
+    }
+    if names.len() == MAX_INTERPOLANTS {
+        ctx.log.warn(CALLER, &format!("Only the first {MAX_INTERPOLANTS} interpolants are honoured!"));
+    }
+    Ok(names)
+}
+
+/// The interpolants on the isosurface nodes (CreateNodes, `ReMap`):
+/// `(1-t) x1 + t x2` of the values at the parent nodes, zero where either
+/// has none. An empty mesh's dummy variables have the one zero
+/// (Isosurface.F90:1130-1139).
+fn interpolate(ctx: &SolverCtx<'_>, iso: &IsoLines, names: &[String]) -> Vec<Vec<f64>> {
+    names
+        .iter()
+        .map(|n| {
+            let Some(v) = ctx.variable(n) else { return vec![0.0; iso.nodes.len().max(1)] };
+            if iso.nodes.is_empty() {
+                return vec![0.0];
+            }
+            let slot = |k: u32| match v.perm {
+                Some(p) => (p[k as usize] != NO_DOF).then_some(p[k as usize] as usize),
+                None => Some(k as usize),
+            };
+            let mut out = vec![0.0; iso.nodes.len()];
+            for (j, o) in out.iter_mut().enumerate() {
+                let (n1, n2) = iso.parents[j];
+                let t = iso.t[j];
+                if let (Some(m1), Some(m2)) = (slot(n1), slot(n2)) {
+                    *o = (1.0 - t) * v.values[m1] + t * v.values[m2];
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 /// The level function at a node slot: the variable's value, or the norm of
@@ -197,9 +327,8 @@ impl Level<'_> {
     }
 }
 
-/// The isoline construction; `None` where Elmer jumps to `100` before
-/// creating the mesh (missing variable or levels, no 2D elements).
-fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoLines)>, SolverError> {
+/// The isosurface construction (IsosurfaceSolver, Isosurface.F90:146-540).
+fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Built, SolverError> {
     let mesh = ctx.mesh;
     let name = p.string("isosurface variable").unwrap_or("").to_string();
     let coords: Vec<f64>;
@@ -211,7 +340,7 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             let lower = name.trim().to_ascii_lowercase();
             let Some(c) = lower.strip_prefix("coordinate ").and_then(|s| s.trim().parse::<usize>().ok()).filter(|c| (1..=3).contains(c)) else {
                 ctx.log.warn("Isosurface", &format!("Missing isosurface variable: {name}"));
-                return Ok(None);
+                return Ok(Built::Kept);
             };
             coords = (0..mesh.n_nodes()).map(|i| mesh.coord(i as u32)[c - 1]).collect();
             Level { values: &coords, perm: None, dofs: 1, comps: 1 }
@@ -224,14 +353,36 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             Some(v) => vec![v],
             None => {
                 ctx.log.warn(CALLER, "Could not determine Isosurface value");
-                return Ok(None);
+                return Ok(Built::Kept);
             }
         },
     };
 
+    // `Create Isosurface` in any BC: the boundary elements of those BCs;
+    // else in any body force: the bulk elements of those bodies.
+    let model = &ctx.sim.model;
     let n_bulk = mesh.n_bulk();
+    let flag = |s: &ParamMap| s.logical("create isosurface") == Some(true);
+    let bc_mask = model.boundary_conditions.iter().any(flag);
+    let bf_mask = !bc_mask && model.body_forces.iter().any(flag);
+    let range = if bc_mask { n_bulk..n_bulk + mesh.n_boundary() } else { 0..n_bulk };
+    let in_mask = |e: usize| {
+        let tag = mesh.element(ElemId(e as u32)).tag;
+        if bc_mask {
+            model.bc_of_tag(tag).is_some_and(|b| flag(&model.boundary_conditions[b - 1]))
+        } else if bf_mask {
+            model
+                .body_of_tag(tag)
+                .and_then(|b| model.bodies[b - 1].integer("body force"))
+                .and_then(|k| model.body_forces.get((k as usize).wrapping_sub(1)))
+                .is_some_and(flag)
+        } else {
+            true
+        }
+    };
+    let elems: Vec<usize> = range.filter(|&e| in_mask(e)).collect();
     let mut dim = 0;
-    for e in 0..n_bulk {
+    for &e in &elems {
         let fam = mesh.element(ElemId(e as u32)).etype.family();
         if fam <= 2 {
             continue;
@@ -248,17 +399,15 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
         dim = b[0] as usize;
     }
     ctx.info(CALLER, &format!("Leading element dimension is {dim}"), 4);
-    if dim == 3 {
-        return Err(unsupported("3D meshes (isosurfaces)"));
-    }
-    if dim != 2 {
+    if dim != 2 && dim != 3 {
         ctx.log.warn("IsoSurfaceSolver", "Isosurface mesh can be created only for 2D or 3D");
-        return Ok(None);
+        return Ok(Built::Released);
     }
 
-    // The temporal triangle mesh of the crossed elements.
-    let mut tris: Vec<[u32; 3]> = Vec::new();
-    for e in 0..n_bulk {
+    // The temporal simplex mesh of the crossed elements: each element split
+    // by its family's map (TetraToTetraMap ... QuadToTriangleMap).
+    let mut simplices: Vec<Vec<u32>> = Vec::new();
+    for &e in &elems {
         let el = mesh.element(ElemId(e as u32));
         let n = el.etype.n_nodes();
         let nodes = &el.nodes[..n];
@@ -282,44 +431,52 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
         if !crossed {
             continue;
         }
-        let map: &[[usize; 3]] = match el.etype.family() {
-            3 => &[[0, 1, 2]],
-            4 => &[[0, 1, 2], [0, 2, 3]],
-            f => return Err(unsupported(&format!("bulk elements of family {f}"))),
+        let map: &[&[usize]] = match (dim, el.etype.family()) {
+            (2, 3) => &[&[0, 1, 2]],
+            (2, 4) => &[&[0, 1, 2], &[0, 2, 3]],
+            (3, 5) => &[&[0, 1, 2, 3]],
+            (3, 6) => &[&[2, 4, 3, 0], &[2, 4, 1, 0]],
+            (3, 7) => &[&[4, 3, 2, 0], &[4, 2, 1, 0], &[4, 5, 3, 2]],
+            (3, 8) => &[&[0, 1, 3, 4], &[5, 6, 1, 4], &[2, 3, 1, 6], &[7, 6, 4, 3], &[1, 3, 4, 6]],
+            (d, f) => return Err(unsupported(&format!("elements of family {f} in a {d}D isosurface mesh"))),
         };
         for m in map {
-            tris.push([nodes[m[0]], nodes[m[1]], nodes[m[2]]]);
+            simplices.push(m.iter().map(|&k| nodes[k]).collect());
         }
     }
-    let n_new = tris.len();
+    let n_new = simplices.len();
     if n_new == 0 {
         ctx.info(CALLER, "No potential elements found in this partition", 7);
     } else {
         ctx.info(CALLER, &format!("Found {n_new} potential elements"), 4);
     }
 
-    // FindMeshEdges2D: the triangle edges (1,2), (2,3), (3,1), numbered by
-    // first appearance.
+    // FindMeshEdges2D / FindMeshEdges3D: the edges of the simplices
+    // (TriEdgeMap, TetraEdgeMap), numbered by first appearance, each with
+    // the node order of the simplex that first has it.
+    let edge_map: &[(usize, usize)] =
+        if dim == 3 { &[(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)] } else { &[(0, 1), (1, 2), (2, 0)] };
     let mut edge_of: HashMap<(u32, u32), usize> = HashMap::new();
     let mut edges: Vec<(u32, u32)> = Vec::new();
-    let mut tri_edges: Vec<[usize; 3]> = Vec::with_capacity(n_new);
-    for t in &tris {
-        let mut ix = [0usize; 3];
-        for (k, (a, b)) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].into_iter().enumerate() {
+    let mut simplex_edges: Vec<[usize; 6]> = Vec::with_capacity(n_new);
+    for t in &simplices {
+        let mut ix = [0usize; 6];
+        for (k, &(i, j)) in edge_map.iter().enumerate() {
+            let (a, b) = (t[i], t[j]);
             let key = (a.min(b), a.max(b));
             ix[k] = *edge_of.entry(key).or_insert_with(|| {
                 edges.push((a, b));
                 edges.len() - 1
             });
         }
-        tri_edges.push(ix);
+        simplex_edges.push(ix);
     }
     let n_edges = edges.len();
 
     // CreateNodes: a node on each edge a level crosses; `eperm` marks them.
     let mut eperm = vec![0usize; n_edges];
     let mut n_iso_nodes = 0usize;
-    let mut iso = IsoLines::default();
+    let mut iso = IsoLines { dim, ..Default::default() };
     for (lev, &lv) in levels.iter().enumerate() {
         for (i, &(n1, n2)) in edges.iter().enumerate() {
             let (Some(m1), Some(m2)) = (level.slot(n1), level.slot(n2)) else { continue };
@@ -337,52 +494,44 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             let t = (t1 / (t2 - t1)).abs();
             let (x1, x2) = (mesh.coord(n1), mesh.coord(n2));
             iso.nodes.push(std::array::from_fn(|a| (1.0 - t) * x1[a] + t * x2[a]));
-            // `IsoEdge`, `IsoLevel` and `InvPerm` of the node.
+            // `IsoEdge`, `IsoLevel`, `InvPerm` and `Interpolant` of the node.
             iso.edge.push(i);
             iso.level.push(lev + 1);
             iso.parents.push((n1, n2));
+            iso.t.push(t);
         }
     }
 
-    // CreateSurfaces: CreateLineFromTriangle per level.
+    // CreateSurfaces: CreateLineFromTriangle / CreateSurfaceFromTetra per
+    // level, each element with its level as `BodyId`.
     let mut n_surf = 0usize;
     if n_iso_nodes > 0 {
-        for &lv in &levels {
-            for (t, ix) in tris.iter().zip(&tri_edges) {
-                let mut f = [0.0; 3];
-                for k in 0..3 {
-                    f[k] = level.slot(t[k]).map_or(0.0, |s| level.value(s)) - lv;
-                }
-                let idx = [eperm[ix[0]], eperm[ix[1]], eperm[ix[2]]];
-                let (s1, s2, s3) = (f[0] > 0.0, f[1] > 0.0, f[2] > 0.0);
-                let s = s1 as u8 + s2 as u8 + s3 as u8;
-                if s == 0 || s == 3 {
-                    continue;
-                }
-                let line = if s == 1 {
-                    if s1 {
-                        [idx[0], idx[2]]
-                    } else if s2 {
-                        [idx[0], idx[1]]
-                    } else {
-                        [idx[1], idx[2]]
+        for (lev, &lv) in levels.iter().enumerate() {
+            for (t, ix) in simplices.iter().zip(&simplex_edges) {
+                let f: Vec<f64> = t.iter().map(|&k| level.slot(k).map_or(0.0, |s| level.value(s)) - lv).collect();
+                let idx: [usize; 6] = std::array::from_fn(|k| eperm[ix[k]]);
+                if dim == 2 {
+                    let Some(line) = line_from_triangle(&f, &idx) else { continue };
+                    if line.iter().all(|&j| j > 0) {
+                        n_surf += 1;
+                        iso.lines.push(line);
+                        iso.elem_level.push(lev + 1);
                     }
-                } else if !s1 {
-                    [idx[0], idx[2]]
-                } else if !s2 {
-                    [idx[0], idx[1]]
                 } else {
-                    [idx[1], idx[2]]
-                };
-                if line.iter().all(|&j| j > 0) {
-                    n_surf += 1;
-                    iso.lines.push(line);
+                    for mut tri in surface_from_tetra(&f, &idx) {
+                        if tri.iter().all(|&j| j > 0) {
+                            n_surf += 1;
+                            orient_iso_triangle(mesh, t, &f, &iso.nodes, &mut tri);
+                            iso.tris.push(tri);
+                            iso.elem_level.push(lev + 1);
+                        }
+                    }
                 }
             }
         }
     }
     iso.edges = edges;
-    Ok(Some((
+    Ok(Built::Made(
         [
             mesh.n_nodes() as i64,
             n_bulk as i64,
@@ -391,21 +540,125 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             n_iso_nodes as i64,
             n_surf as i64,
         ],
-        iso,
-    )))
+        Box::new(iso),
+    ))
 }
 
-/// The isoline mesh: its nodes and its line elements (1-based nodes), with
-/// what a partitioned run needs of the temporal mesh: its edges (parent
-/// nodes), and the edge, 1-based level and parent nodes of each isoline node.
-#[derive(Default)]
+/// `CreateLineFromTriangle` (Isosurface.F90:1653): the segment of a
+/// triangle with level values `f`, from the nodes on its edges `idx`.
+fn line_from_triangle(f: &[f64], idx: &[usize; 6]) -> Option<[usize; 2]> {
+    let (s1, s2, s3) = (f[0] > 0.0, f[1] > 0.0, f[2] > 0.0);
+    let s = s1 as u8 + s2 as u8 + s3 as u8;
+    if s == 0 || s == 3 {
+        return None;
+    }
+    Some(if s == 1 {
+        if s1 {
+            [idx[0], idx[2]]
+        } else if s2 {
+            [idx[0], idx[1]]
+        } else {
+            [idx[1], idx[2]]
+        }
+    } else if !s1 {
+        [idx[0], idx[2]]
+    } else if !s2 {
+        [idx[0], idx[1]]
+    } else {
+        [idx[1], idx[2]]
+    })
+}
+
+/// `CreateSurfaceFromTetra` (Isosurface.F90:1571): the triangles of a
+/// tetrahedron with level values `f`, from the nodes on its edges `idx`
+/// (TetraEdgeMap order).
+fn surface_from_tetra(f: &[f64], idx: &[usize; 6]) -> Vec<[usize; 3]> {
+    let s: [bool; 4] = std::array::from_fn(|k| f[k] > 0.0);
+    let n = s.iter().filter(|&&b| b).count();
+    let i = |k: usize| idx[k - 1];
+    match n {
+        1 | 3 => {
+            // The lone node: the one positive of one, negative of three.
+            let lone = |k: usize| (n == 1 && s[k]) || (n == 3 && !s[k]);
+            if lone(0) {
+                vec![[i(1), i(3), i(4)]]
+            } else if lone(1) {
+                vec![[i(1), i(2), i(5)]]
+            } else if lone(2) {
+                vec![[i(2), i(3), i(6)]]
+            } else if lone(3) {
+                vec![[i(4), i(5), i(6)]]
+            } else {
+                Vec::new()
+            }
+        }
+        2 => {
+            if s[0] == s[1] {
+                vec![[i(3), i(2), i(5)], [i(3), i(5), i(4)]]
+            } else if s[0] == s[2] {
+                vec![[i(1), i(2), i(6)], [i(1), i(6), i(4)]]
+            } else if s[0] == s[3] {
+                vec![[i(1), i(5), i(6)], [i(1), i(6), i(3)]]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `OrientIsoTriangle` (Isosurface.F90:1523): the triangle turned to
+/// point up the gradient of the level function, from the side of the
+/// tetrahedron `tet` where it is at most the level to where it is above.
+fn orient_iso_triangle(mesh: &dyn MeshView, tet: &[u32], f: &[f64], nodes: &[[f64; 3]], tri: &mut [usize; 3]) {
+    let p: [[f64; 3]; 3] = std::array::from_fn(|i| nodes[tri[i] - 1]);
+    let u: [f64; 3] = std::array::from_fn(|a| p[1][a] - p[0][a]);
+    let v: [f64; 3] = std::array::from_fn(|a| p[2][a] - p[0][a]);
+    let nor = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let (mut xp, mut xm, mut np, mut nm) = ([0.0f64; 3], [0.0f64; 3], 0usize, 0usize);
+    for (i, &ni) in tet.iter().enumerate() {
+        let c = mesh.coord(ni);
+        if f[i] > 0.0 {
+            np += 1;
+            for a in 0..3 {
+                xp[a] += c[a];
+            }
+        } else {
+            nm += 1;
+            for a in 0..3 {
+                xm[a] += c[a];
+            }
+        }
+    }
+    if np == 0 || nm == 0 {
+        return;
+    }
+    let mut s = 0.0;
+    for a in 0..3 {
+        s += nor[a] * (xp[a] / np as f64 - xm[a] / nm as f64);
+    }
+    if s < 0.0 {
+        tri.swap(1, 2);
+    }
+}
+
+/// The isosurface mesh: its nodes and its line (2D) or triangle (3D)
+/// elements (1-based nodes) with their levels (`BodyId`), and what a
+/// partitioned run and the remapping need of the temporal mesh: its edges
+/// (parent nodes), and the edge, 1-based level, parent nodes (`InvPerm`)
+/// and position `t` along them (`Interpolant`) of each isosurface node.
+#[derive(Clone, Default)]
 struct IsoLines {
+    dim: usize,
     nodes: Vec<[f64; 3]>,
     lines: Vec<[usize; 2]>,
+    tris: Vec<[usize; 3]>,
+    elem_level: Vec<usize>,
     edges: Vec<(u32, u32)>,
     edge: Vec<usize>,
     level: Vec<usize>,
     parents: Vec<(u32, u32)>,
+    t: Vec<f64>,
 }
 
 /// The six sizes summed over the partitions (`MPI_ALLREDUCE`, `MPI_SUM`).
@@ -695,4 +948,149 @@ fn save_gmsh_geo(ctx: &mut SolverCtx<'_>, p: &ParamMap, iso: &IsoLines) -> Resul
     }
     ctx.info(CALLER, &format!("Wrote geo file: {filename}"), 6);
     Ok(())
+}
+
+/// `NormalVector( Element, Nodes )` of a linear triangle, at its centre:
+/// the unit normal from the surface derivatives of the basis
+/// (`dN/du = [-1,1,0]`, `dN/dv = [-1,0,1]`).
+fn triangle_normal(x: &[[f64; 3]; 3]) -> [f64; 3] {
+    const DL: [[f64; 2]; 3] = [[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]];
+    let dot = |k: usize, c: usize| {
+        let mut s = 0.0;
+        for i in 0..3 {
+            s += DL[i][k] * x[i][c];
+        }
+        s
+    };
+    let (dxdu, dydu, dzdu) = (dot(0, 0), dot(0, 1), dot(0, 2));
+    let (dxdv, dydv, dzdv) = (dot(1, 0), dot(1, 1), dot(1, 2));
+    let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+    let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+    let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+    let det = 1.0 / (auu * avv - auv * auv).sqrt();
+    [(dydu * dzdv - dydv * dzdu) * det, (dxdv * dzdu - dxdu * dzdv) * det, (dxdu * dydv - dxdv * dydu) * det]
+}
+
+/// `SaveSTLSurface(IsoMesh, Params, KeepOrientation = .TRUE.)`
+/// (SaveUtils.F90:1439-1700), the whole-mesh form: a facet per triangle,
+/// its vote the normal against the element centre (`MeshCenter` is zero
+/// by then), the facets of all partitions gathered on partition 0 in
+/// partition order, which winds each patch consistently without turning
+/// it (`OrientFacets` with `KeepDir`) and writes `STL Filename` (default
+/// `mesh.stl`). An isoline has no facets. `Reference Values` only add
+/// `This Values` to the section, which nothing here reads. Collective.
+fn save_stl(ctx: &mut SolverCtx<'_>, p: &ParamMap, iso: &IsoLines) -> Result<(), SolverError> {
+    const STL: &str = "SaveSTLSurface";
+    let filename = p.string("stl filename").unwrap_or("mesh.stl").trim().to_string();
+    ctx.info(STL, &format!("Writing the surface mesh to STL file: {filename}"), 4);
+    let mut mine: Vec<f64> = Vec::with_capacity(13 * iso.tris.len());
+    for tri in &iso.tris {
+        let x: [[f64; 3]; 3] = std::array::from_fn(|i| iso.nodes[tri[i] - 1]);
+        let c: [f64; 3] = std::array::from_fn(|a| {
+            let mut s = 0.0;
+            for xi in &x {
+                s += xi[a];
+            }
+            s / 3.0
+        });
+        let nrm = triangle_normal(&x);
+        let mut vote = 0.0;
+        for a in 0..3 {
+            vote += nrm[a] * c[a];
+        }
+        mine.extend_from_slice(&nrm);
+        for xi in &x {
+            mine.extend_from_slice(xi);
+        }
+        mine.push(vote);
+    }
+    let mut elem_cnt = [iso.tris.len() as f64];
+    let parallel = ctx.comm.size() > 1;
+    let all = if parallel { gather(ctx, &mine)?.concat() } else { mine };
+    if parallel {
+        ctx.comm.sum_f64(&mut elem_cnt);
+    }
+    if ctx.comm.rank() != 0 {
+        return Ok(());
+    }
+    let mut facets: Vec<Facet> = all.as_chunks::<13>().0.to_vec();
+    let mut out = String::new();
+    let mut rev = 0;
+    if !facets.is_empty() {
+        let o = orient_facets(&mut facets, true);
+        rev = o.rev;
+        ctx.info(STL, &format!("Surface body has {} connected patch(es)", o.comp), 8);
+        if o.bad_in > 0 {
+            ctx.info(STL, &format!("Aligned {} inconsistently wound edges", o.bad_in), 8);
+        }
+        if o.bad > 0 {
+            ctx.log.warn(STL, &format!("Could not orient {} edges consistently, the surface may be non-orientable!", o.bad));
+        }
+        write_solid(&mut out, "body", &facets);
+    }
+    std::fs::write(&filename, out).map_err(|e| SolverError::fatal(STL, format!("Could not open file: {filename}: {e}")))?;
+    ctx.info(STL, &format!("Number of triangular elements in STL file: {}", elem_cnt[0] as i64), 4);
+    ctx.info(STL, &format!("Number of element with reversed normal: {rev}"), 4);
+    ctx.info(STL, "Finished writing the STL file!", 4);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{ElementRef, ElementType};
+
+    /// The unit tetrahedron's nodes only.
+    struct Nodes([[f64; 3]; 4]);
+
+    impl MeshView for Nodes {
+        fn dim(&self) -> usize {
+            3
+        }
+        fn n_nodes(&self) -> usize {
+            4
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            self.0[node as usize]
+        }
+        fn n_bulk(&self) -> usize {
+            0
+        }
+        fn n_boundary(&self) -> usize {
+            0
+        }
+        fn element(&self, _e: ElemId) -> ElementRef<'_> {
+            ElementRef { etype: ElementType(504), nodes: &[], tag: 1, parents: [None, None] }
+        }
+    }
+
+    #[test]
+    fn tetra_cuts_follow_the_sign_pattern() {
+        let idx = [1, 2, 3, 4, 5, 6];
+        // One node above: the triangle of its three edges (1,2), (3,1), (1,4).
+        assert_eq!(surface_from_tetra(&[1.0, -1.0, -1.0, -1.0], &idx), vec![[1, 3, 4]]);
+        // Three above: the lone one below, node 4, its edges (1,4), (2,4), (3,4).
+        assert_eq!(surface_from_tetra(&[1.0, 1.0, 1.0, -1.0], &idx), vec![[4, 5, 6]]);
+        // Two and two: a quadrilateral in two triangles.
+        assert_eq!(surface_from_tetra(&[1.0, 1.0, -1.0, -1.0], &idx), vec![[3, 2, 5], [3, 5, 4]]);
+        assert!(surface_from_tetra(&[1.0; 4], &idx).is_empty());
+        assert!(surface_from_tetra(&[-1.0; 4], &idx).is_empty());
+    }
+
+    #[test]
+    fn iso_triangle_points_up_the_gradient() {
+        let mesh = Nodes([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        // The level function is above the level at node 1 only: the
+        // triangle cutting the edges from it faces node 1, the origin.
+        let nodes = [[0.5, 0.0, 0.0], [9.0, 9.0, 9.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]];
+        let mut tri = [1, 3, 4];
+        orient_iso_triangle(&mesh, &[0, 1, 2, 3], &[1.0, -1.0, -1.0, -1.0], &nodes, &mut tri);
+        assert_eq!(tri, [1, 4, 3]);
+        let x = [nodes[0], nodes[3], nodes[2]];
+        let n = triangle_normal(&x);
+        assert!(n.iter().all(|&c| c < 0.0));
+        // Already that way round: left alone.
+        orient_iso_triangle(&mesh, &[0, 1, 2, 3], &[1.0, -1.0, -1.0, -1.0], &nodes, &mut tri);
+        assert_eq!(tri, [1, 4, 3]);
+    }
 }
