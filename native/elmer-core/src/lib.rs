@@ -22,7 +22,7 @@ pub use fe::{BasisEval, ElementBasis, QuadPoint, Quadrature};
 pub use field::{FieldKind, FieldRef, FieldSource, NO_DOF};
 pub use linalg::{
     DirectSolver, IdentityPrecond, IterativeSolver, LinalgError, LinearOperator, Preconditioner,
-    SolveStats, SolveStatus,
+    PreconditionerMut, SharedPrecond, SolveStats, SolveStatus,
 };
 pub use local::{GlobalAssembler, LocalSystem};
 pub use log::{Logger, NullLogger};
