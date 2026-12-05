@@ -173,6 +173,14 @@ impl ScalarsWriter {
         self
     }
 
+    /// The rows go to `path` instead, the names file staying where
+    /// [`new`](Self::new) put it: a partition's `<file>.<rank>` of a
+    /// parallel run without `Parallel Reduce` (SaveScalars.F90:1364-1371).
+    pub fn with_rows_path(mut self, path: &Path) -> Self {
+        self.path = path.to_path_buf();
+        self
+    }
+
     /// Write `<file>.names` for `names` now.
     pub fn write_names(&mut self, names: &[String]) -> Result<()> {
         std::fs::write(

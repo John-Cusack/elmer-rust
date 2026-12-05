@@ -1019,17 +1019,31 @@ impl Solver for CalcFields {
 
         // `Calculate Energy Functional`: x . (A x) of the primary system.
         if sp.logical("calculate energy functional") == Some(true) {
-            if ctx.comm.size() > 1 {
-                return Err(SolverError::Unsupported(format!("{CALC_CALLER}: the Energy Functional in parallel")));
-            }
+            let parallel = ctx.comm.size() > 1;
             let xx = ctx.sim.vars.by_id(pvar).values.to_vec();
             let sys = ctx.sim.slots[pix].system.as_ref().ok_or_else(|| SolverError::fatal(CALC_CALLER, "the primary solver has no matrix"))?;
-            let mut tv = vec![0.0; sys.matrix.nrows];
-            elmer_core::LinearOperator::apply(&sys.matrix, &xx[..sys.matrix.ncols], &mut tv);
+            // VectorHelmholtz.F90:1813-1833: in parallel the split matrix's
+            // product (ParallelInitSolve, ParallelMatrixVector) on the rows
+            // this rank owns, zero on the others (which the owner test
+            // skips), the sums reduced over the ranks.
+            let tv = if parallel {
+                let mv = ctx.sim.backends.matvec.as_ref().filter(|_| sys.matrix.nrows == xx.len()).ok_or_else(|| {
+                    SolverError::Unsupported(format!("{CALC_CALLER}: the Energy Functional in parallel without the split product"))
+                })?;
+                mv.owned_residual(&sys.matrix, &xx, &vec![0.0; xx.len()])?
+            } else {
+                let mut tv = vec![0.0; sys.matrix.nrows];
+                elmer_core::LinearOperator::apply(&sys.matrix, &xx[..sys.matrix.ncols], &mut tv);
+                tv
+            };
             let (mut re, mut im) = (0.0, 0.0);
             for i in 0..xx.len() / 2 {
                 re = re + xx[2 * i] * tv[2 * i] - xx[2 * i + 1] * tv[2 * i + 1];
                 im = im + xx[2 * i] * tv[2 * i + 1] + xx[2 * i + 1] * tv[2 * i];
+            }
+            if let (true, Some(mv)) = (parallel, ctx.sim.backends.matvec.as_ref()) {
+                re = mv.reduce_sum(re)?;
+                im = mv.reduce_sum(im)?;
             }
             ctx.info(CALC_CALLER, &format!("Energy Functional value: {re} {im}"), 4);
             let sim = &mut ctx.sim.model.simulation;
