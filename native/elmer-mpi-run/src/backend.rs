@@ -183,7 +183,14 @@ impl AssemblyBackend for ParAssembly {
                 m => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel"))),
             };
         // ScaleLinearSystem(ApplyScaling=.FALSE.) before any row changes.
-        let s = if diag_scaled { Some(summed_diagonal_scaling(ex, &layout, a)) } else { None };
+        // Its complex branch once `A % COMPLEX` is set (MatrixScaling.F90:
+        // 138-182; elmer_solver::assembly::MATRIX_COMPLEX).
+        let complex = params.logical(elmer_solver::assembly::MATRIX_COMPLEX) == Some(true);
+        let s = match (diag_scaled, complex) {
+            (false, _) => None,
+            (true, false) => Some(summed_diagonal_scaling(ex, &layout, a)),
+            (true, true) => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
+        };
 
         let mode = elmer_assembly::DirichletMode {
             symmetric: params.logical("linear system symmetric").unwrap_or(false),
@@ -234,6 +241,39 @@ pub(crate) fn summed_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: 
         layout.sum_shared(ex, &mut d);
     }
     d.iter().map(|&di| if di.abs() > tiny { 1.0 / di.abs().sqrt() } else { 1.0 }).collect()
+}
+
+/// The complex branch of `ScaleLinearSystem`'s diagonal factors
+/// (MatrixScaling.F90:138-182): `Diag(2k-1)` and `Diag(2k)` are the
+/// diagonal entry of row `2k-1` and the entry after it, summed over the
+/// ranks holding the dof (`ParallelSumVector`), and both rows take
+/// `1/SQRT(ABS(CMPLX(Diag(2k-1), -Diag(2k))))` (1 at most `TINY`).
+/// Collective. Refuses what [`elmer_assembly::apply_dirichlet`] refuses: an
+/// odd row count, a diagonal entry ending its row.
+pub(crate) fn summed_complex_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Result<Vec<f64>, SolverError> {
+    let tiny = f64::MIN_POSITIVE;
+    let n = a.nrows;
+    if n % 2 != 0 {
+        return Err(SolverError::Unsupported(format!("complex diagonal scaling of a matrix with an odd number of rows ({n})")));
+    }
+    let mut d = vec![0.0; n];
+    for i in (0..n).step_by(2) {
+        if let Some(j) = (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i) {
+            if j + 1 >= a.row_ptr[i + 1] {
+                return Err(SolverError::Unsupported(format!("complex diagonal scaling: row {i} has no entry after its diagonal")));
+            }
+            d[i] = a.values[j];
+            d[i + 1] = a.values[j + 1];
+        }
+    }
+    layout.sum_shared(ex, &mut d);
+    for i in (0..n).step_by(2) {
+        let s = d[i].hypot(d[i + 1]).sqrt();
+        let v = if s > tiny { 1.0 / s } else { 1.0 };
+        d[i] = v;
+        d[i + 1] = v;
+    }
+    Ok(d)
 }
 
 /// The linear solvers of a partitioned run: [`PARALLEL_METHODS`] and

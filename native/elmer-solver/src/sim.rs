@@ -223,6 +223,11 @@ pub struct SolverSlot {
     pub(crate) finished: bool,
     /// `Variable % LinConverged` of the last linear solve.
     pub(crate) lin_converged: bool,
+    /// `Solver % Matrix % COMPLEX`: `.FALSE.` (the `Matrix_t` default)
+    /// until `SolveLinearSystem` sets it from `Linear System Complex`
+    /// ([`SolverSlot::note_solve_linear_system`]). It picks the diagonal
+    /// the Dirichlet rows are scaled by ([`SolverSlot::dirichlet_params`]).
+    pub matrix_complex: bool,
     /// The coarser meshes of geometric multigrid, coarsest first
     /// ([`Simulation::set_multigrid_meshes`]).
     pub(crate) mg_meshes: Option<Vec<Box<dyn MeshView>>>,
@@ -262,6 +267,24 @@ pub struct SolverSlot {
 }
 
 impl SolverSlot {
+    /// What `SolveLinearSystem` does to `A % COMPLEX` of the solver's matrix
+    /// (SolveCore.F90:1254-1261): `Linear System Skip Complex` clears it,
+    /// else a given `Linear System Complex` sets it to its value.
+    pub fn note_solve_linear_system(&mut self) {
+        if self.params.logical("linear system skip complex") == Some(true) {
+            self.matrix_complex = false;
+        } else if let Some(c) = self.params.logical("linear system complex") {
+            self.matrix_complex = c;
+        }
+    }
+
+    /// The solver section as `EnforceDirichletConditions` reads it for the
+    /// solver's own matrix, carrying its `A % COMPLEX`
+    /// ([`crate::assembly::with_matrix_complex`]).
+    pub fn dirichlet_params(&self) -> std::borrow::Cow<'_, ParamMap> {
+        crate::assembly::with_matrix_complex(&self.params, self.matrix_complex)
+    }
+
     /// The solver's non-nodal dofs (`None` for a nodal solver): what
     /// `Var % Solver` gives `EvaluateVariableAtGivenPoint`.
     pub fn solver_dofs(&self) -> Option<&dyn crate::SolverDofs> {
@@ -303,6 +326,7 @@ impl SolverSlot {
             started: false,
             finished: false,
             lin_converged: true,
+            matrix_complex: false,
             mg_meshes: None,
             cmodes: None,
             lumped: None,
