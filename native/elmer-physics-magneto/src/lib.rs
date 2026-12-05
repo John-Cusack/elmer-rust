@@ -43,6 +43,7 @@ pub mod emwave;
 pub mod error;
 pub mod fourierloss;
 pub mod harmonic;
+pub mod harmonic_signals;
 pub(crate) mod jfix;
 pub mod helmholtz_bem;
 pub mod poisson_bem;

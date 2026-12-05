@@ -67,7 +67,7 @@ fn interp(basis: &[f64], c: &[f64]) -> f64 {
     s
 }
 
-fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+pub(crate) fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let mut s = 0.0;
     for i in 0..3 {
         s += a[i] * b[i];
@@ -75,7 +75,7 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     s
 }
 
-fn matvec(c: &[[f64; 3]; 3], v: &[f64; 3]) -> [f64; 3] {
+pub(crate) fn matvec(c: &[[f64; 3]; 3], v: &[f64; 3]) -> [f64; 3] {
     let mut r = [0.0; 3];
     for (i, ri) in r.iter_mut().enumerate() {
         let mut s = 0.0;
@@ -268,7 +268,7 @@ pub(crate) fn bulk_matrix_ext(
             None => None,
         };
         let velo = ext.motion.map(|m| m.velocity(basis, xyz));
-        let extra = PointExtra { a_t, jfix_pot, mu, gauge, velo };
+        let extra = PointExtra { a_t, jfix_pot, mu, gauge, velo, coil: None };
         add_bulk_point_ext(&mut loc, basis, &pt.dbasis[..n], &pt.w[..ne], curl, pt.det_j, rule.s[t], np, co, &extra);
     }
     if let Some(jac) = jac {
@@ -349,6 +349,9 @@ pub(crate) struct PointExtra<'a> {
     pub gauge: Option<Gauge>,
     /// `velo`, with `HasVelocity` in steady state.
     pub velo: Option<[f64; 3]>,
+    /// A coil component's element: the `NONCOIL_CONDUCTOR` gate and the
+    /// foil winding's `RotM` (WhitneyAVSolver.F90:2237-2246, 2276).
+    pub coil: Option<&'a CoilTerms<'a>>,
 }
 
 /// `B_ip = MATMUL(Aloc(np+1:nd), RotWBasis(1:nd-np,:))` and `babs =
@@ -451,7 +454,13 @@ pub(crate) fn add_bulk_point_ext(
 ) {
     let ne = w.len();
     let mu = extra.mu.unwrap_or_else(|| interp(basis, &co.nu));
-    let (c, mut l, m) = sources(basis, db, co);
+    let (mut c, mut l, m) = sources(basis, db, co);
+    // A foil winding: C = RotM C RotM^T before the sources (the coil
+    // models have no `Electric Potential` source, so `L` keeps its value).
+    if let Some(r) = extra.coil.and_then(|k| k.rotm) {
+        c = rotate_tensor(&c, r, &basis[..r.len()]);
+    }
+    let constraint_active = extra.coil.is_none_or(|k| k.constraint_active);
     if let Some(pot) = extra.jfix_pot {
         let mut g = [0.0; 3];
         for (k, gk) in g.iter_mut().enumerate() {
@@ -465,7 +474,7 @@ pub(crate) fn add_bulk_point_ext(
     }
     // Conductor: <C grad V, grad v> and <C grad V, eta>.
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-    if csum > elmer_sparse::AEPS {
+    if constraint_active && csum > elmer_sparse::AEPS {
         for p in 0..np {
             for q in 0..np {
                 loc.add(p, q, dot(&matvec(&c, &db[q]), &db[p]) * det_j * s);
@@ -541,6 +550,7 @@ pub(crate) fn add_mass_point(
     s: f64,
     np: usize,
     co: &BulkCoeffs,
+    coil: Option<&CoilTerms<'_>>,
 ) {
     let n = basis.len();
     let ne = w.len();
@@ -554,13 +564,20 @@ pub(crate) fn add_mass_point(
             *cij = v;
         }
     }
+    if let Some(r) = coil.and_then(|k| k.rotm) {
+        c = rotate_tensor(&c, r, &basis[..r.len()]);
+    }
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-    if csum > elmer_sparse::AEPS {
+    if coil.is_none_or(|k| k.constraint_active) && csum > elmer_sparse::AEPS {
         for p in 0..np {
             for (j, wj) in w.iter().enumerate() {
                 mass[p * nd + np + j] += dot(&matvec(&c, wj), &db[p]) * det_j * s;
             }
         }
+    }
+    // `<C A, eta>` is not used in a stranded coil.
+    if coil.is_some_and(|k| k.stranded) {
+        return;
     }
     for i in 0..ne {
         for j in 0..ne {
