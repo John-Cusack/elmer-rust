@@ -12,10 +12,14 @@
 //! `StabilizationMK`, NavierStokesCylindrical.F90:229-552, 755-776,
 //! 852-858), Stokes and Navier-Stokes with Picard or Newton linearization,
 //! the `Gradp Discretization` variant, body forces, mesh velocity, the
-//! Lorentz force (:340-374); and [`ns_condensate`] (`NSCondensate`,
-//! MatrixAssembly.F90:777). The legacy-bubble and P2/P1 formulations,
-//! compressible and pseudo-compressible models, porous drag and potential
-//! forces are refused by the solver.
+//! Lorentz force (:340-374), the mass matrix of a transient run (:571-576,
+//! 750, 780-791), artificial compressibility (`PseudoCompressible`,
+//! :310-313, 738-740, 833-835); and [`ns_condensate`] (`NSCondensate`,
+//! MatrixAssembly.F90:777); and [`cylindric_boundary_local`]
+//! (`NavierStokesCylindricalBoundary`, :903-1124). The legacy-bubble and
+//! P2/P1 formulations,
+//! compressible models, porous drag and potential forces are refused by the
+//! solver.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, QuadPoint};
 use elmer_fe::{CoordinateKind, CoordinateSystem};
@@ -53,6 +57,20 @@ pub struct CylindricBulkInput<'a> {
     pub stab: Option<StabParams>,
     /// `MagneticForce`: the nodal data of `LorentzForce`.
     pub lorentz: Option<LorentzNodal<'a>>,
+    /// Assemble `MassMatrix` too (a transient run).
+    pub want_mass: bool,
+    /// `PseudoCompressible`: the nodal pressure and compressibility.
+    pub pseudo: Option<PseudoCompressible<'a>>,
+}
+
+/// Artificial compressibility (`Compressibility Model = Artificial
+/// Compressible`): the continuity equation gets `Compress (p - P)` with
+/// `Compress = Density * NodalCompressibility` at the point and `P` the
+/// `NodalPressure` FlowSolve passes (its PseudoPressure, or the material's
+/// `Artificial Pressure`).
+pub struct PseudoCompressible<'a> {
+    pub pressure: &'a [f64],
+    pub compressibility: &'a [f64],
 }
 
 /// The local stiffness matrix and force vector of one bulk element,
@@ -98,8 +116,15 @@ pub fn cylindric_bulk_local(
     out.stiff.resize(nd * nd, 0.0);
     out.force.clear();
     out.force.resize(nd, 0.0);
-    out.mass = None;
+    out.mass = inp.want_mass.then(|| vec![0.0; nd * nd]);
     out.damp = None;
+    if let Some(ps) = &inp.pseudo {
+        for (what, got) in [("pressure", ps.pressure.len()), ("compressibility", ps.compressibility.len())] {
+            if got != n {
+                return Err(FlowError::NodalLength { what, expected: n, got });
+            }
+        }
+    }
     let kind = if inp.swirl { CoordinateKind::CylindricSymmetric } else { CoordinateKind::AxisSymmetric };
     let csys = CoordinateSystem { kind, dim: 2 };
     let mut be = BasisEval::default();
@@ -139,6 +164,11 @@ pub fn cylindric_bulk_local(
         let s = ci.sqrt_metric * be.det_j * qp.weight;
 
         let density = sum_n(&|k| inp.density[k] * phi[k]);
+        // :310-313: the point's pressure and `Compress`.
+        let (pressure, compress) = match &inp.pseudo {
+            Some(ps) => (sum_n(&|k| ps.pressure[k] * phi[k]), density * sum_n(&|k| ps.compressibility[k] * phi[k])),
+            None => (0.0, 0.0),
+        };
         let mu = |k: usize, i: usize| inp.mesh_velocity.map_or(0.0, |m| m[k][i]);
         let mut velo = [0.0; 3];
         for (i, v) in velo.iter_mut().enumerate().take(if inp.swirl { 3 } else { 2 }) {
@@ -193,6 +223,11 @@ pub fn cylindric_bulk_local(
                 let (bp, bq) = (phi[p], phi[q]);
                 let (dp, dq) = (dphi[p], dphi[q]);
                 let base_p = bp;
+                // Mass(i,i) = Density Basis(q) Basis(p), i = 1..DIM (3).
+                let mut mass = [[0.0f64; 4]; 4];
+                for (i, row) in mass.iter_mut().enumerate().take(3) {
+                    row[i] = density * bq * bp;
+                }
                 let mut a = [[0.0f64; 4]; 4];
                 // Diffusive terms.
                 for i in 0..3 {
@@ -255,11 +290,16 @@ pub fn cylindric_bulk_local(
                         a[3][0] += symb(1, 3, 3) * bq * base_p;
                     }
                 }
+                // Artificial compressibility (:738-740).
+                if inp.pseudo.is_some() {
+                    a[3][3] += compress * bq * bp;
+                }
                 // Stabilization (:755-776); `Mass` only matters transient.
                 if let Some(st) = &stab {
                     let (tau, delta) = (st.tau, st.delta);
                     for i in 1..=3 {
                         for j in 1..=4 {
+                            mass[j - 1][i - 1] += tau * density * bq * st.sw[p][i - 1][j - 1];
                             for k in 1..=4 {
                                 a[j - 1][k - 1] += tau * st.su[q][i - 1][k - 1] * st.sw[p][i - 1][j - 1];
                             }
@@ -279,6 +319,13 @@ pub fn cylindric_bulk_local(
                 for (i, &ri) in imap.iter().enumerate() {
                     for (j, &cj) in imap.iter().enumerate() {
                         out.stiff[(k_out * p + i) * nd + k_out * q + j] += s * a[ri][cj];
+                    }
+                }
+                if let Some(m) = out.mass.as_mut() {
+                    for (i, &ri) in imap.iter().enumerate() {
+                        for (j, &cj) in imap.iter().enumerate() {
+                            m[(k_out * p + i) * nd + k_out * q + j] += s * mass[ri][cj];
+                        }
                     }
                 }
             }
@@ -303,8 +350,16 @@ pub fn cylindric_bulk_local(
         match &stab {
             None => {
                 for p in 0..nbasis {
+                    let mut load = [0.0; 4];
+                    for (l, &f) in load.iter_mut().zip(&force) {
+                        *l = density * f * phi[p];
+                    }
+                    // :833-835.
+                    if inp.pseudo.is_some() {
+                        load[3] += pressure * phi[p] * compress;
+                    }
                     for (i, &ri) in imap.iter().enumerate() {
-                        out.force[k_out * p + i] += s * (density * force[ri] * phi[p]);
+                        out.force[k_out * p + i] += s * load[ri];
                     }
                 }
             }
@@ -314,6 +369,9 @@ pub fn cylindric_bulk_local(
                     let mut load = [0.0; 4];
                     for (l, &f) in load.iter_mut().zip(&force) {
                         *l += density * f * phi[p];
+                    }
+                    if inp.pseudo.is_some() {
+                        load[3] += pressure * phi[p] * compress;
                     }
                     for i in 0..3 {
                         for (j, l) in load.iter_mut().enumerate() {
@@ -334,6 +392,10 @@ pub fn cylindric_bulk_local(
         for j in 0..nd {
             out.stiff[k * nd + j] = 0.0;
             out.stiff[j * nd + k] = 0.0;
+            if let Some(m) = out.mass.as_mut() {
+                m[k * nd + j] = 0.0;
+                m[j * nd + k] = 0.0;
+            }
         }
         out.force[k] = 0.0;
         out.stiff[k * nd + k] = 1.0;
@@ -568,5 +630,154 @@ pub fn ns_condensate(n: usize, nb: usize, dim: usize, local: &mut LocalSystem) -
     local.force = force;
     local.mass = None;
     local.damp = None;
+    Ok(())
+}
+
+/// What `NavierStokesCylindricalBoundary` reads for one boundary element,
+/// at its nodes.
+pub struct CylindricBoundaryInput<'a> {
+    pub etype: ElementType,
+    pub xyz: &'a [[f64; 3]],
+    /// `CylindricSymmetric`: `dim = 3`, four dofs per node; else the
+    /// axisymmetric `dim = 2`, three.
+    pub swirl: bool,
+    /// `Pressure 1..3`: `LoadVector(1:3)`. (`Mass Flux`, `LoadVector(4)`,
+    /// goes to `Force(c)`, which nothing assembles.)
+    pub traction: &'a [[f64; 3]],
+    /// `External Pressure` (or `Normal Pressure`).
+    pub ext_pressure: &'a [f64],
+    /// `Surface Tension Coefficient` (`NodalAlpha`).
+    pub alpha: &'a [f64],
+    /// `NodalBeta`, whose tangential derivative is a force.
+    pub beta: &'a [f64],
+    /// `Slip Coefficient 1..3`.
+    pub slip: &'a [[f64; 3]],
+    pub normal_tangential: bool,
+    /// A point inside the parent element, for `NormalVector(..., .TRUE.)`.
+    pub parent_center: Option<[f64; 3]>,
+}
+
+/// `NavierStokesCylindricalBoundary` (NavierStokesCylindrical.F90:903-
+/// 1124): the traction, normal force, slip and surface tension terms of a
+/// boundary element in `Axi Symmetric` or `Cylindric Symmetric`
+/// coordinates, `s = SqrtMetric detJ w` on `GaussPoints(Element)`. `out`
+/// is `n * c` square (`c = dim + 1`), with no mass matrix.
+pub fn cylindric_boundary_local(
+    basis: &dyn ElementBasis,
+    points: &[QuadPoint],
+    inp: &CylindricBoundaryInput<'_>,
+    out: &mut LocalSystem,
+) -> Result<(), FlowError> {
+    let n = inp.xyz.len();
+    let dim = if inp.swirl { 3 } else { 2 };
+    let c = dim + 1;
+    for (what, got) in [
+        ("traction", inp.traction.len()),
+        ("external pressure", inp.ext_pressure.len()),
+        ("surface tension coefficient", inp.alpha.len()),
+        ("surface tension beta", inp.beta.len()),
+        ("slip coefficient", inp.slip.len()),
+    ] {
+        if got != n {
+            return Err(FlowError::NodalLength { what, expected: n, got });
+        }
+    }
+    if points.is_empty() {
+        return Err(FlowError::NoQuadrature(inp.etype.0));
+    }
+    let nd = n * c;
+    *out = LocalSystem::zeros(nd);
+    let kind = if inp.swirl { CoordinateKind::CylindricSymmetric } else { CoordinateKind::AxisSymmetric };
+    let csys = CoordinateSystem { kind, dim: 2 };
+    let has_slip = inp.slip.iter().any(|v| v[..dim].iter().any(|&x| x != 0.0));
+    let nt = inp.normal_tangential;
+    // The normal enters through the normal force and the n-t directions.
+    let need_normal = nt || inp.ext_pressure.iter().any(|&p| p != 0.0);
+    let parent_center = match (need_normal, inp.parent_center) {
+        (true, None) => {
+            return Err(FlowError::Unsupported(
+                "a normal force on a boundary element with no parent (normal orientation)".into(),
+            ))
+        }
+        (_, pc) => pc,
+    };
+    let mut be = BasisEval::default();
+    for qp in points {
+        basis.eval(inp.etype, inp.xyz, qp.uvw, &mut be).map_err(FlowError::Basis)?;
+        let phi = &be.basis[..n];
+        let dphi = &be.dbasis_dx[..n];
+        let sum_n = |f: &dyn Fn(usize) -> f64| (0..n).fold(0.0, |acc, k| acc + f(k));
+        let x = sum_n(&|k| inp.xyz[k][0] * phi[k]);
+        let y = sum_n(&|k| inp.xyz[k][1] * phi[k]);
+        let z = sum_n(&|k| inp.xyz[k][2] * phi[k]);
+        let ci = csys.info(x, y, z);
+        let s = ci.sqrt_metric * be.det_j * qp.weight;
+        let mut tangent_force = [0.0; 3];
+        for (i, t) in tangent_force.iter_mut().enumerate().take(dim) {
+            *t = sum_n(&|k| inp.beta[k] * dphi[k][i]);
+        }
+        let mut force = [0.0; 3];
+        for (i, f) in force.iter_mut().enumerate().take(dim) {
+            *f += sum_n(&|k| inp.traction[k][i] * phi[k]);
+        }
+        let mut normal = [0.0; 3];
+        let mut vects = [[0.0; 3]; 3];
+        if let Some(pc) = parent_center.filter(|_| need_normal) {
+            normal = crate::boundary::outward_normal(inp.etype, inp.xyz, qp.uvw, pc)?;
+            vects[0] = normal;
+            if inp.etype.family() == 2 {
+                vects[1] = [normal[1], -normal[0], 0.0];
+            } else {
+                let (t1, t2) = crate::boundary::tangent_directions(normal);
+                vects[1] = t1;
+                vects[2] = t2;
+            }
+        }
+        let ext = sum_n(&|k| inp.ext_pressure[k] * phi[k]);
+        if nt {
+            force[0] += ext;
+        } else {
+            for i in 0..dim {
+                force[i] += ext * normal[i];
+            }
+        }
+        let alpha = sum_n(&|k| inp.alpha[k] * phi[k]);
+        if has_slip {
+            for p in 0..n {
+                for q in 0..n {
+                    for i in 0..dim {
+                        let slip = sum_n(&|k| inp.slip[k][i] * phi[k]);
+                        if nt {
+                            let vect = vects[i];
+                            for j in 0..dim {
+                                for k in 0..dim {
+                                    out.stiff[(p * c + j) * nd + q * c + k] +=
+                                        s * slip * phi[q] * phi[p] * vect[j] * vect[k];
+                                }
+                            }
+                        } else {
+                            out.stiff[(p * c + i) * nd + q * c + i] += s * slip * phi[q] * phi[p];
+                        }
+                    }
+                }
+            }
+        }
+        let symb313 = ci.symbols[2][0][2];
+        for q in 0..n {
+            for i in 0..dim {
+                let k = q * c + i;
+                if nt {
+                    for j in 0..dim {
+                        out.force[q * c + j] += s * phi[q] * force[i] * vects[i][j];
+                    }
+                } else {
+                    out.force[k] += s * phi[q] * force[i];
+                }
+                out.force[k] -= s * alpha * dphi[q][i];
+                out.force[k] += s * tangent_force[i] * phi[q];
+            }
+            out.force[q * c] -= s * alpha * phi[q] * symb313;
+        }
+    }
     Ok(())
 }

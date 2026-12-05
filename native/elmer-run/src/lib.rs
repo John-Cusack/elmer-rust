@@ -45,6 +45,7 @@ mod motion;
 mod nodal_size;
 mod elec_force;
 mod fluidic_force;
+mod artery_outlet;
 mod free_surface_reduced;
 mod flow_amr;
 mod gmsh_reader;

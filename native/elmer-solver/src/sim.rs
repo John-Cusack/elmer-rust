@@ -1991,7 +1991,21 @@ impl Simulation {
     /// `PrevValues(:,Order..2)` down by one, then `PrevValues(:,1) = Values`,
     /// with `Order = min(DoneTime, Solver % Order)`. Then the exported
     /// variables with previous values advance (:2816-2843).
+    ///
+    /// A solver of a mesh of its own commits its mesh's variables (`Solver %
+    /// Variable` and `Solver % Mesh % Variables`).
     pub fn initialize_timestep(&mut self, ix: usize) -> Result<(), SolverError> {
+        if self.meshes.is_empty() {
+            return self.initialize_timestep_on(ix);
+        }
+        let prev = self.meshes.active;
+        self.enter_mesh(self.slots[ix].mesh_ix);
+        let r = self.initialize_timestep_on(ix);
+        self.enter_mesh(prev);
+        r
+    }
+
+    fn initialize_timestep_on(&mut self, ix: usize) -> Result<(), SolverError> {
         let slot = &mut self.slots[ix];
         slot.done_time += 1;
         let Some(id) = slot.variable else { return Ok(()) };
@@ -2210,7 +2224,7 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
         if self.meshes.is_empty() {
-            return self.solver_activate_on(ix, dt, transient, mesh, log, comm);
+            return self.solver_activate_on(ix, dt, transient, mesh, mesh, log, comm);
         }
         // A solver of its own mesh (`mesh` is the run's first mesh): that
         // mesh's variables, with the other meshes' fields it reads
@@ -2221,7 +2235,7 @@ impl Simulation {
         self.enter_mesh(m);
         let r = self
             .refresh_mesh_copies_for(mr.get(), mesh, log, Some(ix))
-            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
+            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), mesh, log, comm))
             .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
@@ -2230,6 +2244,8 @@ impl Simulation {
         r
     }
 
+    /// `first` is the run's first mesh, which `mesh` is unless the solver
+    /// has a mesh of its own.
     #[allow(clippy::too_many_arguments)]
     fn solver_activate_on(
         &mut self,
@@ -2237,6 +2253,7 @@ impl Simulation {
         dt: f64,
         transient: bool,
         mesh: &dyn MeshView,
+        first: &dyn MeshView,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2300,7 +2317,7 @@ impl Simulation {
         // every list until it is popped.
         let namespace = if auxiliary { None } else { p.string("namespace").map(str::to_string) };
         let overlay = namespace.as_deref().map(|ns| self.push_namespace(ns, log));
-        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, log, comm);
+        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, first, log, comm);
         if let Some(o) = overlay {
             self.pop_namespace(o);
         }
@@ -2365,6 +2382,7 @@ impl Simulation {
         time_derivative_active: bool,
         auxiliary: bool,
         mesh: &dyn MeshView,
+        first: &dyn MeshView,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2428,11 +2446,9 @@ impl Simulation {
                         comm,
                     )
                 } else {
-                    inst.solve(
-                        &mut SolverCtx::new(self, ix, mesh, log, comm),
-                        dts * dt,
-                        time_derivative_active,
-                    )
+                    let mut ctx = SolverCtx::new(self, ix, mesh, log, comm);
+                    ctx.first = Some(first);
+                    inst.solve(&mut ctx, dts * dt, time_derivative_active)
                 };
                 self.slots[ix].instance = Some(inst);
                 // The `res:` results of user functions the solver evaluated.

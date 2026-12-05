@@ -1477,6 +1477,7 @@ fn run_case_meshes(
         );
     }
     install_statelec_boundary(&mut sim, mesh);
+    crate::artery_outlet::install_udfs(&mut sim, mesh)?;
     install_level_set_timestep(&mut sim, mesh, coords.dim);
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
     // solvers' and the Simulation's `Restart File` under `Mesh % Name`,

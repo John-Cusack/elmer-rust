@@ -235,6 +235,8 @@ impl Frontend for SifFrontend {
             let dir = case_dir.join(&db).join(name);
             solver_meshes.push((name.to_string(), (self.mesh)(&dir, &model.simulation)?));
         }
+        // OutletCompute_Init's `CreateLineMesh` (ArteryOutlet.F90:59-76).
+        crate::artery_outlet::create_line_meshes(&mut model, &mut solver_meshes)?;
         Ok(LoadedCase { model, reloads, mesh, case_dir, mesh_dir, solver_meshes })
     }
 }

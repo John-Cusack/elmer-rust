@@ -132,6 +132,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("fsi_beam", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
+    // `Motion.f90`: the pump's displacement, of its argument (`Time`).
+    ("ArteryOutlet", "./Motion", "Motion", |_| {
+        Udf::Node(Arc::new(|_, t| crate::udf::artery_motion(t.first().copied().unwrap_or(0.0))))
+    }),
     // Its argument `cpar` exists only through `Apply Explicit Control`,
     // which `elmer-run` refuses by name until it is implemented; with it
     // missing, `elmer-expr` would evaluate the argument as zero.

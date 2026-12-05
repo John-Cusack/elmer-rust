@@ -143,6 +143,9 @@ pub struct SolverCtx<'a> {
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
     pub(crate) slot: usize,
+    /// The run's first mesh (`Model % Meshes`' head) when the solver runs
+    /// on a mesh of its own ([`SolverCtx::first_mesh`]).
+    pub(crate) first: Option<&'a dyn MeshView>,
 }
 
 /// A local system of `n` rows over `slots` slots: `dofs` rows per slot.
@@ -162,7 +165,25 @@ impl<'a> SolverCtx<'a> {
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
     ) -> Self {
-        Self { sim, mesh, log, comm, slot }
+        Self { sim, mesh, log, comm, slot, first: None }
+    }
+
+    /// The run's first mesh, the one a solver of a mesh of its own reaches
+    /// as `Model % Meshes` (or another solver's `Solver % Mesh`): `mesh`
+    /// itself when the solver runs on it. `None` when this context was made
+    /// without it for a solver of another mesh.
+    pub fn first_mesh(&self) -> Option<&'a dyn MeshView> {
+        if self.sim.meshes.active == 0 || self.sim.meshes.is_empty() {
+            return Some(self.mesh);
+        }
+        self.first
+    }
+
+    /// The variables of the run's first mesh (`Mesh % Variables` of
+    /// [`first_mesh`](Self::first_mesh)): the active list when the solver
+    /// runs on it, the parked one otherwise.
+    pub fn first_mesh_vars(&self) -> Option<&crate::variable::VariableStore> {
+        self.sim.mesh_vars(0)
     }
 
     /// 1-based Elmer solver id.

@@ -55,7 +55,9 @@ pub use bulk::{
     flow_bulk_local, spalart_allmaras_viscosity, sst_viscosity, Discretization, FlowBulkInput, KeViscosity, SstViscosity,
     StabParams,
 };
-pub use cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
+pub use cylindric::{
+    cylindric_boundary_local, cylindric_bulk_local, ns_condensate, CylindricBoundaryInput, CylindricBulkInput, PseudoCompressible,
+};
 pub use error::FlowError;
 pub use solver::{factory, install_fe, register, FeProvider, FlowSolver};
 
