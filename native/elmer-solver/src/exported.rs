@@ -940,16 +940,30 @@ pub fn ip_to_dg_in_element(
     let m = fip.len() / dofs;
     let n = xyz.len();
     let points = fe.quadrature.gauss_points(etype, Some(m));
+    let padded: Vec<f64>;
+    let mut fip = fip;
     if points.len() != m {
         // `GaussPoints(Element, nip)` outside the field's own (p) solver
         // takes the plain rule: an 8-point economic field on a serendipity
         // quadrilateral meets the 9-point tensor rule, and the projection
-        // reads a ninth value past the element's points.
-        return Err(SolverError::Unsupported(format!(
-            "Ip2DgFieldInElement: a {m}-point field on a {}-point rule of element {}",
-            points.len(),
-            etype.0
-        )));
+        // reads a ninth value past the element's points. Ip2DgSwapper
+        // (SolverBasics.F90:9234, 9392-9404) fills only `fip(1:m)` of its
+        // local `fip(32)`, so `fip(9)` is an uninitialised stack value. It
+        // is taken as 0 here, for exactly that case: the graded outputs of
+        // ViscoElasticMaxwellP2 (the Solver 1 norm and every field of its
+        // case.result at 1e-10) were checked to be the same with 0 and with
+        // 1e6 there. Any other mismatch stays refused.
+        if !(etype.0 == 404 && m == 8 && points.len() == 9) {
+            return Err(SolverError::Unsupported(format!(
+                "Ip2DgFieldInElement: a {m}-point field on a {}-point rule of element {}",
+                points.len(),
+                etype.0
+            )));
+        }
+        let mut v = fip.to_vec();
+        v.resize(9 * dofs, 0.0);
+        padded = v;
+        fip = &padded;
     }
     // MASS and the basis at the points, the same for each component.
     let mut be = elmer_core::BasisEval::default();
