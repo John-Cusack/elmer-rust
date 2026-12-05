@@ -191,6 +191,8 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
     let materials = model.materials.clone();
     for params in &mut model.solvers {
         reynolds_init(params, cdim);
+        // `RichardsSolver_Init` and `RichardsPostprocess_Init`.
+        elmer_physics_flow::richards::solver_defaults(params, cdim);
         if crate::saveprojection::is_section(params) {
             crate::saveprojection::init_section(params);
         }

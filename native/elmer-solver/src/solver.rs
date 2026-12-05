@@ -1986,8 +1986,14 @@ impl<'a> SolverCtx<'a> {
                 if let Some(d) = layout {
                     d.boundary_extra_slots(e, &mut extra);
                 }
-                if bc.get(&format!("{key} condition")).is_some() {
-                    return Err(SolverError::Unsupported(format!("Dirichlet mask > {key} Condition <")));
+                // SetElementValues (BoundaryConditionUtils.F90:1734-1752): a
+                // node whose `<name> Condition` is negative is not fixed.
+                // Refused where the mask would meet the p edge dofs or the
+                // DG indexes, which take their values elsewhere.
+                let cond_key = format!("{key} condition");
+                let conditional = bc.get(&cond_key).is_some();
+                if conditional && bc.get(key).is_some() && (!extra.is_empty() || dg.is_some()) {
+                    return Err(SolverError::Unsupported(format!("Dirichlet mask > {key} Condition < on p or DG dofs")));
                 }
                 match bc.get(key) {
                     Some(Value::Dependent(dep))
@@ -2016,12 +2022,17 @@ impl<'a> SolverCtx<'a> {
                     )));
                 }
                 let Some(vals) = self.real_at_nodes(bc, key, e)? else { continue };
+                // `Conditional = Conditional .AND. GotIt`.
+                let condition = if conditional { self.real_at_nodes(bc, &cond_key, e)? } else { None };
                 let nodes = self.mesh.element(e).nodes;
                 let check_nt = nt.is_some_and(|nt| {
                     bc.logical(&nt.name) != Some(true)
                         && nodes.iter().any(|&n| nt.reorder.get(n as usize).is_some_and(|&r| r > 0))
                 });
-                for (&n, &x) in nodes.iter().zip(&vals) {
+                for (j, (&n, &x)) in nodes.iter().zip(&vals).enumerate() {
+                    if condition.as_ref().is_some_and(|c| c[j] < 0.0) {
+                        continue;
+                    }
                     let Some(s) = node_slot(e, n) else { continue };
                     let m = nt.map_or(0, |nt| nt.reorder.get(n as usize).copied().unwrap_or(0)) as usize;
                     match nt {
