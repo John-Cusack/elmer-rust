@@ -264,6 +264,103 @@ pub fn radial_interface_meshes(b1: &mut InterfaceMesh, b2: &mut InterfaceMesh, l
     }
 }
 
+/// `AxialInterfaceMeshes` (MortarUtils.F90:7628-7783), after
+/// `FlatInterfaceMeshes`: the number of periods of an axial interface.
+/// The coordinates are not changed. Each mesh's angle range is taken over
+/// its nodes at least half its largest radius from the axis (`Axial
+/// Projector Center X..Z`, in the frame of `Axial Projector Normal X..Z`
+/// when given), with the 180 degree cut moved to 0 when that gives the
+/// smaller range; nodes in all four quadrants make a full circle (one
+/// period) and end the scan. Returns `Axial Projector Periods` when given,
+/// else `NINT(360 / min(dfii1, dfii2))`, which the Fortran adds to the
+/// boundary condition (its `FullCircle` is local: the interface stays
+/// repeating).
+pub fn axial_interface_meshes(b1: &InterfaceMesh, b2: &InterfaceMesh, bc: &dyn Params, log: &dyn Logger) -> i32 {
+    const CALLER: &str = "AxialInterfaceMeshes";
+    let rad2deg = 180.0 / std::f64::consts::PI;
+    let comp = |k: &str| bc.real(k);
+    let cx = [comp("axial projector center x"), comp("axial projector center y"), comp("axial projector center z")];
+    let got_center = cx.iter().any(Option::is_some);
+    let x0 = cx.map(|v| v.unwrap_or(0.0));
+    let nx = [comp("axial projector normal x"), comp("axial projector normal y"), comp("axial projector normal z")];
+    let got_normal = nx.iter().any(Option::is_some);
+    let normal = nx.map(|v| v.unwrap_or(0.0));
+    let (t1, t2) = if got_normal {
+        elmer_solver::tangent_directions(normal)
+    } else {
+        log.info(CALLER, "Assuming axial interface to have z-axis the normal!", 8);
+        ([0.0; 3], [0.0; 3])
+    };
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let es = |v: f64| elmer_solver::fortran_fmt::es(v, 12, 3);
+    let mut full_circle = false;
+    let mut dfii = [0.0f64; 2];
+    for (k, m) in [b1, b2].into_iter().enumerate() {
+        let local = |c: &[f64; 3]| {
+            let mut x = *c;
+            if got_center {
+                for i in 0..3 {
+                    x[i] -= x0[i];
+                }
+            }
+            if got_normal {
+                x = [dot(&t1, &x), dot(&t2, &x), dot(&normal, &x)];
+            }
+            x
+        };
+        let maxrad = m.coords.iter().map(|c| {
+            let x = local(c);
+            (x[0] * x[0] + x[1] * x[1]).sqrt()
+        })
+        .fold(0.0f64, f64::max);
+        let mut hit = [false; 4];
+        let (mut minalpha, mut maxalpha) = (f64::MAX, -f64::MAX);
+        let (mut minalpha2, mut maxalpha2) = (f64::MAX, -f64::MAX);
+        for c in &m.coords {
+            let x = local(c);
+            let rad = (x[0] * x[0] + x[1] * x[1]).sqrt();
+            if rad < 0.5 * maxrad {
+                continue;
+            }
+            hit[0] |= x[0] > 0.0 && x[1].abs() < x[0].abs();
+            hit[1] |= x[1] > 0.0 && x[0].abs() < x[1].abs();
+            hit[2] |= x[0] < 0.0 && x[1].abs() < x[0].abs();
+            hit[3] |= x[1] < 0.0 && x[0].abs() < x[1].abs();
+            let mut alpha = rad2deg * x[1].atan2(x[0]);
+            minalpha = minalpha.min(alpha);
+            maxalpha = maxalpha.max(alpha);
+            if alpha < 0.0 {
+                alpha += 360.0;
+            }
+            minalpha2 = minalpha2.min(alpha);
+            maxalpha2 = maxalpha2.max(alpha);
+        }
+        full_circle = hit.iter().all(|&h| h);
+        if full_circle {
+            log.info(CALLER, "Axial interface seems to be a full circle", 6);
+            break;
+        }
+        dfii[k] = (maxalpha2 - minalpha2).min(maxalpha - minalpha);
+        let what = if k == 0 { "This boundary dfii: " } else { "Target boundary dfii: " };
+        log.info(CALLER, &format!("{what}{}", es(dfii[k])), 8);
+    }
+    let nsymmetry = if full_circle {
+        1.0
+    } else {
+        let err1 = 2.0 * (dfii[0] - dfii[1]).abs() / (dfii[0] + dfii[1]);
+        log.info(CALLER, &format!("Discrepancy in dfii:{}", es(err1)), 8);
+        360.0 / dfii[0].min(dfii[1])
+    };
+    log.info(CALLER, &format!("Suggested number of periods:{}", es(nsymmetry)), 8);
+    match bc.integer("axial projector periods") {
+        Some(i) => {
+            log.info(CALLER, &format!("Using enforced number of periods: {i}"), 8);
+            i
+        }
+        None => nsymmetry.round() as i32,
+    }
+}
+
 /// `RotationalInterfaceMeshes` (MortarUtils.F90:7272), not cylindrical:
 /// each mesh to `(phi, z, r)` with `phi` in degrees, relative to `Cylinder
 /// Center` and in the frame of `Cylinder Normal` when given, the slave one
@@ -467,6 +564,9 @@ pub struct LevelOptions<'a> {
     pub full_circle: bool,
     pub radius: f64,
     pub periods: Option<i32>,
+    /// An axial interface's `Axial Projector Periods` (`Naxial`), given or
+    /// set by [`axial_interface_meshes`].
+    pub axial_periods: Option<i32>,
     /// `DoNodes`.
     pub do_nodes: bool,
     /// `DoEdges`: the solver's edge dofs, when they are projected.
@@ -522,13 +622,15 @@ pub fn level_projector(
     if mesh_dim != 2 && mesh_dim != 3 {
         return Err(MortarError::Unsupported(format!("the level projector of a {mesh_dim}D mesh")));
     }
-    if mesh_dim == 3 {
-        if bc.integer("axial projector periods").is_some_and(|n| n > 1) {
-            return Err(MortarError::Unsupported("Axial Projector Periods".into()));
-        }
-        if flag(bc, "projector symmetry x") || flag(bc, "projector symmetry y") {
-            return Err(MortarError::Unsupported("Projector Symmetry".into()));
-        }
+    // `Naxial = ListGetInteger(BC,'Axial Projector Periods')`: set by
+    // `AxialInterfaceMeshes` on an axial interface. Above 1 on another
+    // projector it would turn that one's master about the z axis: refused.
+    let naxial = o.axial_periods.or_else(|| bc.integer("axial projector periods")).unwrap_or(0);
+    if mesh_dim == 3 && o.axial_periods.is_none() && naxial > 1 {
+        return Err(MortarError::Unsupported("Axial Projector Periods on other than an axial projector".into()));
+    }
+    if mesh_dim == 3 && (flag(bc, "projector symmetry x") || flag(bc, "projector symmetry y")) {
+        return Err(MortarError::Unsupported("Projector Symmetry".into()));
     }
 
     // NodePerm: slave nodes, less those on the master side.
@@ -573,6 +675,7 @@ pub fn level_projector(
     // EdgePerm: the slave faces' edges, less the master's, numbered after
     // the nodes (EdgeRow0).
     let edge_row0 = m;
+    let mut face_row0 = m;
     let mut edge_perm: Vec<usize> = Vec::new();
     let mut rows_total = m;
     if let Some(ed) = &o.edges {
@@ -585,17 +688,16 @@ pub fn level_projector(
         if mesh_dim != 3 {
             return Err(MortarError::Unsupported("edge level projectors of a 2D mesh".into()));
         }
-        // The Piola basis on linear triangles; `GetEdgeBasis` (the
-        // Whitney basis without the Piola transform) on linear triangles
-        // and quadrilaterals.
+        if naxial > 1 {
+            return Err(MortarError::Unsupported("edge level projectors of an axial interface with periods".into()));
+        }
+        // The lowest-order Piola basis and `GetEdgeBasis` (the Whitney
+        // basis without the Piola transform) on linear triangles and
+        // quadrilaterals; the lowest-order Piola faces have no face dofs.
         for b in [b1, b2] {
-            let ok = |c: u16| c == 303 || (!ed.piola && c == 404);
+            let ok = |c: u16| c == 303 || c == 404;
             if (0..b.n_bulk()).any(|e| !ok(b.element(ElemId(e as u32)).etype.0)) {
-                return Err(MortarError::Unsupported(if ed.piola {
-                    "Piola edge level projectors on other than linear triangles".into()
-                } else {
-                    "edge level projectors on other than linear triangles and quadrilaterals".into()
-                }));
+                return Err(MortarError::Unsupported("edge level projectors on other than linear triangles and quadrilaterals".into()));
             }
         }
         if flag(bc, "level projector eliminate edges greedy") {
@@ -628,11 +730,21 @@ pub fn level_projector(
         }
         log.info(CALLER, &format!("Number of active edges in projector: {me}"), 8);
         rows_total = edge_row0 + me;
-        // The face rows of the Piola basis; the first-order triangles have
-        // no face dofs (BDOFs = 0).
+        face_row0 = rows_total;
+        // The face rows of the Piola basis (FaceRow0): `BDOFs` per slave
+        // face, the lowest-order quadrilateral's 2 (`-quad_face b:2`), the
+        // triangle's none. Row `FaceRow0 + BDOFs*(ind-1) + fdof` assumes
+        // one count for all faces; a mix is refused.
         if ed.piola {
+            let bdofs = |c: u16| if c / 100 == 4 { 2 } else { 0 };
+            let counts: Vec<usize> = (0..b1.n_bulk()).map(|e| bdofs(b1.element(ElemId(e as u32)).etype.0)).collect();
+            if counts.iter().any(|&c| c != counts[0]) {
+                return Err(MortarError::Unsupported("Piola edge level projectors on a slave of triangles and quadrilaterals".into()));
+            }
+            let m: usize = counts.iter().sum();
             log.info(CALLER, &format!("Number of active faces in projector: {}", b1.n_bulk()), 8);
-            log.info(CALLER, "Number of active face DOFs in projector: 0", 8);
+            log.info(CALLER, &format!("Number of active face DOFs in projector: {m}"), 8);
+            rows_total += m;
         }
     }
     log.info(CALLER, &format!("Max number of rows in projector: {rows_total}"), 10);
@@ -665,6 +777,9 @@ pub fn level_projector(
         if !o.do_nodes {
             return Err(MortarError::Unsupported("Projector Skip Nodes in a 2D level projector".into()));
         }
+        if naxial > 0 {
+            return Err(MortarError::Fatal("AddProjectorWeak1D: Not implemented yet for axial systems!".into()));
+        }
         let period = Period { arc_coeff, xtol, xrange };
         weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, log)?;
     } else {
@@ -677,6 +792,8 @@ pub fn level_projector(
             ytol,
             xrange,
             rel_tol_y,
+            rel_tol_x,
+            naxial,
             repeating: o.repeating,
             anti_repeating: o.anti_repeating,
             full_circle: o.full_circle,
@@ -690,6 +807,8 @@ pub fn level_projector(
                 edge_scale: o.node_scale,
                 basis: ed.basis,
                 piola: ed.piola,
+                face_row0,
+                face_dof0: ed.face_dof0,
             }),
         };
         crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, log)?;
@@ -934,4 +1053,37 @@ fn weak_1d(
         8,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{NullLogger, ParamMap};
+
+    fn arc(deg0: f64, deg1: f64, r: f64) -> InterfaceMesh {
+        let pts = (0..=8)
+            .map(|i| {
+                let a = (deg0 + (deg1 - deg0) * f64::from(i) / 8.0).to_radians();
+                [r * a.cos(), r * a.sin(), 0.0]
+            })
+            .collect();
+        InterfaceMesh::points(pts)
+    }
+
+    #[test]
+    fn axial_periods_from_the_angle_ranges() {
+        let bc = ParamMap::new();
+        // A 45 degree sector on both sides: 8 periods, also across the
+        // 180 degree cut.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 45.0, 1.0), &arc(0.0, 45.0, 2.0), &bc, &NullLogger), 8);
+        assert_eq!(axial_interface_meshes(&arc(160.0, 205.0, 1.0), &arc(160.0, 205.0, 1.0), &bc, &NullLogger), 8);
+        // The smaller range of the two decides.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 90.0, 1.0), &arc(0.0, 60.0, 1.0), &bc, &NullLogger), 6);
+        // A full circle is one period.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 315.0, 1.0), &arc(0.0, 45.0, 1.0), &bc, &NullLogger), 1);
+        // A given count wins.
+        let mut bc = ParamMap::new();
+        bc.insert("axial projector periods", Value::Integer(vec![3]));
+        assert_eq!(axial_interface_meshes(&arc(0.0, 45.0, 1.0), &arc(0.0, 45.0, 1.0), &bc, &NullLogger), 3);
+    }
 }
