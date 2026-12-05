@@ -116,11 +116,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None, complex_matrix: false }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None, complex_matrix: false }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -174,6 +174,9 @@ pub struct WhitneyAv {
     harmonic: bool,
     /// The system kept by `Constant System`.
     kept: Option<crate::piola::ConstantSystem>,
+    /// `Solver % Matrix % COMPLEX`: set by the first `SolveLinearSystem`
+    /// of the harmonic solver (see [`crate::harmonic::HarmonicInputs::complex_matrix`]).
+    complex_matrix: bool,
 }
 
 impl Case {
@@ -274,7 +277,7 @@ impl Solver for WhitneyAv {
             None => None,
         };
         if self.harmonic {
-            return solve_harmonic(ctx, &case, order.as_deref());
+            return solve_harmonic(ctx, &case, order.as_deref(), &mut self.complex_matrix);
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
@@ -292,12 +295,23 @@ impl Solver for WhitneyAv {
         }
         let ev = edge_dirichlet_values(ctx)?;
         let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
+        // The variable as it stands (`GetScalarLocalSolution(Aloc)` and the
+        // iterative solver's initial guess `x % Values`): before the first
+        // solve it holds what `SetInitialConditions` wrote, the Dirichlet
+        // values included (ElmerSolver.F90:1862-2052).
+        let prev = {
+            let sp = case.solver(id).ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "no solver section"))?;
+            let with_v = crate::steady::scalar_potential(&case, sp);
+            let n = crate::layout::AvLayout::build(&case, id, with_v)?.n();
+            layout_values(ctx, order.as_deref(), n)
+        };
         let inputs = crate::steady::SteadyInputs {
             material_mag: &mag,
             current_density: &current,
             edge_values: ev.as_ref(),
             source_term: source_term.as_deref(),
             fixing_term: fixing_term.as_ref().map(|(p, v)| (&p[..], &v[..])),
+            prev: Some(&prev),
             ..Default::default()
         };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
@@ -318,7 +332,7 @@ impl Solver for WhitneyAv {
 /// previous one. The fixing potential is solved at the first iteration
 /// (`JFixSolve`) and then enters the source term. The Newton switch only
 /// matters for H-B curves, which are refused.
-fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -> Result<(), SolverError> {
+fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>, complex_matrix: &mut bool) -> Result<(), SolverError> {
     const CALLER: &str = "WhitneyAVHarmonicSolver";
     let id = ctx.solver_id();
     let sp = ctx.params().clone();
@@ -354,8 +368,10 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
             prev: prev.as_deref(),
             jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
             edge_values: [ev_re.as_ref(), ev_im.as_ref()],
+            complex_matrix: *complex_matrix,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        *complex_matrix = true;
         let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
         store_solution(ctx, true, order, v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
         if let Some((perm, re, im)) = s.jfix {
