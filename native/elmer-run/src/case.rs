@@ -1542,6 +1542,10 @@ fn run_case_meshes(
             slot.set_instance(Box::new(crate::openfoam::Elmer2OpenFoamWrite { case_dir: case_dir.to_path_buf() }));
             continue;
         }
+        if crate::openfoam_fit::is_section(params) {
+            slot.set_instance(Box::new(crate::openfoam_fit::OpenFoam2ElmerFit { case_dir: case_dir.to_path_buf(), blocks: None }));
+            continue;
+        }
         if crate::gmsh_reader::is_section(params) {
             slot.set_instance(Box::new(crate::gmsh_reader::GmshOutputReader { case_dir: case_dir.to_path_buf() }));
             continue;
@@ -1557,7 +1561,12 @@ fn run_case_meshes(
     }
     // `Apply Mortar BCs`, or a `Periodic BC Use Lagrange Coefficient` of its
     // variable: the slot's solver behind the mortar constraints.
-    let special = |p: &ParamMap| crate::openfoam::is_section(p) || crate::gmsh_reader::is_section(p) || crate::saveprojection::is_section(p);
+    let special = |p: &ParamMap| {
+        crate::openfoam::is_section(p)
+            || crate::openfoam_fit::is_section(p)
+            || crate::gmsh_reader::is_section(p)
+            || crate::saveprojection::is_section(p)
+    };
     crate::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &special)?;
     let mut report = sim.run(mesh, log, comm)?;
     for block in &reloads {
