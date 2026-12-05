@@ -504,6 +504,30 @@ impl<'a> SolverCtx<'a> {
         Ok(true)
     }
 
+    /// The element blocks of `VankaCreate` (VankaCreate.F90:111, `Vanka
+    /// Mode = 0`) when the section asks for the Vanka preconditioner: each
+    /// active element's rows `DOFs*(Perm(Indexes)-1)+dof`.
+    fn vanka_blocks(&self) -> Option<crate::vanka::Blocks> {
+        if !crate::vanka::wanted(self.params()) {
+            return None;
+        }
+        let id = self.sim.slots[self.slot].variable?;
+        let dofs = self.sim.vars.by_id(id).dofs;
+        let mut slots = Vec::new();
+        let blocks = self
+            .active_elements()
+            .map(|e| {
+                self.element_slots(e, &mut slots);
+                slots
+                    .iter()
+                    .filter(|&&s| s != NO_DOF)
+                    .flat_map(|&s| (0..dofs as u32).map(move |d| dofs as u32 * s + d))
+                    .collect()
+            })
+            .collect();
+        Some(blocks)
+    }
+
     /// Perm slot of each element node, [`NO_DOF`] where the node is not in
     /// the system (Elmer `Perm(Indexes)`), as the assembly glue takes it.
     pub fn element_slots(&self, e: ElemId, out: &mut Vec<u32>) {
@@ -2772,6 +2796,7 @@ impl<'a> SolverCtx<'a> {
     /// nullify-guess options, the solve with the linear solver the section
     /// selects, then the nonlinear `ComputeChange`. Returns the variable norm.
     pub(crate) fn solve_system(&mut self) -> Result<f64, SolverError> {
+        let vanka_blocks = self.vanka_blocks();
         let (mesh, log, comm, slot_ix) = (self.mesh, self.log, self.comm, self.slot);
         let sim = &mut *self.sim;
         let nonlin_iter = sim.vars.scalar("nonlin iter");
@@ -3135,6 +3160,7 @@ impl<'a> SolverCtx<'a> {
                 precond: None,
                 prec_values: None,
                 limits: None,
+                vanka: None,
             };
             // The collection matrix's `ExtraDOFs` for the `Edge Basis` ILU
             // and the Circuit preconditioner.
@@ -3220,6 +3246,7 @@ impl<'a> SolverCtx<'a> {
                 precond: kept_ilu.as_ref(),
                 prec_values: prec_values.as_deref(),
                 limits: lim.as_ref().map(|(c, u)| (&c[..], *u)),
+                vanka: vanka_blocks.as_deref(),
             };
             if eliminate {
                 // SolveCore.F90:3188-3192: the procedure solves and computes
@@ -3449,6 +3476,8 @@ pub(crate) struct BlockEnv<'a> {
     /// The bound MPRGP takes (`Linear System Limiter`): the variable's
     /// lower limits, else its upper ones (`true`).
     pub limits: Option<(&'a [f64], bool)>,
+    /// The element blocks of `Linear System Preconditioning = Vanka`.
+    pub vanka: Option<&'a [Vec<u32>]>,
 }
 
 /// The kept preconditioner of [`BlockEnv::precond`].
@@ -3619,7 +3648,7 @@ pub fn solve_other_matrix(
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
         return Ok(true);
     }
-    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None, limits: None };
+    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None, limits: None, vanka: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
@@ -3710,7 +3739,26 @@ pub(crate) fn solve_linear(
         // block branch for an even `ndeg` above 2, which is not ported.
         let block_crs = p.logical("linear system block crs") != Some(false);
         let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
-        let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true);
+        let r = if crate::vanka::wanted(p) {
+            // SolveCore.F90:1593: VankaCreate on the scaled matrix (its
+            // `PrecValues` when present), then IterSolver with VankaPrec.
+            if comm.size() > 1 {
+                return Err(SolverError::Unsupported("the Vanka preconditioner in parallel".into()));
+            }
+            let blocks = block
+                .vanka
+                .ok_or_else(|| SolverError::Unsupported("the Vanka preconditioner without the solver's elements".into()))?;
+            let tot = crate::vanka::real_values(matrix, prec_c.as_ref().unwrap_or(&ac));
+            let precond = crate::vanka::VankaComplex { ilu: crate::vanka::create(p, &tot, blocks)?, ndeg: block.ndeg };
+            if elmer_product {
+                crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec(&ac), &precond, &bc, &mut xc, log, comm)
+            } else {
+                crate::linsys::solve_complex_iterative_with(p, &ac, &precond, &bc, &mut xc, log, comm)
+            }
+            .map(|_| true)
+        } else {
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true)
+        };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
         }
@@ -4024,7 +4072,7 @@ mod eliminate_tests {
         p.insert("Linear System Complex", Value::Logical(true));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None, limits: None, vanka: None };
         let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
         let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
         assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
@@ -4055,7 +4103,7 @@ mod eliminate_tests {
         p.insert("Linear System Direct Method", Value::Str("umfpack".into()));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None, limits: None, vanka: None };
         let mut x = vec![0.0; n];
         eliminate_dirichlet(&linear, &env, &p, &a, &b, &mut x, false, &NullLogger, &SerialComm).unwrap();
         assert_eq!((x[0], x[n - 1]), (0.5, -0.25));

@@ -76,6 +76,7 @@ pub mod sim;
 pub mod solver;
 pub mod time;
 pub mod variable;
+mod vanka;
 pub mod zirka;
 
 pub use assembly::ElmerAssembly;
