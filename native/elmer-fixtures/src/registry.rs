@@ -131,6 +131,22 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("HeatControlExplicit", "AlternatingSource", "AlternatingSource", |_| {
         Udf::Node(AlternatingSource::new(true, stdout_sink()).into_fn())
     }),
+    // `mhd/exmag.f90`: the applied vertical field `B0 sin(w t)` and
+    // `-dB/dt = -B0 w cos(w t)` (`B0 = 1e-4`, `f = 3`, `w = 2 PI f`) of
+    // their argument (`Time`).
+    ("mhd", "exmag", "appliedB", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            b0 * (2.0 * std::f64::consts::PI * f * t[0]).sin()
+        }))
+    }),
+    ("mhd", "exmag", "applieddBdt", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            let w = 2.0 * std::f64::consts::PI * f;
+            -(b0 * w * (w * t[0]).cos())
+        }))
+    }),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {

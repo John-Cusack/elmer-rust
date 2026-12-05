@@ -46,6 +46,7 @@ fn input<'a>(
         bubbles: false,
         porous: None,
         potential: None,
+        lorentz: None,
         thermal: false,
         etype: et,
         xyz,
