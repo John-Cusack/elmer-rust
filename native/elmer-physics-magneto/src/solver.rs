@@ -253,6 +253,10 @@ impl Solver for WhitneyAv {
             None => None,
         };
         let mut jfix = None;
+        let block_mode = ctx.block_mode();
+        if block_mode && self.harmonic {
+            return Err(SolverError::Unsupported("Linear System Block Mode of the harmonic WhitneyAVSolver".into()));
+        }
         let (values, node_slot, n_nodal, n_edges, dofs) = if self.harmonic {
             let s = crate::harmonic::solve_harmonic_ordered(&case, id, order.as_deref())?;
             let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
@@ -268,7 +272,13 @@ impl Solver for WhitneyAv {
                     }
                 }
             }
-            let s = crate::steady::solve_steady_with(&case, id, order.as_deref(), &mag)?;
+            // `Linear System Block Mode`: DefaultSolve's SolveSystem calls
+            // BlockSolveExt on the assembled system.
+            let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
+                Ok(ctx.block_solve_own_system(a, b, x)?)
+            };
+            let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode { Some(&block) } else { None };
+            let s = crate::steady::solve_steady_with(&case, id, order.as_deref(), &mag, system_solve)?;
             jfix = s.jfix;
             (s.values, s.node_slot, s.n_nodal, s.n_edges, 1)
         };
@@ -331,7 +341,12 @@ impl Solver for WhitneyAv {
             store_jfix(ctx, jperm, jvalues)?;
         }
         debug_assert!(node_slot.iter().all(|&s| s == NO_DOF || (s as usize) < n_nodal));
-        ctx.nonlinear_change()?;
+        if block_mode {
+            // SolveSystem's block mode does no ComputeChange.
+            ctx.block_solve_own_done();
+        } else {
+            ctx.nonlinear_change()?;
+        }
         Ok(())
     }
 }
