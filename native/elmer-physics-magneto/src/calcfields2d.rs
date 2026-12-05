@@ -25,8 +25,8 @@
 //! solution (CalcFields.F90:1151-1156, 1592-1600, 1663-1666), and its thin
 //! lines give `res: thin line power` (CalcFields.F90:2958-3070).
 //!
-//! Coil components of a circuit: a transient nodal 2D target, and a 3D
-//! edge-element one, harmonic (massive coils and foil windings) or
+//! Coil components of a circuit: a transient nodal 2D target, massive
+//! coils of a harmonic nodal 2D one, and a 3D edge-element one, harmonic (massive coils and foil windings) or
 //! transient (massive, stranded and foil winding coils), whose `E` takes
 //! the circuit voltages (`- localV grad W`) or currents (`I N_j w /
 //! sigma`) from the Lagrange multiplier.
@@ -466,7 +466,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let has_coils = m.components.iter().any(|c| c.get("coil type").is_some());
     let harmonic_edge = t.hcurl && t.vdofs == 2 && !transient;
     let transient_edge = t.hcurl && t.vdofs != 2 && transient;
-    if has_coils && !(transient && !t.hcurl) && !harmonic_edge && !transient_edge {
+    let harmonic_nodal = !t.hcurl && t.vdofs == 2 && !transient;
+    if has_coils && !(transient && !t.hcurl) && !harmonic_edge && !transient_edge && !harmonic_nodal {
         return Err(unsupported("coil components outside a transient nodal 2D, a harmonic or a transient edge-element target"));
     }
     // LossEstimation (CalcFields.F90:982-1012): without loss coefficients
@@ -922,8 +923,15 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if c_tensor.is_some() && hcoil.as_ref().is_some_and(|h| h.foil.is_some()) {
             return Err(unsupported("a tensor conductivity in a 3D foil winding"));
         }
+        // A massive coil of a harmonic nodal 2D target (CalcFields.F90:
+        // 1503-1510): its voltage, re and im, times `Circuit Equation
+        // Voltage Factor`.
+        let massive_v = if harmonic_nodal && has_coils { harmonic_nodal_coil(ctx, e, lagrange.as_deref())? } else { None };
         let (ips, np) = match &edge {
-            None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
+            None => (
+                nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), massive_v, model_depth, &mut status)?,
+                n,
+            ),
             Some(EdgeTarget::Whitney(case, lay)) => {
                 // HasAngularVelocity / HasLorenzVelocity (CalcFields.F90:1351-1357).
                 let mut motion = crate::local::Motion::default();
@@ -940,7 +948,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
         for (j, ip) in ips.iter().enumerate() {
-            let (s, basis, b, ev, vp_ip) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp);
+            let (s, basis, b, ev, vp_ip, ccj) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp, ip.ccj);
             // Nu(1:3,1:3): the function at B (`DummyVals = B(1,:)`, point
             // j), the interpolated tensor, or diag(R_ip).
             // HasHBCurve (CalcFields.F90:1697-1716): `R_ip = H(babs)/babs`
@@ -1022,11 +1030,12 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             } else {
                 [[0.0; 2]; 3]
             };
-            // JatIp (the circuit term CC_J is zero without circuits).
+            // JatIp, with the circuit term CC_J of a stranded coil of zero
+            // conductivity.
             let mut jat = [[0.0f64; 3]; 2];
             for l in 0..3 {
                 if real {
-                    jat[0][l] = dot(&cmat_re[l], &ev[0]) + 0.0 + bf_ip[l][0];
+                    jat[0][l] = dot(&cmat_re[l], &ev[0]) + ccj[l] + bf_ip[l][0];
                 } else {
                     jat[0][l] = dot(&cmat_re[l], &ev[0]) - dot(&cmat_im[l], &ev[1]) + bf_ip[l][0];
                     jat[1][l] = dot(&cmat_im[l], &ev[0]) + dot(&cmat_re[l], &ev[1]) + bf_ip[l][1];
@@ -1575,6 +1584,9 @@ struct Ip {
     b: [[f64; 3]; 2],
     e: [[f64; 3]; 2],
     vp: [[f64; 3]; 2],
+    /// `CC_J(1,:) = ItoJCoeff * wvec * CircuitCurrent`: the circuit current
+    /// density of a stranded coil of zero conductivity (zero elsewhere).
+    ccj: [f64; 3],
 }
 
 /// The `LossEstimation` results (CalcFields.F90:2763-2830) without loss
@@ -1723,6 +1735,35 @@ fn w_potential_base(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Vec<f64>, SolverEr
         return field("w");
     }
     Ok(wbase)
+}
+
+/// The voltage of a massive coil (`LagrangeVar % Values(VvarId)` and
+/// `(VvarId+1)` times `Circuit Equation Voltage Factor`) for a bulk element
+/// of a harmonic nodal 2D target; stranded coils and foil windings are
+/// refused there.
+fn harmonic_nodal_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>) -> Result<Option<[f64; 2]>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let Some(coil) = cp.string("coil type").map(elmer_core::normalize_key) else { return Ok(None) };
+    if logical(cp, "coil use w vector") == Some(true) {
+        return Err(unsupported("'Coil Use W Vector'"));
+    }
+    if coil != "massive" {
+        return Err(unsupported(format!("a {coil} coil of a harmonic nodal 2D target")));
+    }
+    let vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
+    let vvar = cp
+        .integer("circuit voltage variable id")
+        .map(|i| i as usize)
+        .ok_or_else(|| SolverError::fatal(CALLER, "Circuit Voltage Variable Id not found!"))?;
+    let l = lagrange.ok_or_else(|| SolverError::fatal(CALLER, "the Lagrange multiplier of the circuits not found"))?;
+    let lv = |id: usize| -> Result<f64, SolverError> {
+        l.get(id.wrapping_sub(1))
+            .copied()
+            .ok_or_else(|| SolverError::fatal(CALLER, format!("circuit variable {id} outside the Lagrange multiplier")))
+    };
+    Ok(Some([0.0 + lv(vvar)? * vf, 0.0 + lv(vvar + 1)? * vf]))
 }
 
 /// The coil of a bulk element of a harmonic edge-element target; stranded
@@ -1914,7 +1955,8 @@ fn flip_active(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId) -> bool {
 }
 
 /// The 2D nodal kernel: `GaussPoints(Element)`, `B = curl(A e_z)`, the
-/// harmonic `E_z = (Omega A_im, -Omega A_re)`; a real steady target has
+/// harmonic `E_z = (Omega A_im, -Omega A_re)` (less `localV * grads_coeff`
+/// in a massive coil of voltage `massive_v`); a real steady target has
 /// `E = -dA/dt = 0`.
 #[allow(clippy::too_many_arguments)]
 fn nodal_points(
@@ -1927,6 +1969,8 @@ fn nodal_points(
     axi: bool,
     omega: f64,
     real_e: Option<&RealE>,
+    massive_v: Option<[f64; 2]>,
+    depth: f64,
     status: &mut MetricStatus,
 ) -> Result<Vec<Ip>, SolverError> {
     let n = nodes.len();
@@ -1971,6 +2015,16 @@ fn nodal_points(
         if vdofs == 2 {
             e[0][2] = omega * dot(&sol[1], basis);
             e[1][2] = -omega * dot(&sol[0], basis);
+            if let Some(v) = massive_v {
+                // grads_coeff = -1/GetCircuitModelDepth(), over x in axial
+                // symmetry.
+                let mut grads_coeff = -1.0 / depth;
+                if axi {
+                    grads_coeff /= xcoord;
+                }
+                e[0][2] -= v[0] * grads_coeff;
+                e[1][2] -= v[1] * grads_coeff;
+            }
         } else if let Some(re) = real_e {
             // grads_coeff = -1/GetCircuitModelDepth(), over x in axial symmetry.
             let mut grads_coeff = -1.0 / re.depth;
@@ -2010,7 +2064,7 @@ fn nodal_points(
         for l in 0..vdofs {
             vp[l][2] = dot(&sol[l], basis);
         }
-        out.push(Ip { s, basis: basis.to_vec(), db: be.dbasis_dx[..n].to_vec(), b, e, vp });
+        out.push(Ip { s, basis: basis.to_vec(), db: be.dbasis_dx[..n].to_vec(), b, e, vp, ccj: [0.0; 3] });
     }
     Ok(out)
 }
@@ -2098,9 +2152,12 @@ fn edge_points(
         }
         r
     };
+    // `ItoJCoeffFound`, reset per element (CalcFields.F90:1129).
+    let mut itoj_found = false;
     for t in 0..rule.len() {
         let pt = crate::local::eval_point(el.code, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], status)?;
         let s = rule.s[t] * pt.det_j;
+        let mut ccj = [0.0f64; 3];
         let mut b = [[0.0f64; 3]; 2];
         let mut vp = [[0.0f64; 3]; 2];
         for k in 0..vdofs {
@@ -2177,11 +2234,21 @@ fn edge_points(
                     }
                 }
                 let c33 = dot(&st.c33, &pt.basis[..n]);
-                if c33 == 0.0 {
-                    return Err(unsupported("a stranded coil of zero conductivity (the circuit current density of ItoJCoeff)"));
+                if c33 != 0.0 {
+                    for c in 0..3 {
+                        ef[0][c] = 0.0 + st.current * st.n_j * wvec[c] / c33;
+                    }
+                } else {
+                    // Without `Impose Circuit Current` (refused): the
+                    // current density `ItoJCoeff * wvec * CircuitCurrent`
+                    // with `ItoJCoeff = N_j`, found for the rest of the
+                    // element (CalcFields.F90:1620-1623).
+                    itoj_found = true;
                 }
-                for c in 0..3 {
-                    ef[0][c] = 0.0 + st.current * st.n_j * wvec[c] / c33;
+                if itoj_found {
+                    for c in 0..3 {
+                        ccj[c] = st.n_j * wvec[c] * st.current;
+                    }
                 }
             } else if let Some(hc) = hcoil {
                 // localV: a massive coil's, or a foil winding's polynomial
@@ -2218,7 +2285,7 @@ fn edge_points(
                 }
             }
         }
-        out.push(Ip { s, basis: pt.basis[..n].to_vec(), db: pt.dbasis[..n].to_vec(), b, e: ef, vp });
+        out.push(Ip { s, basis: pt.basis[..n].to_vec(), db: pt.dbasis[..n].to_vec(), b, e: ef, vp, ccj });
     }
     Ok((out, np))
 }
@@ -2343,7 +2410,7 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
             }
         }
         let db = dbasis[..n].to_vec();
-        out.push(Ip { s, basis, db, b, e: ef, vp });
+        out.push(Ip { s, basis, db, b, e: ef, vp, ccj: [0.0; 3] });
     }
     Ok((out, np))
 }

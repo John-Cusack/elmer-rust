@@ -216,7 +216,14 @@ fn matc_real(cmd: &str) -> Result<f64, SolverError> {
 
 /// `matc_get_array(name, A, n, n)`: the `n x n` MATC matrix `name`,
 /// row-major (`A(i,j)` is the MATC element `(i-1, j-1)`).
+/// `var_copy_transpose` (matc/src/variable.c) returns without a word when
+/// `var_check` finds no such variable, so the array keeps the zeros it was
+/// allocated with (CircuitUtils.F90:1716): a circuit file without
+/// `C.n.Mre`/`C.n.Mim` has zero multipliers.
 fn matc_array(name: &str, n: usize) -> Result<Vec<f64>, SolverError> {
+    if matc_real(&format!("exists(\"{name}\")"))? == 0.0 {
+        return Ok(vec![0.0; n * n]);
+    }
     let s = matc(name)?;
     let v: Vec<f64> = s
         .split_whitespace()
@@ -1523,6 +1530,22 @@ fn conductivity_tensor(ctx: &SolverCtx<'_>, e: ElemId, coil_type: &str) -> Resul
         .collect())
 }
 
+/// `AddComponentElementContributions` with a stranded `Homogenization
+/// Model` (CircuitsAndDynamics.F90:1803-1814): `Tcoef(3,3) = CMPLX(sigma
+/// 33, sigma 33 im)` of the component at the element's nodes, the rest
+/// zero.
+fn homogenization_tcoef(ctx: &SolverCtx<'_>, cp: &ParamMap, e: ElemId) -> Result<Vec<(Complex64, Complex64)>, SolverError> {
+    let nn = ctx.mesh.element(e).nodes.len();
+    let re = ctx.real_at_nodes(cp, "sigma 33", e)?;
+    let imv = ctx.real_at_nodes(cp, "sigma 33 im", e)?;
+    if re.is_none() && imv.is_none() {
+        return Err(SolverError::fatal("LocalMatrix", "Homogenization Model sigma 33 not found!"));
+    }
+    let re = re.unwrap_or_else(|| vec![0.0; nn]);
+    let imv = imv.unwrap_or_else(|| vec![0.0; nn]);
+    Ok((0..nn).map(|j| (Complex64::new(0.0, 0.0), Complex64::new(re[j], imv[j]))).collect())
+}
+
 /// Complex division as gfortran compiles it (`-fcx-fortran-rules`, GCC's
 /// `expand_complex_div_wide`, Smith's algorithm).
 pub(crate) fn cdiv(a: Complex64, b: Complex64) -> Complex64 {
@@ -1608,10 +1631,11 @@ fn add_component_element_contributions(
     }
     match coil_type.as_str() {
         "stranded" => {
-            if cp.logical("homogenization model") == Some(true) {
-                return Err(unsupported("the stranded coil Homogenization Model"));
-            }
-            let tcoef = conductivity_tensor(ctx, e, &coil_type)?;
+            let tcoef = if cp.logical("homogenization model") == Some(true) {
+                homogenization_tcoef(ctx, cp, e)?
+            } else {
+                conductivity_tensor(ctx, e, &coil_type)?
+            };
             add_stranded(ctx, e, &tcoef, comp, vvar, ivar, &ps, omega, cm)
         }
         "massive" => {
@@ -1693,7 +1717,9 @@ fn csum(t: &[Complex64], b: &[f64]) -> Complex64 {
 }
 
 /// `Add_massive` (CircuitsAndDynamics.F90:2039), 2D: the coupling of a
-/// massive coil's voltage to the vector potential of its element.
+/// massive coil's voltage to the vector potential of its element, with
+/// the London terms (CircuitsAndDynamics.F90:2212-2245) where the material
+/// has a `London Lambda`.
 #[allow(clippy::too_many_arguments)]
 fn add_massive(
     ctx: &SolverCtx<'_>,
@@ -1709,10 +1735,13 @@ fn add_massive(
     let el = ctx.mesh.element(e);
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
     let nn = xyz.len();
-    let material = ctx.body_params(e).and_then(|b| b.material);
-    if material.is_some_and(|m| m.get("london lambda").is_some()) {
-        return Err(unsupported("London Lambda in a massive coil"));
-    }
+    // LondonLambda(:) = GetReal(Material, 'London Lambda', LondonEquations).
+    let london = match ctx.body_params(e).and_then(|b| b.material) {
+        Some(m) if m.get("london lambda").is_some() => {
+            Some(ctx.real_at_nodes(m, "london lambda", e)?.unwrap_or_else(|| vec![0.0; nn]))
+        }
+        _ => None,
+    };
     if ctx.bc_params(e).is_some_and(|bc| bc.get("layer electric conductivity").is_some()) {
         return Err(unsupported("Layer Electric Conductivity on a massive coil"));
     }
@@ -1736,8 +1765,22 @@ fn add_massive(
         let v = cv * local_c + im * omega * cv * local_p;
         cm.add_cmplx(vvar, vvar, v.re, v.im)?;
         comp.conductance += (cv * local_c).norm();
+        let lambda_ip = london.as_ref().map(|l| crate::mgdyn2d::interp(b, l));
+        if let Some(l_ip) = lambda_ip {
+            // Phi (beta grad phi_0, grad phi'): Phi takes the place of Vi.
+            let val = pt.s_detj / l_ip * (grads_coeff * grads_coeff) * circ_eq_coeff;
+            cm.add_cmplx(vvar, vvar, val * comp.voltage_factor, 0.0)?;
+        }
         for j in 0..nn {
             let col = 2 * ps[j] - 1;
+            if let Some(l_ip) = lambda_ip {
+                // Phi (beta grad phi, a'), phi the node flux scalar
+                // potential.
+                let val = pt.s_detj / l_ip * b[j] * grads_coeff * circ_eq_coeff;
+                cm.add_cmplx(vvar, col, val, 0.0)?;
+                let val = pt.s_detj / l_ip * b[j] * grads_coeff;
+                cm.add_cmplx(col, vvar, val * comp.voltage_factor, 0.0)?;
+            }
             // (sigma i omega a, grad v0).
             let cv = Complex64::new(pt.s_detj * b[j] * grads_coeff * circ_eq_coeff, 0.0);
             let cv = im * omega * cv * local_c - (omega * omega) * cv * local_p;
