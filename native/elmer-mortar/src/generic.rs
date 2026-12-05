@@ -173,7 +173,10 @@ fn segment_origin_distance2(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
 /// (MortarUtils.F90:4555-4611, 4774-4809).
 fn axial_angles(nodes: &[[f64; 3]], ne: usize, center: Option<usize>, wide: &dyn Fn(f64, f64) -> bool) -> (f64, f64) {
     let rad2deg = 180.0 / std::f64::consts::PI;
-    let mut alpha: Vec<f64> = nodes[..ne].iter().map(|c| rad2deg * c[1].atan2(c[0])).collect();
+    // The release build vectorizes this loop (MortarUtils.F90:4577-4579,
+    // 4772-4774) two nodes at a time through libmvec's atan2.
+    let (y, x): (Vec<f64>, Vec<f64>) = nodes[..ne].iter().map(|c| (c[1], c[0])).unzip();
+    let mut alpha: Vec<f64> = elmer_fe::libmvec::atan2_vec_loop(&y, &x, 2).into_iter().map(|a| rad2deg * a).collect();
     let mean = |alpha: &mut Vec<f64>, j: usize| {
         alpha[j] = 0.0;
         alpha[j] = alpha.iter().sum::<f64>() / (ne - 1) as f64;
@@ -483,7 +486,12 @@ pub(crate) fn weak_generic(
                         initial_hits += kmax;
                         let xt = x.iter().sum::<f64>() / kmax as f64;
                         let yt = y.iter().sum::<f64>() / kmax as f64;
-                        let mut phi: Vec<f64> = (0..kmax).map(|k| (y[k] - yt).atan2(x[k] - xt)).collect();
+                        // MortarUtils.F90:5031-5034, which the release build
+                        // vectorizes four corners at a time (the loop also
+                        // stores the integer inds) through libmvec's atan2.
+                        let dy: Vec<f64> = y.iter().map(|&v| v - yt).collect();
+                        let dx: Vec<f64> = x.iter().map(|&v| v - xt).collect();
+                        let mut phi = elmer_fe::libmvec::atan2_vec_loop(&dy, &dx, 4);
                         let mut inds: Vec<usize> = (0..kmax).collect();
                         sort_r(&mut inds, &mut phi);
                         let xs: Vec<f64> = inds.iter().map(|&k| x[k]).collect();
