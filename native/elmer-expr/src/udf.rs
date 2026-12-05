@@ -91,6 +91,24 @@ pub fn current_coords() -> Vec<[f64; 3]> {
     CURRENT_COORDS.with(|c| c.borrow().clone())
 }
 
+thread_local! {
+    static CURRENT_GAUSS_POINT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The integration point a function evaluated at one is called for:
+/// `ListGetElementReal(..., GaussPoint = t)` passes the function `n = -t`
+/// (Lists.F90:7280), where the Rust functions see the node `u32::MAX`.
+/// `None` ends it (`n = 0`).
+pub fn set_current_gauss_point(t: Option<usize>) {
+    CURRENT_GAUSS_POINT.with(|c| c.set(t));
+}
+
+/// [`set_current_gauss_point`]'s point (1-based), `None` when the function
+/// is not evaluated at a numbered integration point.
+pub fn current_gauss_point() -> Option<usize> {
+    CURRENT_GAUSS_POINT.with(|c| c.get())
+}
+
 /// `fortranMangle` for `ELMER_LINKTYP == 1`: ASCII lower-case plus `_`.
 pub fn fortran_mangle(name: &str) -> String {
     let mut s = name.to_ascii_lowercase();

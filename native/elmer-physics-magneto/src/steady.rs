@@ -6,6 +6,12 @@
 //! A linear material converges in one solve: further nonlinear iterations
 //! start from the solution and stop at once, so one solve is what Elmer
 //! reports.
+//!
+//! A material with a `Reluctivity Function` is nonlinear: the adapter in
+//! [`crate::solver`] runs the nonlinear iteration and calls
+//! [`solve_steady_ext`] once per `DoSolve`, with the function, the previous
+//! solution (`Aloc`), Newton's `newton_eps` and, after the first
+//! iteration, the fixing potential solved then ([`SteadyInputs`]).
 
 use elmer_core::{CsrMatrix, NullLogger, ParamMap, Params, SerialComm};
 use elmer_solver::backend::LinearSolverChoice;
@@ -74,10 +80,17 @@ pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "normal-tangential",
 ];
 
+/// `Nonlinear System Relaxation Factor = 1`: ComputeChange relaxes only
+/// when the factor differs from one, so the keyword is then inert.
+pub(crate) fn inert(k: &str, v: &elmer_core::Value) -> bool {
+    k == "nonlinear system relaxation factor" && matches!(v, elmer_core::Value::Real { rows: 1, cols: 1, data } if data[0] == 1.0)
+}
+
 fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
         match sp.get(k) {
             None | Some(elmer_core::Value::Logical(false)) => {}
+            Some(v) if inert(k, v) => {}
             Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVSolver option '{k}'"))),
         }
     }
@@ -159,6 +172,47 @@ pub fn solve_steady_with(
     order: Option<&[u32]>,
     material_mag: &[Option<Vec<[f64; 3]>>],
 ) -> Result<AvSolution, MagnetoError> {
+    solve_steady_ext(case, solver_id, order, &SteadyInputs { material_mag, ..Default::default() })
+}
+
+/// A `Reluctivity Function` of bulk element `e` (an index into
+/// `case.mesh.bulk`) at point `t` (1-based) with the nodal basis there and
+/// `B`: the 3x3 tensor (`ListGetElementReal(mu_h, ..., DummyVals = B)`).
+pub type RelFun<'a> = dyn Fn(usize, usize, &[f64], &[f64; 3]) -> Result<[[f64; 3]; 3], MagnetoError> + 'a;
+
+/// What [`solve_steady_ext`] takes beyond the case: keyword values that
+/// depend on fields, evaluated by the caller, and the state of one
+/// nonlinear iteration.
+#[derive(Default)]
+pub struct SteadyInputs<'a> {
+    /// The material `Magnetization` of each bulk element at its nodes, used
+    /// where the body force gives none (WhitneyAVSolver.F90:891).
+    pub material_mag: &'a [Option<Vec<[f64; 3]>>],
+    /// The body force `Current Density` of each bulk element at its nodes
+    /// (`GetRealVector(BodyForce, Load(1:3,1:n), 'Current Density')`), for
+    /// the elements whose components are not constants.
+    pub current_density: &'a [Option<Vec<[f64; 3]>>],
+    /// The `Reluctivity Function` of the materials that have one.
+    pub relfun: Option<&'a RelFun<'a>>,
+    /// The solution before this iteration, layout order: `Aloc` of a
+    /// `Reluctivity Function` and the iterative solver's initial guess.
+    pub prev: Option<&'a [f64]>,
+    /// Newton's `newton_eps` when this iteration is a Newton one.
+    pub newton_eps: Option<f64>,
+    /// The fixing potential solved at the first iteration (perm, values):
+    /// later ones subtract its gradient from the source (`JFixSolve =
+    /// .FALSE.`, WhitneyAVSolver.F90:2266-2268).
+    pub jfix_pot: Option<(&'a [u32], &'a [f64])>,
+}
+
+/// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
+pub fn solve_steady_ext(
+    case: &Case,
+    solver_id: usize,
+    order: Option<&[u32]>,
+    inputs: &SteadyInputs<'_>,
+) -> Result<AvSolution, MagnetoError> {
+    let material_mag = inputs.material_mag;
     let sp = case
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
@@ -175,7 +229,7 @@ pub fn solve_steady_with(
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
-    let mut fix = if jfix(case, sp) { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
+    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
 
     // Bulk assembly.
     for (k, &e) in lay.active.iter().enumerate() {
@@ -184,12 +238,17 @@ pub fn solve_steady_with(
         let material = case
             .material(el.body)
             .ok_or_else(|| MagnetoError::Input(format!("body {} has no material", el.body)))?;
-        let nu = reluctivity(material, &case.constants)?;
+        // `HasReluctivityFunction` (WhitneyAVSolver.F90:887).
+        let has_function = crate::reluct::has_function(material);
+        let nu = if has_function { 0.0 } else { reluctivity(material, &case.constants)? };
         let sigma = conductivity(material)?;
         let mut load = [0.0; 7];
         let mut found_mag = false;
+        let current = inputs.current_density.get(e).and_then(|c| c.as_ref());
         if let Some(bf) = case.body_force(el.body) {
-            if let Some(j) = const_vector(bf, "current density")? {
+            if current.is_some() {
+                // Given at the nodes below.
+            } else if let Some(j) = const_vector(bf, "current density")? {
                 load[..3].copy_from_slice(&j);
             }
             if let Some(m) = const_vector(bf, "magnetization")? {
@@ -201,6 +260,11 @@ pub fn solve_steady_with(
             }
         }
         let mut loads = vec![load; nn];
+        if let Some(j) = current {
+            for (l, jv) in loads.iter_mut().zip(j) {
+                l[..3].copy_from_slice(jv);
+            }
+        }
         // `IF(.NOT.FoundMagnetization) GetRealVector(Material, ...)`.
         if !found_mag {
             if let Some(Some(m)) = material_mag.get(e) {
@@ -220,7 +284,31 @@ pub fn solve_steady_with(
         };
         let (xyz, gindex) = geometry(case, &el.nodes);
         let np = if with_v { nn } else { 0 };
-        let loc = local::bulk_matrix(el.code, &xyz, &gindex, np, &co)?;
+        // `JFixPot(1:n) = JFixVar % Values(JFixVar % Perm(Element % NodeIndexes))`.
+        let jfix_pot: Option<Vec<f64>> = inputs.jfix_pot.map(|(perm, v)| {
+            el.nodes
+                .iter()
+                .map(|&i| match perm.get(i as usize) {
+                    Some(&slot) if slot != u32::MAX => v[slot as usize],
+                    _ => 0.0,
+                })
+                .collect()
+        });
+        let loc = if has_function || jfix_pot.is_some() {
+            // `GetScalarLocalSolution(Aloc)`.
+            let aloc: Vec<f64> = match inputs.prev {
+                Some(p) => lay.elem_dofs[k].iter().map(|&d| p[d as usize]).collect(),
+                None => vec![0.0; lay.elem_dofs[k].len()],
+            };
+            let mut point = |t: usize, basis: &[f64], b: &[f64; 3]| -> Result<[[f64; 3]; 3], MagnetoError> {
+                let f = inputs.relfun.ok_or_else(|| MagnetoError::Input("a Reluctivity Function without its evaluation".into()))?;
+                f(e, t, basis, b)
+            };
+            let relfun: Option<&mut local::PointFunction<'_>> = if has_function { Some(&mut point) } else { None };
+            local::bulk_matrix_ext(el.code, &xyz, &gindex, np, &co, relfun, &aloc, inputs.newton_eps, jfix_pot.as_deref())?
+        } else {
+            local::bulk_matrix(el.code, &xyz, &gindex, np, &co)?
+        };
         glue(&mut a, &mut rhs, &lay.elem_dofs[k], &loc.stiff, &loc.force);
         if let Some(f) = fix.as_mut() {
             f.add_element(el.code, &el.nodes, &xyz, &gindex, &|b, d| local::sources(b, d, &co).1)?;
@@ -352,7 +440,11 @@ pub fn solve_steady_with(
     let mode = elmer_solver::assembly::dirichlet_mode(sp)?;
     elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
 
-    let mut x = vec![0.0; n];
+    let mut x = match (inputs.prev, order) {
+        (Some(p), Some(order)) => crate::layout::to_order(p, order),
+        (Some(p), None) => p.to_vec(),
+        (None, _) => vec![0.0; n],
+    };
     for &(r, v) in &list {
         x[r as usize] = v;
     }

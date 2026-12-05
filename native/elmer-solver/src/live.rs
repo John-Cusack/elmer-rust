@@ -35,6 +35,15 @@ use crate::variable::VariableStore;
 /// the mesh's own `Nodes`, which `DisplaceMesh` and the mesh mappers move.
 pub type CoordSource = Arc<dyn Fn(u32) -> Option<[f64; 3]> + Send + Sync>;
 
+/// One [`LiveModel::assign_at`] write.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IndexedWrite {
+    pub var: String,
+    pub element: u32,
+    pub k: usize,
+    pub value: f64,
+}
+
 /// The published state: node coordinates and the current values of every
 /// variable (histories are not copied).
 pub struct LiveModel {
@@ -45,6 +54,9 @@ pub struct LiveModel {
     vars: RwLock<VariableStore>,
     /// Whole-field writes queued by user functions, in call order.
     assigned: Mutex<Vec<(String, f64)>>,
+    /// Single-value writes `Values(Perm(element) + k)` queued by user
+    /// functions, in call order.
+    assigned_at: Mutex<Vec<IndexedWrite>>,
     /// The Simulation section's constant real scalars as last published,
     /// with the results added since.
     simulation: RwLock<BTreeMap<String, f64>>,
@@ -59,6 +71,7 @@ impl LiveModel {
             source: RwLock::new(None),
             vars: RwLock::new(vars.values_snapshot()),
             assigned: Mutex::new(Vec::new()),
+            assigned_at: Mutex::new(Vec::new()),
             simulation: RwLock::new(BTreeMap::new()),
             results: Mutex::new(Vec::new()),
         }
@@ -127,6 +140,19 @@ impl LiveModel {
     /// Reads the node coordinates from `source` from now on.
     pub(crate) fn set_coord_source(&self, source: Option<CoordSource>) {
         *self.source.write().unwrap_or_else(PoisonError::into_inner) = source;
+    }
+
+    /// Queues `j = var % Perm(element + 1) + k; var % Values(j) = value`
+    /// (`element` 0-based, `k` 1-based: an integration point's value of an
+    /// IP variable, say) for the evaluating solver to apply.
+    pub fn assign_at(&self, var: &str, element: u32, k: usize, value: f64) {
+        let mut q = self.assigned_at.lock().unwrap_or_else(PoisonError::into_inner);
+        q.push(IndexedWrite { var: elmer_core::normalize_key(var), element, k, value });
+    }
+
+    /// The queued single-value writes, oldest first, leaving the queue empty.
+    pub(crate) fn take_indexed_assignments(&self) -> Vec<IndexedWrite> {
+        std::mem::take(&mut *self.assigned_at.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn publish(&self, vars: &VariableStore) {

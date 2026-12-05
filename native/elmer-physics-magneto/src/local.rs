@@ -145,6 +145,56 @@ pub fn bulk_matrix(
     Ok(loc)
 }
 
+/// A `Reluctivity Function` at point `t` (1-based) with the nodal basis
+/// there and `B`: the 3x3 tensor.
+pub(crate) type PointFunction<'a> = dyn FnMut(usize, &[f64], &[f64; 3]) -> Result<[[f64; 3]; 3], MagnetoError> + 'a;
+
+/// [`bulk_matrix`] of a material with a `Reluctivity Function` (`relfun`
+/// with the local solution `aloc`, `Aloc(1:nd)`, and Newton's `newton_eps`)
+/// and with the solved fixing potential `jfix_pot` (`JFixPot(1:n)`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bulk_matrix_ext(
+    code: u16,
+    xyz: &[[f64; 3]],
+    gindex: &[i64],
+    np: usize,
+    co: &BulkCoeffs,
+    mut relfun: Option<&mut PointFunction<'_>>,
+    aloc: &[f64],
+    newton_eps: Option<f64>,
+    jfix_pot: Option<&[f64]>,
+) -> Result<Local, MagnetoError> {
+    let n = (code % 100) as usize;
+    let ne = crate::topology::edge_map(code / 100).len();
+    let nd = np + ne;
+    let mut loc = Local::new(nd);
+    let newton = relfun.is_some() && newton_eps.is_some();
+    let mut jac = newton.then(|| vec![0.0; nd * nd]);
+    let rule = edge_rule(code)?;
+    let mut status = MetricStatus::default();
+    for t in 0..rule.len() {
+        let pt = eval_point(code, xyz, gindex, [rule.u[t], rule.v[t], rule.w[t]], &mut status)?;
+        let (basis, curl) = (&pt.basis[..n], &pt.curl[..ne]);
+        let a_t = match relfun.as_mut() {
+            Some(f) => {
+                let mut eval = |b: &[f64; 3]| f(t + 1, basis, b);
+                let (a_t, d) = crate::reluct::function_point(&mut eval, &aloc[np..nd], curl, newton_eps)?;
+                if let (Some(jac), Some(d)) = (jac.as_mut(), d) {
+                    add_newton_point(jac, nd, np, curl, &d.a_t_der, &d.b_ip, d.babs, pt.det_j, rule.s[t]);
+                }
+                Some(a_t)
+            }
+            None => None,
+        };
+        let extra = PointExtra { a_t, jfix_pot };
+        add_bulk_point_ext(&mut loc, basis, &pt.dbasis[..n], &pt.w[..ne], curl, pt.det_j, rule.s[t], np, co, &extra);
+    }
+    if let Some(jac) = jac {
+        add_newton(&mut loc, &jac, aloc);
+    }
+    Ok(loc)
+}
+
 /// The conductivity `C`, the source `L - C grad(V^s)` and the
 /// magnetization `M` at one point of `LocalMatrix` (WhitneyAVSolver.F90:
 /// 2229-2256).
@@ -198,9 +248,118 @@ pub(crate) fn add_bulk_point(
     np: usize,
     co: &BulkCoeffs,
 ) {
+    add_bulk_point_ext(loc, basis, db, w, curl, det_j, s, np, co, &PointExtra::default());
+}
+
+/// What one point of `LocalMatrix` takes beyond [`BulkCoeffs`].
+#[derive(Default)]
+pub(crate) struct PointExtra<'a> {
+    /// `A_t`, the reluctivity tensor of `HasTensorReluctivity` or
+    /// `HasReluctivityFunction` (WhitneyAVSolver.F90:2168-2199), in place
+    /// of the scalar `co.nu`.
+    pub a_t: Option<[[f64; 3]; 3]>,
+    /// `JFixPot(1:n)` once the fixing potential has been solved: `L = L -
+    /// MATMUL(JFixPot(1:n), dBasisdx(1:n,:))` (WhitneyAVSolver.F90:2268).
+    pub jfix_pot: Option<&'a [f64]>,
+}
+
+/// `B_ip = MATMUL(Aloc(np+1:nd), RotWBasis(1:nd-np,:))` and `babs =
+/// MAX(SQRT(SUM(B_ip**2)), 1.d-8)` (WhitneyAVSolver.F90:2169-2170):
+/// `aloc_e` the edge-type part of the local solution.
+pub(crate) fn b_at_point(aloc_e: &[f64], curl: &[[f64; 3]]) -> ([f64; 3], f64) {
+    let mut b = [0.0; 3];
+    for (c, bc) in b.iter_mut().enumerate() {
+        let mut acc = 0.0;
+        for (a, r) in aloc_e.iter().zip(curl) {
+            acc += a * r[c];
+        }
+        *bc = acc;
+    }
+    let mut ss = 0.0;
+    for x in &b {
+        ss += x * x;
+    }
+    (b, ss.sqrt().max(1.0e-8))
+}
+
+/// The Newton term of a `Reluctivity Function` at one point
+/// (WhitneyAVSolver.F90:2423-2428): `JAC(p,q) += SUM(A_t_der(k,:) * B_ip(k)
+/// * RotWBasis(j,:)) * SUM(B_ip * RotWBasis(i,:)) * detJ * s / Babs` for
+/// `k = 1..3`, `jac` row-major `nd x nd`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_newton_point(
+    jac: &mut [f64],
+    nd: usize,
+    np: usize,
+    curl: &[[f64; 3]],
+    a_t_der: &[[f64; 3]; 3],
+    b_ip: &[f64; 3],
+    babs: f64,
+    det_j: f64,
+    s: f64,
+) {
+    let ne = curl.len();
+    for i in 0..ne {
+        let p = np + i;
+        for j in 0..ne {
+            let q = np + j;
+            for k in 0..3 {
+                let mut s1 = 0.0;
+                for l in 0..3 {
+                    s1 += a_t_der[k][l] * b_ip[k] * curl[j][l];
+                }
+                let s2 = dot(b_ip, &curl[i]);
+                jac[p * nd + q] += s1 * s2 * det_j * s / babs;
+            }
+        }
+    }
+}
+
+/// `STIFF = STIFF + JAC` and `FORCE = FORCE + MATMUL(JAC, Aloc)` after the
+/// points (WhitneyAVSolver.F90:2560-2565).
+pub(crate) fn add_newton(loc: &mut Local, jac: &[f64], aloc: &[f64]) {
+    let nd = loc.nd;
+    for (a, j) in loc.stiff.iter_mut().zip(jac) {
+        *a += j;
+    }
+    for p in 0..nd {
+        let mut acc = 0.0;
+        for q in 0..nd {
+            acc += jac[p * nd + q] * aloc[q];
+        }
+        loc.force[p] += acc;
+    }
+}
+
+/// [`add_bulk_point`] with the tensor reluctivity and the solved fixing
+/// potential of [`PointExtra`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_bulk_point_ext(
+    loc: &mut Local,
+    basis: &[f64],
+    db: &[[f64; 3]],
+    w: &[[f64; 3]],
+    curl: &[[f64; 3]],
+    det_j: f64,
+    s: f64,
+    np: usize,
+    co: &BulkCoeffs,
+    extra: &PointExtra<'_>,
+) {
     let ne = w.len();
     let mu = interp(basis, &co.nu);
-    let (c, l, m) = sources(basis, db, co);
+    let (c, mut l, m) = sources(basis, db, co);
+    if let Some(pot) = extra.jfix_pot {
+        let mut g = [0.0; 3];
+        for (k, gk) in g.iter_mut().enumerate() {
+            for (pi, d) in pot.iter().zip(db) {
+                *gk += pi * d[k];
+            }
+        }
+        for k in 0..3 {
+            l[k] -= g[k];
+        }
+    }
     // Conductor: <C grad V, grad v> and <C grad V, eta>.
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
     if csum > elmer_sparse::AEPS {
@@ -220,7 +379,10 @@ pub(crate) fn add_bulk_point(
         let p = np + i;
         loc.force[p] += (dot(&l, &w[i]) + dot(&m, &curl[i])) * det_j * s;
         for j in 0..ne {
-            loc.add(p, np + j, mu * dot(&curl[i], &curl[j]) * det_j * s);
+            match &extra.a_t {
+                Some(a_t) => loc.add(p, np + j, dot(&curl[i], &matvec(a_t, &curl[j])) * det_j * s),
+                None => loc.add(p, np + j, mu * dot(&curl[i], &curl[j]) * det_j * s),
+            }
         }
     }
 }

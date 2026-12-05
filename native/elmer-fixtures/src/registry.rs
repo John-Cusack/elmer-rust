@@ -147,6 +147,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
             -(b0 * w * (w * t[0]).cos())
         }))
     }),
+    // `mgdyn_anisotropic_rel/reluctivity.F90` and `mgdyn_anisotropic_rel2/
+    // reluctivity.F90`: the 3x3 reluctivity of the coordinates.
+    ("mgdyn_anisotropic_rel", "reluctivity", "reluct", |_| crate::reluctivity::reluct()),
+    ("mgdyn_anisotropic_rel2", "reluctivity", "reluctfun", |_| crate::reluctivity::reluctfun_coord()),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {
@@ -204,14 +208,17 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
 
 /// Fixtures that read the model's sections through `Model %
 /// CurrentElement` (its body's material): `(case, library, entry,
-/// builder)`, the builder given the simulation and its mesh.
-type ModelBuild = fn(&Simulation, &dyn MeshView) -> Udf;
+/// builder)`, the builder given the live model, the simulation and its mesh.
+type ModelBuild = fn(Arc<dyn ModelView>, &Simulation, &dyn MeshView) -> Udf;
 
 const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // `levelset2/MyStuff.f90` and `LevelsetFallingDrop/DropStuff.F90`: the
     // same `Viscosity`.
-    ("levelset2", "MyStuff", "Viscosity", viscosity_fixture),
-    ("LevelsetFallingDrop", "DropStuff", "Viscosity", viscosity_fixture),
+    ("levelset2", "MyStuff", "Viscosity", |_, s, m| viscosity_fixture(s, m)),
+    ("LevelsetFallingDrop", "DropStuff", "Viscosity", |_, s, m| viscosity_fixture(s, m)),
+    // `mgdyn_bh_relfun/reluctivity.F90`: the reluctivity of its material's
+    // `my h-b curve`, stored in the IP variable `nu`.
+    ("mgdyn_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
@@ -301,7 +308,7 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
         }
     }
     for (_, lib, entry, build) in MODEL_FIXTURES.iter().filter(|f| f.0 == c) {
-        let udf = build(sim, mesh);
+        let udf = build(Arc::clone(&model), sim, mesh);
         sim.backends.udfs.register_fortran(lib, entry, udf);
         n += 1;
     }
