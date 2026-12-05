@@ -37,6 +37,8 @@ pub struct HarmonicSolution {
     pub stats: elmer_core::SolveStats,
     /// `ComputeNorm` over the interleaved real values.
     pub norm: f64,
+    /// The fixing potential solved here: `Perm`, `Jfix` and `Jfix Im`.
+    pub jfix: Option<(Vec<u32>, Vec<f64>, Vec<f64>)>,
 }
 
 /// `Variable = P[P re:1 P im:1]`: the two component names.
@@ -85,6 +87,7 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable", "use lagrange gauge"]) {
         match sp.get(k) {
             None | Some(Value::Logical(false)) => {}
+            Some(v) if crate::steady::inert(k, v) => {}
             Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVHarmonicSolver option '{k}'"))),
         }
     }
@@ -110,12 +113,13 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
                 return Err(MagnetoError::unsupported(format!("body force '{k}'")));
             }
         }
-        if im_key(bf) {
+        // `Current Density im 1..3` is read by the driver ([`HarmonicInputs`]).
+        if bf.0.keys().any(|k| (k.ends_with(" im") || k.contains(" im ")) && !is_current_im(k)) {
             return Err(MagnetoError::unsupported("imaginary body force values"));
         }
     }
     for m in case.materials.iter().flatten() {
-        for k in ["laminate stack model", "magnetization", "h-b curve", "electric permittivity"] {
+        for k in ["magnetization", "h-b curve", "electric permittivity"] {
             if has_prefix(m, k) {
                 return Err(MagnetoError::unsupported(format!("material '{k}'")));
             }
@@ -142,6 +146,51 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     Ok(())
 }
 
+/// `Current Density im 1..3`, the imaginary part `GetComplexVector` reads
+/// as `ListGetRealVector(..., 'Current Density im', ...)` (DefUtils.F90:1774).
+pub(crate) fn is_current_im(k: &str) -> bool {
+    matches!(k, "current density im 1" | "current density im 2" | "current density im 3")
+}
+
+/// What the driver evaluates for one nonlinear iteration of
+/// [`solve_harmonic_ext`].
+#[derive(Default)]
+pub struct HarmonicInputs<'a> {
+    /// `Current Density 1..3` at the nodes of each bulk element where they
+    /// are not constants (`None`: the constant `Current Density`).
+    pub current: &'a [Option<Vec<[f64; 3]>>],
+    /// `Current Density im 1..3` at the nodes of each bulk element.
+    pub current_im: &'a [Option<Vec<[f64; 3]>>],
+    /// The previous solution in layout order, the initial guess of the
+    /// linear solve (`Solver % Variable % Values`).
+    pub prev: Option<&'a [Complex64]>,
+    /// The fixing potential solved at the first iteration (`JFixSolve =
+    /// .FALSE.` after it): `Perm`, `Jfix` and `Jfix Im`.
+    pub jfix_pot: Option<(&'a [u32], &'a [f64], &'a [f64])>,
+}
+
+/// `Laminate Stack Model` of a material (WhitneyAVHarmonicSolver.F90:525-551):
+/// `Laminate Thickness` and `Laminate Stack Conductivity` (constants) at the
+/// `n` nodes, with `omega`. An unknown model only warns in Elmer and adds
+/// nothing; that is refused here.
+fn laminate(material: &ParamMap, n: usize, omega: f64) -> Result<Option<local::Laminate>, MagnetoError> {
+    let Some(model) = material.string("laminate stack model") else {
+        if material.get("laminate stack model").is_some() {
+            return Err(MagnetoError::unsupported("a 'Laminate Stack Model' that is not a string"));
+        }
+        return Ok(None);
+    };
+    let model = match elmer_core::normalize_key(model).as_str() {
+        "low-frequency model" => local::LaminateModel::LowFrequency,
+        "wide-frequency-band model" => local::LaminateModel::WideFrequencyBand,
+        _ => return Err(MagnetoError::unsupported(format!("Laminate Stack Model '{model}'"))),
+    };
+    let fatal = |m: &str| MagnetoError::Input(format!("WhitneyAVHarmonicSolver: {m}"));
+    let thick = const_real(material, "laminate thickness")?.ok_or_else(|| fatal("Laminate Thickness not found!"))?;
+    let cond = const_real(material, "laminate stack conductivity")?.ok_or_else(|| fatal("Laminate Stack Conductivity not found!"))?;
+    Ok(Some(local::Laminate { model, thick: vec![thick; n], cond: vec![cond; n], omega }))
+}
+
 /// `WhitneyAVHarmonicSolver` for solver section `solver_id`, one
 /// nonlinear iteration (exact for linear materials).
 pub fn solve_harmonic(case: &Case, solver_id: usize) -> Result<HarmonicSolution, MagnetoError> {
@@ -153,15 +202,34 @@ pub fn solve_harmonic(case: &Case, solver_id: usize) -> Result<HarmonicSolution,
 /// n:1 e:1`, InitialPermutation + OptimizeBandwidth), so the solve sees
 /// Elmer's row order. The returned values are in layout order.
 pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32]>) -> Result<HarmonicSolution, MagnetoError> {
+    solve_harmonic_ext(case, solver_id, order, &HarmonicInputs::default())
+}
+
+/// `Fix Input Current Density`, by default on when a body force gives a
+/// `Current Density` (WhitneyAVHarmonicSolver.F90:334-339).
+pub(crate) fn jfix(case: &Case, sp: &ParamMap) -> bool {
+    sp.logical("fix input current density")
+        .unwrap_or_else(|| case.body_forces.iter().flatten().any(|bf| has_prefix(bf, "current density")))
+}
+
+/// One `DoSolve` of [`solve_harmonic_ordered`] with the driver's `inputs`.
+/// Without `inputs.jfix_pot`, `Fix Input Current Density` runs
+/// `JfixPotentialSolver` on the complex source (`JFixSolve`): phase 1, the
+/// collection of `JFixFORCE` and `JFixVec`, phase 2 and `LocalFixMatrixC`
+/// (WhitneyAVHarmonicSolver.F90:341-354, 570-596); the solved potential is
+/// returned in [`HarmonicSolution::jfix`].
+pub fn solve_harmonic_ext(
+    case: &Case,
+    solver_id: usize,
+    order: Option<&[u32]>,
+    inputs: &HarmonicInputs<'_>,
+) -> Result<HarmonicSolution, MagnetoError> {
     let sp = case
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
     check(case, sp)?;
-    let jfix = sp
-        .logical("fix input current density")
-        .unwrap_or_else(|| case.body_forces.iter().flatten().any(|bf| has_prefix(bf, "current density")));
-    if jfix {
-        return Err(MagnetoError::unsupported("Fix Input Current Density (JFixPotentialSolver)"));
+    if inputs.current_im.is_empty() && case.body_forces.iter().flatten().any(|bf| bf.0.keys().any(|k| is_current_im(k))) {
+        return Err(MagnetoError::unsupported("'Current Density im' without its evaluation at the nodes"));
     }
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
@@ -173,6 +241,12 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
     let mut a = lay.matrix::<Complex64>();
     let mut rhs = vec![Complex64::new(0.0, 0.0); n];
     let mut omega_used = None;
+    // `JfixPotentialSolver` phase 1 (WhitneyAVHarmonicSolver.F90:341-343).
+    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() {
+        Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?.complex())
+    } else {
+        None
+    };
 
     for (k, &e) in lay.active.iter().enumerate() {
         let el = &case.mesh.bulk[e];
@@ -183,8 +257,11 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
         let nu = reluctivity(material, &case.constants)?;
         let sigma = conductivity(material)?;
         let mut load = [0.0; 7];
+        let current = inputs.current.get(e).and_then(|c| c.as_ref());
         if let Some(bf) = case.body_force(el.body) {
-            if let Some(j) = const_vector(bf, "current density")? {
+            if current.is_some() {
+                // Given at the nodes below.
+            } else if let Some(j) = const_vector(bf, "current density")? {
                 load[..3].copy_from_slice(&j);
             }
             if let Some(m) = const_vector(bf, "magnetization")? {
@@ -199,22 +276,68 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
         // The module-level Omega the boundary kernels read is the last
         // bulk element's.
         omega_used = Some(omega);
+        let mut loads = vec![load; nn];
+        if let Some(j) = current {
+            for (l, jk) in loads.iter_mut().zip(j) {
+                l[..3].copy_from_slice(jk);
+            }
+        }
         let co = BulkCoeffs {
             nu: vec![nu; nn],
             sigma: vec![sigma; nn],
-            load: vec![load; nn],
+            load: loads,
         };
+        let lam = laminate(material, nn, omega)?;
         let (xyz, gindex) = geometry(case, &el.nodes);
-        let (loc, damp) = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co)?;
+        // `JfixPot(1:n)` (WhitneyAVHarmonicSolver.F90:1293).
+        let gather = |perm: &[u32], v: &[f64]| -> Vec<f64> {
+            el.nodes
+                .iter()
+                .map(|&i| match perm.get(i as usize) {
+                    Some(&slot) if slot != u32::MAX => v[slot as usize],
+                    _ => 0.0,
+                })
+                .collect()
+        };
+        let pot = inputs.jfix_pot.map(|(perm, re, im)| (gather(perm, re), gather(perm, im)));
+        let src = local::HarmonicSources {
+            current_im: inputs.current_im.get(e).and_then(|c| c.as_deref()),
+            jfix_collect: fix.is_some(),
+            jfix_pot: pot.as_ref().map(|(re, im)| (&re[..], &im[..])),
+        };
+        let h = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co, lam.as_ref(), &src)?;
+        let (loc, damp, stiff_im) = (h.loc, h.damp, h.stiff_im);
+        if let Some(f) = fix.as_mut() {
+            f.add_local(&el.nodes, &h.jfix_force[0], &h.jfix_vec[0]);
+            f.add_local_im(&el.nodes, &h.jfix_force[1], &h.jfix_vec[1]);
+        }
         // STIFF = -omega^2 MASS + i omega DAMP + STIFF with MASS = 0.
         let stiff: Vec<Complex64> = loc
             .stiff
             .iter()
             .zip(&damp)
-            .map(|(&k, &d)| Complex64::new(k, omega * d))
+            .zip(&stiff_im)
+            .map(|((&k, &d), &ki)| Complex64::new(k, omega * d + ki))
             .collect();
-        let force: Vec<Complex64> = loc.force.iter().map(|&f| Complex64::new(f, 0.0)).collect();
+        let force: Vec<Complex64> = loc.force.iter().zip(&h.force_im).map(|(&f, &fi)| Complex64::new(f, fi)).collect();
         glue(&mut a, &mut rhs, &lay.elem_dofs[k], &stiff, &force);
+    }
+
+    // Phase 2 and `LocalFixMatrixC` (WhitneyAVHarmonicSolver.F90:581-596).
+    if let Some(f) = fix.as_mut() {
+        f.solve(case)?;
+        for (k, &e) in lay.active.iter().enumerate() {
+            let el = &case.mesh.bulk[e];
+            let np = el.nodes.len();
+            let dofs = &lay.elem_dofs[k];
+            let (xyz, gindex) = geometry(case, &el.nodes);
+            let re = f.fix_force(el.code, &el.nodes, &xyz, &gindex, dofs.len() - np)?;
+            let im = f.fix_force_im(el.code, &el.nodes, &xyz, &gindex, dofs.len() - np)?;
+            for i in 0..dofs.len() - np {
+                let v = Complex64::new(re.as_ref().map_or(0.0, |r| r[i]), im.as_ref().map_or(0.0, |r| r[i]));
+                rhs[dofs[np + i] as usize] += v;
+            }
+        }
     }
 
     let is_active = |p: Option<usize>| p.is_some_and(|p| case.solver_active_in(solver_id, case.mesh.bulk[p].body));
@@ -343,7 +466,13 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
     }
     enforce_dirichlet(&mut a, &mut rhs, &fixed, sp);
 
-    let mut x: Vec<Complex64> = fixed.iter().map(|v| v.unwrap_or_default()).collect();
+    // `Solver % Variable % Values` as the initial guess: the previous
+    // nonlinear iterate, else the Dirichlet values.
+    let mut x: Vec<Complex64> = match (inputs.prev, order) {
+        (Some(p), Some(order)) => crate::layout::to_order(p, order),
+        (Some(p), None) => p.to_vec(),
+        (None, _) => fixed.iter().map(|v| v.unwrap_or_default()).collect(),
+    };
     let stats = solve_complex(sp, &mut a, &mut rhs, &mut x)?;
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);
@@ -364,6 +493,10 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
         omega: omega_used.unwrap_or(0.0),
         stats,
         norm,
+        jfix: fix.map(|f| {
+            let im = f.im.map(|i| i.values).unwrap_or_default();
+            (f.perm, f.values, im)
+        }),
     })
 }
 
@@ -458,15 +591,17 @@ fn solve_complex(
         .map(elmer_core::normalize_key)
         .unwrap_or_else(|| "bicgstab".into());
     let mut solver: Box<dyn IterativeSolver<Complex64>> = match method.as_str() {
-        "bicgstabl" | "gcr" | "idrs" => {
+        // IterSolve.F90:753-760: "The complex BiCGStab2 does not convince,
+        // use BiCGStabl instead" (its `BiCGstabl polynomial degree`).
+        "bicgstabl" | "bicgstab2" | "gcr" | "idrs" => {
             let cfg = elmer_itermethods::IterMethodsConfig::from_params(sp)?;
             match method.as_str() {
-                "bicgstabl" => Box::new(elmer_itermethods::BiCgStabL::<Complex64>::new(&cfg)),
+                "bicgstabl" | "bicgstab2" => Box::new(elmer_itermethods::BiCgStabL::<Complex64>::new(&cfg)),
                 "gcr" => Box::new(elmer_itermethods::Gcr::<Complex64>::new(&cfg)),
                 _ => Box::new(elmer_itermethods::Idrs::<Complex64>::new(&cfg)),
             }
         }
-        "jacobi" | "richardson" | "sgs" | "bicgstab2" => {
+        "jacobi" | "richardson" | "sgs" => {
             return Err(MagnetoError::unsupported(format!("complex iterative method {method}")))
         }
         _ => Box::new(elmer_krylov::Huti::<Complex64>::new(

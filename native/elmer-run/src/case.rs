@@ -1377,6 +1377,9 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
         elmer_physics_magneto::bsolver::init_section(p);
     }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::fourierloss::is_section(p)) {
+        elmer_physics_magneto::fourierloss::init_section(p, &model.materials);
+    }
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::statmag::is_section(p)) {
         elmer_physics_magneto::statmag::init_section(p);
     }
