@@ -85,7 +85,18 @@ pub(crate) struct Jfix {
     surface_vec: Vec<f64>,
     /// The solved potential, per slot.
     pub values: Vec<f64>,
+    /// The imaginary parts of a complex (harmonic) system: `AIMAG` of
+    /// `JfixRhsC` and `JfixSurfaceVecC`, and `Jfix Im`.
+    pub im: Option<JfixIm>,
     ns: ParamMap,
+}
+
+/// The imaginary half of `JfixRhsC`, `JfixSurfaceVecC` and the `Jfix Im`
+/// variable (`ComplexSystem`, JfixPotentialSolver.F90:84, 163-170).
+pub(crate) struct JfixIm {
+    rhs: Vec<f64>,
+    surface_vec: Vec<f64>,
+    pub values: Vec<f64>,
 }
 
 /// Faces of a linear 3D element (corner nodes, 0-based), any order.
@@ -238,8 +249,56 @@ impl Jfix {
             surface_perm,
             surface_vec: vec![0.0; 3 * snodes as usize],
             values: vec![0.0; n],
+            im: None,
             ns,
         })
+    }
+
+    /// `ComplexSystem` (`dofs == 2`): the complex `JfixRhsC` and
+    /// `JfixSurfaceVecC` and the second variable `Jfix Im`
+    /// (JfixPotentialSolver.F90:163-170, 214-215).
+    pub(crate) fn complex(mut self) -> Self {
+        self.im = Some(JfixIm {
+            rhs: vec![0.0; self.rhs.len()],
+            surface_vec: vec![0.0; self.surface_vec.len()],
+            values: vec![0.0; self.values.len()],
+        });
+        self
+    }
+
+    /// The imaginary parts of one element's `JFixFORCE` and `JFixVec`
+    /// (WhitneyAVHarmonicSolver.F90:570-577), the real ones going through
+    /// [`Jfix::add_local`].
+    pub(crate) fn add_local_im(&mut self, nodes: &[u32], force: &[f64], vec: &[[f64; 3]]) {
+        let Some(im) = self.im.as_mut() else { return };
+        for (i, &node) in nodes.iter().enumerate() {
+            let k = self.perm[node as usize];
+            if k != NO_DOF {
+                im.rhs[k as usize] += force[i];
+            }
+            let j = self.surface_perm[node as usize];
+            if j > 0 {
+                let j = 3 * (j as usize - 1);
+                for c in 0..3 {
+                    im.surface_vec[j + c] += vec[i][c];
+                }
+            }
+        }
+    }
+
+    /// `JVec` of surface slot `k2` (1-based): `JfixSurfaceVec`, or
+    /// `ABS( JfixSurfaceVecC )` componentwise for a complex system
+    /// (JfixPotentialSolver.F90:506-510).
+    fn surface_j(&self, k2: usize) -> [f64; 3] {
+        let j = 3 * (k2 - 1);
+        let re = &self.surface_vec[j..j + 3];
+        match &self.im {
+            Some(im) => {
+                let v = &im.surface_vec[j..j + 3];
+                [re[0].hypot(v[0]), re[1].hypot(v[1]), re[2].hypot(v[2])]
+            }
+            None => [re[0], re[1], re[2]],
+        }
     }
 
     /// `JFixFORCE` and `JFixVec` of one element (`nodes`, coordinates `xyz`,
@@ -368,7 +427,11 @@ impl Jfix {
                 let nrm_eps = ns.real("jfix norm eps").unwrap_or(0.5);
                 let jrel = ns.real("jfix relative eps").unwrap_or(1.0e-6);
                 let jabs = ns.real("jfix absolute eps").unwrap_or(f64::EPSILON);
-                let max_j = self.surface_vec.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                // `MAXVAL( ABS( JfixSurfaceVec(C) ) )`.
+                let max_j = match &self.im {
+                    Some(im) => self.surface_vec.iter().zip(&im.surface_vec).fold(0.0f64, |m, (r, i)| m.max(r.hypot(*i))),
+                    None => self.surface_vec.iter().fold(0.0f64, |m, v| m.max(v.abs())),
+                };
                 let jeps = jabs.max(jrel * max_j);
                 for b in &mesh.boundary {
                     if (b.code / 100) < 3 || !on_surface(&b.nodes) {
@@ -379,7 +442,7 @@ impl Jfix {
                     for &i in &b.nodes {
                         let k1 = self.perm[i as usize];
                         let k2 = self.surface_perm[i as usize] as usize;
-                        let jv = &self.surface_vec[3 * (k2 - 1)..3 * k2];
+                        let jv = self.surface_j(k2);
                         let jlen = (jv[0] * jv[0] + jv[1] * jv[1] + jv[2] * jv[2]).sqrt();
                         if jlen < jeps {
                             continue;
@@ -399,6 +462,13 @@ impl Jfix {
                         *r = 0.0;
                     }
                 }
+                if let Some(im) = self.im.as_mut() {
+                    for (r, z) in im.rhs.iter_mut().zip(&zero) {
+                        if *z {
+                            *r = 0.0;
+                        }
+                    }
+                }
             }
         }
 
@@ -406,12 +476,26 @@ impl Jfix {
         fixed.dedup();
         let list: Vec<(u32, f64)> = fixed.iter().map(|&k| (k, 0.0)).collect();
         let mode = elmer_solver::assembly::dirichlet_mode(ns)?;
-        let mut a = self.a.clone();
-        let mut rhs = self.rhs.clone();
-        elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
-        let mut x = vec![0.0; rhs.len()];
-        crate::steady::solve_linear(ns, &mut a, &mut rhs, &mut x)?;
+        // A complex system solves the same matrix for `REAL( JfixRhsC )`
+        // and then `AIMAG( JfixRhsC )`, zero on the constrained rows
+        // (JfixPotentialSolver.F90:259-280).
+        let solve_one = |rhs: &[f64]| -> Result<Vec<f64>, MagnetoError> {
+            let mut a = self.a.clone();
+            let mut rhs = rhs.to_vec();
+            elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+            let mut x = vec![0.0; rhs.len()];
+            crate::steady::solve_linear(ns, &mut a, &mut rhs, &mut x)?;
+            Ok(x)
+        };
+        let x = solve_one(&self.rhs)?;
+        let x_im = match &self.im {
+            Some(im) => Some(solve_one(&im.rhs)?),
+            None => None,
+        };
         self.values = x;
+        if let (Some(im), Some(x)) = (self.im.as_mut(), x_im) {
+            im.values = x;
+        }
         Ok(())
     }
 
@@ -426,10 +510,34 @@ impl Jfix {
         gindex: &[i64],
         ne: usize,
     ) -> Result<Option<Vec<f64>>, MagnetoError> {
-        let n = nodes.len();
         let Some(pot) = self.nodal_potential(nodes) else {
             return Ok(None);
         };
+        Self::fix_force_of(&pot, code, xyz, gindex, ne).map(Some)
+    }
+
+    /// The imaginary part of `LocalFixMatrixC` (WhitneyAVHarmonicSolver.F90:
+    /// 1620-1670), `(-grad Jfix Im, eta_i)`, the real part being
+    /// [`Jfix::fix_force`] (the complex product with the real basis splits
+    /// into the two parts exactly); `None` when `Jfix Im` vanishes on the
+    /// element (adding zeros changes nothing).
+    pub(crate) fn fix_force_im(
+        &self,
+        code: u16,
+        nodes: &[u32],
+        xyz: &[[f64; 3]],
+        gindex: &[i64],
+        ne: usize,
+    ) -> Result<Option<Vec<f64>>, MagnetoError> {
+        let Some(im) = &self.im else { return Ok(None) };
+        let Some(pot) = Self::potential_of(&self.perm, &im.values, nodes) else {
+            return Ok(None);
+        };
+        Self::fix_force_of(&pot, code, xyz, gindex, ne).map(Some)
+    }
+
+    fn fix_force_of(pot: &[f64], code: u16, xyz: &[[f64; 3]], gindex: &[i64], ne: usize) -> Result<Vec<f64>, MagnetoError> {
+        let n = pot.len();
         let rule = edge_rule(code)?;
         let mut status = MetricStatus::default();
         let mut force = vec![0.0; ne];
@@ -446,21 +554,25 @@ impl Jfix {
                 *f += (l[0] * w[0] + l[1] * w[1] + l[2] * w[2]) * pt.det_j * rule.s[t];
             }
         }
-        Ok(Some(force))
+        Ok(force)
     }
 
     /// `JFixPot(1:n)` of an element's nodes (0 off the potential's
     /// permutation); `None` when `SUM(ABS(JFixPot)) < TINY(DetJ)`, which
     /// leaves `LocalFixMatrix` without a force.
     pub(crate) fn nodal_potential(&self, nodes: &[u32]) -> Option<Vec<f64>> {
+        Self::potential_of(&self.perm, &self.values, nodes)
+    }
+
+    fn potential_of(perm: &[u32], values: &[f64], nodes: &[u32]) -> Option<Vec<f64>> {
         let pot: Vec<f64> = nodes
             .iter()
             .map(|&i| {
-                let k = self.perm[i as usize];
+                let k = perm[i as usize];
                 if k == NO_DOF {
                     0.0
                 } else {
-                    self.values[k as usize]
+                    values[k as usize]
                 }
             })
             .collect();
@@ -482,6 +594,7 @@ mod tests {
             surface_perm: vec![0, 0, 1],
             surface_vec: vec![0.0; 3],
             values: vec![0.0; 2],
+            im: None,
             ns: ParamMap::default(),
         }
     }

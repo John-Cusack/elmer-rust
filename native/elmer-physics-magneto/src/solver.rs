@@ -261,11 +261,7 @@ impl Solver for WhitneyAv {
             None => None,
         };
         if self.harmonic {
-            let s = crate::harmonic::solve_harmonic_ordered(&case, id, order.as_deref())?;
-            let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
-            store_solution(ctx, true, order.as_deref(), v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
-            ctx.nonlinear_change()?;
-            return Ok(());
+            return solve_harmonic(ctx, &case, order.as_deref());
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
@@ -287,11 +283,68 @@ impl Solver for WhitneyAv {
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
-            store_jfix(ctx, jperm, jvalues)?;
+            store_jfix(ctx, "Jfix", jperm, jvalues)?;
         }
         ctx.nonlinear_change()?;
         Ok(())
     }
+}
+
+/// The nonlinear iteration of `WhitneyAVHarmonicSolver`
+/// (WhitneyAVHarmonicSolver.F90:366-395): `DoSolve` until the nonlinear
+/// change converges (at least `Nonlinear System Min Iterations`, at most
+/// `Nonlinear System Max Iterations`), each solve starting from the
+/// previous one. The fixing potential is solved at the first iteration
+/// (`JFixSolve`) and then enters the source term. The Newton switch only
+/// matters for H-B curves, which are refused.
+fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -> Result<(), SolverError> {
+    const CALLER: &str = "WhitneyAVHarmonicSolver";
+    let id = ctx.solver_id();
+    let sp = ctx.params().clone();
+    let max_iter = sp.integer("nonlinear system max iterations").unwrap_or(1);
+    let min_iter = sp.integer("nonlinear system min iterations").unwrap_or(1);
+    // `EdgeBasis`: `Linear System Refactorize = False` after the first
+    // iteration (:384-385), a preconditioner kept over the iterations.
+    if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: 'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"
+        )));
+    }
+    if ctx.comm.size() > 1 {
+        if let Some(sp) = case.solver(id) {
+            if crate::harmonic::jfix(case, sp) {
+                return Err(SolverError::Unsupported("Fix Input Current Density (JFixPotentialSolver) in parallel".into()));
+            }
+        }
+    }
+    let current = body_force_current(ctx)?;
+    let current_im = body_force_current_im(ctx)?;
+    let mut prev: Option<Vec<num_complex::Complex64>> = None;
+    let mut fixpot: Option<(Vec<u32>, Vec<f64>, Vec<f64>)> = None;
+    for i in 1..=max_iter {
+        let inputs = crate::harmonic::HarmonicInputs {
+            current: &current,
+            current_im: &current_im,
+            prev: prev.as_deref(),
+            jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
+        };
+        let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
+        store_solution(ctx, true, order, v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
+        if let Some((perm, re, im)) = s.jfix {
+            // `VariableAddVector(..., 'Jfix', ...)` and `'Jfix Im'`
+            // (JfixPotentialSolver.F90:150, 168).
+            store_jfix(ctx, "Jfix", perm.clone(), re.clone())?;
+            store_jfix(ctx, "Jfix Im", perm.clone(), im.clone())?;
+            fixpot = Some((perm, re, im));
+        }
+        ctx.nonlinear_change()?;
+        prev = Some(s.values);
+        if ctx.default_converged() && i >= min_iter {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Edge DOF values by sorted node pair.
@@ -499,7 +552,7 @@ fn solve_nonlinear(
         let off = output_off(case, id);
         store_solution(ctx, false, order, s.values.clone(), &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
-            store_jfix(ctx, jperm.clone(), jvalues.clone())?;
+            store_jfix(ctx, "Jfix", jperm.clone(), jvalues.clone())?;
             fixpot = Some((jperm, jvalues));
         }
         ctx.nonlinear_change()?;
@@ -595,10 +648,41 @@ fn body_force_current(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]>>>,
     Ok(out)
 }
 
-/// `VariableAddVector(..., 'Jfix', 1, fixpot, Perm)` at the first solve,
+/// The `Current Density im 1..3` of each bulk element at its nodes (the
+/// imaginary half of `GetComplexVector(BodyForce, Load(1:3,1:n), 'Current
+/// Density')`, DefUtils.F90:1774); `None` where the body force gives none.
+fn body_force_current_im(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]>>>, SolverError> {
+    let nb = ctx.mesh.n_bulk();
+    let mut out = vec![None; nb];
+    let has = |bf: &ParamMap| bf.0.keys().any(|k| crate::harmonic::is_current_im(k));
+    if !ctx.sim.model.body_forces.iter().any(has) {
+        return Ok(out);
+    }
+    for (e, slot) in out.iter_mut().enumerate() {
+        let id = ElemId(e as u32);
+        let Some(bp) = ctx.body_params(id) else { continue };
+        let Some(bf) = bp.body_force else { continue };
+        if !has(bf) {
+            continue;
+        }
+        let n = ctx.mesh.element(id).nodes.len();
+        let mut j = vec![[0.0f64; 3]; n];
+        for c in 0..3 {
+            if let Some(v) = ctx.real_at_nodes(bf, &format!("current density im {}", c + 1), id)? {
+                for (row, x) in j.iter_mut().zip(v) {
+                    row[c] = x;
+                }
+            }
+        }
+        *slot = Some(j);
+    }
+    Ok(out)
+}
+
+/// `VariableAddVector(..., name, 1, fixpot, Perm)` at the first solve,
 /// then its values.
-pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, perm: Vec<u32>, values: Vec<f64>) -> Result<(), SolverError> {
-    match ctx.sim.vars.id("jfix") {
+pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, values: Vec<f64>) -> Result<(), SolverError> {
+    match ctx.sim.vars.id(&elmer_core::normalize_key(name)) {
         Some(j) => {
             let v = ctx.sim.vars.by_id_mut(j);
             v.values = values;
@@ -606,7 +690,7 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, perm: Vec<u32>, values: Vec<f6
         }
         None => {
             let perm: Arc<[u32]> = perm.into();
-            let v = elmer_solver::Variable::new("Jfix", elmer_core::FieldKind::Nodal, 1, Some(perm), values);
+            let v = elmer_solver::Variable::new(name, elmer_core::FieldKind::Nodal, 1, Some(perm), values);
             ctx.sim.vars.add_with_components(v, &[])?;
         }
     }
