@@ -277,7 +277,7 @@ pub fn solve_harmonic_ext(
     let mut omega_used = None;
     // `JfixPotentialSolver` phase 1 (WhitneyAVHarmonicSolver.F90:341-343).
     let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() {
-        Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?.complex())
+        Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n, None)?.complex())
     } else {
         None
     };
@@ -370,7 +370,7 @@ pub fn solve_harmonic_ext(
 
     // Phase 2 and `LocalFixMatrixC` (WhitneyAVHarmonicSolver.F90:581-596).
     if let Some(f) = fix.as_mut() {
-        f.solve(case)?;
+        f.solve(case, None)?;
         for (k, &e) in lay.active.iter().enumerate() {
             let el = &case.mesh.bulk[e];
             let np = el.nodes.len();

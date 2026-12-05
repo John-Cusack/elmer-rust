@@ -37,6 +37,8 @@ pub struct ParMesh {
     elem_owner: Vec<usize>,
     /// [`MeshView::edge_order`] ([`crate::edges`]).
     edge_keys: Option<Vec<u64>>,
+    /// [`MeshView::face_order`] ([`crate::faces`]).
+    face_keys: Option<Vec<u64>>,
     /// The last `n_imported` elements came from other partitions
     /// ([`ParMesh::radiation_distribute`]); they are not halo elements.
     n_imported: usize,
@@ -65,6 +67,7 @@ impl ParMesh {
             n_bulk,
             elem_gid: Vec::new(),
             edge_keys: None,
+            face_keys: None,
             elem_owner: Vec::new(),
             n_imported: 0,
         }
@@ -90,6 +93,11 @@ impl ParMesh {
     /// Sets [`MeshView::edge_order`].
     pub fn set_edge_order(&mut self, keys: Vec<u64>) {
         self.edge_keys = Some(keys);
+    }
+
+    /// Sets [`MeshView::face_order`].
+    pub fn set_face_order(&mut self, keys: Vec<u64>) {
+        self.face_keys = Some(keys);
     }
 
     /// Global element ids (`GElementIndex`), bulk then boundary.
@@ -371,6 +379,10 @@ impl MeshView for ParMesh {
 
     fn edge_order(&self) -> Option<&[u64]> {
         self.edge_keys.as_deref()
+    }
+
+    fn face_order(&self) -> Option<&[u64]> {
+        self.face_keys.as_deref()
     }
 }
 

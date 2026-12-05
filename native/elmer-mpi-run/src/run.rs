@@ -121,7 +121,9 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if registry.get(&lib, &entry).is_none() {
             return Err(unsupported(format!("Solver {id}: Procedure \"{lib}\" \"{entry}\"")));
         }
-        if p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
+        // Edge elements, with face and bubble dofs or not: numbered by
+        // register_edge_matrices.
+        if !edge_solver(p) && p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
             return Err(unsupported(format!("Solver {id}: Element (bubble, edge or DG elements)")));
         }
         for key in ["coupled solver", "block solver", "monolithic slave"] {
@@ -480,14 +482,24 @@ fn edge_solver(p: &ParamMap) -> bool {
         })
 }
 
-/// `MatrixParallelInfoDefault` (ParallelUtils.F90:520-640) for an edge
+/// `MatrixParallelInfoDefault` (ParallelUtils.F90:520-684) for an edge
 /// element solver on a 3D mesh: nodal dofs `DOFs*(GlobalDOFs(node)-1)+j`,
 /// the node's owner; edge `i`'s dof `j` `DOFs*(maxnode+maxedofs*
-/// (GElementIndex(i)-1)+j-1)+m`, the first of its `EdgeNeighbourList`
-/// (Elmer's 1-based numbers less one). `edges` are the global numbers and
-/// holders in the order of the sorted edge table. Face and bubble dofs
-/// need SParFaceNumbering and are refused.
-fn register_edge_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext, edges: &[(u64, Vec<usize>)]) -> Result<(), SolverError> {
+/// (GElementIndex(i)-1)+j-1)+m`, the first of its `EdgeNeighbourList`;
+/// face `i`'s dof `j` (`j < BDOFs`) after all edges, `DOFs*(maxnode+
+/// maxedofs*maxedge+maxfdofs*(GElementIndex(i)-1)+j-1)+m`, the first of
+/// its `FaceNeighbourList`; with `Bubbles in Global System` bulk element
+/// `i`'s bubble `l` after all faces, `DOFs*(g_beg+maxbdofs*
+/// (GElementIndex-1)+l-1)+j`, private to this rank (Elmer's 1-based
+/// numbers less one). `edges` are the global numbers and holders, `faces`
+/// SParFaceNumbering's, in the order of the sorted edge and face tables.
+fn register_edge_matrices(
+    sim: &mut Simulation,
+    mesh: &ParMesh,
+    ctx: &RankContext,
+    edges: &[(u64, Vec<usize>)],
+    faces: &crate::faces::FaceNumbering,
+) -> Result<(), SolverError> {
     const CALLER: &str = "MatrixParallelInfoDefault";
     let rank = ctx.ex.rank();
     let node_gid = mesh.node_gids();
@@ -499,6 +511,10 @@ fn register_edge_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContex
         x[0] as u64
     };
     let maxnode = maxv(node_gid.iter().copied().max().unwrap_or(0) as f64);
+    // maxedge, maxface: the greatest global edge and face numbers.
+    let maxedge = maxv(edges.iter().map(|e| e.0).max().unwrap_or(0) as f64);
+    let maxface = maxv(faces.numbers.iter().copied().max().unwrap_or(0) as f64);
+    let elem_gid = mesh.element_gids();
     for ix in 0..sim.slots.len() {
         if !edge_solver(&sim.slots[ix].params) {
             continue;
@@ -507,14 +523,23 @@ fn register_edge_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContex
         let (Some(d), Some(id)) = (slot.solver_dofs(), slot.variable) else { continue };
         let dofs = sim.vars.by_id(id).dofs;
         let (offset, edofs) = d.edge_layout();
-        let (bubbles, edge_face) = d.ndeg_parts();
+        let (f_offset, fdofs) = d.face_layout();
+        let bubbles = d.bubble_layout();
+        let (_, edge_face) = d.ndeg_parts();
+        let n_bulk = mesh.n_bulk();
         // Every rank takes the same branch: the checks are agreed on first.
         let local = if d.n_edges() != edges.len() {
             Some(format!("{} edges in the dof layout, {} numbered", d.n_edges(), edges.len()))
         } else if offset != n_nodes {
             Some("edge dofs after other than one slot per node (MaxNDOFs /= 1) in a partitioned run".to_string())
-        } else if bubbles > 0 || edge_face != edofs * edges.len() {
-            Some("face or bubble dofs in a partitioned run (SParFaceNumbering)".to_string())
+        } else if fdofs > 0 && d.n_faces() != faces.numbers.len() {
+            Some(format!("{} faces in the dof layout, {} numbered", d.n_faces(), faces.numbers.len()))
+        } else if fdofs > 0 && f_offset != offset + edofs * edges.len() {
+            Some("face dofs other than after the edge dofs".to_string())
+        } else if edge_face != edofs * edges.len() + fdofs * d.n_faces() {
+            Some("edge and face dofs other than MaxEdgeDOFs and MaxFaceDOFs per entity".to_string())
+        } else if bubbles.is_some_and(|(_, b)| b > 0) && elem_gid.len() < n_bulk {
+            Some("bubble dofs without global element numbers (GElementIndex)".to_string())
         } else {
             None
         };
@@ -526,7 +551,11 @@ fn register_edge_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContex
         if bad[0] != 0.0 {
             return Err(unsupported(format!("{CALLER}: refused on another rank")));
         }
+        if fdofs > 0 {
+            crate::faces::check_face_bdofs(&*ctx.ex, faces, &|f| d.face_bdofs(f)).map_err(SolverError::Unsupported)?;
+        }
         let maxedofs = maxv(edofs as f64);
+        let maxfdofs = maxv(fdofs as f64);
         let perm = slot.perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "an edge element solver without a permutation"))?;
         let a = d.create_matrix(dofs);
         let mut gid = vec![u64::MAX; a.nrows];
@@ -551,6 +580,31 @@ fn register_edge_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContex
                 let s = perm.get(offset + edofs * i + j).copied().unwrap_or(NO_DOF);
                 if s != NO_DOF {
                     set(s, maxnode + maxedofs * (g - 1) + j as u64, holders[0]);
+                }
+            }
+        }
+        if fdofs > 0 {
+            let g_beg = maxnode + maxedofs * maxedge;
+            for (i, (&g, holders)) in faces.numbers.iter().zip(&faces.neighbours).enumerate() {
+                for j in 0..d.face_bdofs(i) {
+                    let s = perm.get(f_offset + fdofs * i + j).copied().unwrap_or(NO_DOF);
+                    if s != NO_DOF {
+                        set(s, g_beg + maxfdofs * (g - 1) + j as u64, holders[0]);
+                    }
+                }
+            }
+        }
+        if let Some((b_offset, bdofs)) = bubbles {
+            let g_beg = maxnode + maxedge * maxedofs + maxface * maxfdofs;
+            let maxbdofs = maxv(bdofs as f64);
+            for (i, &g) in elem_gid.iter().enumerate().take(n_bulk) {
+                // `Def_Dofs(family, body, 5)`, else the element's own
+                // `BDOFs`: `BubbleIndexes(l)` is `MaxBDOFs*(i-1)+l`.
+                for l in 0..d.element_bdofs(ElemId(i as u32)) {
+                    let s = perm.get(b_offset + bdofs * i + l).copied().unwrap_or(NO_DOF);
+                    if s != NO_DOF {
+                        set(s, g_beg + maxbdofs * (g - 1) + l as u64, rank);
+                    }
                 }
             }
         }
@@ -748,6 +802,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::install_fe(coords.dim)?;
     // VectorHelmholtzSolver_Init0 gives the section its edge `Element`.
     elmer_run::case::vectorhelmholtz_init_sections(&mut model);
+    // WhitneyAVSolver_Init0 of a section with its own `Element` (the
+    // others keep their nodal-and-edge layout here), and
+    // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
+    elmer_run::case::whitney_init_sections_with_element(&mut model);
+    elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
     let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
     let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
     let comm: &dyn Communicator = &*ctx.ex;
@@ -780,6 +839,8 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // (the order the edge table is sorted in).
     let any_edge = model.solvers.iter().any(|p| !runs_never(p) && edge_solver(p));
     let mut edges_3d: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut faces_3d = crate::faces::FaceNumbering::default();
+    let mut interface_faces = std::collections::HashSet::new();
     if any_edge {
         if mesh.dim() != 3 {
             return Err(unsupported("edge elements on a partitioned 2D mesh"));
@@ -792,6 +853,28 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         edges_3d = keys.iter().copied().zip(holders).collect();
         edges_3d.sort_by_key(|e| e.0);
         mesh.set_edge_order(keys);
+        // SParFaceNumbering (ParallelNonNodalElements): the faces in
+        // ascending global order, as the face table is sorted.
+        let list = elmer_run::elmer_pdofs::pmesh::first_visit_faces_3d(&mesh).map_err(|e| unsupported(e.to_string()))?;
+        let numbered = crate::faces::face_numbers_3d(&*ctx.ex, &mesh, &list).map_err(SolverError::Unsupported)?;
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by_key(|&i| numbered.numbers[i]);
+        faces_3d = crate::faces::FaceNumbering {
+            numbers: order.iter().map(|&i| numbered.numbers[i]).collect(),
+            interface: order.iter().map(|&i| numbered.interface[i]).collect(),
+            neighbours: order.iter().map(|&i| numbered.neighbours[i].clone()).collect(),
+        };
+        interface_faces = list
+            .iter()
+            .zip(&numbered.interface)
+            .filter(|&(_, &i)| i)
+            .map(|(f, _)| {
+                let mut k = f.nodes.clone();
+                k.sort_unstable();
+                k
+            })
+            .collect();
+        mesh.set_face_order(numbered.numbers);
     }
 
     // The partition's node coordinates, movable by the solvers that assign
@@ -833,6 +916,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     }
     sim.set_node_gids(mesh.node_gids().into());
     sim.set_node_parts(mesh.node_parts().into());
+    if any_edge {
+        sim.set_interface_faces(Arc::new(interface_faces));
+    }
     if foreign.iter().any(|&f| f) {
         sim.set_foreign_boundary(foreign.into());
     }
@@ -846,7 +932,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
         register_p_matrices(&mut sim, &mesh, &ctx, &p_edges)?;
     }
     if any_edge {
-        register_edge_matrices(&mut sim, &mesh, &ctx, &edges_3d)?;
+        register_edge_matrices(&mut sim, &mesh, &ctx, &edges_3d, &faces_3d)?;
     }
     if let Some(writer) = elmer_run::result_file::writer(&sim.model, &loaded.mesh_dir, rank, np, log) {
         sim.set_save_current(Box::new(writer));

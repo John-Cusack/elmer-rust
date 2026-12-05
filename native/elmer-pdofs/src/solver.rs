@@ -103,6 +103,21 @@ impl SolverDofs for PSetup {
         self.mesh.n_faces
     }
 
+    fn face_layout(&self) -> (usize, usize) {
+        let lay = self.layout();
+        (lay.nodal_offset() + lay.edge_offset(), self.mesh.max_face_dofs)
+    }
+
+    fn face_bdofs(&self, f: usize) -> usize {
+        self.mesh.faces.get(f).map_or(0, |face| face.bdofs)
+    }
+
+    fn bubble_layout(&self) -> Option<(usize, usize)> {
+        let lay = self.layout();
+        self.global_bubbles
+            .then(|| (lay.nodal_offset() + lay.edge_offset() + lay.face_offset(), self.mesh.max_bdofs))
+    }
+
     fn boundary_face(&self, e: ElemId) -> Option<(Vec<u32>, Vec<u32>)> {
         let m = &self.mesh;
         let el = m.elements.get(e.0 as usize)?;

@@ -36,6 +36,10 @@ pub struct DistSolveOptions {
     pub precond: DistPrecond,
     /// `Linear System Scaling` with the `diagonal` method (default on).
     pub scaling: bool,
+    /// With [`Self::scaling`]: `Linear System Row Equilibration`
+    /// (`RowEquilibration`, MatrixScaling.F90:488-634) in place of the
+    /// diagonal scaling.
+    pub row_equilibration: bool,
     /// The matrix's `A % ndeg`, which the split inside matrix inherits
     /// ([`DistCsr::with_ndeg`]); 0 keeps the default product.
     pub ndeg: usize,
@@ -47,6 +51,7 @@ impl DistSolveOptions {
             huti,
             precond: DistPrecond::None,
             scaling: true,
+            row_equilibration: false,
             ndeg: 0,
         }
     }
@@ -92,12 +97,9 @@ impl DistSolveOptions {
         };
         // ScaleLinearSystem (MatrixScaling.F90:84-108).
         let mut scaling = p.logical("Linear System Scaling").unwrap_or(true);
-        if scaling {
-            if p.logical("Linear System Row Equilibration") == Some(true) {
-                return Err(LinalgError::Unsupported(
-                    "Linear System Row Equilibration in parallel".into(),
-                ));
-            }
+        let row_equilibration =
+            scaling && p.logical("Linear System Row Equilibration") == Some(true);
+        if scaling && !row_equilibration {
             let method = p
                 .string("Linear System Scaling Method")
                 .map_or("diagonal".to_string(), |s| s.trim().to_ascii_lowercase());
@@ -115,6 +117,7 @@ impl DistSolveOptions {
             huti,
             precond,
             scaling,
+            row_equilibration,
             ndeg: 0,
         })
     }
@@ -196,7 +199,9 @@ pub fn dist_solve_kept(
 
     let mut a = a.clone();
     let mut b = b.to_vec();
-    let (diag, rhs_scaling) = if opts.scaling {
+    let (diag, rhs_scaling) = if opts.scaling && opts.row_equilibration {
+        (row_equilibrate(comm, layout, &mut a, &mut b), 1.0)
+    } else if opts.scaling {
         scale_diagonal(comm, layout, &mut a, &mut b, x)
     } else {
         (vec![1.0; n], 1.0)
@@ -231,11 +236,68 @@ pub fn dist_solve_kept(
     let stats = huti.solve(&op, prec, &b_own, &mut x_own, comm)?;
 
     layout.owned_to_local(comm, &x_own, x);
-    for (xi, d) in x.iter_mut().zip(&diag) {
-        // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
-        *xi = *xi * d * rhs_scaling;
+    // ReverseRowEquilibration leaves x as it is.
+    if !opts.row_equilibration {
+        for (xi, d) in x.iter_mut().zip(&diag) {
+            // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
+            *xi = *xi * d * rhs_scaling;
+        }
     }
     Ok((stats, opts.scaling.then_some((diag, rhs_scaling))))
+}
+
+/// `RowEquilibration` (MatrixScaling.F90:488-634) of a rank's piece of a
+/// real system, without `Row Equilibration Use M-V`: each row's absolute
+/// sum over the local values, summed over the partitions sharing the row
+/// (`ParallelSumVector`), inverted (1 where not above `TINY`); the rows of
+/// `a` and `b` are multiplied by it. Returns the inverted sums
+/// (`DiagScaling`). Collective.
+pub fn row_equilibrate(
+    comm: &dyn Exchange,
+    layout: &DofLayout,
+    a: &mut CsrMatrix<f64>,
+    b: &mut [f64],
+) -> Vec<f64> {
+    let n = a.nrows;
+    let mut d: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut tmp = 0.0;
+            for v in &a.values[a.row_ptr[i]..a.row_ptr[i + 1]] {
+                tmp += v.abs();
+            }
+            tmp
+        })
+        .collect();
+    layout.sum_shared(comm, &mut d);
+    for di in d.iter_mut() {
+        *di = if *di > f64::MIN_POSITIVE { 1.0 / *di } else { 1.0 };
+    }
+    for i in 0..n {
+        for v in &mut a.values[a.row_ptr[i]..a.row_ptr[i + 1]] {
+            *v *= d[i];
+        }
+    }
+    for (bi, di) in b.iter_mut().zip(&d) {
+        *bi *= di;
+    }
+    d
+}
+
+/// What [`row_equilibrate`] and `ReverseRowEquilibration` leave on a
+/// system's own matrix and rhs, in place: `(v * d_i) / d_i`.
+pub fn row_round_trip(a: &mut CsrMatrix<f64>, b: &mut [f64], d: &[f64]) {
+    if d.len() == b.len() {
+        for (bi, di) in b.iter_mut().zip(d) {
+            *bi = (*bi * di) / di;
+        }
+    }
+    if d.len() == a.nrows {
+        for i in 0..a.nrows {
+            for v in &mut a.values[a.row_ptr[i]..a.row_ptr[i + 1]] {
+                *v = (*v * d[i]) / d[i];
+            }
+        }
+    }
 }
 
 /// What scaling the rhs (`b <- D b / RhsScaling`, [`dist_solve`]) and

@@ -1413,6 +1413,25 @@ pub fn run_case_with_control(
     run_case_meshes(case, solver_meshes, control, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
+/// `MagnetoDynamicsCalcFields_Init0` and `_Init` of every such section.
+pub fn calcfields_init_sections(model: &mut Model, dim: usize) {
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
+            elmer_physics_magneto::calcfields2d::init_section(model, i, dim);
+        }
+    }
+}
+
+/// `WhitneyAVSolver_Init0` of the sections that give their own `Element`
+/// (the edits that leave the element definition as it is).
+pub fn whitney_init_sections_with_element(model: &mut Model) {
+    let transient = model.simulation.string("simulation type").is_some_and(|t| t.trim().eq_ignore_ascii_case("transient"));
+    let (bf, bc) = (model.body_forces.clone(), model.boundary_conditions.clone());
+    for p in model.solvers.iter_mut().filter(|p| p.get("element").is_some()) {
+        elmer_physics_magneto::solver::whitney_init_section(p, &bf, &bc, transient);
+    }
+}
+
 /// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`
 /// on the model's solver sections, as the serial run applies them before
 /// the variables exist; a partitioned run calls it too.
@@ -1586,11 +1605,7 @@ fn run_case_meshes(
         elmer_physics_magneto::vhnodal::init_section(p);
     }
     vectorhelmholtz_init_sections(&mut model);
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
-            elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
-        }
-    }
+    calcfields_init_sections(&mut model, coords.dim);
     // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
     crate::scanned_field::init_sections(&mut model.solvers)?;
     let mut sim = Simulation::new(model);
