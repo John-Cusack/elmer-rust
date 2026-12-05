@@ -788,6 +788,7 @@ pub fn harmonic_bulk_matrix(
     let nd = np + ne;
     let mut loc = Local::new(nd);
     let mut damp = vec![0.0; nd * nd];
+    let mut mass = vec![0.0; nd * nd];
     let mut stiff_im = vec![0.0; nd * nd];
     let mut force_im = vec![0.0; nd];
     let mut jfix_force = [vec![0.0; n], vec![0.0; n]];
@@ -873,15 +874,27 @@ pub fn harmonic_bulk_matrix(
         let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
         let constraint_active = src.coil.as_ref().is_none_or(|c| c.constraint_active);
         let stranded = src.coil.as_ref().is_some_and(|c| c.stranded);
-        if constraint_active && csum > elmer_sparse::AEPS {
+        // `P_ip = SUM(Permittivity(1:n) * Basis(1:n))` of the
+        // `Electrodynamics Model` (:1400).
+        let p_ip = src.permittivity.map(|eps| interp(basis, eps));
+        if constraint_active && (csum > elmer_sparse::AEPS || p_ip.is_some()) {
             for p in 0..np {
                 for q in 0..np {
+                    if let Some(pp) = p_ip {
+                        damp[p * nd + q] += pp * dot(&db[q], &db[p]) * det_j * s;
+                    }
                     loc.add(p, q, dot(&matvec(&c, &db[q]), &db[p]) * det_j * s);
                 }
                 let cdp = matvec(&c, &db[p]);
                 for (j, wj) in pt.w.iter().enumerate().take(ne) {
                     damp[p * nd + np + j] += dot(&matvec(&c, wj), &db[p]) * det_j * s;
+                    if let Some(pp) = p_ip {
+                        mass[p * nd + np + j] += pp * dot(wj, &db[p]) * det_j * s;
+                    }
                     loc.add(np + j, p, dot(&cdp, wj) * det_j * s);
+                    if let Some(pp) = p_ip {
+                        damp[(np + j) * nd + p] += pp * dot(wj, &db[p]) * det_j * s;
+                    }
                 }
             }
         }
@@ -900,10 +913,13 @@ pub fn harmonic_bulk_matrix(
                 if !stranded {
                     damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
                 }
+                if let Some(pp) = p_ip {
+                    mass[p * nd + q] += pp * dot(&pt.w[j], &pt.w[i]) * det_j * s;
+                }
             }
         }
     }
-    Ok(HarmonicLocal { loc, damp, stiff_im, force_im, jfix_force, jfix_vec })
+    Ok(HarmonicLocal { loc, damp, mass, stiff_im, force_im, jfix_force, jfix_vec })
 }
 
 /// `MATMUL(MATMUL(RotMLoc, C), TRANSPOSE(RotMLoc))` with `RotMLoc` the
@@ -956,6 +972,10 @@ pub struct HarmonicSources<'a> {
     /// A coil component's element (WhitneyAVHarmonicSolver.F90:1326-1361,
     /// 1501, 1590); `None` elsewhere.
     pub coil: Option<CoilTerms<'a>>,
+    /// `Electrodynamics Model`: the (real) permittivity at the nodes
+    /// (`GetPermittivity`), which adds `<P grad V, grad v>` and `<P A,
+    /// eta>`, `<P A, grad v>`, `<P grad V, eta>` (:1501-1540, 1593-1596).
+    pub permittivity: Option<&'a [f64]>,
 }
 
 /// What a coil body changes in the harmonic `LocalMatrix`.
@@ -975,6 +995,8 @@ pub struct HarmonicLocal {
     pub loc: Local,
     /// `D`.
     pub damp: Vec<f64>,
+    /// `MASS`, nonzero only with the `Electrodynamics Model`.
+    pub mass: Vec<f64>,
     /// The imaginary part of `K`.
     pub stiff_im: Vec<f64>,
     /// The imaginary part of `FORCE`.
