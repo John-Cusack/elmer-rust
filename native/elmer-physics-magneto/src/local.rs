@@ -728,6 +728,10 @@ pub fn laminate_mu(mu: f64, lam: &Laminate, basis: &[f64]) -> Result<(f64, f64),
 /// reluctivity; zero without one), combined by the caller into `K + i omega
 /// D` (the `MASS` term is zero). Same layout and coefficients as
 /// [`bulk_matrix`]; `D` carries `<C A, eta>` and `<C A, grad v>`.
+///
+/// The complex source `L` is kept as its real and imaginary parts (its
+/// products with the real basis split exactly): `src` gives the imaginary
+/// current density and the fixing potential.
 pub fn harmonic_bulk_matrix(
     code: u16,
     xyz: &[[f64; 3]],
@@ -735,13 +739,17 @@ pub fn harmonic_bulk_matrix(
     np: usize,
     co: &BulkCoeffs,
     lam: Option<&Laminate>,
-) -> Result<(Local, Vec<f64>, Vec<f64>), MagnetoError> {
+    src: &HarmonicSources<'_>,
+) -> Result<HarmonicLocal, MagnetoError> {
     let n = (code % 100) as usize;
     let ne = crate::topology::edge_map(code / 100).len();
     let nd = np + ne;
     let mut loc = Local::new(nd);
     let mut damp = vec![0.0; nd * nd];
     let mut stiff_im = vec![0.0; nd * nd];
+    let mut force_im = vec![0.0; nd];
+    let mut jfix_force = [vec![0.0; n], vec![0.0; n]];
+    let mut jfix_vec = [vec![[0.0; 3]; n], vec![[0.0; 3]; n]];
     let rule = edge_rule(code)?;
     let mut status = MetricStatus::default();
     for t in 0..rule.len() {
@@ -782,6 +790,40 @@ pub fn harmonic_bulk_matrix(
         for i in 0..3 {
             l[i] -= cg[i];
         }
+        // `AIMAG( MATMUL( LOAD(1:3,1:n), Basis(1:n) ) )` (`Electric
+        // Potential im` is refused by the caller).
+        let mut l_im = [0.0; 3];
+        if let Some(j) = src.current_im {
+            for (i, li) in l_im.iter_mut().enumerate() {
+                for k in 0..n {
+                    *li += j[k][i] * basis[k];
+                }
+            }
+        }
+        if src.jfix_collect {
+            // `JFixFORCE` and `JFixVec` (WhitneyAVHarmonicSolver.F90:1482-1489).
+            for (part, lp) in [&l, &l_im].into_iter().enumerate() {
+                for i in 0..n {
+                    jfix_force[part][i] += dot(lp, &db[i]) * det_j * s;
+                    for c in 0..3 {
+                        jfix_vec[part][i][c] += lp[c] * basis[i] * det_j * s;
+                    }
+                }
+            }
+        } else if let Some((pre, pim)) = src.jfix_pot {
+            // `L = L - MATMUL(JfixPot, dBasisdx(1:n,:))` (:1490-1493).
+            for (lp, pot) in [(&mut l, pre), (&mut l_im, pim)] {
+                let mut g = [0.0; 3];
+                for (k, gk) in g.iter_mut().enumerate() {
+                    for (pi, d) in pot.iter().zip(db) {
+                        *gk += pi * d[k];
+                    }
+                }
+                for k in 0..3 {
+                    lp[k] -= g[k];
+                }
+            }
+        }
 
         let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
         if csum > elmer_sparse::AEPS {
@@ -800,6 +842,7 @@ pub fn harmonic_bulk_matrix(
         for i in 0..ne {
             let p = np + i;
             loc.force[p] += (dot(&l, &pt.w[i]) + dot(&m, &pt.curl[i])) * det_j * s;
+            force_im[p] += dot(&l_im, &pt.w[i]) * det_j * s;
             for j in 0..ne {
                 let q = np + j;
                 let cj = &pt.curl[j];
@@ -811,7 +854,36 @@ pub fn harmonic_bulk_matrix(
             }
         }
     }
-    Ok((loc, damp, stiff_im))
+    Ok(HarmonicLocal { loc, damp, stiff_im, force_im, jfix_force, jfix_vec })
+}
+
+/// The imaginary sources and the fixing potential of one element of the
+/// harmonic `LocalMatrix`.
+#[derive(Default)]
+pub struct HarmonicSources<'a> {
+    /// `Current Density im` at the element's nodes.
+    pub current_im: Option<&'a [[f64; 3]]>,
+    /// `JFixSolve`: collect `JFixFORCE` and `JFixVec`.
+    pub jfix_collect: bool,
+    /// `JfixPot(1:n)` (real, imaginary parts) once the fixing potential is
+    /// solved (`Jfix` without `JFixSolve`).
+    pub jfix_pot: Option<(&'a [f64], &'a [f64])>,
+}
+
+/// One element of the harmonic `LocalMatrix`.
+pub struct HarmonicLocal {
+    /// The real stiffness `K` and the real part of `FORCE`.
+    pub loc: Local,
+    /// `D`.
+    pub damp: Vec<f64>,
+    /// The imaginary part of `K`.
+    pub stiff_im: Vec<f64>,
+    /// The imaginary part of `FORCE`.
+    pub force_im: Vec<f64>,
+    /// `JFixFORCE(1:n)` (real, imaginary) when collected.
+    pub jfix_force: [Vec<f64>; 2],
+    /// `JFixVec(:,1:n)` (real, imaginary) when collected.
+    pub jfix_vec: [Vec<[f64; 3]>; 2],
 }
 
 /// Nodal coefficients of `LocalMatrixBC`.

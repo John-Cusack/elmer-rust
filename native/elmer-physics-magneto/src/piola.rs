@@ -1042,7 +1042,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
     }
     if let Some((f, _)) = fix {
-        crate::solver::store_jfix(ctx, f.perm, f.values)?;
+        crate::solver::store_jfix(ctx, "Jfix", f.perm, f.values)?;
     }
     if !transient && sp.get("variable output").is_none() && nodal.values().all(|&np| np == 0) {
         // WhitneyAVSolver_Init0: `Variable Output = False` without the
