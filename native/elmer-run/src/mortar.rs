@@ -109,6 +109,11 @@ impl MortarSolver {
             p_elements: ctx.mesh.n_bulk() > 0 && d.is_p_element(elmer_core::ElemId(0)),
             basis: &elmer_physics_magneto::piola::face_edge_basis,
         });
+        let bc_values = |bc: usize, key: &str, e: elmer_core::ElemId| -> Result<Option<Vec<(u32, f64)>>, String> {
+            let section = model.boundary_conditions.get(bc.wrapping_sub(1)).ok_or_else(|| format!("no boundary condition {bc}"))?;
+            let vals = ctx.real_at_nodes(section, key, e).map_err(|e| e.to_string())?;
+            Ok(vals.map(|v| ctx.mesh.element(e).nodes.iter().copied().zip(v).collect()))
+        };
         let env = ProjectorEnv {
             mesh: ctx.mesh,
             bcs: &bcs,
@@ -120,6 +125,7 @@ impl MortarSolver {
             discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),
             edges,
             halo: ctx.sim.halo_elements(),
+            bc_values: Some(&bc_values),
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {

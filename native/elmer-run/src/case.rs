@@ -328,6 +328,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_coil::PROCEDURE) {
             elmer_physics_coil::solver_defaults(params, cdim);
         }
+        // `CraigBamptonSolver_init`: the global variable of the norm.
+        if is(params, elmer_solver::craig_bampton::PROCEDURE) {
+            elmer_solver::craig_bampton::solver_defaults(params);
+        }
         // `KESolver_Init0` / `_Init` and `V2F_LDM_Init0` / `_Init`: the
         // condensed bubble element and the K-epsilon variable.
         if is(params, elmer_physics_heat::KE_PROCEDURE) {
@@ -1041,6 +1045,7 @@ fn periodic_assembly(
         discont_perm,
         edges: None,
         halo: None,
+        bc_values: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -1071,6 +1076,7 @@ pub fn conforming_map(
         discont_perm: None,
         edges: None,
         halo: None,
+        bc_values: None,
     };
     Ok(generate_conforming_map(&env)?)
 }
