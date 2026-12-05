@@ -73,11 +73,16 @@ for s in "$h/secret/sealed.json" "$h/seal.json"; do
   fi
 done
 cd "$data/determinism/$set_name/$t/run" 2>/dev/null || { echo "refused $t: no golden capture" >&2; exit 3; }
-tar cf - test-stdout.log $(find . -name '*.result*' -type f) 2>/dev/null
+# The run's own stdout: test-stdout.log, or for a multi-sif test the
+# per-sif `<sif>-stdout.log` and `replay-stdout.log`; any that exist.
+files=$(find . -maxdepth 1 -type f \( -name test-stdout.log -o -name '*-stdout.log' \) -printf '%P\n'; find . -name '*.result*' -type f)
+[ -n "$files" ] || { echo "refused $t: no golden files in the capture" >&2; exit 3; }
+tar cf - $files 2>/dev/null
 REMOTE
 ) > "$dest/.fetch-$t.tar"
   rc=$?
   if [ $rc -ne 0 ]; then
+    [ $rc -eq 3 ] || echo "failed $t: the copy on the host ended with status $rc" >&2
     rm -f "$dest/.fetch-$t.tar"
     status=1
     continue
