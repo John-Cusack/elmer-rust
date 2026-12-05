@@ -575,6 +575,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "electric scalar potential",
         "surface current",
     ] {
+        // The 3D skin boundaries fill `Surface Current` (below).
+        if n == "surface current" && dim == 3 {
+            continue;
+        }
         if get(n).is_some() || get(&format!("{n} e")).is_some() {
             return Err(unsupported(format!("the field '{n}'")));
         }
@@ -729,6 +733,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let mut hb_integ_problem = false;
     let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
     let mut omega = 0.0;
+    // `Wbase` as the last coil element left it (`GetWPotential`, :1234),
+    // for the 3D skin boundaries; zero before any (:974).
+    let mut last_wbase: Vec<f64> = Vec::new();
     let mut status = MetricStatus::default();
     // `dt` of a transient Piola run, for `PSOL = (SOL - SOL(Tstep=-1)) / dt`.
     let piola_dt = if transient {
@@ -920,6 +927,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         } else {
             None
         };
+        if let Some(h) = hcoil.as_ref().filter(|h| !h.wbase.is_empty()) {
+            last_wbase.clone_from(&h.wbase);
+        }
         if c_tensor.is_some() && hcoil.as_ref().is_some_and(|h| h.foil.is_some()) {
             return Err(unsupported("a tensor conductivity in a 3D foil winding"));
         }
@@ -1299,7 +1309,21 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         }
     }
     let surf_power = if vdofs == 2 && ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
-        Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi)?)
+        if dim == 3 {
+            // FORCE(:,jh_k): the Joule heating column after the fields
+            // before it.
+            let mut jh_col = 0;
+            for f in [&mfd, &mfs, &vp, &ef, &cd] {
+                if f.any() {
+                    jh_col += f.m;
+                }
+            }
+            let jh_load = if nodal_fields && jh.any() { gforce.get_mut(jh_col) } else { None };
+            let last = Stale { wbase: &last_wbase, element: elems.last().copied() };
+            Some(layer_surface_3d(ctx, pvar, omega, harm_power, lagrange.as_deref(), last, jh.nodal.is_some(), jh_load)?)
+        } else {
+            Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi)?)
+        }
     } else {
         None
     };
@@ -1309,7 +1333,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     ctx.info(CALLER, &format!("Eddy current power: {}", elmer_solver::fortran_fmt::es(power, 15, 6)), 4);
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Eddy current power", power);
     if let Some(sp) = surf_power {
-        ctx.info(CALLER, &format!(" Surface current power (the Joule effect): {}", elmer_solver::fortran_fmt::es(sp, 15, 6)), 4);
+        // WRITE(Message,*): list-directed.
+        let msg = format!(" Surface current power (the Joule effect): {}", elmer_sparse::save::list_f64(sp));
+        ctx.info(CALLER, msg.trim_end(), 4);
         elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Surface current power", sp);
     }
     let em_energy = energy[0] + energy[1];
@@ -2735,6 +2761,226 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
     ctx.info(CALLER, msg.trim_end(), 4);
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: thin line power", total);
     Ok(())
+}
+
+/// What the bulk loop of CalcFields leaves behind for its boundary loop:
+/// `Wbase` of the last coil element, and the last active element, whose
+/// `Indexes(1:eq_n)` and `CircEqVoltageFactor` the loop reads.
+struct Stale<'a> {
+    wbase: &'a [f64],
+    element: Option<ElemId>,
+}
+
+/// CalcFields.F90:2279-2420 (`LayerBC`, 3D time-harmonic): over the mesh
+/// face of each boundary element with a `Layer Electric Conductivity`
+/// (`GetBoundaryFaceIndex`; `ActiveBoundaryElement` for the CalcFields
+/// solver), at `GaussPoints(Face, EdgeBasis=.TRUE.)`, the face's E of a
+/// circuit-driven BC (a massive coil): `E = (Omega A_im, -Omega A_re)` on
+/// the face's edges less `localV grad Wbase`, where `localV` adds the
+/// coil voltage times `CircEqVoltageFactor` at every point and `Wbase`,
+/// `CircEqVoltageFactor` are what the bulk loop left (`Stale`). Then the
+/// power `HarmPowerCoeff Re(1/Zs) |E|^2 s` (`Zs = (1+i)/(C delta)`, `delta
+/// = SQRT(2/(C omega 4 pi 1e-7 mu_r))`), the nodal Joule heating load
+/// `Basis(p) Coeff` added at the last bulk element's `Indexes(1:eq_n)` (the
+/// face's are not set in 3D) when the field is nodal, and `Surface
+/// Current` `s delta C Basis(p) (E_re +- E_im)/2` over the single
+/// precision `SurfWeight`. Refused: a BC without a `Component` (the
+/// nodal-potential E).
+#[allow(clippy::too_many_arguments)]
+fn layer_surface_3d(
+    ctx: &mut SolverCtx<'_>,
+    pvar: elmer_solver::VarId,
+    omega: f64,
+    harm_power: f64,
+    lagrange: Option<&[f64]>,
+    last: Stale<'_>,
+    jh_nodal: bool,
+    jh_load: Option<&mut Vec<f64>>,
+) -> Result<f64, SolverError> {
+    use elmer_itermethods::IterScalar;
+    use num_complex::Complex64;
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("layer conductivity with antiperiodic conforming dofs"));
+    }
+    let pix = ctx
+        .sim
+        .slots
+        .iter()
+        .position(|s| s.variable == Some(pvar))
+        .ok_or_else(|| SolverError::fatal(CALLER, "the target solver has no slot"))?;
+    if ctx.sim.slot_dofs(pix).is_none() {
+        return Err(unsupported("3D layer conductivity of a target off the framework edge layout"));
+    }
+    // The last bulk element's `Indexes(1:eq_n)` (its nodes) and
+    // `CircEqVoltageFactor`.
+    let mut last_slots = Vec::new();
+    let mut vf = 1.0;
+    if let Some(e) = last.element {
+        ctx.element_slots(e, &mut last_slots);
+        if let Some(cp) = crate::circuits::component_params(ctx, e)? {
+            vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
+        }
+    }
+    let scd = ctx.sim.vars.id("surface current");
+    let mut scd_values = scd.map(|v| vec![0.0; ctx.sim.vars.by_id(v).values.len()]);
+    let mut surf_weight: Vec<f32> = match scd {
+        Some(v) => vec![0.0; ctx.sim.vars.by_id(v).values.len() / 6],
+        None => Vec::new(),
+    };
+    let own_perm = |n: u32| -> Option<usize> {
+        let ix = ctx.sim.slots.iter().position(|s| s.id == ctx.solver_id())?;
+        let p = ctx.sim.slots[ix].perm.as_ref()?;
+        p.get(n as usize).copied().filter(|&s| s != NO_DOF).map(|s| s as usize)
+    };
+    let mut total = 0.0;
+    let mut load_add: Vec<(usize, f64)> = Vec::new();
+    let mut bslots = Vec::new();
+    let mut status = MetricStatus::default();
+    let nb = ctx.mesh.n_bulk();
+    for i in nb..nb + ctx.mesh.n_boundary() {
+        let b = ElemId(i as u32);
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        let el = ctx.mesh.element(b);
+        let code = el.etype.0;
+        match code / 100 {
+            1 => continue,
+            3 | 4 => {}
+            _ => {
+                if bc.get("layer electric conductivity").is_some() {
+                    return Err(unsupported(format!("a 3D layer conductivity on element type {code}")));
+                }
+                continue;
+            }
+        }
+        // ActiveBoundaryElement(Face) of the CalcFields solver (its nodes),
+        // then `Layer Electric Conductivity` found.
+        if el.nodes.iter().any(|&k| own_perm(k).is_none()) {
+            continue;
+        }
+        let Some(c_ip) = ctx.creal(bc, "layer electric conductivity")? else { continue };
+        let d = ctx.sim.slot_dofs(pix).expect("checked above");
+        let Some((fnodes, fslots)) = crate::avharmonic::face_dofs(&*d, el.nodes, b, &mut bslots)? else {
+            return Err(unsupported("a layer conductivity face outside the target's dofs"));
+        };
+        let mu_r = ctx.creal(bc, "layer relative permeability")?.unwrap_or(1.0);
+        if bc.integer("component").is_none() {
+            return Err(unsupported("a 3D layer conductivity without a circuit Component (the nodal-potential E)"));
+        }
+        let cp = crate::circuits::component_params(ctx, b)?
+            .ok_or_else(|| SolverError::fatal(CALLER, "Component parameters not found"))?;
+        let vvar = cp
+            .integer("circuit voltage variable id")
+            .map(|k| k as usize)
+            .ok_or_else(|| SolverError::fatal(CALLER, "Circuit Voltage Variable Id not found!"))?;
+        let l = lagrange.ok_or_else(|| SolverError::fatal(CALLER, "the Lagrange multiplier of the circuits not found"))?;
+        let lv = |id: usize| -> Result<f64, SolverError> {
+            l.get(id.wrapping_sub(1))
+                .copied()
+                .ok_or_else(|| SolverError::fatal(CALLER, format!("circuit variable {id} outside the Lagrange multiplier")))
+        };
+        let (v_re, v_im) = (lv(vvar)?, lv(vvar + 1)?);
+        let n = fnodes.len();
+        let np = n;
+        let nd = fslots.len();
+        let pv = ctx.sim.vars.by_id(pvar);
+        let sol: [Vec<f64>; 2] = std::array::from_fn(|c| fslots.iter().map(|&s| pv.values[2 * s as usize + c]).collect());
+        let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = fnodes.iter().map(|&k| k as i64 + 1).collect();
+        let rule = crate::local::edge_rule(code).map_err(SolverError::from)?;
+        let mut wbase = last.wbase.to_vec();
+        wbase.resize(np.max(wbase.len()), 0.0);
+        let mut force = vec![0.0; n];
+        let mut local_v = [0.0f64; 2];
+        for t in 0..rule.len() {
+            let pt = crate::local::eval_point(code, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], &mut status)
+                .map_err(SolverError::from)?;
+            let val = (2.0 / (c_ip * omega * 4.0 * std::f64::consts::PI * 1e-7 * mu_r)).sqrt();
+            let zs = Complex64::new(1.0, 1.0).fortran_div(Complex64::new(c_ip * val, 0.0));
+            // MATMUL(SOL(c,np+1:nd), WBasis(1:nd-np,:)).
+            let edge_sum = |c: usize| -> [f64; 3] {
+                let mut r = [0.0; 3];
+                for (k, rk) in r.iter_mut().enumerate() {
+                    for j in 0..nd - np {
+                        *rk += sol[c][np + j] * pt.w[j][k];
+                    }
+                }
+                r
+            };
+            let (s1, s0) = (edge_sum(1), edge_sum(0));
+            let mut e1 = [0.0; 3];
+            let mut e2 = [0.0; 3];
+            for k in 0..3 {
+                e1[k] = omega * s1[k];
+                e2[k] = -omega * s0[k];
+            }
+            local_v[0] += v_re * vf;
+            local_v[1] += v_im * vf;
+            // MATMUL(Wbase(1:np), dBasisdx(1:np,:)).
+            let mut gw = [0.0; 3];
+            for (k, g) in gw.iter_mut().enumerate() {
+                for j in 0..np {
+                    *g += wbase[j] * pt.dbasis[j][k];
+                }
+            }
+            for k in 0..3 {
+                e1[k] -= local_v[0] * gw[k];
+                e2[k] -= local_v[1] * gw[k];
+            }
+            let s = rule.s[t] * pt.det_j;
+            let inv_zs = Complex64::new(1.0, 0.0).fortran_div(zs).re;
+            let sq = |e: &[f64; 3]| {
+                let mut acc = 0.0;
+                for x in e {
+                    acc += x * x;
+                }
+                acc
+            };
+            let coeff = harm_power * inv_zs * (sq(&e1) + sq(&e2)) * s;
+            total += coeff;
+            if jh_nodal {
+                for p in 0..n {
+                    force[p] += pt.basis[p] * coeff;
+                }
+            }
+            if let Some(sv) = scd_values.as_mut() {
+                for p in 0..n {
+                    let k = own_perm(fnodes[p]).expect("an active face");
+                    let w = s * val * c_ip * pt.basis[p];
+                    for c in 0..3 {
+                        sv[6 * k + c] += w * (e1[c] + e2[c]) / 2.0;
+                        sv[6 * k + 3 + c] += w * (-e1[c] + e2[c]) / 2.0;
+                    }
+                    surf_weight[k] = (f64::from(surf_weight[k]) + s * pt.basis[p]) as f32;
+                }
+            }
+        }
+        // UpdateGlobalForce(GForce(:,jh_k), FORCE(1:eq_n,jh_k), ...,
+        // Perm(Indexes(1:eq_n))): the last bulk element's slots.
+        for (p, &r) in last_slots.iter().enumerate() {
+            if r != NO_DOF {
+                load_add.push((r as usize, force.get(p).copied().unwrap_or(0.0)));
+            }
+        }
+    }
+    if let Some(g) = jh_load {
+        for (r, f) in load_add {
+            g[r] += f;
+        }
+    }
+    if let (Some(v), Some(mut sv)) = (scd, scd_values) {
+        // SCD % Values(i::3*vdofs) / SurfWeight where SurfWeight > 0.
+        for (k, &w) in surf_weight.iter().enumerate() {
+            if w > 0.0 {
+                for c in 0..6 {
+                    sv[6 * k + c] /= f64::from(w);
+                }
+            }
+        }
+        let var = ctx.sim.vars.by_id_mut(v);
+        var.values.copy_from_slice(&sv);
+        var.values_changed = true;
+    }
+    Ok(total)
 }
 
 /// CalcFields.F90:2279-2400 (`LayerBC`, 2D time-harmonic): the Joule power

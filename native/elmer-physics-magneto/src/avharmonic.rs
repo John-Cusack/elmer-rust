@@ -17,8 +17,12 @@
 //! Harmonic models without components keep the standalone solve of
 //! [`crate::harmonic`].
 //!
-//! Refused: the boundary terms (`LocalMatrixBC`, air gap, skin and thin
-//! sheet conditions), sources (`Current Density`, `Magnetization`,
+//! The boundary loop (:600-676) takes the skin condition
+//! (`LocalMatrixSkinBC`, :1941-2047) of a BC that is a coil component's
+//! `Master BCs` (`CircuitDrivenBC`).
+//!
+//! Refused: the other boundary terms (`LocalMatrixBC`, air gap, thin
+//! sheet conditions) and a skin condition without a component, sources (`Current Density`, `Magnetization`,
 //! `Electric Potential`, velocities) and with them `Fix Input Current
 //! Density`, laminate stacks, H-B curves, complex or tensor material
 //! values other than the conductivity, `Activate Constraint` (the
@@ -62,9 +66,9 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     if element.is_some_and(|e| e != "n:1 e:1") {
         return Err(unsupported("an explicit 'Element' definition"));
     }
-    if sp.logical("linear system complex") == Some(false) {
-        return Err(unsupported("Linear System Complex = False"));
-    }
+    // `Linear System Complex` (set True by _Init0 unless given) only picks
+    // the real or the complex iteration, scaling and preconditioner of the
+    // same interleaved system.
     if sp.string("linear system solver").map(elmer_core::normalize_key).as_deref() != Some("iterative") {
         // A direct solve defaults to the tree gauge (:679).
         return Err(unsupported("a non-iterative linear solver"));
@@ -93,8 +97,6 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     let (re, im) = crate::harmonic::components(sp).map_err(magneto)?;
     for bc in &model.boundary_conditions {
         for k in REFUSED_BC_PREFIXES.iter().chain(&[
-            "layer electric conductivity",
-            "component",
             "magnetic field strength",
             "electric current density",
             "electric flux",
@@ -147,6 +149,141 @@ fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError>
     Err(SolverError::fatal(CALLER, "Harmonic solution requires frequency!"))
 }
 
+/// `GetAngularFrequency(Found=Found)` at the start of the solver (:329),
+/// without an element: the simulation's, else the solver's; `None` when
+/// neither has one.
+fn angular_frequency_solver(ctx: &SolverCtx<'_>) -> Result<Option<f64>, SolverError> {
+    for p in [ctx.simulation_params(), ctx.params()] {
+        if let Some(f) = const_real(p, "frequency").map_err(magneto)? {
+            return Ok(Some(2.0 * PI * f));
+        }
+        if let Some(w) = const_real(p, "angular frequency").map_err(magneto)? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+/// `AEPS = 10 * EPSILON(1.0_dp)`.
+const AEPS: f64 = 10.0 * f64::EPSILON;
+
+/// The skin condition of the boundary loop (:600-676): each boundary
+/// element whose BC has a `Layer Electric Conductivity` above `AEPS`
+/// (`ANY(ABS(SkinCond) > AEPS)`) is replaced by its mesh face
+/// (`GetBoundaryFaceIndex`, the face's node and edge order), and
+/// `LocalMatrixSkinBC` (:1941-2047) adds `i omega/Z_s <W_i, W_j>` over the
+/// face's edges, `1/Z_s = cond delta / (1+i)`, `delta = sqrt(2 / (cond
+/// omega mu))`, `mu = 4 pi 1e-7 Layer Relative Permeability` (default 1),
+/// with `GaussPoints(Face, EdgeBasis=.TRUE.)` and `ElementInfo`'s edge
+/// basis (`GetEdgeBasis`) on the face. Refused: a BC without a `Component` (its `1/Z_s <grad V, v>`
+/// and `<grad V, grad V'>` terms), and skin BCs on other than 3D faces.
+fn skin_boundaries(ctx: &mut SolverCtx<'_>, omega: f64) -> Result<(), SolverError> {
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let mu_vacuum = 4.0 * PI * 1.0e-7;
+    let mut bslots = Vec::new();
+    let mut local = LocalSystem::zeros(0);
+    let zero = Complex64::new(0.0, 0.0);
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        let el = ctx.mesh.element(b);
+        let code = el.etype.0;
+        match code / 100 {
+            1 => continue,
+            3 | 4 => {}
+            _ => {
+                if bc.get("layer electric conductivity").is_some() {
+                    return Err(unsupported(format!("a skin boundary condition on element type {code}")));
+                }
+                continue;
+            }
+        }
+        // SkinCond = GetConstReal(BC, 'Layer Electric Conductivity').
+        let cond = ctx.creal(bc, "layer electric conductivity")?.unwrap_or(0.0);
+        if cond.abs() <= AEPS {
+            continue;
+        }
+        let mu_r = ctx.creal(bc, "layer relative permeability")?.unwrap_or(1.0);
+        // CircuitDrivenBC: the BC has a `Component`.
+        if bc.integer("component").is_none() {
+            return Err(unsupported("a skin boundary condition without a circuit Component (its grad V terms)"));
+        }
+        let d = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"))?;
+        // ActiveBoundaryElement: every dof in the solver.
+        let Some((fnodes, slots)) = face_dofs(d, ctx.mesh.element(b).nodes, b, &mut bslots)? else { continue };
+        let nn = fnodes.len();
+        let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = fnodes.iter().map(|&k| k as i64 + 1).collect();
+        let nd = slots.len();
+        // np = n * MAXVAL(Solver % Def_Dofs(family, :, 1)), one nodal dof.
+        let np = nn;
+        let rule = local::edge_rule(code).map_err(magneto)?;
+        let mut status = elmer_fe::metric::MetricStatus::default();
+        let mut damp = vec![zero; nd * nd];
+        for t in 0..rule.len() {
+            let pt = local::eval_point(code, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], &mut status).map_err(magneto)?;
+            let (mut c, mut m) = (0.0, 0.0);
+            for &bk in &pt.basis[..nn] {
+                c += bk * cond;
+            }
+            for &bk in &pt.basis[..nn] {
+                m += bk * mu_r;
+            }
+            let mu = mu_vacuum * m;
+            let delta = (2.0 / (c * omega * mu)).sqrt();
+            let inv_zs = crate::circuits::cdiv(Complex64::new(c * delta, 0.0), Complex64::new(1.0, 1.0));
+            for i in 0..nd - np {
+                for j in 0..nd - np {
+                    let v = inv_zs * local::dot(&pt.w[i], &pt.w[j]) * pt.det_j * rule.s[t];
+                    damp[(i + np) * nd + j + np] += v;
+                }
+            }
+        }
+        // STIFF = -omega^2 MASS + i Omega DAMP + STIFF, MASS = STIFF = 0.
+        let iw = Complex64::new(0.0, omega);
+        let stiff: Vec<Complex64> = damp.iter().map(|&x| iw * x).collect();
+        let force = vec![zero; nd];
+        crate::mgdyn2d::interleave(&stiff, &force, nd, &mut local);
+        ctx.update_global_equations(&local, &slots)?;
+    }
+    Ok(())
+}
+
+/// A mesh face's nodes and its dof slots.
+pub(crate) type FaceDofs = (Vec<u32>, Vec<u32>);
+
+/// `GetBoundaryFaceIndex` of boundary element `b` and `GetElementDOFs` of
+/// that mesh face in layout `d`: the face's nodes (`Mesh % Faces` order)
+/// and its dof slots, the nodes' then the edges' (`Face % EdgeIndexes`);
+/// `None` when a dof is outside the layout (`ActiveBoundaryElement`).
+/// Refused: other than one dof per node and per edge.
+pub(crate) fn face_dofs(
+    d: &dyn elmer_solver::SolverDofs,
+    nodes: &[u32],
+    b: ElemId,
+    bslots: &mut Vec<u32>,
+) -> Result<Option<FaceDofs>, SolverError> {
+    let (fnodes, fedges) = d.boundary_face(b).ok_or_else(|| SolverError::fatal(CALLER, "a boundary element without a mesh face"))?;
+    let bedges = d.element_edges(b).ok_or_else(|| SolverError::fatal(CALLER, "a boundary element without edges"))?;
+    d.element_slots(b, bslots);
+    if bslots.contains(&NO_DOF) {
+        return Ok(None);
+    }
+    let nn = nodes.len();
+    if bslots.len() != nn + bedges.len() || fnodes.len() != nn || fedges.len() != bedges.len() {
+        return Err(unsupported("a boundary face whose dofs are not its nodes and edges"));
+    }
+    let mut slots = Vec::with_capacity(bslots.len());
+    for n in &fnodes {
+        let k = nodes.iter().position(|m| m == n).ok_or_else(|| SolverError::fatal(CALLER, "a mesh face that is not its boundary element"))?;
+        slots.push(bslots[k]);
+    }
+    for g in &fedges {
+        let k = bedges.iter().position(|(h, _)| h == g).ok_or_else(|| SolverError::fatal(CALLER, "a mesh face that is not its boundary element"))?;
+        slots.push(bslots[nn + k]);
+    }
+    Ok(Some((fnodes, slots)))
+}
+
 /// `(CoilType, ConstraintActive, RotM)` of a component's element.
 pub(crate) type ElementCoil = (String, bool, Option<Vec<[[f64; 3]; 3]>>);
 
@@ -184,6 +321,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
     let mut slots = Vec::new();
     let mut local = LocalSystem::zeros(0);
+    // `Omega` of the last bulk element (:553) is what the boundary loop
+    // uses; before it, the solver's (:329).
+    let mut omega_last = angular_frequency_solver(ctx)?.unwrap_or(0.0);
     ctx.default_initialize()?;
     for &e in &active {
         ctx.element_slots(e, &mut slots);
@@ -208,6 +348,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let coil_type = coil.as_ref().map(|c| c.0.as_str()).filter(|t| !t.is_empty());
         let sigma = crate::wsolve::conductivity_tensor(ctx, e, false, coil_type)?;
         let omega = angular_frequency(ctx, e)?;
+        omega_last = omega;
         let co = BulkCoeffs { nu: vec![nu; nn], sigma, load: vec![[0.0; 7]; nn] };
         let src = HarmonicSources {
             coil: coil.as_ref().map(|(ct, constraint, rotm)| CoilTerms {
@@ -232,7 +373,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         ctx.default_update(&local, e)?;
     }
     ctx.default_finish_bulk_assembly()?;
-    // The boundary loop adds nothing without its keywords (refused above).
+    // The boundary loop: the skin condition; `LocalMatrixBC` of the other
+    // BCs adds nothing without its keywords (refused above).
+    skin_boundaries(ctx, omega_last)?;
     ctx.default_finish_boundary_assembly()?;
     // DefaultDirichletBCs: `<re> {e}` on the even rows, `<im> {e}` on the
     // odd ones.
