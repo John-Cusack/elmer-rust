@@ -1322,6 +1322,9 @@ fn run_case_meshes(
     };
     let mesh = MovableMesh::new(mesh);
     let _motion = mesh.install();
+    // User functions read `Model % Nodes`: the moving coordinates.
+    let current_coords = crate::motion::CurrentCoords::default();
+    current_coords.set(mesh.coords());
     let mesh: &dyn MeshView = &mesh;
     let mut outputs = prepare_vtu_output(&mut model, &case_dir, &mesh_dir, size > 1)?;
     // The Output File directory: `Mesh % Name` under the case (the mesh
@@ -1428,6 +1431,7 @@ fn run_case_meshes(
     for (name, value) in globals.iter().chain(&env.globals) {
         sim.vars.set_scalar(name, *value);
     }
+    sim.set_live_coords(Some(current_coords.source()));
     elmer_fixtures::registry::install_live(&fixture_case, &mut sim, mesh);
     // UMAT_StVenant_2D's `MyUMAT.F90` is UMATLib's `stvenant_kirchhoff`
     // verbatim (only a `USE Messages` line differs).
@@ -1477,9 +1481,11 @@ fn run_case_meshes(
         let log_level = log;
         let _ = log_level;
         // `Displace Mesh` and the mesh mappers move the mesh the run is on.
-        sim.set_mesh_wrapper(Box::new(|m| {
+        let current = current_coords.clone();
+        sim.set_mesh_wrapper(Box::new(move |m| {
             let om = crate::motion::OwnedMovableMesh::new(m);
             om.install();
+            current.set(om.coords());
             Arc::new(om) as Arc<dyn MeshView + Send + Sync>
         }));
         // `LoadMesh2` of an external mesher's output (`Adaptive Remesh`).

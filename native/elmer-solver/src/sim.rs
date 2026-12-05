@@ -442,6 +442,8 @@ pub struct Simulation {
     pub pred_corr: (f64, f64, f64),
     /// The model view handed to user functions, once asked for.
     pub(crate) live: Option<Arc<LiveModel>>,
+    /// Where that view reads the node coordinates ([`Simulation::set_live_coords`]).
+    live_coords: Option<crate::live::CoordSource>,
     /// `SharedWarned` of `CalculateLoads`: warn about shared boundary dofs once.
     pub(crate) flux_shared_warned: bool,
     /// `SetNormalizedKeywords` has run (`Mesh % EntityWeightsComputed`).
@@ -485,6 +487,13 @@ pub struct Simulation {
     /// curved boundary ([`crate::follow_p::follow_p_curvature`]) and a p
     /// MeshSolve adds its displacement to them (`DisplaceMesh`).
     pub p_coords: Option<Vec<[f64; 3]>>,
+    /// `Element % hK` and `Element % StabilizationMK` are stored: computed
+    /// at mesh load and again only by a `DisplaceMesh` that moves the nodes
+    /// forward with `StabRecomp`, for the bulk elements all of whose nodes
+    /// it moves. A bulk element whose nodes moved since without that keeps
+    /// here the coordinates they were last computed at
+    /// ([`Simulation::displace_stab`], [`Simulation::stab_coords`]).
+    stab_frozen: std::collections::HashMap<u32, Vec<[f64; 3]>>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
     pub(crate) p_ndeg_parts: Option<(usize, usize)>,
@@ -604,6 +613,35 @@ fn modulo(a: f64, p: f64) -> f64 {
 }
 
 impl Simulation {
+    /// The coordinates bulk element `e`'s stored `hK` and `StabilizationMK`
+    /// were computed at, in the element's node order, when its nodes have
+    /// moved since; `None` when they are the current ones.
+    pub fn stab_coords(&self, e: ElemId) -> Option<&[[f64; 3]]> {
+        self.stab_frozen.get(&e.0).map(|v| v.as_slice())
+    }
+
+    /// The stored stabilization parameters across a `DisplaceMesh`
+    /// (MeshBasics.F90:5680) moving the nodes from `old` to `new`. With
+    /// `recompute` (`sgn == 1` and `StabRecomp`) a bulk element whose
+    /// nodes all have a slot (`recompute(node)`) gets them anew from `new`;
+    /// any other bulk element whose nodes move keeps the ones it had.
+    pub fn displace_stab(
+        &mut self,
+        mesh: &dyn MeshView,
+        old: &[[f64; 3]],
+        new: &[[f64; 3]],
+        recompute: Option<&dyn Fn(u32) -> bool>,
+    ) {
+        for e in 0..mesh.n_bulk() as u32 {
+            let nodes = mesh.element(ElemId(e)).nodes;
+            if recompute.is_some_and(|has| nodes.iter().all(|&k| has(k))) {
+                self.stab_frozen.remove(&e);
+            } else if !self.stab_frozen.contains_key(&e) && nodes.iter().any(|&k| old[k as usize] != new[k as usize]) {
+                self.stab_frozen.insert(e, nodes.iter().map(|&k| old[k as usize]).collect());
+            }
+        }
+    }
+
     pub fn new(model: Model) -> Self {
         let mut vars = VariableStore::new();
         for g in GLOBALS {
@@ -626,9 +664,11 @@ impl Simulation {
             reference: ReferenceTally::default(),
             dg_indexes: None,
             p_coords: None,
+            stab_frozen: Default::default(),
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
+            live_coords: None,
             flux_shared_warned: false,
             keywords_normalized: false,
             nl_control: Default::default(),
@@ -819,12 +859,24 @@ impl Simulation {
     /// `Time` or other fields (Elmer passes them `Model`). Created on the
     /// first call and kept current from then on; see [`LiveModel`].
     pub fn live_model(&mut self, mesh: &dyn MeshView) -> Arc<LiveModel> {
-        let live = self
-            .live
-            .get_or_insert_with(|| Arc::new(LiveModel::new(mesh, &self.vars)));
+        let coords = self.live_coords.clone();
+        let live = self.live.get_or_insert_with(|| {
+            let l = LiveModel::new(mesh, &self.vars);
+            l.set_coord_source(coords);
+            Arc::new(l)
+        });
         live.publish(&self.vars);
         live.publish_simulation(&self.model.simulation);
         Arc::clone(live)
+    }
+
+    /// The live model view reads the node coordinates through `source`
+    /// (the mesh's moving coordinates) rather than those at its creation.
+    pub fn set_live_coords(&mut self, source: Option<crate::live::CoordSource>) {
+        if let Some(l) = &self.live {
+            l.set_coord_source(source.clone());
+        }
+        self.live_coords = source;
     }
 
     /// Copies the current field values (and the Simulation section's

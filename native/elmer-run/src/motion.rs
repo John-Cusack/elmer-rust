@@ -6,11 +6,30 @@
 //! [`SharedCoords`] that every solver and the VTU writer read, and
 //! [`MotionGuard`] installs it for the run.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use elmer_core::{ElemId, ElementRef, MeshView};
 use elmer_physics_flow::free_surface;
 use elmer_physics_meshtools::motion::{self, MeshMotion, SharedCoords};
+
+/// The coordinates of the mesh the run is on now (`Model % Nodes`), for the
+/// live model view user functions read them through.
+#[derive(Clone, Default)]
+pub(crate) struct CurrentCoords(Arc<RwLock<Option<Arc<SharedCoords>>>>);
+
+impl CurrentCoords {
+    pub(crate) fn set(&self, coords: Arc<SharedCoords>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(coords);
+    }
+
+    pub(crate) fn source(&self) -> elmer_solver::live::CoordSource {
+        let cell = self.0.clone();
+        Arc::new(move |node: u32| {
+            let c = cell.read().unwrap_or_else(PoisonError::into_inner);
+            c.as_ref().filter(|c| (node as usize) < c.len()).map(|c| c.get(node))
+        })
+    }
+}
 
 /// `mesh` with its node coordinates in a [`SharedCoords`].
 pub struct MovableMesh<'a> {
@@ -22,6 +41,10 @@ impl<'a> MovableMesh<'a> {
     pub fn new(mesh: &'a dyn MeshView) -> Self {
         let coords = (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect();
         MovableMesh { mesh, coords: Arc::new(SharedCoords::new(coords)) }
+    }
+
+    pub(crate) fn coords(&self) -> Arc<SharedCoords> {
+        self.coords.clone()
     }
 
     /// Installs the coordinates as this thread's mesh motion until the
@@ -67,6 +90,10 @@ impl OwnedMovableMesh {
     pub(crate) fn new(mesh: Arc<dyn MeshView + Send + Sync>) -> Self {
         let coords = (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect();
         OwnedMovableMesh { mesh, coords: Arc::new(SharedCoords::new(coords)) }
+    }
+
+    pub(crate) fn coords(&self) -> Arc<SharedCoords> {
+        self.coords.clone()
     }
 
     pub(crate) fn install(&self) {
