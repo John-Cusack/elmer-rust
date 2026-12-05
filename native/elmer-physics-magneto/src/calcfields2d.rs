@@ -841,7 +841,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
                     }
                 }
-                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, dt, &mut status)?
+                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, piola_dt, &mut status)?
             }
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
