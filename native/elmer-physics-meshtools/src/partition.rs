@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use elmer_core::{ElemId, MeshView, ParamMap, Params, Value};
+use elmer_core::{ElemId, Logger, MeshView, ParamMap, Params, Value};
 use elmer_solver::{Model, Solver, SolverCtx, SolverError};
 
 const CALLER: &str = "PartitionMesh";
@@ -38,7 +38,9 @@ impl Solver for PartitionMeshSolver {
         }
         let params = ctx.params().clone();
         let dg = ctx.sim.slots.iter().any(|s| s.params.logical("discontinuous galerkin") == Some(true));
-        let parts = partition_mesh_serial(ctx, &params, dg)?;
+        let creal = |p: &ParamMap, k: &str| ctx.creal(p, k);
+        let env = SerialEnv { mesh: ctx.mesh, model: &ctx.sim.model, log: ctx.log, pes: 1, creal: &creal };
+        let parts = partition_mesh_serial(&env, &params, dg)?;
         let neighbours = neighbour_list(ctx.mesh, &parts);
         if let Some(dir) = params.string("output directory") {
             write_mesh_to_disk_partitioned(ctx.mesh, &ctx.sim.model, Path::new(dir), &parts, &neighbours)?;
@@ -74,10 +76,25 @@ fn unsupported(what: &str) -> SolverError {
     SolverError::Unsupported(format!("{SERIAL}: {what}"))
 }
 
-/// `PartitionMeshSerial`: the partition (1-based) of every element, bulk
-/// then boundary (`Mesh % RePartition`).
-fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Result<Vec<i32>, SolverError> {
-    let model = &ctx.sim.model;
+/// `ListGetCReal(section, key)`.
+pub type CReal<'a> = dyn Fn(&ParamMap, &str) -> Result<Option<f64>, SolverError> + 'a;
+
+/// What `PartitionMeshSerial` reads besides its parameters.
+pub struct SerialEnv<'a> {
+    pub mesh: &'a dyn MeshView,
+    pub model: &'a Model,
+    pub log: &'a dyn Logger,
+    /// `ParEnv % PEs`: the default number of partitions of the bulk set, and
+    /// the most there may be in a parallel run.
+    pub pes: i32,
+    /// `ListGetCReal`.
+    pub creal: &'a CReal<'a>,
+}
+
+/// `PartitionMeshSerial` (MeshPartition.F90:3683): the partition (1-based)
+/// of every element, bulk then boundary (`Mesh % RePartition`).
+pub fn partition_mesh_serial(env: &SerialEnv<'_>, params: &ParamMap, dg: bool) -> Result<Vec<i32>, SolverError> {
+    let model = env.model;
     let sim = &model.simulation;
     if sim.logical("partition equation balance") == Some(true) {
         return Err(unsupported("Partition Equation Balance"));
@@ -102,7 +119,7 @@ fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Re
     if dg {
         return Err(unsupported("Discontinuous Galerkin halo"));
     }
-    let mesh = ctx.mesh;
+    let mesh = env.mesh;
     let nb = mesh.n_bulk();
     let n = nb + mesh.n_boundary();
     let mut part = vec![0i32; n];
@@ -131,7 +148,7 @@ fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Re
         }
         for set_no in 1..=boundary_sets {
             let local = parameter_ind.get(&set_no).map(|&bc| &model.boundary_conditions[bc]);
-            partition_mesh_part(ctx, params, &set, set_no, local, true, &mut part, &mut offsets)?;
+            partition_mesh_part(env, params, &set, set_no, local, true, &mut part, &mut offsets)?;
         }
         if params.logical("partition mesh merge boundaries") == Some(true) {
             merge_joined_partitions(mesh, &mut part, true);
@@ -147,7 +164,7 @@ fn partition_mesh_serial(ctx: &SolverCtx<'_>, params: &ParamMap, dg: bool) -> Re
     for (s, &p) in set.iter_mut().zip(&part) {
         *s = if p == 0 { boundary_sets + 1 } else { 0 };
     }
-    partition_mesh_part(ctx, params, &set, boundary_sets + 1, None, false, &mut part, &mut offsets)?;
+    partition_mesh_part(env, params, &set, boundary_sets + 1, None, false, &mut part, &mut offsets)?;
     inherit_bulk_to_boundary_part(mesh, &mut part);
     Ok(part)
 }
@@ -162,7 +179,7 @@ struct Offsets {
 /// `PartitionMeshPart(SetNo, LocalParams, IsBoundary, PartOffset, PartOffsetBC)`.
 #[allow(clippy::too_many_arguments)]
 fn partition_mesh_part(
-    ctx: &SolverCtx<'_>,
+    env: &SerialEnv<'_>,
     params: &ParamMap,
     set: &[i32],
     set_no: i32,
@@ -171,12 +188,12 @@ fn partition_mesh_part(
     part: &mut [i32],
     offsets: &mut Offsets,
 ) -> Result<(), SolverError> {
-    let mesh = ctx.mesh;
+    let mesh = env.mesh;
     let nbulk = mesh.n_bulk();
     let cand: Vec<bool> = set.iter().map(|&s| s == set_no).collect();
     let no_cand = cand.iter().filter(|&&c| c).count();
-    ctx.info(SERIAL, &format!("Doing element set: {set_no}"), 4);
-    ctx.info(SERIAL, &format!("Number of elements in set: {no_cand}"), 4);
+    env.log.info(SERIAL, &format!("Doing element set: {set_no}"), 4);
+    env.log.info(SERIAL, &format!("Number of elements in set: {no_cand}"), 4);
     if no_cand == 0 {
         return Ok(());
     }
@@ -201,10 +218,14 @@ fn partition_mesh_part(
         }
     }
     if no_partitions == 0 {
-        // `ParEnv % PEs - PartOffsetBC` on one processor.
-        no_partitions = if is_boundary { 1 } else { 1 - offsets.bc };
+        no_partitions = if is_boundary { 1 } else { env.pes - offsets.bc };
     }
-    if let Some(frac) = ctx.creal(params, "boundary partitioning maximum fraction")? {
+    // More partitions than processes in a parallel run.
+    if env.pes > 1 && no_partitions + offsets.bc > env.pes {
+        no_partitions = env.pes - offsets.bc;
+        env.log.info(SERIAL, &format!("Reducing partitions for the following split to: {no_partitions}"), 5);
+    }
+    if let Some(frac) = (env.creal)(params, "boundary partitioning maximum fraction")? {
         if no_cand as f64 <= frac * nbulk as f64 {
             no_partitions = 1;
         } else {
@@ -235,7 +256,7 @@ fn partition_mesh_part(
     } else {
         params.logical(nodes_key)
     } == Some(true);
-    ctx.info(SERIAL, &format!("Using partitioning method: {method}"), 4);
+    env.log.info(SERIAL, &format!("Using partitioning method: {method}"), 4);
     match method.as_str() {
         "directional" if set_nodes => return Err(unsupported("Partition Nodes (ClusterNodesByDirection)")),
         "directional" => cluster_elements_by_direction(params, mesh, part, &cand)?,

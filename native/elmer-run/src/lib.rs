@@ -60,6 +60,8 @@ pub mod unported;
 pub use case::{conforming_map, fixture_case, lumped_matrix_inits, run_case, run_case_with, Case, Outcome, RunEnv};
 /// The test-local plugin ports, for runners built on this crate.
 pub use elmer_fixtures;
+/// `PartitionMeshSerial`, for a run that partitions its mesh itself.
+pub use elmer_physics_meshtools::partition as mesh_partition;
 /// The p and DG dofs backend, for the partitioned runner.
 pub use elmer_pdofs;
 pub use compose::{coordinate_system, fe_backend, fe_provider, install_fe, solver_registry, solver_registry_for};

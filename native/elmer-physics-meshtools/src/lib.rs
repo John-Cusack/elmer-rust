@@ -16,7 +16,7 @@
 
 mod checksum;
 mod marching;
-mod partition;
+pub mod partition;
 pub mod mesh_solve;
 pub mod motion;
 mod phase_change;
