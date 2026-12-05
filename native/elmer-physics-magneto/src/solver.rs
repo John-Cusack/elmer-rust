@@ -37,6 +37,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::circuits::register(registry);
     crate::direction::register(registry);
     crate::coordinate_transform::register(registry);
+    crate::wsolve::register(registry);
     crate::mgdyn2d_steady::register(registry);
     crate::statmag::register(registry);
     crate::emwave::register(registry);
@@ -243,6 +244,11 @@ impl Solver for WhitneyAv {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // Coil components: the framework-assembled DoSolve, which takes the
+        // circuit matrix.
+        if self.harmonic && crate::avharmonic::applies(ctx) {
+            return crate::avharmonic::solve(ctx);
+        }
         if !self.harmonic && crate::piola::is_piola(ctx.params()) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }

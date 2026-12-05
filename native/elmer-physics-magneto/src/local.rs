@@ -791,6 +791,9 @@ pub fn harmonic_bulk_matrix(
                 *cij = v;
             }
         }
+        if let Some(r) = src.coil.as_ref().and_then(|c| c.rotm) {
+            c = rotate_tensor(&c, r, basis);
+        }
         let mu = interp(basis, &co.nu);
         // The laminate stack's complex reluctivity (`mu`, :1427-1440).
         let (mu, mu_im) = match lam {
@@ -851,7 +854,9 @@ pub fn harmonic_bulk_matrix(
         }
 
         let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-        if csum > elmer_sparse::AEPS {
+        let constraint_active = src.coil.as_ref().is_none_or(|c| c.constraint_active);
+        let stranded = src.coil.as_ref().is_some_and(|c| c.stranded);
+        if constraint_active && csum > elmer_sparse::AEPS {
             for p in 0..np {
                 for q in 0..np {
                     loc.add(p, q, dot(&matvec(&c, &db[q]), &db[p]) * det_j * s);
@@ -875,11 +880,49 @@ pub fn harmonic_bulk_matrix(
                 if lam.is_some() {
                     stiff_im[p * nd + q] += dot(&[mu_im * cj[0], mu_im * cj[1], mu_im * cj[2]], &pt.curl[i]) * det_j * s;
                 }
-                damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
+                if !stranded {
+                    damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
+                }
             }
         }
     }
     Ok(HarmonicLocal { loc, damp, stiff_im, force_im, jfix_force, jfix_vec })
+}
+
+/// `MATMUL(MATMUL(RotMLoc, C), TRANSPOSE(RotMLoc))` with `RotMLoc` the
+/// nodal `rotm` interpolated with `basis`.
+pub(crate) fn rotate_tensor(c: &[[f64; 3]; 3], rotm: &[[[f64; 3]; 3]], basis: &[f64]) -> [[f64; 3]; 3] {
+    let mut r = [[0.0; 3]; 3];
+    for (i, ri) in r.iter_mut().enumerate() {
+        for (j, rij) in ri.iter_mut().enumerate() {
+            let mut v = 0.0;
+            for (m, b) in rotm.iter().zip(basis) {
+                v += m[i][j] * b;
+            }
+            *rij = v;
+        }
+    }
+    let mut rc = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = 0.0;
+            for k in 0..3 {
+                v += r[i][k] * c[k][j];
+            }
+            rc[i][j] = v;
+        }
+    }
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = 0.0;
+            for k in 0..3 {
+                v += rc[i][k] * r[j][k];
+            }
+            out[i][j] = v;
+        }
+    }
+    out
 }
 
 /// The imaginary sources and the fixing potential of one element of the
@@ -893,6 +936,20 @@ pub struct HarmonicSources<'a> {
     /// `JfixPot(1:n)` (real, imaginary parts) once the fixing potential is
     /// solved (`Jfix` without `JFixSolve`).
     pub jfix_pot: Option<(&'a [f64], &'a [f64])>,
+    /// A coil component's element (WhitneyAVHarmonicSolver.F90:1326-1361,
+    /// 1501, 1590); `None` elsewhere.
+    pub coil: Option<CoilTerms<'a>>,
+}
+
+/// What a coil body changes in the harmonic `LocalMatrix`.
+pub struct CoilTerms<'a> {
+    /// `ConstraintActive` (`Activate Constraint`): without it the nodal
+    /// conductor block `NONCOIL_CONDUCTOR` is left out.
+    pub constraint_active: bool,
+    /// A stranded coil: no `<i omega C A, eta>` term.
+    pub stranded: bool,
+    /// `UseRotM` (a foil winding): `C = RotM C RotM^T`, `RotM` at the nodes.
+    pub rotm: Option<&'a [[[f64; 3]; 3]]>,
 }
 
 /// One element of the harmonic `LocalMatrix`.
@@ -1114,5 +1171,33 @@ mod tests {
         let total: f64 = loc.force[..3].iter().sum();
         assert!((total - 10.0).abs() < 1e-13);
         assert!(loc.force[3..].iter().all(|&f| f == 0.0));
+    }
+
+    /// The coil terms: without `Activate Constraint` the nodal conductor
+    /// block is gone, a stranded coil has no `<C A, eta>` damping, and a
+    /// foil winding's RotM turns the conductivity.
+    #[test]
+    fn coil_terms_of_the_harmonic_matrix() {
+        let co = coeffs(1.0, 5.0);
+        let plain = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &HarmonicSources::default()).unwrap();
+        let src = |constraint_active, stranded| HarmonicSources {
+            coil: Some(CoilTerms { constraint_active, stranded, rotm: None }),
+            ..Default::default()
+        };
+        let off = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &src(false, false)).unwrap();
+        let nd = 10;
+        assert!(plain.loc.at(0, 0) != 0.0 && off.loc.at(0, 0) == 0.0);
+        assert!((0..4).all(|p| (4..nd).all(|q| off.damp[p * nd + q] == 0.0)));
+        assert_eq!(off.damp[4 * nd + 4], plain.damp[4 * nd + 4]);
+        let stranded = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &src(true, true)).unwrap();
+        assert!((4..nd).all(|p| (4..nd).all(|q| stranded.damp[p * nd + q] == 0.0)));
+        assert_eq!(stranded.loc.at(0, 0), plain.loc.at(0, 0));
+        // An isotropic conductivity is unchanged by a rotation.
+        let r = [[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]; 4];
+        let turned = HarmonicSources { coil: Some(CoilTerms { constraint_active: true, stranded: false, rotm: Some(&r) }), ..Default::default() };
+        let rot = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &turned).unwrap();
+        for (a, b) in rot.damp.iter().zip(&plain.damp) {
+            assert!((a - b).abs() < 1e-12);
+        }
     }
 }

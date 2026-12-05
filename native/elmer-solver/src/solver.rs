@@ -2427,6 +2427,18 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].asm.constrained.iter().map(|&(r, _)| r).collect()
     }
 
+    /// `A % ConstrainedDOF(row) = .TRUE.` for rows a solver fixed itself
+    /// after the Dirichlet conditions (`ConstrainUnused`), with value 0.
+    pub fn mark_constrained(&mut self, rows: &[u32]) {
+        let c = &mut self.sim.slots[self.slot].asm.constrained;
+        let mut have: std::collections::HashSet<u32> = c.iter().map(|&(d, _)| d).collect();
+        for &r in rows {
+            if have.insert(r) {
+                c.push((r, 0.0));
+            }
+        }
+    }
+
     /// `DefaultDirichletBCs` + `EnforceDirichletConditions`.
     pub fn default_dirichlet(&mut self) -> Result<(), SolverError> {
         self.default_dirichlet_after(&[])
