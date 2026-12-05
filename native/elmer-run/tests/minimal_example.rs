@@ -112,11 +112,11 @@ fn cli_driver_refuses_without_side_effects() {
     // A procedure no crate provides is refused before setup, not skipped.
     let dir = scratch_case("minimal_example", "procedure");
     let engine = NativeEngine::new(Box::new(HandBuilt(|m| {
-        m.solvers[0].insert("Procedure", Value::Str("\"MagneticSolve\" \"MagneticSolver\"".into()));
+        m.solvers[0].insert("Procedure", Value::Str("\"NoSuchModule\" \"NoSuchSolver\"".into()));
     })));
     let (action, _, diag) = drive(&engine, &dir);
     assert_eq!(action, Action::Exit(ExitCode::Refuse));
-    assert!(diag.contains("MagneticSolve"), "{diag}");
+    assert!(diag.contains("NoSuchModule"), "{diag}");
 }
 
 #[test]

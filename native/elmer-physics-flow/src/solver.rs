@@ -43,6 +43,7 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("ParStokes", "StokesSolver", crate::parstokes::factory);
     registry.register("FreeSurfaceSolver", "FreeSurfaceSolver", crate::fs_solver::factory);
     registry.register("ReynoldsSolver", "ReynoldsSolver", crate::reynolds::solver_factory);
+    registry.register("MagneticSolve", "MagneticSolver", crate::magnetic::factory);
     registry.register("ShallowWaterNS", "ShallowWaterNSSolver", crate::shallow_water::factory);
     registry.register("ReynoldsSolver", "ReynoldsPostprocess", crate::reynolds::post_factory);
     registry.register("VelocityPrecond", "VelocityPrecond", crate::parstokes::velocity_precond_factory);
@@ -96,6 +97,10 @@ pub struct FlowSolver {
     /// `PotentialCoefficient`: set from each element's Body Force, kept from
     /// the previous element when its body has none.
     potential: Option<(Vec<f64>, Vec<f64>)>,
+    /// FlowSolve's SAVEd `MagneticForce` (FlowSolve.F90:735): `Lorentz
+    /// Force` of each element's Body Force, kept from the previous element
+    /// when its body has none.
+    magnetic: bool,
 }
 
 impl Default for FlowSolver {
@@ -109,6 +114,7 @@ impl Default for FlowSolver {
             recheck_newton: false,
             compute_free: false,
             potential: None,
+            magnetic: false,
         }
     }
 }
@@ -207,12 +213,7 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
             }
         }
     }
-    if let Some(b) = bf {
-        if flag(Some(b), "lorentz force") {
-            return Err(unsupported("Lorentz force"));
-        }
-    }
-    let _ = eq;
+    let _ = (eq, bf);
     Ok(())
 }
 
@@ -654,9 +655,9 @@ impl Solver for FlowSolver {
             return Err(unsupported("Stabilization Method = pbubbles in cartesian coordinates"));
         }
         if cyl {
-            if stabilization_method(&p) != "pbubbles" {
+            if !matches!(stabilization_method(&p).as_str(), "pbubbles" | "stabilized") {
                 return Err(unsupported(format!(
-                    "Cylindric Symmetric FlowSolve with Stabilization Method = {} (only pbubbles is ported)",
+                    "Cylindric Symmetric FlowSolve with Stabilization Method = {} (only pbubbles and stabilized are ported)",
                     stabilization_method(&p)
                 )));
             }
@@ -889,6 +890,8 @@ impl Solver for FlowSolver {
                             }
                         }
                     }
+                    // FlowSolve.F90:735.
+                    self.magnetic = b.logical("lorentz force") == Some(true);
                     // FlowSolve.F90:1027-1033.
                     self.potential = if b.logical("potential force") == Some(true) {
                         let at = |key: &str| -> Result<Vec<f64>, SolverError> {
@@ -903,6 +906,18 @@ impl Solver for FlowSolver {
                     return Err(unsupported("Potential Force kept from an element with another node count"));
                 }
 
+                if self.magnetic && (pe.is_some() || bubbles || (cyl && stabilize_flag != "stabilized")) {
+                    return Err(unsupported("Lorentz Force on p elements, with bubbles or with cylindric pbubbles"));
+                }
+                // LorentzForce (Differentials.F90:61): the magnetic field and
+                // the material's applied field and permeability at the nodes.
+                let lorentz_data = if self.magnetic {
+                    let field = crate::magnetic::magnetic_field_at(ctx, el.nodes)?;
+                    let (applied, permeability) = crate::magnetic::lorentz_inputs(ctx, mat, e, n)?;
+                    Some((field, applied, permeability))
+                } else {
+                    None
+                };
                 if cyl {
                     if self.potential.is_some() {
                         return Err(unsupported("Potential Force in Cylindric Symmetric coordinates"));
@@ -912,6 +927,38 @@ impl Solver for FlowSolver {
                             "FlowSolve",
                             "Rotating coordinate implemented only for cartesian coordinates",
                         ));
+                    }
+                    let lorentz = lorentz_data
+                        .as_ref()
+                        .map(|(f, a, m)| crate::lorentz::LorentzNodal { field: f, applied: a, permeability: m });
+                    // NavierStokesCylindricalCompose with `Stabilize`: the
+                    // nodal basis on the element's default rule, `hK` and
+                    // `StabilizationMK` of the element (no `H scale`).
+                    if stabilize_flag == "stabilized" {
+                        if ctx.solver_dofs().is_some() {
+                            return Err(unsupported("stabilized Cylindric Symmetric FlowSolve on p elements"));
+                        }
+                        let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
+                            .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+                        let stab = StabParams { hk, mk: if stabilize_mesh { mk } else { 0.0 } };
+                        let rule = quad.gauss_points(el.etype, None);
+                        let inp = CylindricBulkInput {
+                            etype: el.etype,
+                            xyz: &xyz,
+                            density: &density,
+                            viscosity: &viscosity,
+                            velocity: &velocity,
+                            load: &load,
+                            convect,
+                            newton: self.newton,
+                            gradp: disc.gradp,
+                            bubbles: 0,
+                            stab: Some(stab),
+                            lorentz,
+                        };
+                        cylindric_bulk_local(basis, &rule, &inp, &mut self.local)?;
+                        ctx.default_update(&self.local, e)?;
+                        continue;
                     }
                     let d = ctx
                         .solver_dofs()
@@ -936,6 +983,8 @@ impl Solver for FlowSolver {
                         newton: self.newton,
                         gradp: disc.gradp,
                         bubbles: nb,
+                        stab: None,
+                        lorentz: None,
                     };
                     cylindric_bulk_local(&*pbasis, &rule, &inp, &mut self.local)?;
                     ns_condensate(n, nb, vdim, &mut self.local)?;
@@ -974,6 +1023,9 @@ impl Solver for FlowSolver {
                     porous: porous.as_deref(),
                     potential: self.potential.as_ref().map(|(f, k)| (f.as_slice(), k.as_slice())),
                     thermal,
+                    lorentz: lorentz_data
+                        .as_ref()
+                        .map(|(f, a, m)| crate::lorentz::LorentzNodal { field: f, applied: a, permeability: m }),
                     power_law: power_law.then_some(PowerLaw {
                         exponent: &exponent,
                         critical: critical.as_deref(),

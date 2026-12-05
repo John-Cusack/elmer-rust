@@ -99,6 +99,10 @@ pub struct FlowBulkInput<'a> {
     /// viscous term gets `-2/3 mu div`, continuity is weighted by `rho` and
     /// gains `grad(rho) . u`.
     pub thermal: bool,
+    /// `Lorentz Force` of the body force (`MagneticForce`): the nodal data
+    /// of `LorentzForce`, whose force per unit mass `LrF / rho` is added to
+    /// the momentum load (NavierStokes.F90:476-479).
+    pub lorentz: Option<crate::lorentz::LorentzNodal<'a>>,
 }
 
 /// The nodal parameters of the power-law viscosity `mu = Viscosity *
@@ -312,6 +316,12 @@ pub fn flow_bulk_local(
         let mut force = [0.0; 4];
         for (i, f) in force.iter_mut().enumerate().take(c) {
             *f = interp(&|k| inp.load[k][i]);
+        }
+        if let Some(l) = &inp.lorentz {
+            let lrf = crate::lorentz::lorentz_force(l, phi, dphi, inp.xyz, false);
+            for i in 0..dim {
+                force[i] += lrf[i] / rho;
+            }
         }
         if let Some(om) = inp.omega {
             // omega x (omega x coord) = omega (omega . coord) - coord (omega . omega),
