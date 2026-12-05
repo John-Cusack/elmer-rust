@@ -488,6 +488,14 @@ pub struct Simulation {
     /// The Zirka hysteresis models of the `Zirka Material`s
     /// (`GetZirkaPointer`, [`crate::zirka`]).
     pub zirka: crate::zirka::Zirka,
+    /// `TotalTimesteps` (`CountSavedTimesteps`, ElmerSolver.F90:1124): the
+    /// saves the run makes. An eigen or harmonic analysis saved by
+    /// `SaveCurrent` writes all its modes when it is 1, one mode per save
+    /// otherwise.
+    pub saved_timesteps: i32,
+    /// `SaveCurrent`'s `CurrentStep`: the step within its interval
+    /// (`Timestep`, not the cumulative `sStep`).
+    pub save_current_step: i32,
 }
 
 /// `mesh` with its elements' nodes in a p layout's order.
@@ -623,6 +631,8 @@ impl Simulation {
             restart_follows: false,
             circuits: Default::default(),
             zirka: Default::default(),
+            saved_timesteps: 1,
+            save_current_step: 0,
         }
     }
 
@@ -2774,6 +2784,35 @@ impl Simulation {
             _ => vec![1; intervals.len()],
         };
         let stepcount: i32 = intervals.iter().sum();
+        // CountSavedTimesteps (ElmerSolver.F90:1124-1158).
+        {
+            let mut total = 0;
+            let mut last = false;
+            for (&n, &oi) in intervals.iter().zip(&output_intervals) {
+                for t in 1..=n {
+                    if oi == 0 {
+                        continue;
+                    }
+                    last = (t - 1) % oi == 0;
+                    if last {
+                        total += 1;
+                    }
+                }
+            }
+            for slot in &self.slots {
+                // The slot's variable lives in its own mesh's list: the
+                // active one, or one parked by `enter_mesh`.
+                let list = self.mesh_vars(slot.mesh_ix);
+                let has_values = slot.variable.zip(list).is_some_and(|(id, l)| !l.by_id(id).values.is_empty());
+                if has_values && slot.exec_when == ExecWhen::AfterAll {
+                    last = false;
+                }
+            }
+            if !last {
+                total += 1;
+            }
+            self.saved_timesteps = total.max(1);
+        }
 
         self.exec_slots(ExecWhen::BeforeAll, 0.0, transient, mesh, log, comm)?;
         // ElmerSolver.F90:2756.
@@ -2787,6 +2826,10 @@ impl Simulation {
         let mut dt = 1.0;
         let mut adapt = AdaptiveState::default();
         let mut last_saved = false;
+        // Whether the time loop ended by an EXIT: after a DO loop that
+        // ran out, the Fortran `Timestep` the last save gets is one past
+        // the interval's last step.
+        let mut broke = false;
         // `PrevMeshI` of `Mesh Name Index`.
         let mut prev_mesh_i = 0i64;
         'outer: for (interval, &nsteps) in intervals.iter().enumerate() {
@@ -2908,6 +2951,7 @@ impl Simulation {
                 report.steady_state_reached = reached;
                 let oi = output_intervals[interval];
                 last_saved = oi != 0 && ((timestep - 1) % oi == 0 || reached);
+                self.save_current_step = timestep;
                 if last_saved {
                     self.save_step(dt, transient, mesh, log, comm)?;
                 }
@@ -2955,13 +2999,16 @@ impl Simulation {
                 };
                 if self.creal(&simp, "exit condition", mesh)?.is_some_and(|c| c > 0.0) {
                     log.info("MAIN", "Found a positive exit condition, exiting...", 3);
+                    broke = true;
                     break 'outer;
                 }
                 if periodic && self.vars.scalar("finish").is_some_and(|f| f > 0.0) {
                     log.info("MAIN", "Finishing condition \"finish\" found to be positive, exiting...", 3);
+                    broke = true;
                     break 'outer;
                 }
                 if reached && !timed && timestep >= coupled_min {
+                    broke = true;
                     break 'outer;
                 }
             }
@@ -2974,6 +3021,9 @@ impl Simulation {
         };
         self.exec_slots(ExecWhen::AfterAll, dt, transient, mesh, log, comm)?;
         // "Always save the last step to output" (ElmerSolver.F90:3557).
+        if !broke {
+            self.save_current_step += 1;
+        }
         if !last_saved {
             self.save_step(dt, transient, mesh, log, comm)?;
         }

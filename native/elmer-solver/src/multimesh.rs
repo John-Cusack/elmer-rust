@@ -133,6 +133,16 @@ impl Simulation {
         }
     }
 
+    /// Mesh `m`'s variable list: the active one ([`Simulation::vars`]) or
+    /// the one parked for it.
+    pub(crate) fn mesh_vars(&self, m: usize) -> Option<&VariableStore> {
+        if self.meshes.list.is_empty() || m == self.meshes.active {
+            Some(&self.vars)
+        } else {
+            self.meshes.parked.get(m).and_then(Option::as_ref)
+        }
+    }
+
     /// Makes mesh `m`'s variable list the active one ([`Simulation::vars`]),
     /// carrying the global variables over.
     pub(crate) fn enter_mesh(&mut self, m: usize) {
