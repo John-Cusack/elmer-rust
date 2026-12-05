@@ -7,7 +7,9 @@
 //! ```
 //!
 //! on the first-order Piola-transformed edge basis of tetrahedra
-//! (`Element = "n:0 e:1 ..."` of `_Init0`), with the Robin, magnetic
+//! (`Element = "n:0 e:1 ..."` of `_Init0`), or the lowest-order basis
+//! without the Piola transform (`GetEdgeBasis`, `Element = "n:0 e:1"`) of
+//! tetrahedra and bricks, with the Robin, magnetic
 //! boundary load, surface current and absorbing conditions of
 //! `LocalMatrixBC`, and the damped preconditioning matrix (`Linear System
 //! Preconditioning Damp Coefficient`, `Mass-proportional Damping`, or
@@ -15,8 +17,8 @@
 //! ILU of `A % PrecValues`.
 //!
 //! `LocalMatrixBC` assembles on `Mesh % Faces(k)`: the boundary triangle
-//! in the node order of its parent's face map (`FindMeshFaces3D`), whose
-//! edge DOFs are the parent's.
+//! or quadrilateral in the node order of its parent's face map
+//! (`FindMeshFaces3D`), whose edge DOFs are the parent's.
 //!
 //! CalcFields projects `B`, `H`, `E`, the Poynting vector, its divergence
 //! and the Joule heating onto the nodal basis (one solve per component,
@@ -341,6 +343,30 @@ fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3]) -> Result<Po
     Ok(Point { w: ev.edge[..ev.dofs].to_vec(), curl: ev.curl[..ev.dofs].to_vec(), basis, det: ev.det })
 }
 
+/// `GaussPoints(Element, PReferenceElement=PiolaVersion, EdgeBasisDegree=1)`:
+/// [`rule`] with the Piola transform, else `EdgeElementGaussPoints` on the
+/// standard reference element (Integration.F90:3358), the counts of
+/// [`crate::local::edge_rule`].
+fn rule_for(code: u16, piola: bool) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+    if piola {
+        return rule(code);
+    }
+    crate::local::edge_rule(code).map_err(|e| unsupported(e.to_string()))
+}
+
+/// `ElementInfo(..., EdgeBasis, RotBasis, USolver)`: [`point`] with the
+/// Piola transform, else the nodal metric and `GetEdgeBasis`.
+fn point_for(code: u16, piola: bool, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3]) -> Result<Point, SolverError> {
+    if piola {
+        return point(code, xyz, nodes, uvw);
+    }
+    let gindex: Vec<i64> = nodes.iter().map(|&k| k as i64 + 1).collect();
+    let mut status = elmer_fe::metric::MetricStatus::default();
+    let pt = crate::local::eval_point(code, xyz, &gindex, uvw, &mut status).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+    let ne = edge_map(code / 100).len();
+    Ok(Point { w: pt.w[..ne].to_vec(), curl: pt.curl[..ne].to_vec(), basis: pt.basis, det: pt.det_j })
+}
+
 fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -376,17 +402,22 @@ fn to_real(a: &[C], f: &[C], n: usize) -> LocalSystem {
 /// lowest-numbered bulk parent's face map order (`FindMeshFaces3D`), with
 /// that parent.
 fn face_of(ctx: &SolverCtx<'_>, b: ElemId) -> Option<(ElemId, Vec<u32>)> {
-    const TETRA_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    const TETRA_FACES: [&[usize]; 4] = [&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
+    // `BrickFaceMap(:, 1:4)`.
+    const BRICK_FACES: [&[usize]; 6] =
+        [&[0, 1, 2, 3], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
     let el = ctx.mesh.element(b);
     let nb = ctx.mesh.n_bulk();
     let parent = el.parents.iter().flatten().copied().filter(|p| (p.0 as usize) < nb).min_by_key(|p| p.0)?;
     let pel = ctx.mesh.element(parent);
-    if pel.etype.0 != 504 {
-        return None;
-    }
+    let faces: &[&[usize]] = match pel.etype.0 {
+        504 => &TETRA_FACES,
+        808 => &BRICK_FACES,
+        _ => return None,
+    };
     let mut own = el.nodes.to_vec();
     own.sort_unstable();
-    TETRA_FACES.iter().find_map(|f| {
+    faces.iter().find_map(|f| {
         let nodes: Vec<u32> = f.iter().map(|&i| pel.nodes[i]).collect();
         let mut sorted = nodes.clone();
         sorted.sort_unstable();
@@ -396,6 +427,8 @@ fn face_of(ctx: &SolverCtx<'_>, b: ElemId) -> Option<(ElemId, Vec<u32>)> {
 
 /// The solver's options.
 struct Opts {
+    /// `PiolaVersion` of `EdgeElementStyle`.
+    piola: bool,
     omega: f64,
     mu0inv: f64,
     eps0: f64,
@@ -433,10 +466,6 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         if sp.logical(k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
         }
-    }
-    let (piola, _, _) = style(sp);
-    if !piola {
-        return Err(unsupported("the basis without the Piola transform"));
     }
     for k in ["prec solvers", "dipole coordinates", "circulation bc"] {
         if sp.get(k).is_some() {
@@ -504,6 +533,7 @@ impl Solver for VectorHelmholtz {
         let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Harmonic wave equation requires angular frequency!"))?;
         let o = Opts {
+            piola: style(&sp).0,
             omega,
             mu0inv,
             eps0,
@@ -533,11 +563,11 @@ impl Solver for VectorHelmholtz {
             let Some(bc) = ctx.bc_params(b).cloned() else { continue };
             match ctx.mesh.element(b).etype.0 / 100 {
                 1 => continue,
-                3 => {}
+                3 | 4 => {}
                 c => return Err(unsupported(format!("boundary conditions on elements of family {c}"))),
             }
             let Some((parent, fnodes)) = face_of(ctx, b) else {
-                return Err(unsupported(format!("boundary element {} outside the tetrahedra", b.0)));
+                return Err(unsupported(format!("boundary element {} outside the tetrahedra and bricks", b.0)));
             };
             if !active_set.contains(&parent.0) {
                 continue;
@@ -560,7 +590,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
     let (material, body_force) = (bp.material, bp.body_force);
-    let rule = rule(code)?;
+    let rule = rule_for(code, o.piola)?;
     let zero = C::new(0.0, 0.0);
     let mut stiff = vec![zero; nd * nd];
     let mut mass = vec![zero; nd * nd];
@@ -568,7 +598,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let mut force = vec![zero; nd];
     let im = C::new(0.0, 1.0);
     for t in 0..rule.len() {
-        let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point_for(code, o.piola, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
         if pt.w.len() != nd {
             return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", pt.w.len())));
         }
@@ -637,11 +667,13 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     Ok((to_real(&stiff, &force, nd), prec))
 }
 
-/// `LocalMatrixBC` on the face of boundary triangle `b` (`fnodes`, in the
-/// face's order) of tetrahedron `parent`, glued at the parent's edge DOFs.
+/// `LocalMatrixBC` on the face of boundary triangle or quadrilateral `b`
+/// (`fnodes`, in the face's order) of tetrahedron or brick `parent`, glued
+/// at the parent's edge DOFs.
 fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: ElemId, fnodes: &[u32], o: &Opts) -> Result<(), SolverError> {
     let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-    let rule = rule(303)?;
+    let fcode: u16 = if fnodes.len() == 4 { 404 } else { 303 };
+    let rule = rule_for(fcode, o.piola)?;
     let pmat = ctx.body_params(parent).and_then(|bp| bp.material).cloned();
     let constant = |m: &ParamMap, k: &str| -> Result<Option<C>, SolverError> {
         let one = |k: &str| -> Result<Option<f64>, SolverError> {
@@ -665,12 +697,12 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
     let muinv = mur * o.mu0inv;
     let im = C::new(0.0, 1.0);
     let zero = C::new(0.0, 0.0);
-    let nd = 3;
+    let nd = edge_map(fcode / 100).len();
     let mut stiff = vec![zero; nd * nd];
     let mut force = vec![zero; nd];
     let mut update = false;
     for t in 0..rule.len() {
-        let pt = point(303, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point_for(fcode, o.piola, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]])?;
         let weight = pt.det * rule.s[t];
         let (bcoef, l) = if absorb {
             (im * o.rob0 * (epsr / mur).sqrt(), [zero; 3])
@@ -701,9 +733,9 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
     let pnodes = ctx.mesh.element(parent).nodes.to_vec();
     let mut pslots = Vec::new();
     ctx.element_slots(parent, &mut pslots);
-    let emap = edge_map(5);
+    let emap = edge_map(ctx.mesh.element(parent).etype.0 / 100);
     let mut slots = Vec::with_capacity(nd);
-    for &[a, c] in edge_map(3) {
+    for &[a, c] in edge_map(fcode / 100) {
         let (na, nc) = (fnodes[a], fnodes[c]);
         let l = emap
             .iter()
@@ -750,8 +782,8 @@ impl Solver for CalcFields {
             }
         }
         let (piola, second, degree) = style(&psp);
-        if !piola || second || degree != 1 || with_ndofs(&psp) {
-            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first-order Piola basis")));
+        if second || degree != 1 || with_ndofs(&psp) {
+            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the lowest-order basis")));
         }
         let pix = ctx
             .sim
@@ -830,11 +862,11 @@ impl Solver for CalcFields {
                 .collect();
             let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALC_CALLER, format!("element {} has no body", e.0)))?;
             let (material, body_force) = (bp.material, bp.body_force);
-            let rule = rule(code)?;
+            let rule = rule_for(code, piola)?;
             let mut mass = vec![0.0; n * n];
             let mut force = vec![vec![0.0; n]; nf.max(1)];
             for t in 0..rule.len() {
-                let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+                let pt = point_for(code, piola, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
                 let nd = pt.w.len().min(sol.len());
                 let mut b = [zero; 3];
                 let mut ef = [zero; 3];
