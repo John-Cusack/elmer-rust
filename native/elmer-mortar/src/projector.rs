@@ -152,7 +152,14 @@ pub struct EdgeEnv<'a> {
     /// `isActivePElement` of the solver's first element.
     pub p_elements: bool,
     pub basis: FaceEdgeBasis<'a>,
+    /// The 0-based global dof index (`Indexes - 1` of `mGetElementDOFs`)
+    /// of the first face dof of a boundary element's mesh face
+    /// (`Find_Face`); `None` when it has no mesh face.
+    pub face_dof0: FaceDof0<'a>,
 }
+
+/// See [`EdgeEnv::face_dof0`].
+pub type FaceDof0<'a> = &'a dyn Fn(elmer_core::ElemId) -> Option<usize>;
 
 impl ProjectorEnv<'_> {
     fn bc(&self, i: usize) -> &dyn Params {

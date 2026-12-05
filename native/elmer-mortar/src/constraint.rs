@@ -659,7 +659,7 @@ mod tests {
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1];
-        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 4 };
+        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, flip: None, n_rows: 4 };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         assert_eq!(c.inv_perm, vec![0, 1]);

@@ -667,6 +667,7 @@ pub fn level_projector(
     // EdgePerm: the slave faces' edges, less the master's, numbered after
     // the nodes (EdgeRow0).
     let edge_row0 = m;
+    let mut face_row0 = m;
     let mut edge_perm: Vec<usize> = Vec::new();
     let mut rows_total = m;
     if let Some(ed) = &o.edges {
@@ -679,17 +680,16 @@ pub fn level_projector(
         if mesh_dim != 3 {
             return Err(MortarError::Unsupported("edge level projectors of a 2D mesh".into()));
         }
-        // The Piola basis on linear triangles; `GetEdgeBasis` (the
-        // Whitney basis without the Piola transform) on linear triangles
-        // and quadrilaterals.
+        if o.naxial > 1 {
+            return Err(MortarError::Unsupported("edge level projectors of an axial interface with periods".into()));
+        }
+        // The lowest-order Piola basis and `GetEdgeBasis` (the Whitney
+        // basis without the Piola transform) on linear triangles and
+        // quadrilaterals; the lowest-order Piola faces have no face dofs.
         for b in [b1, b2] {
-            let ok = |c: u16| c == 303 || (!ed.piola && c == 404);
+            let ok = |c: u16| c == 303 || c == 404;
             if (0..b.n_bulk()).any(|e| !ok(b.element(ElemId(e as u32)).etype.0)) {
-                return Err(MortarError::Unsupported(if ed.piola {
-                    "Piola edge level projectors on other than linear triangles".into()
-                } else {
-                    "edge level projectors on other than linear triangles and quadrilaterals".into()
-                }));
+                return Err(MortarError::Unsupported("edge level projectors on other than linear triangles and quadrilaterals".into()));
             }
         }
         if flag(bc, "level projector eliminate edges greedy") {
@@ -722,11 +722,21 @@ pub fn level_projector(
         }
         log.info(CALLER, &format!("Number of active edges in projector: {me}"), 8);
         rows_total = edge_row0 + me;
-        // The face rows of the Piola basis; the first-order triangles have
-        // no face dofs (BDOFs = 0).
+        face_row0 = rows_total;
+        // The face rows of the Piola basis (FaceRow0): `BDOFs` per slave
+        // face, the lowest-order quadrilateral's 2 (`-quad_face b:2`), the
+        // triangle's none. Row `FaceRow0 + BDOFs*(ind-1) + fdof` assumes
+        // one count for all faces; a mix is refused.
         if ed.piola {
+            let bdofs = |c: u16| if c / 100 == 4 { 2 } else { 0 };
+            let counts: Vec<usize> = (0..b1.n_bulk()).map(|e| bdofs(b1.element(ElemId(e as u32)).etype.0)).collect();
+            if counts.iter().any(|&c| c != counts[0]) {
+                return Err(MortarError::Unsupported("Piola edge level projectors on a slave of triangles and quadrilaterals".into()));
+            }
+            let m: usize = counts.iter().sum();
             log.info(CALLER, &format!("Number of active faces in projector: {}", b1.n_bulk()), 8);
-            log.info(CALLER, "Number of active face DOFs in projector: 0", 8);
+            log.info(CALLER, &format!("Number of active face DOFs in projector: {m}"), 8);
+            rows_total += m;
         }
     }
     log.info(CALLER, &format!("Max number of rows in projector: {rows_total}"), 10);
@@ -759,6 +769,9 @@ pub fn level_projector(
         if !o.do_nodes {
             return Err(MortarError::Unsupported("Projector Skip Nodes in a 2D level projector".into()));
         }
+        if o.naxial > 0 {
+            return Err(MortarError::Fatal("AddProjectorWeak1D: Not implemented yet for axial systems!".into()));
+        }
         let period = Period { arc_coeff, xtol, xrange };
         weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, log)?;
     } else {
@@ -786,6 +799,8 @@ pub fn level_projector(
                 edge_scale: o.node_scale,
                 basis: ed.basis,
                 piola: ed.piola,
+                face_row0,
+                face_dof0: ed.face_dof0,
             }),
         };
         crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, log)?;
@@ -1030,4 +1045,37 @@ fn weak_1d(
         8,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{NullLogger, ParamMap};
+
+    fn arc(deg0: f64, deg1: f64, r: f64) -> InterfaceMesh {
+        let pts = (0..=8)
+            .map(|i| {
+                let a = (deg0 + (deg1 - deg0) * f64::from(i) / 8.0).to_radians();
+                [r * a.cos(), r * a.sin(), 0.0]
+            })
+            .collect();
+        InterfaceMesh::points(pts)
+    }
+
+    #[test]
+    fn axial_periods_from_the_angle_ranges() {
+        let bc = ParamMap::new();
+        // A 45 degree sector on both sides: 8 periods, also across the
+        // 180 degree cut.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 45.0, 1.0), &arc(0.0, 45.0, 2.0), &bc, &NullLogger), 8);
+        assert_eq!(axial_interface_meshes(&arc(160.0, 205.0, 1.0), &arc(160.0, 205.0, 1.0), &bc, &NullLogger), 8);
+        // The smaller range of the two decides.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 90.0, 1.0), &arc(0.0, 60.0, 1.0), &bc, &NullLogger), 6);
+        // A full circle is one period.
+        assert_eq!(axial_interface_meshes(&arc(0.0, 315.0, 1.0), &arc(0.0, 45.0, 1.0), &bc, &NullLogger), 1);
+        // A given count wins.
+        let mut bc = ParamMap::new();
+        bc.insert("axial projector periods", Value::Integer(vec![3]));
+        assert_eq!(axial_interface_meshes(&arc(0.0, 45.0, 1.0), &arc(0.0, 45.0, 1.0), &bc, &NullLogger), 3);
+    }
 }
