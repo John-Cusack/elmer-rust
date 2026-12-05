@@ -416,6 +416,15 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_topoopt::PROCEDURE) {
             elmer_physics_topoopt::solver_defaults(params);
         }
+        // `FlowSolver_init`'s bubble defaults (`Bubbles in Global System`
+        // and the transient iteration counts), of an explicit FlowSolve or
+        // of the `Equation = Navier-Stokes` that AddEquationBasics makes one.
+        let flow = is(params, ("FlowSolve", "FlowSolver"))
+            || (params.get("procedure").is_none()
+                && params.string("equation").is_some_and(|q| normalize_key(q) == "navier-stokes"));
+        if flow {
+            elmer_physics_flow::solver_defaults(params, transient);
+        }
         // AddEquationBasics (MainUtils.F90:1231): a legacy `Equation` name
         // gives the `Variable` when there is none, with or without a
         // `Procedure`, and the `Procedure` when there is none.

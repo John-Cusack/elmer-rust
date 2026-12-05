@@ -3,6 +3,7 @@
 //! (FlowSolve.F90:117) drives `NavierStokesCompose` and
 //! `NavierStokesBoundary`, with its Picard/Newton switching.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use elmer_core::{ElemId, ElementBasis, LocalSystem, MeshView, ParamMap, Params, Quadrature, Value, NO_DOF};
@@ -14,7 +15,7 @@ use crate::walls::{navier_stokes_wall_law, WallLawInput};
 use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
-use crate::cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
+use crate::cylindric::{cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBulkInput};
 
 const CALLER: &str = "FlowSolver";
 
@@ -101,6 +102,12 @@ pub struct FlowSolver {
     /// Force` of each element's Body Force, kept from the previous element
     /// when its body has none.
     magnetic: bool,
+    /// The condensed velocity bubbles of a transient run, by element: the
+    /// variable's `BubbleValues` and `BubblePrevValues` and the timestep
+    /// they were shifted at (`DefaultBubbleHistoryUpdate`, FlowSolve.F90:477).
+    bubbles: BTreeMap<u32, Vec<f64>>,
+    bubbles_prev: BTreeMap<u32, Vec<f64>>,
+    bubble_step: Option<i64>,
 }
 
 impl Default for FlowSolver {
@@ -115,6 +122,9 @@ impl Default for FlowSolver {
             compute_free: false,
             potential: None,
             magnetic: false,
+            bubbles: BTreeMap::new(),
+            bubbles_prev: BTreeMap::new(),
+            bubble_step: None,
         }
     }
 }
@@ -392,6 +402,32 @@ fn component_names(ctx: &SolverCtx<'_>) -> Result<Vec<String>, SolverError> {
     Ok(parse_variable_spec(spec, ctx.params().integer("variable dofs"))?.components)
 }
 
+/// The bubble part of this Elmer's `FlowSolver_init` (FlowSolve.F90:61-108),
+/// for the solver section `p` before its variables and dofs are set up
+/// (`SetGlobalBubblesFlag` reads `Bubbles in Global System`). Whether the
+/// run condenses a velocity bubble follows `Bubbles`, `Stabilize`,
+/// `Stabilization Method` and `Element`; a `b:` element's bubbles are
+/// condensed locally, and a transient condensed bubble takes two nonlinear
+/// iterations (`Nonlinear System Min/Max Iterations` 2). All ListAddNew: an
+/// explicit setting wins.
+pub fn solver_defaults(p: &mut ParamMap, transient: bool) {
+    let stabilize = flag(Some(p), "stabilize");
+    let bubbles = match p.string("stabilization method").map(elmer_core::normalize_key) {
+        None => flag(Some(p), "bubbles") || (!stabilize && p.get("element").is_some()),
+        Some(m) => flag(Some(p), "bubbles") || matches!(m.as_str(), "bubbles" | "pbubbles"),
+    };
+    if p.string("element").is_some_and(|e| e.contains("b:")) && p.get("bubbles in global system").is_none() {
+        p.insert("bubbles in global system", Value::Logical(false));
+    }
+    if transient && bubbles && !stabilize {
+        for k in ["nonlinear system min iterations", "nonlinear system max iterations"] {
+            if p.get(k).is_none() {
+                p.insert(k, Value::Integer(vec![2]));
+            }
+        }
+    }
+}
+
 fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
     let id = ctx.solver_id();
     &mut ctx
@@ -631,6 +667,10 @@ impl Solver for FlowSolver {
         }
         // FlowSolver_init.
         slot_params_mut(ctx).insert("time derivative order", Value::Integer(vec![1]));
+        // The bubble defaults, applied before the dofs by the driver
+        // (elmer-run's case setup); again here, as ListAddNew, for others.
+        let transient = ctx.sim.is_transient();
+        solver_defaults(slot_params_mut(ctx), transient);
         Ok(())
     }
 
@@ -727,6 +767,17 @@ impl Solver for FlowSolver {
             return Err(SolverError::fatal(CALLER, "solve before init"));
         };
 
+        // DefaultBubbleHistoryUpdate( Dofs=NSDOFs-1 ) (FlowSolve.F90:477):
+        // once per timestep the bubbles of the last solve become the
+        // previous ones.
+        if transient {
+            let step = ctx.scalar("timestep").map_or(-1, |t| t.round() as i64);
+            if self.bubble_step != Some(step) {
+                self.bubbles_prev = self.bubbles.clone();
+                self.bubble_step = Some(step);
+            }
+        }
+
         for iter in 1..=nonlinear_iter {
             // NavierStokesCompose: a positive `Newtonian Viscosity Condition`
             // turns a non-newtonian viscosity model off for this assembly.
@@ -755,7 +806,7 @@ impl Solver for FlowSolver {
                 // its n vertex functions, on its own rule; the other dofs get
                 // no bulk contribution.
                 let pe = match ctx.solver_dofs() {
-                    Some(d) if !cyl => Some(p_parts(d, e, el.etype, el.nodes, &stabilize_flag)?),
+                    Some(d) if !cyl => Some(p_parts(d, e, el.etype, el.nodes, &stabilize_flag, true)?),
                     _ => None,
                 };
                 let values = ctx.primary().expect("checked in init").values;
@@ -802,7 +853,13 @@ impl Solver for FlowSolver {
                 // NavierStokesCompose takes bubbles on a linear element of a
                 // compressible model whatever the method (and FlowSolve.F90:1128
                 // condenses them).
-                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal);
+                // A p element's bubbles (nb = GetElementNOFBDOFs()) take the
+                // PBubbles basis instead.
+                let p_nb = pe.as_ref().map_or(0, |p| p.nb);
+                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal) && p_nb == 0;
+                if p_nb > 0 && thermal {
+                    return Err(unsupported("Compressibility Model = thermal on p elements with bubbles"));
+                }
                 if bubbles {
                     if pe.is_some() {
                         return Err(unsupported("Bubbles on p elements (element bubbles)"));
@@ -1020,6 +1077,7 @@ impl Solver for FlowSolver {
                     np: None,
                     omega: angular_velocity(bf)?,
                     bubbles,
+                    p_bubbles: p_nb,
                     porous: porous.as_deref(),
                     potential: self.potential.as_ref().map(|(f, k)| (f.as_slice(), k.as_slice())),
                     thermal,
@@ -1047,6 +1105,35 @@ impl Solver for FlowSolver {
                         ns_condensate(n, n, vdim, &mut self.local)?;
                     }
                     None => flow_bulk_local(basis, quad, &inp, &mut self.local)?,
+                    Some(p) if p.nb > 0 => {
+                        flow_bulk_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
+                        if transient {
+                            // FlowSolve.F90:1166-1211: the bubble's previous
+                            // value is not in the solution vector, so
+                            // NSCondensateTransientH forms the implicit Euler
+                            // terms of the whole element (in place of
+                            // Default1stOrderTime) from the element's own
+                            // bubble history, then condenses.
+                            let var = ctx
+                                .sim
+                                .vars
+                                .get(&var_name)
+                                .ok_or_else(|| SolverError::fatal(CALLER, "the flow variable is missing"))?;
+                            let Some(prev) = var.prev_values.first() else {
+                                return Err(SolverError::fatal(CALLER, "transient run without a previous timestep"));
+                            };
+                            let xprev: Vec<f64> = dofs.iter().map(|&d| prev[d as usize]).collect();
+                            let x: Vec<f64> = dofs.iter().map(|&d| var.values[d as usize]).collect();
+                            let zero = vec![0.0; vdim * p.nb];
+                            let bprev = self.bubbles_prev.get(&e.0).unwrap_or(&zero);
+                            let cur = ns_condensate_transient(n, p.nb, vdim, dt, &mut self.local, &xprev, &x, bprev)?;
+                            self.bubbles.insert(e.0, cur);
+                            ctx.default_update(&self.local, e)?;
+                            continue;
+                        }
+                        // FlowSolve.F90:1221-1223: NSCondensate.
+                        ns_condensate(n, p.nb, vdim, &mut self.local)?;
+                    }
                     Some(p) => {
                         flow_bulk_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
                         widen(&mut self.local, p.nd * nsdofs);
@@ -1132,7 +1219,7 @@ impl Solver for FlowSolver {
                     Some(d) => {
                         // NavierStokesBoundary: GaussPoints(Element) and the n
                         // vertex functions of the p boundary element.
-                        let p = p_parts(d, e, el.etype, el.nodes, &stabilize_flag)?;
+                        let p = p_parts(d, e, el.etype, el.nodes, &stabilize_flag, false)?;
                         flow_boundary_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
                         widen(&mut self.local, p.nd * nsdofs);
                     }
@@ -1360,28 +1447,37 @@ fn normal_tangential(bc: &ParamMap, var_name: &str) -> bool {
     }
 }
 
-/// A p element's basis, rule and dof count.
+/// A p element's basis, rule, dof count and locally condensed bubbles.
 struct PParts {
     basis: Box<dyn ElementBasis + Send + Sync>,
     rule: Vec<elmer_core::QuadPoint>,
     nd: usize,
+    /// `nb = GetElementNOFBDOFs()` (FlowSolve.F90:766) under `Stabilization
+    /// Method = Bubbles`, 0 when stabilized.
+    nb: usize,
 }
 
 /// The p dofs of element `e` as FlowSolve's `Stabilization Method =
-/// Stabilized` uses them: only the quadrilateral and brick families (and
-/// their boundary lines and quadrilaterals), whose p vertex functions are
-/// the nodal ones on the same reference element, with the nodes in mesh
-/// order.
+/// Stabilized` or `Bubbles` uses them: only the quadrilateral and brick
+/// families (and their boundary lines and quadrilaterals), whose p vertex
+/// functions are the nodal ones on the same reference element, with the
+/// nodes in mesh order. With bubbles, NavierStokesCompose takes `n +
+/// Element % BDOFs` functions, the vertex ones and the bubbles, so the
+/// element has no edge or face dofs, and its bubbles are condensed locally.
+/// `bulk` is false for a boundary element, which has no bubbles.
 fn p_parts(
     d: &dyn elmer_solver::SolverDofs,
     e: ElemId,
     etype: elmer_core::ElementType,
     nodes: &[u32],
     method: &str,
+    bulk: bool,
 ) -> Result<PParts, SolverError> {
-    if method != "stabilized" {
-        return Err(unsupported(format!("p elements with Stabilization Method = {method}")));
-    }
+    let bubbles = match method {
+        "stabilized" => false,
+        "bubbles" => bulk,
+        _ => return Err(unsupported(format!("p elements with Stabilization Method = {method}"))),
+    };
     if ![2, 4, 8].contains(&etype.family()) {
         return Err(unsupported(format!("p elements of type {} (only line, quadrilateral, brick)", etype.0)));
     }
@@ -1390,10 +1486,22 @@ fn p_parts(
     }
     let mut slots = Vec::new();
     d.element_slots(e, &mut slots);
+    let nb = if bubbles { d.local_bubbles(e) } else { 0 };
+    if bubbles {
+        // nb == 0 on a p element: NavierStokesCompose would take the legacy
+        // 2n bubble basis that FlowSolve then does not condense.
+        if nb == 0 {
+            return Err(unsupported("p elements with Stabilization Method = bubbles and no locally condensed bubble"));
+        }
+        if slots.len() != nodes.len() {
+            return Err(unsupported("p element bubbles on elements with edge or face dofs"));
+        }
+    }
     Ok(PParts {
         basis: d.element_basis(e).map_err(|m| SolverError::fatal("ElementInfo", m))?,
         rule: d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?,
         nd: slots.len(),
+        nb,
     })
 }
 
