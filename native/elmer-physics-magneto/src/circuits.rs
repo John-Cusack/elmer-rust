@@ -236,7 +236,7 @@ fn ckt_sym(prefix: &str, p: usize, suffix: &str) -> String {
 fn csymmetry(ctx: &SolverCtx<'_>) -> Result<bool, SolverError> {
     match ctx.simulation_params().string("coordinate system").map(normalize_key) {
         None => Ok(false),
-        Some(s) if s == "cartesian" || s == "cartesian 2d" => Ok(false),
+        Some(s) if s == "cartesian" || s == "cartesian 2d" || s == "cartesian 3d" => Ok(false),
         Some(s) if s == "axi symmetric" || s == "cylindric symmetric" => Ok(true),
         Some(s) => Err(unsupported(format!("Coordinate System = {s}"))),
     }
@@ -288,7 +288,7 @@ fn el_assoc_to_comp(ctx: &SolverCtx<'_>, e: ElemId, comp: &Component) -> bool {
 
 /// `GetComponentParams(Element)`: the `Component` its BC (else its body)
 /// names.
-fn component_params<'a>(ctx: &'a SolverCtx<'_>, e: ElemId) -> Result<Option<&'a ParamMap>, SolverError> {
+pub(crate) fn component_params<'a>(ctx: &'a SolverCtx<'_>, e: ElemId) -> Result<Option<&'a ParamMap>, SolverError> {
     let entity = if (e.0 as usize) >= ctx.mesh.n_bulk() { ctx.bc_params(e) } else { None };
     let entity = match entity {
         Some(bc) => bc,
@@ -306,6 +306,18 @@ fn element_area(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError> {
     let el = ctx.mesh.element(e);
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
     let mut a = 0.0;
+    if ctx.mesh.dim() == 3 {
+        let def = elmer_fe::element_type(el.etype.0).map_err(|x| SolverError::fatal("ElementArea", x.to_string()))?;
+        let rule = elmer_fe::quadrature::gauss_points(el.etype, None).map_err(|x| SolverError::fatal("ElementArea", x.to_string()))?;
+        let mut status = elmer_fe::metric::MetricStatus::default();
+        for t in 0..rule.len() {
+            let mut be = elmer_core::BasisEval::default();
+            elmer_fe::info::element_info(def, &xyz, [rule.u[t], rule.v[t], rule.w[t]], 3, &mut status, &mut be)
+                .map_err(|x| SolverError::fatal("ElementArea", x.to_string()))?;
+            a += be.det_j * rule.s[t];
+        }
+        return Ok(a);
+    }
     for pt in points(el.etype, &xyz, false)? {
         a += pt.s_detj;
     }
@@ -321,7 +333,7 @@ fn angular_frequency(ctx: &SolverCtx<'_>) -> Result<f64, SolverError> {
 /// `AddComponentsToBodyLists` (CircuitUtils.F90:815): each active
 /// component's `Body` (else `Master Bodies`) gets `Component = <id>`, or
 /// its `Master BCs` do.
-fn add_components_to_body_lists(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+pub(crate) fn add_components_to_body_lists(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     const CALLER: &str = "AddComponentsToBodyList";
     let model = &mut ctx.sim.model;
     for i in 0..model.components.len() {
@@ -504,8 +516,9 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
         return Err(unsupported("parallel circuits"));
     }
     ctx.info(caller, "Assuming serial electric circuits", 12);
-    if ctx.mesh.dim() != 2 {
-        return Err(unsupported("circuits on a mesh that is not 2D"));
+    let dim = ctx.mesh.dim();
+    if dim != 2 && !(dim == 3 && harmonic) {
+        return Err(unsupported(format!("{}circuits on a {dim}D mesh", if harmonic { "" } else { "transient " })));
     }
     if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.0.keys().any(|k| k.starts_with("periodic bc") || k.starts_with("anti periodic bc"))) {
         return Err(unsupported("circuits with periodic boundaries"));
@@ -517,11 +530,22 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
     let me = sid - 1;
     let a = find_circuit_asolver(ctx, me, harmonic, caller)?;
     let a_params = &ctx.sim.model.solvers[a];
-    let a_entry = if harmonic { "MagnetoDynamics2DHarmonic" } else { "MagnetoDynamics2D" };
+    let (a_lib, a_entry) = match (dim, harmonic) {
+        (3, _) => ("MagnetoDynamics", "WhitneyAVHarmonicSolver"),
+        (_, true) => ("MagnetoDynamics2D", "MagnetoDynamics2DHarmonic"),
+        _ => ("MagnetoDynamics2D", "MagnetoDynamics2D"),
+    };
     if !elmer_solver::solver::procedure_of(a_params)
-        .is_some_and(|(l, e)| l.eq_ignore_ascii_case("MagnetoDynamics2D") && e.eq_ignore_ascii_case(a_entry))
+        .is_some_and(|(l, e)| l.eq_ignore_ascii_case(a_lib) && e.eq_ignore_ascii_case(a_entry))
     {
         return Err(unsupported(format!("circuits on a solver other than {a_entry}")));
+    }
+    if dim == 3 {
+        for k in ["use piola transform", "quadratic approximation"] {
+            if a_params.logical(k) == Some(true) {
+                return Err(unsupported(format!("3D circuits with '{k}'")));
+            }
+        }
     }
     for k in ["eigen analysis", "electrodynamics model"] {
         if ctx.sim.slots[slot_of(ctx, a + 1)].params.logical(k) == Some(true) {
@@ -984,8 +1008,23 @@ fn circuits_summary(ctx: &SolverCtx<'_>, model: &CircuitModel) {
             } else {
                 "integrated"
             };
-            // CheckSupport is false in 2D.
-            let csupp = "       -";
+            // Only massive and foil winding coils are gated by HasSupport,
+            // and only in 3D.
+            let check_support = ctx.mesh.dim() == 3 && (comp.coil_type == "massive" || comp.coil_type == "foil winding");
+            let have_w = crate::wsolve::w_potential_var(ctx).is_some();
+            let csupp = if !check_support || n_elem == 0 {
+                "       -".to_string()
+            } else if !have_w {
+                "     n/a".to_string()
+            } else {
+                let mut n_supp = 0;
+                for &e in &comp.elem_idx {
+                    if has_support(ctx, e).unwrap_or(false) {
+                        n_supp += 1;
+                    }
+                }
+                format!("{n_supp:>8}")
+            };
             let owner = format!("{:>5}/{}", c.variables[comp.ivar.expect("ivar")].owner, c.variables[comp.vvar.expect("vvar")].owner);
             let es = |v: f64| elmer_solver::fortran_fmt::es(v, 14, 4);
             let row = format!(
@@ -1056,14 +1095,46 @@ fn element_ps(ctx: &SolverCtx<'_>, perm: &[u32], e: ElemId) -> Vec<usize> {
         .collect()
 }
 
+/// 3D: the FEM solver's 1-based equation indices of an element's dofs
+/// (`PS(Indexes(1:nd))` of `GetElementDOFs(Indexes, Element, ASolver)`),
+/// its `nn` nodal ones first, 0 where a dof is outside the solver.
+fn element_dof_ps(ctx: &SolverCtx<'_>, a_ix: usize, e: ElemId) -> Result<Vec<usize>, SolverError> {
+    let d = ctx.sim.slots[a_ix]
+        .solver_dofs()
+        .ok_or_else(|| SolverError::fatal("CircuitsAndDynamics", "the ASolver has no edge dofs"))?;
+    let mut out = Vec::new();
+    d.element_slots(e, &mut out);
+    Ok(out.iter().map(|&s| if s == NO_DOF { 0 } else { s as usize + 1 }).collect())
+}
+
+/// `HasSupport` (CircuitUtils.F90:2511), 3D: whether the wire direction
+/// potential (`GetWPotentialVar`) is nonzero at a node of the element;
+/// true without one.
+fn has_support(ctx: &SolverCtx<'_>, e: ElemId) -> Result<bool, SolverError> {
+    match crate::wsolve::w_potential_var(ctx) {
+        None => Ok(true),
+        Some(id) => Ok(crate::wsolve::local_field_of(ctx, id, e)?.iter().any(|&w| w != 0.0)),
+    }
+}
+
 /// `nm`, the FEM solver's matrix rows, and its permutation.
 fn asolver_system(ctx: &SolverCtx<'_>, a_ix: usize, harmonic: bool) -> Result<(usize, std::sync::Arc<[u32]>), SolverError> {
     let slot = &ctx.sim.slots[a_ix];
-    if slot.solver_dofs().is_some() {
+    if slot.solver_dofs().is_some() && ctx.mesh.dim() != 3 {
         return Err(unsupported("circuits on a solver with non-nodal dofs"));
     }
     let perm = slot.perm.clone().ok_or_else(|| SolverError::fatal("Circuits_MatrixInit", "ASolver not found!"))?;
     let dofs = slot.variable.map(|v| ctx.sim.vars.by_id(v).dofs).unwrap_or(0);
+    if let Some(d) = slot.solver_dofs() {
+        // The edge layout: `Matrix % NumberOfRows` over all its dofs.
+        if !harmonic {
+            return Err(unsupported("transient circuits on an edge element solver"));
+        }
+        if dofs != 2 {
+            return Err(unsupported("circuits on a solver that is not complex two-component"));
+        }
+        return Ok((d.perm().n_slots * dofs, perm));
+    }
     if harmonic && dofs != 2 {
         return Err(unsupported("circuits on a solver that is not complex two-component"));
     }
@@ -1144,6 +1215,61 @@ fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Resul
             }
             // CreateComponentElements, over ElemIdx and then BCElemIdx
             // backwards; HasSupport is true in 2D.
+            if ctx.mesh.dim() == 3 {
+                // The edge dofs `p = nn+1..nd` of each element; `Done` by
+                // dof.
+                let mut done = vec![false; nm / 2 + 1];
+                for &e in comp.elem_idx.iter().rev().chain(comp.bc_elem_idx.iter().rev()) {
+                    let nn = ctx.mesh.element(e).nodes.len();
+                    let ps = element_dof_ps(ctx, a_ix, e)?;
+                    if ps.contains(&0) {
+                        return Err(unsupported("a coil dof outside the FEM solver (Perm = 0)"));
+                    }
+                    match comp.coil_type.as_str() {
+                        "stranded" | "massive" => {
+                            if comp.coil_type == "massive" && !has_support(ctx, e)? {
+                                continue;
+                            }
+                            for &k in &ps[nn..] {
+                                if done[k] {
+                                    continue;
+                                }
+                                done[k] = true;
+                                let j = re_index(k);
+                                if comp.coil_type == "stranded" {
+                                    create(vvar, j)?;
+                                    create(j, ivar)?;
+                                } else {
+                                    create(vvar, j)?;
+                                    create(j, vvar)?;
+                                }
+                            }
+                        }
+                        "foil winding" => {
+                            if !has_support(ctx, e)? {
+                                continue;
+                            }
+                            let tot = cvar.pdofs - 1;
+                            for t in 0..=tot {
+                                let test = add_index(t + 1) + cvar.value_id;
+                                for v in 0..=tot {
+                                    create(test + nm, add_index(v + 1) + cvar.value_id + nm)?;
+                                }
+                                for &q in &ps[nn..] {
+                                    create(test + nm, re_index(q))?;
+                                }
+                            }
+                            for v in 0..=tot {
+                                for &q in &ps[nn..] {
+                                    create(re_index(q), add_index(v + 1) + cvar.value_id + nm)?;
+                                }
+                            }
+                        }
+                        t => return Err(unsupported(format!("Coil Type '{t}'"))),
+                    }
+                }
+                continue;
+            }
             let mut done = vec![false; ctx.mesh.n_nodes()];
             for &e in comp.elem_idx.iter().rev().chain(comp.bc_elem_idx.iter().rev()) {
                 let nodes = ctx.mesh.element(e).nodes;
@@ -1418,6 +1544,30 @@ fn add_component_element_contributions(
     let coil_type = cp.string("coil type").map(normalize_key).unwrap_or_default();
     let vvar = variables[comp.vvar.expect("vvar")].value_id + nm;
     let ivar = variables[comp.ivar.expect("ivar")].value_id + nm;
+    if ctx.mesh.dim() == 3 {
+        let a = ctx
+            .sim
+            .circuits
+            .active
+            .and_then(|sid| ctx.sim.circuits.models.get(&sid))
+            .and_then(|m| m.asolver_id)
+            .ok_or_else(|| SolverError::fatal("AddComponentEquationsAndCouplings", "ASolver not found!"))?;
+        let ps = element_dof_ps(ctx, slot_of(ctx, a), e)?;
+        if ps.contains(&0) {
+            return Err(unsupported("a coil dof outside the FEM solver (Perm = 0)"));
+        }
+        return match coil_type.as_str() {
+            "massive" => {
+                if !has_support(ctx, e)? {
+                    return Ok(());
+                }
+                let tcoef = cmplx_conductivity_3d(ctx, e, &coil_type)?;
+                add_massive_3d(ctx, e, &tcoef, comp, vvar, &ps, omega, cm)
+            }
+            "stranded" | "foil winding" => Err(unsupported(format!("3D {coil_type} coils"))),
+            _ => Err(SolverError::fatal(CALLER, "Non existent Coil Type Chosen!")),
+        };
+    }
     let ps = element_ps(ctx, perm, e);
     if ps.contains(&0) {
         return Err(unsupported("a coil node outside the FEM solver (Perm = 0)"));
@@ -1561,6 +1711,86 @@ fn add_massive(
             cm.add_cmplx(vvar, col, v.re, v.im)?;
             // Vi (sigma grad v0, a').
             let cv = Complex64::new(pt.s_detj * b[j] * grads_coeff * comp.voltage_factor, 0.0);
+            let v = cv * local_c + im * omega * cv * local_p;
+            cm.add_cmplx(col, vvar, v.re, v.im)?;
+        }
+    }
+    Ok(())
+}
+
+/// `GetCMPLXElectricConductivityTensor(Element, nn, .TRUE., CoilType)`
+/// (MagnetoDynamicsUtils.F90:103): `Tcoef(1,1)` per node, the only entry
+/// the 3D coil terms read.
+fn cmplx_conductivity_3d(ctx: &SolverCtx<'_>, e: ElemId, coil_type: &str) -> Result<Vec<Complex64>, SolverError> {
+    let re = crate::wsolve::conductivity_tensor(ctx, e, false, Some(coil_type))?;
+    let im = crate::wsolve::conductivity_tensor(ctx, e, true, Some(coil_type))?;
+    Ok(re.iter().zip(&im).map(|(r, i)| Complex64::new(r[0][0], i[0][0])).collect())
+}
+
+/// `Add_massive` (CircuitsAndDynamics.F90:2039-2301), 3D: with `gradv =
+/// grad W` of the wire direction potential (`GetWPotentialVar`) at
+/// `GaussPoints(Element)` and the Whitney basis `W_j` of the element's
+/// edges, `Vi (sigma gradv, gradv)`, `(sigma i omega a, gradv)` and
+/// `Vi (sigma gradv, a')` (the last two times the voltage factor where
+/// Elmer has it).
+#[allow(clippy::too_many_arguments)]
+fn add_massive_3d(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    t11: &[Complex64],
+    comp: &mut Component,
+    vvar: usize,
+    ps: &[usize],
+    omega: f64,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    const WHO: &str = "Add_massive";
+    let el = ctx.mesh.element(e);
+    let nn = el.nodes.len();
+    let material = ctx.body_params(e).and_then(|b| b.material);
+    if material.is_some_and(|m| m.get("london lambda").is_some()) {
+        return Err(unsupported("London Lambda in a massive coil"));
+    }
+    let wid = crate::wsolve::w_potential_var(ctx).ok_or_else(|| unsupported("a 3D massive coil without a W Potential or W field"))?;
+    let wbase = crate::wsolve::local_field_of(ctx, wid, e)?;
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+    let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
+    let rule = elmer_fe::quadrature::gauss_points(el.etype, None).map_err(|x| SolverError::fatal(WHO, x.to_string()))?;
+    let mut status = elmer_fe::metric::MetricStatus::default();
+    let im = Complex64::new(0.0, 1.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let local_p = zero;
+    for t in 0..rule.len() {
+        let pt = crate::local::eval_point(el.etype.0, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], &mut status)?;
+        if pt.w.len() + nn != ps.len() {
+            return Err(unsupported("an element whose dofs are not its nodes and edges"));
+        }
+        let b = &pt.basis[..nn];
+        // gradv = MATMUL(WBase(1:nn), dBasisdx(1:nn,:)).
+        let mut gradv = [0.0; 3];
+        for (c, g) in gradv.iter_mut().enumerate() {
+            for k in 0..nn {
+                *g += wbase[k] * pt.dbasis[k][c];
+            }
+        }
+        let local_c = csum(t11, b);
+        let sdet = rule.s[t] * pt.det_j;
+        let gg = gradv[0] * gradv[0] + gradv[1] * gradv[1] + gradv[2] * gradv[2];
+        let cv = Complex64::new(sdet * gg * comp.voltage_factor, 0.0);
+        let v = cv * local_c + im * omega * cv * local_p;
+        cm.add_cmplx(vvar, vvar, v.re, v.im)?;
+        comp.conductance += (cv * local_c).norm();
+        for (j, wj) in pt.w.iter().enumerate() {
+            let col = 2 * ps[nn + j] - 1;
+            let wg = wj[0] * gradv[0] + wj[1] * gradv[1] + wj[2] * gradv[2];
+            // (sigma i omega a, grad v0).
+            let cv = Complex64::new(sdet * wg, 0.0);
+            let cv = im * omega * cv * local_c - (omega * omega) * cv * local_p;
+            let v = zero + cv;
+            cm.add_cmplx(vvar, col, v.re, v.im)?;
+            // Vi (sigma grad v0, a').
+            let gw = gradv[0] * wj[0] + gradv[1] * wj[1] + gradv[2] * wj[2];
+            let cv = Complex64::new(sdet * gw * comp.voltage_factor, 0.0);
             let v = cv * local_c + im * omega * cv * local_p;
             cm.add_cmplx(col, vvar, v.re, v.im)?;
         }

@@ -444,8 +444,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "discontinuous galerkin",
         "impose circuit current",
         "precomputed electric potential",
-        "loss estimation",
-        "calculate flux linkage",
     ] {
         if logical(&sp, k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
@@ -457,11 +455,38 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let m = &ctx.sim.model;
     // `LorentzConductivity` (CalcFields.F90:790).
     let lorentz = m.body_forces.iter().any(|b| has_prefix(b, "angular velocity") || has_prefix(b, "lorentz velocity"));
-    // Coils are ported for a transient nodal 2D target only (below).
+    // Coils are ported for a transient nodal 2D target and a steady
+    // harmonic edge-element one (below).
     let has_coils = m.components.iter().any(|c| c.get("coil type").is_some());
-    if has_coils && !(transient && !t.hcurl) {
-        return Err(unsupported("coil components outside a transient nodal 2D target"));
+    let harmonic_edge = t.hcurl && t.vdofs == 2 && !transient;
+    if has_coils && !(transient && !t.hcurl) && !harmonic_edge {
+        return Err(unsupported("coil components outside a transient nodal 2D or a harmonic edge-element target"));
     }
+    // LossEstimation (CalcFields.F90:982-1012): without loss coefficients
+    // in the materials only the Joule loss by bodies.
+    let loss_estimation = logical(&sp, "loss estimation") == Some(true);
+    if loss_estimation {
+        if m.materials.iter().any(|mt| has_prefix(mt, "harmonic loss")) {
+            return Err(unsupported("'Loss Estimation' with harmonic loss coefficients or exponents in a material"));
+        }
+        if sp.get("harmonic loss filename").is_some() {
+            return Err(unsupported("'Harmonic Loss Filename'"));
+        }
+        // OldLossKeywords without `Harmonic Loss Frequency Exponent`.
+        if sp.get("harmonic loss frequency exponent").is_none() {
+            ctx.warn(CALLER, "Harmonic loss requires > Harmonic Loss Linear Coefficient < in material section!");
+            ctx.warn(CALLER, "Harmonic loss requires > Harmonic Loss Quadratic Coefficient < in material section!");
+            ctx.info(CALLER, "Consider using more generic keywords for loss computation!", 4);
+        }
+    }
+    let mut body_loss = vec![0.0f64; m.bodies.len() + 1];
+    // CalculateFluxLinkage (CalcFields.F90:1019-1031): per component, real
+    // and imaginary.
+    let flux_linkage = logical(&sp, "calculate flux linkage") == Some(true);
+    if flux_linkage && sp.get("flux linkage current name").is_some() {
+        return Err(unsupported("'Flux Linkage Current Name'"));
+    }
+    let mut comp_flux = vec![[0.0f64; 2]; m.components.len() + 1];
     if m.materials.iter().any(|mt| mt.get("reluctivity function").is_some()) && t.vdofs == 2 {
         return Err(SolverError::fatal(CALLER, "Reluctivity Function not implemented in complex cases!"));
     }
@@ -562,6 +587,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     // `Nodal Force`: the assembled load itself, not projected.
     let nf = field("nodal force", fdim);
     let fields = [&mfd, &mfs, &vp, &ef, &cd, &jh, &nf];
+    if flux_linkage && !(vp.any() && cd.any()) {
+        ctx.warn("CalcFields", "Calculate Flux Linkage requested but Vector Potential and/or Current Density missing!");
+    }
     // GetHystereticMFS adds to FORCE(:,4:6), the field strength only after
     // a real 3-component flux density.
     let zirka = mfs.any() && crate::zirka::any_zirka(ctx);
@@ -847,6 +875,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if lorentz && !matches!(edge, Some(EdgeTarget::Whitney(..))) {
             return Err(unsupported("velocity body forces without the lowest-order edge basis"));
         }
+        // A coil of a harmonic edge-element target (CalcFields.F90:1472-1545).
+        let hcoil = if harmonic_edge && has_coils { harmonic_coil(ctx, e, lagrange.as_deref())? } else { None };
         let (ips, np) = match &edge {
             None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
             Some(EdgeTarget::Whitney(case, lay)) => {
@@ -860,7 +890,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
                     }
                 }
-                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, piola_dt, &mut status)?
+                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, piola_dt, hcoil.as_ref(), &mut status)?
             }
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
@@ -1109,6 +1139,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                             + quad(&cmat_re, &ev[1], &ev[1]) * basis[p] * s)
                 };
                 power += coeff;
+                if loss_estimation {
+                    // BodyLoss(3, BodyId).
+                    body_loss[bp.as_ref().map_or(0, |b| b.body_id)] += coeff;
+                }
                 if jh.any() {
                     force[k][p] += coeff;
                     k += 1;
@@ -1120,6 +1154,31 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     k += fdim;
                 }
                 debug_assert!(k <= ncol);
+                // The flux linkage of the element's component
+                // (CalcFields.F90:2180-2220).
+                if flux_linkage {
+                    if let Some(cid) = bp.as_ref().and_then(|b| b.body.integer("component")).filter(|&c| c >= 1) {
+                        let fl = &mut comp_flux[cid as usize];
+                        let im = num_complex::Complex64::new(0.0, 1.0);
+                        let curdens: [num_complex::Complex64; 3] = std::array::from_fn(|l| jat[0][l] + im * jat[1][l]);
+                        if real {
+                            let mut sum = num_complex::Complex64::new(0.0, 0.0);
+                            for l in 0..3 {
+                                sum += curdens[l] * vp_ip[0][l];
+                            }
+                            fl[0] += (s * basis[p] * sum).re;
+                        } else {
+                            let mut sum = num_complex::Complex64::new(0.0, 0.0);
+                            for l in 0..3 {
+                                let vecpot = vp_ip[0][l] + im * vp_ip[1][l];
+                                sum += vecpot * curdens[l].conj();
+                            }
+                            let fluxlink = s * basis[p] * sum;
+                            fl[0] += fluxlink.re;
+                            fl[1] += fluxlink.im;
+                        }
+                    }
+                }
             }
         }
 
@@ -1211,6 +1270,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         });
         if saves {
             return Err(unsupported("the field energy for SaveScalars without a constant scalar reluctivity"));
+        }
+    }
+    if loss_estimation {
+        loss_output(ctx, &body_loss)?;
+    }
+    if flux_linkage {
+        for (j, fl) in comp_flux.iter().enumerate().skip(1) {
+            let cp = &mut ctx.sim.model.components[j - 1];
+            if real {
+                elmer_solver::results::add_result(cp, "res: Flux Linkage", fl[0]);
+            } else {
+                elmer_solver::results::add_result(cp, "res: Flux Linkage Re", fl[0]);
+                elmer_solver::results::add_result(cp, "res: Flux Linkage Im", fl[1]);
+            }
         }
     }
 
@@ -1446,6 +1519,96 @@ struct Ip {
     vp: [[f64; 3]; 2],
 }
 
+/// The `LossEstimation` results (CalcFields.F90:2763-2830) without loss
+/// coefficients: the harmonic losses zero, the Joule loss `body_loss`
+/// (indexed by body id) by bodies, and by components with `Calculate
+/// Magnetic Losses`.
+fn loss_output(ctx: &mut SolverCtx<'_>, body_loss: &[f64]) -> Result<(), SolverError> {
+    let es = |x: f64| elmer_solver::fortran_fmt::es(x, 15, 6);
+    let joule: f64 = body_loss[1..].iter().sum();
+    let total = [0.0, 0.0, joule];
+    let sim = &mut ctx.sim.model.simulation;
+    elmer_solver::results::add_result(sim, "res: harmonic loss linear", total[0]);
+    elmer_solver::results::add_result(sim, "res: harmonic loss quadratic", total[1]);
+    elmer_solver::results::add_result(sim, "res: joule loss", total[2]);
+    for (k, what) in ["Harmonic Loss Linear", "Harmonic Loss Quadratic"].iter().enumerate() {
+        ctx.info(CALLER, &format!("{what} by components"), 6);
+        ctx.info(CALLER, &format!("Loss for cos mode: {}", es(0.0)), 6);
+        ctx.info(CALLER, &format!("Loss for sin mode: {}", es(0.0)), 6);
+        ctx.info(CALLER, &format!("Total loss: {}", es(total[k])), 5);
+    }
+    // k = 3, the only one that can be nonzero.
+    if total[2] < f64::MIN_POSITIVE {
+        return Ok(());
+    }
+    ctx.info(CALLER, "Joule Loss by bodies", 6);
+    for (j, &l) in body_loss.iter().enumerate().skip(1) {
+        if l < f64::MIN_POSITIVE {
+            continue;
+        }
+        ctx.info(CALLER, &format!("Body {j} : {}", es(l)), 6);
+    }
+    for j in 0..ctx.sim.model.components.len() {
+        let cp = &ctx.sim.model.components[j];
+        if logical(cp, "calculate magnetic losses") != Some(true) {
+            continue;
+        }
+        let Some(Value::Integer(mb)) = cp.get("master bodies") else { continue };
+        let val: f64 = mb.iter().map(|&b| body_loss.get(b as usize).copied().unwrap_or(0.0)).sum();
+        elmer_solver::results::add_result(&mut ctx.sim.model.components[j], "res: joule loss", val);
+    }
+    Ok(())
+}
+
+/// A massive coil element of a harmonic edge-element target
+/// (CalcFields.F90:1200-1230, 1512-1520): `localV` (the circuit voltage
+/// times `Circuit Equation Voltage Factor`, real and imaginary) and
+/// `GetWPotential(Wbase)`.
+struct HarmonicCoil {
+    v: [f64; 2],
+    wbase: Vec<f64>,
+}
+
+/// The coil of a bulk element of a harmonic edge-element target; stranded
+/// coils, foil windings and `Coil Use W Vector` are refused.
+fn harmonic_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>) -> Result<Option<HarmonicCoil>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let Some(coil) = cp.string("coil type").map(elmer_core::normalize_key) else { return Ok(None) };
+    if logical(cp, "coil use w vector") == Some(true) {
+        return Err(unsupported("'Coil Use W Vector'"));
+    }
+    if coil != "massive" {
+        return Err(unsupported(format!("a {coil} coil of a harmonic edge-element target")));
+    }
+    let vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
+    let vvar = cp
+        .integer("circuit voltage variable id")
+        .map(|i| i as usize)
+        .ok_or_else(|| SolverError::fatal(CALLER, "Circuit Voltage Variable Id not found!"))?;
+    let l = lagrange.ok_or_else(|| SolverError::fatal(CALLER, "the Lagrange multiplier of the circuits not found"))?;
+    let lv = |id: usize| -> Result<f64, SolverError> {
+        l.get(id.wrapping_sub(1))
+            .copied()
+            .ok_or_else(|| SolverError::fatal(CALLER, format!("circuit variable {id} outside the Lagrange multiplier")))
+    };
+    let v = [0.0 + lv(vvar)? * vf, 0.0 + lv(vvar + 1)? * vf];
+    // GetWPotential: `W Potential`, else (all zero) `W`.
+    let n = ctx.mesh.element(e).nodes.len();
+    let field = |name: &str| -> Result<Vec<f64>, SolverError> {
+        match ctx.sim.vars.id(name) {
+            Some(id) => crate::wsolve::local_field_of(ctx, id, e),
+            None => Ok(vec![0.0; n]),
+        }
+    };
+    let mut wbase = field("w potential")?;
+    if wbase.iter().all(|&w| w == 0.0) {
+        wbase = field("w")?;
+    }
+    Ok(Some(HarmonicCoil { v, wbase }))
+}
+
 /// The coil of a bulk element in a transient real target with the circuit
 /// unknowns it needs (CalcFields.F90:1200-1325): a stranded coil's current
 /// and `N_j`, a massive coil's voltage times `Circuit Equation Voltage
@@ -1661,6 +1824,7 @@ fn edge_points(
     omega: f64,
     motion: &crate::local::Motion,
     dt: Option<f64>,
+    hcoil: Option<&HarmonicCoil>,
     status: &mut MetricStatus,
 ) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = &case.mesh.bulk[e.0 as usize];
@@ -1740,11 +1904,25 @@ fn edge_points(
         if vdofs == 2 {
             let a_im = mv(&sole[1], &pt.w);
             let a_re = mv(&sole[0], &pt.w);
-            let g_re = mv(&solv[0], &pt.dbasis[..np]);
-            let g_im = mv(&solv[1], &pt.dbasis[..np]);
-            for c in 0..3 {
-                ef[0][c] = omega * a_im[c] - g_re[c];
-                ef[1][c] = -omega * a_re[c] - g_im[c];
+            if let Some(hc) = hcoil {
+                // A massive coil: `-j omega A`, then `- localV grad W`
+                // (no `grad V`).
+                let gw = mv(&hc.wbase, &pt.dbasis[..n]);
+                for c in 0..3 {
+                    ef[0][c] = omega * a_im[c];
+                    ef[1][c] = -omega * a_re[c];
+                }
+                for c in 0..3 {
+                    ef[0][c] -= hc.v[0] * gw[c];
+                    ef[1][c] -= hc.v[1] * gw[c];
+                }
+            } else {
+                let g_re = mv(&solv[0], &pt.dbasis[..np]);
+                let g_im = mv(&solv[1], &pt.dbasis[..np]);
+                for c in 0..3 {
+                    ef[0][c] = omega * a_im[c] - g_re[c];
+                    ef[1][c] = -omega * a_re[c] - g_im[c];
+                }
             }
         } else if let Some(ps) = &psol_e {
             // The real transient case (CalcFields.F90:1592-1600): `E =
