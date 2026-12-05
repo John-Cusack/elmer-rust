@@ -82,48 +82,14 @@ pub fn nodal_basis(def: &ElementTypeDef, u: f64, v: f64, w: f64, basis: &mut [f6
         }
         return;
     }
-    match def.dim {
-        1 => {
-            for (b, terms) in basis.iter_mut().zip(&def.basis) {
-                let mut s = 0.0;
-                for t in terms {
-                    if t.p == 0 {
-                        s += t.coeff;
-                    } else {
-                        s += t.coeff * powi(u, t.p as u32);
-                    }
-                }
-                *b = s;
-            }
+    if def.dim == 3 && def.family() == 6 {
+        let w = apex_guard(w);
+        for (q, b) in basis.iter_mut().enumerate().take(n) {
+            *b = pyramid_value(def, q, u, v, w);
         }
-        2 => {
-            let (ult, vlt) = (powers(u, def.basis_degree), powers(v, def.basis_degree));
-            for (b, terms) in basis.iter_mut().zip(&def.basis) {
-                let mut s = 0.0;
-                for t in terms {
-                    s += t.coeff * ult[t.p as usize] * vlt[t.q as usize];
-                }
-                *b = s;
-            }
-        }
-        _ if def.family() == 6 => {
-            let w = apex_guard(w);
-            for (q, b) in basis.iter_mut().enumerate().take(n) {
-                *b = pyramid_value(def, q, u, v, w);
-            }
-        }
-        _ => {
-            let d = def.basis_degree;
-            let (ult, vlt, wlt) = (powers(u, d), powers(v, d), powers(w, d));
-            for (b, terms) in basis.iter_mut().zip(&def.basis) {
-                let mut s = 0.0;
-                for t in terms {
-                    s += t.coeff * ult[t.p as usize] * vlt[t.q as usize] * wlt[t.r as usize];
-                }
-                *b = s;
-            }
-        }
+        return;
     }
+    nodal_basis_monomials(def, u, v, w, basis);
 }
 
 /// Local gradients at `(u,v,w)` into `dbasis[0..n]`; only the first
@@ -192,6 +158,60 @@ pub fn nodal_first_derivatives(
         }
         return;
     }
+    if def.dim == 3 && def.family() == 6 {
+        let w = apex_guard(w);
+        for (q, d) in dbasis.iter_mut().enumerate().take(n) {
+            *d = pyramid_gradient(def, q, u, v, w);
+        }
+        return;
+    }
+    nodal_first_derivatives_monomials(def, u, v, w, dbasis);
+}
+
+/// `NodalBasisFunctions1D` / `2D` / `3D` (ElementBasis.F90): the sums of
+/// the elements.def monomials, without the closed-form fast path.
+pub fn nodal_basis_monomials(def: &ElementTypeDef, u: f64, v: f64, w: f64, basis: &mut [f64]) {
+    match def.dim {
+        1 => {
+            for (b, terms) in basis.iter_mut().zip(&def.basis) {
+                let mut s = 0.0;
+                for t in terms {
+                    if t.p == 0 {
+                        s += t.coeff;
+                    } else {
+                        s += t.coeff * powi(u, t.p as u32);
+                    }
+                }
+                *b = s;
+            }
+        }
+        2 => {
+            let (ult, vlt) = (powers(u, def.basis_degree), powers(v, def.basis_degree));
+            for (b, terms) in basis.iter_mut().zip(&def.basis) {
+                let mut s = 0.0;
+                for t in terms {
+                    s += t.coeff * ult[t.p as usize] * vlt[t.q as usize];
+                }
+                *b = s;
+            }
+        }
+        _ => {
+            let d = def.basis_degree;
+            let (ult, vlt, wlt) = (powers(u, d), powers(v, d), powers(w, d));
+            for (b, terms) in basis.iter_mut().zip(&def.basis) {
+                let mut s = 0.0;
+                for t in terms {
+                    s += t.coeff * ult[t.p as usize] * vlt[t.q as usize] * wlt[t.r as usize];
+                }
+                *b = s;
+            }
+        }
+    }
+}
+
+/// `NodalFirstDerivatives1D` / `2D` / `3D` (ElementBasis.F90): the
+/// derivatives of the elements.def monomial sums.
+pub fn nodal_first_derivatives_monomials(def: &ElementTypeDef, u: f64, v: f64, w: f64, dbasis: &mut [[f64; 3]]) {
     match def.dim {
         1 => {
             for (d, terms) in dbasis.iter_mut().zip(&def.basis) {
@@ -219,12 +239,6 @@ pub fn nodal_first_derivatives(
                 }
                 d[0] = s;
                 d[1] = t2;
-            }
-        }
-        _ if def.family() == 6 => {
-            let w = apex_guard(w);
-            for (q, d) in dbasis.iter_mut().enumerate().take(n) {
-                *d = pyramid_gradient(def, q, u, v, w);
             }
         }
         _ => {
@@ -466,5 +480,37 @@ fn pyramid13_gradient(q: usize, u: f64, v: f64, w: f64, s: f64) -> [f64; 3] {
             0.0 + (((1.0 - u - w) * (1.0 + v - w) - w * (1.0 + v - w) - w * (1.0 - u - w)) * s
                 + w * (1.0 - u - w) * (1.0 + v - w) * s2),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element_type::element_type;
+
+    /// The monomial sums agree with the closed forms to rounding, and the
+    /// higher-order types (no fast path) take the same sums either way.
+    #[test]
+    fn monomial_sums_match_the_fast_path() {
+        let (u, v, w) = (0.31, -0.47, 0.18);
+        for code in [202, 303, 404, 504, 706, 808, 408, 820] {
+            let def = element_type(code).unwrap();
+            let n = def.n_nodes;
+            let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
+            let (mut da, mut db) = (vec![[0.0; 3]; n], vec![[0.0; 3]; n]);
+            nodal_basis(def, u, v, w, &mut a);
+            nodal_basis_monomials(def, u, v, w, &mut b);
+            nodal_first_derivatives(def, u, v, w, &mut da);
+            nodal_first_derivatives_monomials(def, u, v, w, &mut db);
+            for i in 0..n {
+                assert!((a[i] - b[i]).abs() < 1e-15, "{code} basis {i}");
+                for c in 0..def.dim {
+                    assert!((da[i][c] - db[i][c]).abs() < 1e-15, "{code} gradient {i}/{c}");
+                }
+                if !fast_path(def) {
+                    assert_eq!(a[i].to_bits(), b[i].to_bits(), "{code} basis {i}");
+                }
+            }
+        }
     }
 }

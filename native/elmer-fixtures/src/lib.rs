@@ -53,6 +53,7 @@ pub mod curved_bndry_pfem;
 pub mod edge_element_test;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
+pub mod h1_basis_evaluation;
 pub mod hooks;
 pub mod hrot;
 pub mod l2nd_derivatives;
