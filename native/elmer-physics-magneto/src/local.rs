@@ -569,6 +569,31 @@ pub(crate) fn add_mass_point(
     }
 }
 
+/// The low-frequency laminate stack's eddy term of the transient `MASS`
+/// (WhitneyAVSolver.F90:2447-2456), after [`add_mass_point`] at the same
+/// point: `LamCond LamThick^2/12 (curl eta_j, curl eta_i)` with the nodal
+/// `thick` and `cond` interpolated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_laminate_mass_point(
+    mass: &mut [f64],
+    nd: usize,
+    np: usize,
+    basis: &[f64],
+    curl: &[[f64; 3]],
+    det_j: f64,
+    s: f64,
+    thick: &[f64],
+    cond: &[f64],
+) {
+    let lt = interp(basis, thick);
+    let lc = interp(basis, cond);
+    for (i, ci) in curl.iter().enumerate() {
+        for (j, cj) in curl.iter().enumerate() {
+            mass[(np + i) * nd + np + j] += lc * (lt * lt) / 12.0 * dot(ci, cj) * det_j * s;
+        }
+    }
+}
+
 /// `Laminate Stack Model` of a material (WhitneyAVHarmonicSolver.F90:525-551).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaminateModel {
