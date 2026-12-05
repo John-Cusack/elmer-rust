@@ -674,6 +674,12 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
 
     let sim = &mut *ctx.sim;
     let slot = &mut sim.slots[ix];
+    // As DefaultSolve's: the preconditioner of a matrix's first solve is
+    // computed whatever `Linear System Precondition Recompute` and friends
+    // say, and the inner solves below keep it. A later eigen solve would
+    // reuse the earlier matrix's, which stays refused.
+    let p = if slot.linear_solves == 0 && crate::linsys::precond_reuse(&p) { crate::linsys::without_precond_reuse(&p) } else { p };
+    slot.linear_solves += 1;
     let id = slot.variable.ok_or_else(|| SolverError::fatal(CALLER, "solver has no variable"))?;
     let sys = slot.system.as_mut().ok_or_else(|| SolverError::fatal(CALLER, "no assembled system"))?;
     let mut mass = sys.mass.take().ok_or_else(|| SolverError::fatal(CALLER, "no mass matrix (DefaultUpdateMass)"))?;
