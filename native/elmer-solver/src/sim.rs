@@ -2432,15 +2432,38 @@ impl Simulation {
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
+        self.run_slave_solvers_at(master, name, None, mesh, log, comm).map(|_| ())
+    }
+
+    /// `DefaultSlaveSolvers(Solver, name, SlaveInd, SlaveCnt)`
+    /// (DefUtils.F90:3750): with `slave_ind = Some(j)` (1-based) only the
+    /// `j`th solver of the list is activated. Returns `SlaveCnt`, the length
+    /// of the list (0 without the keyword).
+    pub(crate) fn run_slave_solvers_at(
+        &mut self,
+        master: usize,
+        name: &str,
+        slave_ind: Option<usize>,
+        mesh: &dyn MeshView,
+        log: &dyn Logger,
+        comm: &dyn Communicator,
+    ) -> Result<usize, SolverError> {
         let ids = match self.slots[master].params.get(&normalize_key(name)) {
             Some(Value::Integer(v)) => v.clone(),
-            _ => return Ok(()),
+            _ => return Ok(0),
         };
-        log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name}"), 6);
+        match slave_ind {
+            Some(j) => log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name} : {j}"), 6),
+            None => log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name}"), 6),
+        }
         let dt = self.vars.scalar("timestep size").unwrap_or(0.0);
         let transient = self.is_transient();
         let iter = self.vars.scalar("nonlin iter");
-        for k in ids {
+        let count = ids.len();
+        for (j, k) in ids.into_iter().enumerate() {
+            if slave_ind.is_some_and(|s| s != j + 1) {
+                continue;
+            }
             let ix = usize::try_from(k)
                 .ok()
                 .and_then(|k| self.slot_ix(k))
@@ -2460,7 +2483,7 @@ impl Simulation {
         if let Some(it) = iter {
             self.vars.set_scalar("nonlin iter", it.round());
         }
-        Ok(())
+        Ok(count)
     }
 
     /// `SolveEquations` (MainUtils.F90:2987) without Runge-Kutta or
