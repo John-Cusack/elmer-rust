@@ -1581,8 +1581,16 @@ impl<'a> SolverCtx<'a> {
             self.default_finish_bulk_assembly()?;
         }
         if !self.sim.slots[self.slot].asm.boundary_done {
-            self.global_time_terms()?;
-            self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            if self.params().logical("nonlinear timestepping") == Some(true) {
+                // DefaultFinishBoundaryAssembly's nodal loads, then
+                // DefaultFinishAssembly: CopyBulkMatrix before the time terms.
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                self.copy_bulk_for_timestepping()?;
+                self.global_time_terms()?;
+            } else {
+                self.global_time_terms()?;
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            }
             self.sim.slots[self.slot].asm.boundary_done = true;
             // DefUtils.F90:7917: `Constant System` keeps the whole system
             // (bulk and boundary, before the Dirichlet conditions) in
@@ -1653,6 +1661,30 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].constraints = c;
     }
 
+    /// DefaultFinishAssembly's `CopyBulkMatrix(A)` of `Nonlinear
+    /// Timestepping` (DefUtils.F90:7983): the system as assembled, for the
+    /// next step's residual. Kept apart from the `Calculate Loads` bulk
+    /// system, with which Elmer would share `BulkValues` (refused), and
+    /// taken before the matrix-level implicit friction, which Elmer applies
+    /// first (refused).
+    fn copy_bulk_for_timestepping(&mut self) -> Result<(), SolverError> {
+        let p = self.params();
+        if crate::loads::keeps_bulk(p)? {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping with a saved bulk system (Calculate Loads and the like)".into()));
+        }
+        if self.sim.model.boundary_conditions.iter().any(|bc| bc.get("implicit friction coefficient").is_some()) {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping with Implicit Friction Coefficient".into()));
+        }
+        if self.sim.slots[self.slot].time_order != 1 {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping of a second-order equation".into()));
+        }
+        let slot = &mut self.sim.slots[self.slot];
+        if let Some(sys) = slot.system.as_ref() {
+            slot.nlts_bulk = Some((sys.matrix.values.clone(), sys.rhs.clone()));
+        }
+        Ok(())
+    }
+
     /// DefaultFinishAssembly's `Use Global Mass Matrix` branch: in a
     /// transient run (`Steady State Condition` not positive) of time order
     /// 1, `Default1stOrderTimeGlobal` -> `Add1stOrderTime_CRS`.
@@ -1714,14 +1746,16 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::fatal("Default1stOrderTimeGlobal", "solver has no variable"))?;
         let prev = self.sim.vars.by_id(id).prev_values.clone();
         let dts = self.sim.prev_sizes.clone();
-        let sys = self.sim.slots[self.slot]
+        let slot = &mut self.sim.slots[self.slot];
+        let residual = slot.bulk_residual.as_deref();
+        let sys = slot
             .system
             .as_mut()
             .ok_or_else(|| SolverError::fatal("Default1stOrderTimeGlobal", "call default_initialize first"))?;
         let Some(mass) = sys.mass.as_ref() else {
             return Ok(());
         };
-        let h = crate::global_time::History { prev: &prev, dts: &dts };
+        let h = crate::global_time::History { prev: &prev, dts: &dts, residual };
         crate::global_time::add_1st_order_time_crs(&mut sys.matrix, mass, &mut sys.rhs, dt, scheme, n, &h)
     }
 
