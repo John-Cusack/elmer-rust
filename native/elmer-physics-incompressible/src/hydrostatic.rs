@@ -27,6 +27,7 @@
 use std::sync::OnceLock;
 
 use elmer_core::{BasisEval, ElemId, ElementBasis, ElementType, FieldKind, LocalSystem, ParamMap, Params, QuadPoint, Value, NO_DOF};
+use elmer_fe::libmvec::pow_vec_loop;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::bulk::{udotf, udotv};
@@ -89,12 +90,10 @@ pub struct HydroGlen {
 }
 
 impl HydroGlen {
-    /// The viscosity and `ViscDerVec` at a point of `ss` (the squared shear
-    /// rate with the factor 4 of the Fortran).
-    pub fn at(&self, ss: f64) -> (f64, f64) {
-        let c2 = self.exponent;
+    /// `s = ss/4` raised to `c3 = Critical Shear Rate^2` (c3 is
+    /// ListGetElementReal's zero when the keyword is not found).
+    fn clamped(&self, ss: f64) -> (f64, f64) {
         let mut s = ss / 4.0;
-        // c3 is ListGetElementReal's zero when the keyword is not found.
         let mut c3 = 0.0;
         if let Some(c) = self.critical {
             c3 = c * c;
@@ -102,14 +101,51 @@ impl HydroGlen {
                 s = c3;
             }
         }
-        let a = self.arrhenius;
-        let mu = 0.5 * a.powf(-1.0 / c2) * s.powf(((1.0 / c2) - 1.0) / 2.0);
-        let der = if s > c3 {
-            0.5 * a.powf(-1.0 / c2) * ((1.0 / c2) - 1.0) / 2.0 * s.powf(((1.0 / c2) - 1.0) / 2.0 - 1.0) / 4.0
+        (s, c3)
+    }
+
+    /// `ViscDerVec` at a point: under `WHERE( s(1:ngp) > c3 )`
+    /// (HydrostaticNS.F90:382-383), zero elsewhere. The masked assignment is
+    /// not vectorized in the release build, so its `s**(e-1)` is the scalar
+    /// `pow`: with libmvec's `pow` here the third (first Newton) linear
+    /// solve of HydrostaticNSVec-ISMIP-HOM-C drifts from the pristine
+    /// release's residual history, with the scalar one every solve and
+    /// field is bitwise golden.
+    fn der(&self, s: f64, c3: f64) -> f64 {
+        let c2 = self.exponent;
+        if s > c3 {
+            0.5 * self.arrhenius.powf(-1.0 / c2) * ((1.0 / c2) - 1.0) / 2.0 * s.powf(((1.0 / c2) - 1.0) / 2.0 - 1.0) / 4.0
         } else {
             0.0
-        };
-        (mu, der)
+        }
+    }
+
+    /// The viscosity and `ViscDerVec` at a single point of `ss` (the
+    /// squared shear rate with the factor 4 of the Fortran), as a scalar
+    /// evaluation computes them.
+    pub fn at(&self, ss: f64) -> (f64, f64) {
+        let c2 = self.exponent;
+        let (s, c3) = self.clamped(ss);
+        let mu = 0.5 * self.arrhenius.powf(-1.0 / c2) * s.powf(((1.0 / c2) - 1.0) / 2.0);
+        (mu, self.der(s, c3))
+    }
+
+    /// The viscosity and `ViscDerVec` at the points of an element, as
+    /// EffectiveViscosityVec's `ViscVec(1:ngp) = 0.5_dp *
+    /// (ArrheniusFactor)**(-1.0_dp/c2) * s(1:ngp)**(((1.0_dp/c2)-1.0_dp)/2.0_dp)`
+    /// (HydrostaticNS.F90:379) runs in the release build: a vectorized
+    /// loop, so `s**e` takes libmvec's two-lane `pow` for each pair of
+    /// points and the scalar `pow` for an odd last one ([`pow_vec_loop`]).
+    /// With it the second linear system of HydrostaticNSVec-ISMIP-HOM-C is
+    /// bitwise equal to the pristine release's; scalar `pow` misses about
+    /// one point in four by an ulp.
+    pub fn at_points(&self, ss: &[f64]) -> Vec<(f64, f64)> {
+        let c2 = self.exponent;
+        let sc: Vec<(f64, f64)> = ss.iter().map(|&x| self.clamped(x)).collect();
+        let s: Vec<f64> = sc.iter().map(|x| x.0).collect();
+        let p = pow_vec_loop(&s, &vec![((1.0 / c2) - 1.0) / 2.0; s.len()]);
+        let pa = self.arrhenius.powf(-1.0 / c2);
+        sc.iter().zip(&p).map(|(&(s, c3), &p)| (0.5 * pa * p, self.der(s, c3))).collect()
     }
 }
 
@@ -245,8 +281,9 @@ pub fn hydrostatic_bulk_local(
     let ss = ip.shear_rates(inp.velocity);
     let mut mu = vec![0.0; ngp];
     let mut der = vec![0.0; ngp];
+    let visc = inp.glen.at_points(&ss);
     for t in 0..ngp {
-        let (m, d) = inp.glen.at(ss[t]);
+        let (m, d) = visc[t];
         mu[t] = m;
         if inp.newton {
             der[t] = d;
@@ -499,7 +536,7 @@ pub fn local_duz(
 ) -> Result<DuzSums, SolverError> {
     let n = xyz.len();
     let ip = Points::eval(basis, etype, xyz, points, n)?;
-    let mu: Option<Vec<f64>> = glen.map(|g| ip.shear_rates(velocity).into_iter().map(|ss| g.at(ss).0).collect());
+    let mu: Option<Vec<f64>> = glen.map(|g| g.at_points(&ip.shear_rates(velocity)).into_iter().map(|x| x.0).collect());
     let mut out = DuzSums {
         duz: vec![0.0; n],
         wuz: vec![0.0; n],
