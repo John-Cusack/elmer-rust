@@ -734,6 +734,7 @@ impl Projector {
         // them only with the mesh), so a later visit's components keep the
         // first visit's; here a later visit computes its own at its first
         // component, and one whose section asks for reuse is refused.
+        // Known divergence: a stress-only gap after a transient's first step starts here.
         let params = if ctx.times_visited() <= 1 {
             elmer_solver::linsys::without_precond_reuse(ctx.params())
         } else {
