@@ -43,7 +43,7 @@ struct TestSolver {
 /// `Element % Type % NodeU/V/W` while a p solver runs: `SwapRefElemNodes(.TRUE.)`
 /// (MainUtils.F90) puts the p reference nodes of `GetRefPElementNodes`
 /// (PElementMaps.F90) there.
-fn ref_p_node(code: u16, k: usize) -> Result<[f64; 3], SolverError> {
+pub(crate) fn ref_p_node(code: u16, k: usize) -> Result<[f64; 3], SolverError> {
     let s3 = 3.0f64.sqrt();
     let nodes: &[[f64; 3]] = match code / 100 {
         2 => &[[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],

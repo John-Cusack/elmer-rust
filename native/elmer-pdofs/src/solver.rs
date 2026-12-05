@@ -164,6 +164,47 @@ impl SolverDofs for PSetup {
     fn element_bdofs(&self, e: ElemId) -> usize {
         self.mesh.elements.get(e.0 as usize).map_or(0, |el| el.bdofs)
     }
+
+    /// `ElementBasisDegree` (not staged; these degrees reproduce every
+    /// `PMGSolve` residual of pmultg and SD_pmultg): the nodal functions
+    /// are linear, the `k`-th function of an edge has degree `k + 1`, and
+    /// the quadrilateral's bubble `phi_i(u) phi_j(v)` (`QuadBubblePBasis`,
+    /// `i` outer) has degree `i + j - 2` in the full scheme and `i + j` in
+    /// the serendipity one. Other p element types are refused.
+    fn element_basis_degree(&self, e: ElemId) -> Result<Vec<u32>, String> {
+        let mut slots = Vec::new();
+        PSetup::element_slots(self, e, &mut slots);
+        let nd = slots.len();
+        let el = &self.mesh.elements[e.0 as usize];
+        let n = el.nodes.len();
+        let mut deg = vec![1u32; n];
+        if !PSetup::is_p_element(self, e) {
+            return if nd == n { Ok(deg) } else { Err(format!("element {} has {nd} dofs on {n} nodes", e.0)) };
+        }
+        let spec = self.layout().element_spec(e.0 as usize).map_err(|err| err.to_string())?;
+        if el.code != 404 {
+            return Err(format!("ElementBasisDegree of p element type {}", el.code));
+        }
+        for &d in &spec.edge_degree[..4] {
+            deg.extend((2..=d.max(1)).map(|k| k as u32));
+        }
+        let p = spec.bubble_p;
+        if p > 0 {
+            if spec.serendipity {
+                for i in 2..=p - 2 {
+                    deg.extend((2..=p - i).map(|j| (i + j) as u32));
+                }
+            } else {
+                for i in 2..=p {
+                    deg.extend((2..=p).map(|j| (i + j - 2) as u32));
+                }
+            }
+        }
+        if deg.len() != nd {
+            return Err(format!("ElementBasisDegree: {} degrees for the {nd} dofs of element {}", deg.len(), e.0));
+        }
+        Ok(deg)
+    }
 }
 
 /// MATC for `p:%function` degrees: evaluates the command (`function(cx)`)

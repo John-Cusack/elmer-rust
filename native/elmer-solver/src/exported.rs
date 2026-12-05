@@ -7,6 +7,7 @@
 
 use elmer_core::{ElemId, FieldKind, Logger, MeshView, ParamMap, Params, Value, NO_DOF};
 use elmer_expr::FieldLookup;
+use std::sync::Arc;
 
 use crate::error::SolverError;
 use crate::expr::SimFields;
@@ -323,13 +324,13 @@ pub(crate) fn ip_perm(
     // Without it, `GaussPointsAdapt(Element)` of the solver: `Number of
     // Integration Points`, else `Bulk Relative Integration Order` over
     // `Relative Integration Order`.
-    for (key, what) in [
-        ("element relative integration order", "Element Relative Integration Order"),
-        ("adaptive integration variable", "adaptive integration"),
-    ] {
-        if n_ip.is_none() && slot.params.get(key).is_some() {
-            return Err(SolverError::Unsupported(format!("IP variables with {what}")));
-        }
+    if n_ip.is_none() && slot.params.get("element relative integration order").is_some() {
+        return Err(SolverError::Unsupported("IP variables with Element Relative Integration Order".into()));
+    }
+    // The adaptive rule depends on the element's values of a nodal field.
+    let adaptive = n_ip.is_none() && crate::gauss_adapt::uses_adaptive(&slot.params);
+    if adaptive && slot.dofs.is_some() {
+        return Err(SolverError::Unsupported("IP variables with adaptive integration on p elements".into()));
     }
     let np = slot.params.integer("number of integration points").filter(|&n| n > 0).map(|n| n as usize);
     // `PDefs % Serendipity` of p elements.
@@ -363,6 +364,11 @@ pub(crate) fn ip_perm(
                 Some(&k) if k > 0 => Some(k),
                 _ => np,
             };
+            if adaptive {
+                count += sim.gauss_points_adapt(mesh, &slot.params, ElemId(t as u32))?.len() as u32;
+                offsets[t + 1] = count;
+                continue;
+            }
             if let (None, Some(d)) = (n_ip, slot.dofs.as_deref()) {
                 count += p_rule_len(d, ElemId(t as u32), etype, np, rel, serendipity)? as u32;
                 offsets[t + 1] = count;
@@ -382,6 +388,34 @@ pub(crate) fn ip_perm(
                     })?
                     .len() as u32,
             };
+        }
+        offsets[t + 1] = count;
+    }
+    Ok(offsets)
+}
+
+/// `UpdateIpPerm` (`CreateIpPerm(Solver, Perm, UpdateOnly = .TRUE.)`,
+/// SolverBasics.F90:6472-6594): the offsets recounted with
+/// `GaussPointsAdapt` over the elements that had points. The Fortran
+/// overwrites the offsets in place and reads each element's old activity
+/// one step ahead, so from the third element on it tests the previous
+/// element's old count (`ActiveElem2` lags by one); that is kept.
+pub(crate) fn update_ip_perm(sim: &Simulation, mesh: &dyn MeshView, params: &ParamMap, old: &[u32]) -> Result<Vec<u32>, SolverError> {
+    let n = mesh.n_bulk() + mesh.n_boundary();
+    let had = |t: usize| old[t + 1] > old[t];
+    let mut active = had(0);
+    let mut active2 = n >= 2 && had(1);
+    let mut offsets = old.to_vec();
+    let mut count = 0u32;
+    for t in 0..n {
+        if active {
+            count += sim.gauss_points_adapt(mesh, params, ElemId(t as u32))?.len() as u32;
+        }
+        if n > t + 1 {
+            active = active2;
+            // IpOffset(t+2) - IpOffset(t+1) of the 1-based Fortran, the
+            // latter not yet overwritten.
+            active2 = offsets[t + 2] > offsets[t + 1];
         }
         offsets[t + 1] = count;
     }
@@ -742,122 +776,151 @@ impl Simulation {
                     &format!("Exported Variable {} defined in {} sections", i2s(l as i64), i2s(count as i64)),
                     8,
                 );
-                let mut writes: Vec<(usize, f64)> = Vec::new();
-                let fields = self.fields(mesh);
-                let b = &self.backends;
-                let nb = mesh.n_bulk();
-                for t in 0..nb + mesh.n_boundary() {
-                    let e = ElemId(t as u32);
-                    let el = mesh.element(e);
-                    let mut section: Option<&ParamMap> = None;
-                    if t < nb {
-                        if let Some(bf) = m
-                            .body_of_tag(el.tag)
-                            .and_then(|bd| m.bodies[bd - 1].integer("body force"))
-                            .filter(|&k| k >= 1 && parts.get(k as usize - 1) == Some(&true))
-                        {
-                            section = Some(&m.body_forces[bf as usize - 1]);
+                let adaptive = kind == FieldKind::Ip && crate::gauss_adapt::uses_adaptive(&self.slots[ix].params);
+                let mut writes: Vec<(usize, f64)>;
+                loop {
+                    writes = Vec::new();
+                    let fields = self.fields(mesh);
+                    let b = &self.backends;
+                    let nb = mesh.n_bulk();
+                    let mut redo = false;
+                    'elems: for t in 0..nb + mesh.n_boundary() {
+                        let e = ElemId(t as u32);
+                        let el = mesh.element(e);
+                        let mut section: Option<&ParamMap> = None;
+                        if t < nb {
+                            if let Some(bf) = m
+                                .body_of_tag(el.tag)
+                                .and_then(|bd| m.bodies[bd - 1].integer("body force"))
+                                .filter(|&k| k >= 1 && parts.get(k as usize - 1) == Some(&true))
+                            {
+                                section = Some(&m.body_forces[bf as usize - 1]);
+                            }
+                        } else if let Some(bc) = m.bc_of_tag(el.tag).filter(|&i| parts_bc[i - 1]) {
+                            section = Some(&m.boundary_conditions[bc - 1]);
                         }
-                    } else if let Some(bc) = m.bc_of_tag(el.tag).filter(|&i| parts_bc[i - 1]) {
-                        section = Some(&m.boundary_conditions[bc - 1]);
-                    }
-                    let Some(section) = section else { continue };
-                    let conditional = section.get(&cond).is_some();
-                    let value = section.get(&key).expect("an active part");
-                    let perm = self.vars.by_id(id).perm.clone();
-                    let perm = perm.as_deref().unwrap_or(&[]);
-                    match kind {
-                        FieldKind::Ip => {
-                            let (i1, i2) = (perm[t] as usize, perm[t + 1] as usize);
-                            if i2 == i1 {
-                                continue;
+                        let Some(section) = section else { continue };
+                        let conditional = section.get(&cond).is_some();
+                        let value = section.get(&key).expect("an active part");
+                        let perm = self.vars.by_id(id).perm.clone();
+                        let perm = perm.as_deref().unwrap_or(&[]);
+                        match kind {
+                            FieldKind::Ip => {
+                                let (i1, i2) = (perm[t] as usize, perm[t + 1] as usize);
+                                if i2 == i1 {
+                                    continue;
+                                }
+                                let fe = b.fe.as_ref().ok_or_else(|| {
+                                    SolverError::NotWired("basis and quadrature for IP variables (elmer-fe)".into())
+                                })?;
+                                // `GaussPointsAdapt(Element, Solver)`; a changed
+                                // count redoes the permutation (UpdateIpPerm) and the
+                                // component (SolverBasics.F90:6779-6797).
+                                let qps = if adaptive {
+                                    let qps = self.gauss_points_adapt(mesh, &self.slots[ix].params, e)?;
+                                    if qps.len() != i2 - i1 {
+                                        redo = true;
+                                        break 'elems;
+                                    }
+                                    qps
+                                } else {
+                                    fe.quadrature.gauss_points(el.etype, None)
+                                };
+                                if qps.len() != i2 - i1 {
+                                    return Err(SolverError::Unsupported(
+                                        "IP variable whose Gauss point count changed (UpdateIpPerm)".into(),
+                                    ));
+                                }
+                                if conditional {
+                                    log.warn(CALLER, "Elemental variable cannot be conditional!");
+                                }
+                                let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| mesh.coord(k)).collect();
+                                let mut ev = elmer_core::BasisEval::default();
+                                for (k, qp) in qps.iter().enumerate() {
+                                    fe.basis
+                                        .eval(el.etype, &xyz, qp.uvw, &mut ev)
+                                        .map_err(|msg| SolverError::fatal(CALLER, msg))?;
+                                    let v = element_real_at_ip(value, section, &key, self, &fields, el.nodes, &ev.basis[..el.nodes.len()])?;
+                                    writes.push(((i1 + k) * dofs + j, v));
+                                }
                             }
-                            let fe = b.fe.as_ref().ok_or_else(|| {
-                                SolverError::NotWired("basis and quadrature for IP variables (elmer-fe)".into())
-                            })?;
-                            let qps = fe.quadrature.gauss_points(el.etype, None);
-                            if qps.len() != i2 - i1 {
-                                return Err(SolverError::Unsupported(
-                                    "IP variable whose Gauss point count changed (UpdateIpPerm)".into(),
-                                ));
+                            FieldKind::Elemental => {
+                                if conditional {
+                                    log.warn(CALLER, "Elemental variables not conditional!");
+                                }
+                                let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
+                                let s = perm.get(t).copied().unwrap_or(NO_DOF);
+                                if s != NO_DOF {
+                                    let mean = local.iter().sum::<f64>() / local.len() as f64;
+                                    writes.push((s as usize * dofs + j, mean));
+                                }
                             }
-                            if conditional {
-                                log.warn(CALLER, "Elemental variable cannot be conditional!");
-                            }
-                            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| mesh.coord(k)).collect();
-                            let mut ev = elmer_core::BasisEval::default();
-                            for (k, qp) in qps.iter().enumerate() {
-                                fe.basis
-                                    .eval(el.etype, &xyz, qp.uvw, &mut ev)
-                                    .map_err(|msg| SolverError::fatal(CALLER, msg))?;
-                                let v = element_real_at_ip(value, section, &key, self, &fields, el.nodes, &ev.basis[..el.nodes.len()])?;
-                                writes.push(((i1 + k) * dofs + j, v));
-                            }
-                        }
-                        FieldKind::Elemental => {
-                            if conditional {
-                                log.warn(CALLER, "Elemental variables not conditional!");
-                            }
-                            let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
-                            let s = perm.get(t).copied().unwrap_or(NO_DOF);
-                            if s != NO_DOF {
-                                let mean = local.iter().sum::<f64>() / local.len() as f64;
-                                writes.push((s as usize * dofs + j, mean));
-                            }
-                        }
-                        FieldKind::Nodal => {
-                            let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
-                            let slot = |n: u32| perm.get(n as usize).copied().filter(|&s| s != NO_DOF);
-                            if conditional {
-                                let c = crate::expr::eval_at_nodes_with(
-                                    section.get(&cond).expect("checked"),
-                                    el.nodes,
-                                    &fields,
-                                    b.matc.as_deref(),
-                                    &b.udfs,
-                                )?;
-                                for (i, &n) in el.nodes.iter().enumerate() {
-                                    if let (true, Some(s)) = (c[i] > 0.0, slot(n)) {
-                                        writes.push((s as usize * dofs + j, local[i]));
+                            FieldKind::Nodal => {
+                                let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
+                                let slot = |n: u32| perm.get(n as usize).copied().filter(|&s| s != NO_DOF);
+                                if conditional {
+                                    let c = crate::expr::eval_at_nodes_with(
+                                        section.get(&cond).expect("checked"),
+                                        el.nodes,
+                                        &fields,
+                                        b.matc.as_deref(),
+                                        &b.udfs,
+                                    )?;
+                                    for (i, &n) in el.nodes.iter().enumerate() {
+                                        if let (true, Some(s)) = (c[i] > 0.0, slot(n)) {
+                                            writes.push((s as usize * dofs + j, local[i]));
+                                        }
+                                    }
+                                } else if el.nodes.iter().all(|&n| slot(n).is_some()) {
+                                    for (i, &n) in el.nodes.iter().enumerate() {
+                                        writes.push((slot(n).expect("checked") as usize * dofs + j, local[i]));
                                     }
                                 }
-                            } else if el.nodes.iter().all(|&n| slot(n).is_some()) {
-                                for (i, &n) in el.nodes.iter().enumerate() {
-                                    writes.push((slot(n).expect("checked") as usize * dofs + j, local[i]));
-                                }
                             }
-                        }
-                        FieldKind::Dg => {
-                            // `VarIndexes => Element % DGIndexes`.
-                            let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
-                            let dg = self.dg_indexes.as_ref().ok_or_else(|| {
-                                SolverError::fatal(CALLER, "a DG variable without the mesh's DG indexes")
-                            })?;
-                            let slot = |i: usize| {
-                                let d = dg.index[t][i];
-                                (d != NO_DOF).then(|| perm[d as usize]).filter(|&s| s != NO_DOF)
-                            };
-                            if conditional {
-                                let c = crate::expr::eval_at_nodes_with(
-                                    section.get(&cond).expect("checked"),
-                                    el.nodes,
-                                    &fields,
-                                    b.matc.as_deref(),
-                                    &b.udfs,
-                                )?;
-                                for i in 0..el.nodes.len() {
-                                    if let (true, Some(s)) = (c[i] > 0.0, slot(i)) {
-                                        writes.push((s as usize * dofs + j, local[i]));
+                            FieldKind::Dg => {
+                                // `VarIndexes => Element % DGIndexes`.
+                                let local = crate::expr::eval_at_nodes_with(value, el.nodes, &fields, b.matc.as_deref(), &b.udfs)?;
+                                let dg = self.dg_indexes.as_ref().ok_or_else(|| {
+                                    SolverError::fatal(CALLER, "a DG variable without the mesh's DG indexes")
+                                })?;
+                                let slot = |i: usize| {
+                                    let d = dg.index[t][i];
+                                    (d != NO_DOF).then(|| perm[d as usize]).filter(|&s| s != NO_DOF)
+                                };
+                                if conditional {
+                                    let c = crate::expr::eval_at_nodes_with(
+                                        section.get(&cond).expect("checked"),
+                                        el.nodes,
+                                        &fields,
+                                        b.matc.as_deref(),
+                                        &b.udfs,
+                                    )?;
+                                    for i in 0..el.nodes.len() {
+                                        if let (true, Some(s)) = (c[i] > 0.0, slot(i)) {
+                                            writes.push((s as usize * dofs + j, local[i]));
+                                        }
+                                    }
+                                } else if (0..el.nodes.len()).all(|i| slot(i).is_some()) {
+                                    for (i, &x) in local.iter().enumerate() {
+                                        writes.push((slot(i).expect("checked") as usize * dofs + j, x));
                                     }
                                 }
-                            } else if (0..el.nodes.len()).all(|i| slot(i).is_some()) {
-                                for (i, &x) in local.iter().enumerate() {
-                                    writes.push((slot(i).expect("checked") as usize * dofs + j, x));
-                                }
                             }
+                            k => return Err(SolverError::Unsupported(format!("updating a {k:?} exported variable"))),
                         }
-                        k => return Err(SolverError::Unsupported(format!("updating a {k:?} exported variable"))),
                     }
+                    if redo {
+                        log.info(CALLER, "Number of Gauss points has changed, redoing permutations!", 8);
+                        let old = self.vars.by_id(id).perm.clone().unwrap_or_else(|| Arc::from(Vec::new()));
+                        let new = update_ip_perm(self, mesh, &self.slots[ix].params, &old)?;
+                        let nsize = new.last().copied().unwrap_or(0) as usize;
+                        log.info(CALLER, &format!("Total number of new IP dofs: {}", i2s(nsize as i64)), 7);
+                        let v = self.vars.by_id_mut(id);
+                        v.perm = Some(new.into());
+                        v.values = vec![0.0; nsize * dofs];
+                        continue;
+                    }
+                    break;
                 }
                 let v = self.vars.by_id_mut(id);
                 for (i, x) in writes {

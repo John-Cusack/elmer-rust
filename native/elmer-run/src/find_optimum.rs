@@ -10,8 +10,13 @@
 //! Size` (nothing once `|f1| < Optimization Tolerance`). With `Optimal
 //! Finish` the last visit restores the best parameters.
 //!
-//! Refused: methods other than `secant`, `Optimal Restart`, `Internal
-//! History`, and the `Best File` and `History File` outputs.
+//! `Optimal Restart` starts from the parameters of `Guess File` (default
+//! `best.dat`) and skips the method on that first visit (`GuessOptimum`);
+//! `Best File` gets the parameters, cost, improvement count and visit on
+//! each improvement.
+//!
+//! Refused: methods other than `secant` (`simplex` when the run reaches a
+//! simplex step), `Internal History`, and the `History File` output.
 
 use elmer_core::{ParamMap, Params};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
@@ -28,28 +33,30 @@ pub(crate) fn register(registry: &mut SolverRegistry) {
 
 fn check(p: &ParamMap) -> Result<(), SolverError> {
     let method = p.string("optimization method").map(elmer_core::normalize_key);
-    if method.as_deref() != Some("secant") {
+    // `simplex` is refused where SimplexOptimize would run.
+    if !matches!(method.as_deref(), Some("secant" | "simplex")) {
         return Err(SolverError::Unsupported(format!(
             "{CALLER}: Optimization Method {} (only secant is ported)",
             method.as_deref().unwrap_or("(none)")
         )));
     }
-    for key in ["optimal restart", "internal history"] {
-        if p.logical(key) == Some(true) {
-            return Err(SolverError::Unsupported(format!("{CALLER}: {key}")));
-        }
+    if p.logical("internal history") == Some(true) {
+        return Err(SolverError::Unsupported(format!("{CALLER}: internal history")));
     }
-    for key in ["best file", "history file"] {
-        if p.get(key).is_some() {
-            return Err(SolverError::Unsupported(format!("{CALLER}: {key}")));
-        }
+    if p.get("history file").is_some() {
+        return Err(SolverError::Unsupported(format!("{CALLER}: history file")));
     }
     Ok(())
 }
 
 /// `ES15.6E3`: `ES15.6` with a three-digit exponent.
 fn es_e3(x: f64) -> String {
-    let s = elmer_solver::fortran_fmt::es(x, 15, 6);
+    es_e3w(x, 15, 6)
+}
+
+/// `ESw.dE3`.
+fn es_e3w(x: f64, w: usize, d: usize) -> String {
+    let s = elmer_solver::fortran_fmt::es(x, w, d);
     match s.rfind(['+', '-']) {
         Some(i) if s.len() - i == 3 && s.starts_with(' ') => format!("{}{}0{}", &s[1..i], &s[i..=i], &s[i + 1..]),
         _ => s,
@@ -75,6 +82,34 @@ struct FindOptimum {
     relax: f64,
     x: [f64; 3],
     f: [f64; 2],
+    /// `NoImprovements`.
+    improvements: usize,
+}
+
+/// `GuessOptimum`: the parameter count, then one value per record
+/// (list-directed `READ`); `None` when the file does not exist.
+fn read_guess(path: &str) -> Result<Option<Vec<f64>>, SolverError> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(None) };
+    let bad = || SolverError::fatal(CALLER, format!("cannot read the guess file {path}"));
+    let mut records = text.lines().filter_map(|l| l.split([' ', ',', '\t']).find(|t| !t.is_empty()));
+    let n: usize = records.next().and_then(|t| t.parse().ok()).ok_or_else(bad)?;
+    (0..n)
+        .map(|_| records.next().and_then(|t| t.replace(['d', 'D'], "E").parse::<f64>().ok()).ok_or_else(bad))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The `Best File` record (FindOptimum.F90:230-241).
+fn best_file_text(param: &[f64], cost: f64, improvements: usize, done: usize) -> String {
+    let mut out = format!("{}\n", param.len());
+    for &x in param {
+        out.push_str(&es_e3w(x, 17, 8));
+        out.push('\n');
+    }
+    out.push_str(&es_e3w(cost, 17, 8));
+    out.push('\n');
+    out.push_str(&format!("{improvements}\n{done}\n"));
+    out
 }
 
 impl FindOptimum {
@@ -165,6 +200,19 @@ impl Solver for FindOptimum {
                 ctx.primary_mut().expect("checked above").values.copy_from_slice(&param);
                 return Ok(());
             }
+            if p.logical("optimal restart") == Some(true) {
+                let file = p.string("guess file").unwrap_or("best.dat").to_string();
+                match read_guess(&file)? {
+                    Some(g) => {
+                        let m = g.len().min(n);
+                        param[..m].copy_from_slice(&g[..m]);
+                    }
+                    None => ctx.warn(CALLER, &format!("Previous optimum was not found in: {file}")),
+                }
+                ctx.primary_mut().expect("checked above").values.copy_from_slice(&param);
+                self.done += 1;
+                return Ok(());
+            }
         } else {
             ctx.sim.vars.set_scalar("found better", -1.0);
             let sim = ctx.simulation_params().clone();
@@ -192,7 +240,12 @@ impl Solver for FindOptimum {
                 ctx.sim.vars.set_scalar("found better", 1.0);
                 self.min_cost = cost;
                 self.best.copy_from_slice(&param);
+                self.improvements += 1;
                 ctx.info(CALLER, &format!("Found New Minimum Cost:{}", es_e3(self.min_cost)), 4);
+                if let Some(file) = p.string("best file") {
+                    std::fs::write(file, best_file_text(&param, cost, self.improvements, self.done))
+                        .map_err(|e| SolverError::fatal(CALLER, format!("cannot write {file}: {e}")))?;
+                }
             }
             if self.optimal_finish && self.done as i64 == self.no_values - 1 {
                 ctx.info(CALLER, "Peforming the last step with the best so far", 4);
@@ -201,6 +254,9 @@ impl Solver for FindOptimum {
             }
         }
         if !finish {
+            if p.string("optimization method").is_some_and(|m| elmer_core::normalize_key(m) == "simplex") {
+                return Err(SolverError::Unsupported(format!("{CALLER}: the simplex method (SimplexOptimize)")));
+            }
             self.secant(&mut param, cost, &p)?;
         }
         ctx.primary_mut().expect("checked above").values.copy_from_slice(&param);
@@ -231,6 +287,11 @@ mod tests {
         // x1 = 0.1, x0 = 0, f1 = -0.4, f0 = -0.5: dx = 0.5 * -0.4 * 0.1 / 0.1.
         assert!((x[0] - (0.1 + 0.2)).abs() < 1e-12);
         assert!(check(&p).is_err());
+        p.insert("Optimization Method", elmer_core::Value::Str("simplex".into()));
+        assert!(check(&p).is_ok());
+        p.insert("History File", elmer_core::Value::Str("h.dat".into()));
+        assert!(check(&p).is_err());
+        assert_eq!(best_file_text(&[-0.103274494, 1.0], 2.5, 1, 3), "2\n -1.03274494E-001\n  1.00000000E+000\n  2.50000000E+000\n1\n3\n");
         assert_eq!(es_e3(8.316270e-4), "  8.316270E-004");
         assert_eq!(es_e3(-3.042330e-4), " -3.042330E-004");
     }

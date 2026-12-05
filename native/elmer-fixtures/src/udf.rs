@@ -327,3 +327,70 @@ pub fn fsi_inflow_fn(model: Arc<dyn ModelView>) -> NodeFn {
         fsi_inflow(c[1], time)
     })
 }
+
+/// `ModelPDEipadapt/Capacity.F90`: `1` where `|t / Width| > 1`, else `1 +
+/// 0.5 (1 + cos(pi x)) / Width`, `Width` being the Simulation's `Bandwidth
+/// Parameter`; prints it on the first call.
+pub fn capacity(t: f64, width: f64) -> f64 {
+    let x = (t / width).abs();
+    if x > 1.0 {
+        1.0
+    } else {
+        1.0 + 0.5 * (1.0 + (std::f64::consts::PI * x).cos()) / width
+    }
+}
+
+/// [`capacity`] with its `SAVE`d first-call print.
+pub fn capacity_fn(width: f64, out: PrintSink) -> NodeFn {
+    let visited = std::sync::atomic::AtomicBool::new(false);
+    Arc::new(move |_, args| {
+        if !visited.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            out(&format!(" Bandwidth Parameter:{}", list_real(width)));
+        }
+        capacity(args.first().copied().unwrap_or(0.0), width)
+    })
+}
+
+/// `MeshSolverCubeToSphere/SphereDistance.F90`: the distance of node `n`
+/// of the (current) mesh from the origin; the argument is unused.
+pub fn sphere_distance_fn(model: Arc<dyn ModelView>) -> NodeFn {
+    Arc::new(move |node, _| {
+        let [x, y, z] = node_coord(&*model, node, "SphereDistance");
+        (x * x + y * y + z * z).sqrt()
+    })
+}
+
+/// `fsi_beam_optimize/WallProfiles.f90`'s `LeftWall` (`left`) and
+/// `RightWall`: the wall's x displacement at node `n` from the parameters
+/// of the global `opt` (FindOptimum's variable, read live): with `s = 1 -
+/// y`, `Opt(1) s` (`Opt(2) s` for the right wall without `Fixed Area`)
+/// plus `Opt(j) ((i+1) s^i - i s^(i-1))` for `i = 2, 3, ...` over every
+/// second parameter from `nstart` (2 with `Fixed Area`, else 3), the right
+/// wall taking the next one.
+pub fn wall_profile_fn(model: Arc<dyn ModelView>, fixed_area: bool, left: bool) -> NodeFn {
+    Arc::new(move |node, _| {
+        let [_, y, _] = node_coord(&*model, node, if left { "LeftWall" } else { "RightWall" });
+        let mut opt = Vec::new();
+        for k in 0.. {
+            let mut v = [0.0];
+            model.component_values("opt", k, &[0], &mut v);
+            if v[0] == elmer_expr::MISSING || k >= 64 {
+                break;
+            }
+            opt.push(v[0]);
+        }
+        if opt.is_empty() {
+            panic!("WallProfiles: no 'opt' variable (the LB1 ... RB5 Simulation fallback is not ported)");
+        }
+        let nopt = opt.len();
+        let nstart = if fixed_area { 2 } else { 3 };
+        let y = 1.0 - y;
+        let mut f = 0.0;
+        f += if left || fixed_area { opt[0] * y } else { opt[1] * y };
+        for (i, j) in (2i32..).zip((nstart..=nopt).step_by(2)) {
+            let fi = f64::from(i + 1) * y.powi(i) - f64::from(i) * y.powi(i - 1);
+            f += if left { opt[j - 1] } else { opt[j] } * fi;
+        }
+        f
+    })
+}
