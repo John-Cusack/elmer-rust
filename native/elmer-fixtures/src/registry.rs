@@ -135,6 +135,15 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     // reluctivity.F90`: the 3x3 reluctivity of the coordinates.
     ("mgdyn_anisotropic_rel", "reluctivity", "reluct", |_| crate::reluctivity::reluct()),
     ("mgdyn_anisotropic_rel2", "reluctivity", "reluctfun", |_| crate::reluctivity::reluctfun_coord()),
+    // `mgdyn_anisotropic_cond/currents.f90` (50 Hz) and
+    // `mgdyn_lamstack_lowfreq_transient/currents.f90` (500 Hz): the coil's
+    // source current density of the coordinates and time.
+    ("mgdyn_anisotropic_cond", "currents", "currdens1", |_| crate::currents::currdens(50.0, crate::currents::Component::X)),
+    ("mgdyn_anisotropic_cond", "currents", "currdens2", |_| crate::currents::currdens(50.0, crate::currents::Component::Y)),
+    ("mgdyn_anisotropic_cond", "currents", "currdens3", |_| crate::currents::currdens(50.0, crate::currents::Component::Z)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens1", |_| crate::currents::currdens(500.0, crate::currents::Component::X)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens2", |_| crate::currents::currdens(500.0, crate::currents::Component::Y)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens3", |_| crate::currents::currdens(500.0, crate::currents::Component::Z)),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {

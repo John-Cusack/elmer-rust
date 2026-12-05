@@ -174,10 +174,13 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
     }
     for m in &model.materials {
-        for k in ["laminate stack model", "electric permittivity"] {
-            if has_prefix(m, k) {
-                return Err(unsupported(format!("material '{k}'")));
-            }
+        if has_prefix(m, "electric permittivity") {
+            return Err(unsupported("material 'electric permittivity'"));
+        }
+        // The steady branch drops the conductor terms of a laminate stack
+        // (WhitneyAVSolver.F90:2330): only the transient MASS term is ported.
+        if m.get("laminate stack model").is_some() && st != "transient" {
+            return Err(unsupported("a steady 'Laminate Stack Model'"));
         }
     }
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
@@ -349,14 +352,22 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
 /// WhitneyAVSolver.F90:890): a constant array, else the components `1..3`
 /// evaluated at the nodes. `None` when the material gives none.
 pub(crate) fn material_magnetization(ctx: &SolverCtx<'_>, material: &ParamMap, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    nodal_vector(ctx, material, "magnetization", e)
+}
+
+/// `GetRealVector(list, Load(:,1:n), name)` at the nodes of `e`: a
+/// constant `name` array, else the components `name 1..3` evaluated at the
+/// nodes (with their dependencies, `time` included). `None` when the
+/// section gives none.
+pub(crate) fn nodal_vector(ctx: &SolverCtx<'_>, section: &ParamMap, name: &str, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
     let n = ctx.mesh.element(e).nodes.len();
-    if material.get("magnetization").is_some() {
-        return Ok(const_vector(material, "magnetization").map_err(magneto)?.map(|m| vec![m; n]));
+    if section.get(name).is_some() {
+        return Ok(const_vector(section, name).map_err(magneto)?.map(|m| vec![m; n]));
     }
     let mut m = vec![[0.0f64; 3]; n];
     let mut found = false;
     for c in 0..3 {
-        if let Some(v) = ctx.real_at_nodes(material, &format!("magnetization {}", c + 1), e)? {
+        if let Some(v) = ctx.real_at_nodes(section, &format!("{name} {}", c + 1), e)? {
             found = true;
             for (row, x) in m.iter_mut().zip(v) {
                 row[c] = x;
@@ -364,6 +375,28 @@ pub(crate) fn material_magnetization(ctx: &SolverCtx<'_>, material: &ParamMap, e
         }
     }
     Ok(found.then_some(m))
+}
+
+/// `LamThick(1:n)` and `LamCond(1:n)`.
+type LaminateNodal = (Vec<f64>, Vec<f64>);
+
+/// `Laminate Stack Model = Low-Frequency Model` of a material
+/// (WhitneyAVSolver.F90:945-963): `Laminate Thickness` and `Laminate Stack
+/// Conductivity` at the `n` nodes. Elmer only warns on another model and
+/// adds nothing; that is refused.
+fn laminate_low_frequency(material: &ParamMap, n: usize) -> Result<Option<LaminateNodal>, SolverError> {
+    if material.get("laminate stack model").is_none() {
+        return Ok(None);
+    }
+    let model = material.string("laminate stack model").map(elmer_core::normalize_key);
+    if model.as_deref() != Some("low-frequency model") {
+        return Err(unsupported(format!("a transient 'Laminate Stack Model' {model:?}")));
+    }
+    let thick = const_real(material, "laminate thickness").map_err(magneto)?.ok_or_else(|| SolverError::fatal(CALLER, "Laminate Thickness not found!"))?;
+    let cond = const_real(material, "laminate stack conductivity")
+        .map_err(magneto)?
+        .ok_or_else(|| SolverError::fatal(CALLER, "Laminate Stack Conductivity not found!"))?;
+    Ok(Some((vec![thick; n], vec![cond; n])))
 }
 
 /// The nonlinear state of one `DoSolve` for a material with a `Reluctivity
@@ -398,10 +431,11 @@ fn local_matrix(
     let sigma = conductivity(material).map_err(magneto)?;
     let mut load = [0.0; 7];
     let mut found_mag = false;
+    // `GetRealVector( BodyForce, Load(1:3,1:n), 'Current Density' )`
+    // (WhitneyAVSolver.F90:872).
+    let mut current: Option<Vec<[f64; 3]>> = None;
     if let Some(bf) = bp.body_force {
-        if let Some(j) = const_vector(bf, "current density").map_err(magneto)? {
-            load[..3].copy_from_slice(&j);
-        }
+        current = nodal_vector(ctx, bf, "current density", e)?;
         if let Some(m) = const_vector(bf, "magnetization").map_err(magneto)? {
             load[3..6].copy_from_slice(&m);
             found_mag = true;
@@ -411,6 +445,11 @@ fn local_matrix(
         }
     }
     let mut loads = vec![load; n];
+    if let Some(j) = current {
+        for (l, jv) in loads.iter_mut().zip(j) {
+            l[..3].copy_from_slice(&jv);
+        }
+    }
     if !found_mag {
         if let Some(m) = material_magnetization(ctx, material, e)? {
             for (l, mv) in loads.iter_mut().zip(m) {
@@ -419,6 +458,7 @@ fn local_matrix(
         }
     }
     let co = BulkCoeffs { nu: vec![nu; n], sigma: vec![sigma; n], load: loads };
+    let lam = laminate_low_frequency(material, n)?;
     let nl = if has_function {
         Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function without the local solution"))?)
     } else {
@@ -467,6 +507,9 @@ fn local_matrix(
         }
         if let Some(m) = mass.as_mut() {
             crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co);
+            if let Some((thick, cond)) = &lam {
+                crate::local::add_laminate_mass_point(m, nd, np, &basis[..n], &ev.curl[..ev.dofs], ev.det, rule.s[t], thick, cond);
+            }
         }
     }
     if let (Some(f), Some((force, vec))) = (fix, jforce) {
@@ -643,6 +686,10 @@ fn edge_dirichlet(
         let faces: Vec<Vec<usize>> = match pel.etype.0 {
             504 => TETRA_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
             808 | 827 => BRICK_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
+            // The lowest-order basis (`degree 0`) has edge DOFs only; the
+            // corners of the wedge's faces (`WedgeFaceMap`, any order) just
+            // locate the boundary face in its parent.
+            706 if degree == 0 => vec![vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![2, 0, 3, 5]],
             c => return Err(unsupported(format!("'{prefix}' on a parent of type {c}"))),
         };
         // The face map holds corners; a quadratic boundary element lists its
