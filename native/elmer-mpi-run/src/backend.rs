@@ -120,6 +120,14 @@ impl AssemblyBackend for ParAssembly {
         }
     }
 
+    fn register_other(&self, perm: &Perm, dofs: usize, a: &CsrMatrix<f64>) {
+        if let Some(ctx) = RankContext::current() {
+            if !ctx.is_registered(a) {
+                ctx.register(&perm.perm, dofs, a);
+            }
+        }
+    }
+
     fn add_local(&self, a: &mut CsrMatrix<f64>, rhs: &mut [f64], slots: &[u32], local: &LocalSystem) {
         ElmerAssembly.add_local(a, rhs, slots, local);
     }

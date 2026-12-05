@@ -726,6 +726,16 @@ impl Projector {
     /// The projector of `mass` for the running solver.
     pub fn new(ctx: &elmer_solver::SolverCtx<'_>, mass: &MassSystem) -> Result<Self, elmer_solver::SolverError> {
         let a = mass.to_csr();
+        // In a partitioned run the projector's `PSolver % Matrix` is a
+        // nodal matrix of the solver's mesh (`CreateMatrix`, Stress.F90:2458)
+        // solved in parallel by DefaultSolve: its rows take the nodes' global
+        // numbers through the displacement's permutation, one dof each. A p
+        // element layout is not numbered this way; its solve stays refused.
+        if ctx.solver_dofs().is_none() {
+            if let (Some(b), Some(perm)) = (ctx.sim.backends.assembly.as_ref(), ctx.primary().and_then(|f| f.perm)) {
+                b.register_other(&elmer_solver::Perm { perm: perm.to_vec(), n_slots: a.nrows }, 1, &a);
+            }
+        }
         // `NodalProjectorSolve` keeps the projection matrix and its
         // preconditioner over the solver's visits: its first visit computes it
         // (the solves of the components share the matrix), later ones would
