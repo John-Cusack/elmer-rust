@@ -122,11 +122,15 @@ impl MortarSolver {
             halo: ctx.sim.halo_elements(),
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
-        let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {
-            Some((p, false)) => p,
-            Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
-            None => vec![None; bcs.len()],
-        };
+        // `Save Projector Timestep Numbering` names the files by the
+        // `timestep` variable (MortarUtils.F90:8574-8579).
+        let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
+        let mut projectors: Vec<Option<Projector>> =
+            match generate_mortar_projectors(&env, &[], false, &self.case_dir, timestep)? {
+                Some((p, false)) => p,
+                Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
+                None => vec![None; bcs.len()],
+            };
         // SetPeriodicBoundariesPass1: a Lagrange periodic boundary becomes a
         // constraint, SlaveScale = -Scale and MasterScale = -1.
         for (i, bc) in bcs.iter().enumerate() {
