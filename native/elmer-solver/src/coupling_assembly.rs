@@ -194,58 +194,26 @@ fn surface_normal(mesh: &dyn MeshView, e: ElemId) -> Result<[f64; 3], SolverErro
     ])
 }
 
-/// `ElementInfo(Element, Nodes, u, v, w, detJ, Basis, dBasisdx)` of a 3-D
-/// element at the local point of `p` (`GlobalToLocal`): the global
-/// gradients of the nodal basis.
-fn solid_gradients(mesh: &dyn MeshView, e: ElemId, p: [f64; 3]) -> Result<Vec<[f64; 3]>, SolverError> {
+/// `GlobalToLocal(u, v, w, x, y, z, Element, Nodes)` then `ElementInfo(Element,
+/// Nodes, u, v, w, detJ, Basis, dBasisdx)` (SolverBasics.F90:8701-8702) of
+/// a 3-D element at `p`: the global gradients of the nodal basis.
+fn solid_gradients(
+    mesh: &dyn MeshView,
+    fe: &crate::backend::FeBackend,
+    e: ElemId,
+    p: [f64; 3],
+) -> Result<Vec<[f64; 3]>, SolverError> {
     let el = mesh.element(e);
     let shape = elmer_interp::shape::Shape::get(el.etype.0)
         .ok_or_else(|| SolverError::fatal("ElementInfo", format!("no basis for element type {}", el.etype.0)))?;
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| mesh.coord(k)).collect();
     let uvw = elmer_interp::geom::global_to_local(shape, &xyz, p, mesh.dim());
-    let n = el.nodes.len();
-    let mut dl = vec![[0.0f64; 3]; n];
-    shape.dbasis(uvw, &mut dl);
-    // dx_i/du_k.
-    let mut j = [[0.0f64; 3]; 3];
-    for (i, row) in j.iter_mut().enumerate() {
-        for (k, v) in row.iter_mut().enumerate() {
-            *v = (0..n).map(|q| xyz[q][i] * dl[q][k]).sum();
-        }
-    }
-    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
-        + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-    if det.abs() <= f64::MIN_POSITIVE {
-        return Err(SolverError::fatal("ElementInfo", format!("Degenerate 3D element: {}", e.0 + 1)));
-    }
-    // (du_k/dx_i) = J^-1.
-    let inv = [
-        [
-            (j[1][1] * j[2][2] - j[1][2] * j[2][1]) / det,
-            (j[0][2] * j[2][1] - j[0][1] * j[2][2]) / det,
-            (j[0][1] * j[1][2] - j[0][2] * j[1][1]) / det,
-        ],
-        [
-            (j[1][2] * j[2][0] - j[1][0] * j[2][2]) / det,
-            (j[0][0] * j[2][2] - j[0][2] * j[2][0]) / det,
-            (j[0][2] * j[1][0] - j[0][0] * j[1][2]) / det,
-        ],
-        [
-            (j[1][0] * j[2][1] - j[1][1] * j[2][0]) / det,
-            (j[0][1] * j[2][0] - j[0][0] * j[2][1]) / det,
-            (j[0][0] * j[1][1] - j[0][1] * j[1][0]) / det,
-        ],
-    ];
-    Ok(dl
-        .iter()
-        .map(|g| {
-            let mut out = [0.0; 3];
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = (0..3).map(|k| g[k] * inv[k][i]).sum();
-            }
-            out
-        })
-        .collect())
+    let mut ev = elmer_core::BasisEval::default();
+    fe.basis
+        .eval(el.etype, &xyz, uvw, &mut ev)
+        .map_err(|m| SolverError::fatal("ElementInfo", m))?;
+    ev.dbasis_dx.truncate(el.nodes.len());
+    Ok(ev.dbasis_dx)
 }
 
 /// `ReadSurfaceDirector`'s `mesh.director`: unit nodal directors by
@@ -287,6 +255,8 @@ pub(crate) struct StructureInput<'a> {
     /// The shell's nodal directors (`mesh.director`), when it has them as
     /// the elementwise property `director`; else the element normals.
     pub directors: Option<&'a HashMap<u32, [f64; 3]>>,
+    /// `ElementInfo` of the solid elements at the interface edges.
+    pub fe: &'a crate::backend::FeBackend,
 }
 
 /// `StructureCouplingAssembly` (SolverBasics.F90:8163) for a shell or a
@@ -517,7 +487,7 @@ pub(crate) fn structure_coupling_assembly(
                 let d = [nrm * d[0], nrm * d[1], nrm * d[2]];
                 for &sol in &solid_tab[id - 1] {
                     let el = mesh.element(ElemId(sol as u32));
-                    let dbasis = solid_gradients(mesh, ElemId(sol as u32), centre)?;
+                    let dbasis = solid_gradients(mesh, inp.fe, ElemId(sol as u32), centre)?;
                     for &nd in e {
                         let jf = f.at(nd as usize).expect("interface node");
                         let weight = weight0 * (1.0 / node_hits[nd as usize] as f64);
