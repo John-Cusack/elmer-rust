@@ -88,6 +88,23 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
 /// `GlobalToLocal`: Newton iteration for the local coordinates of `p` in an
 /// element given by its nodal coordinates. `coord_dim` is
 /// `CoordinateSystemDimension()` and only matters for surface elements.
+///
+/// A surface element in 3D forms `J^T r` and `J^T J` with
+/// `MATMUL( TRANSPOSE(J(1:3,1:2)), ... )` (ElementGeometry.F90
+/// GlobalToLocal, lines 1401 and 1405). The optimized reference build
+/// evaluates each 3-term inner product as `fma(a3, b3, a1*b1 + a2*b2)`:
+/// the first two products summed in order, the third fused. That is read off
+/// its results, not the source: it alone reproduces both
+/// - HydrostaticNSVec-ISMIP-HOM-C, faces in an x-z or y-z plane (one zero
+///   row of J in the middle or first position): the periodic projector
+///   weights, and with them the first linear system, bitwise equal to the
+///   pristine release dump. The ordered sum misses them by 1-2 ulps of v.
+/// - RotatingBCPoisson3DGeneric, faces flattened to z = 0 (zero third row):
+///   the first step bitwise equal to golden. A plain FMA chain over all three
+///   products misses it by 3e-6.
+///
+/// `PointInElement` (Interpolation.F90:243) and the mortar projectors
+/// (MortarUtils.F90, e.g. lines 1266-1306) call this same routine.
 pub fn global_to_local(
     shape: &Shape,
     nodes: &[[f64; 3]],
@@ -145,13 +162,14 @@ pub fn global_to_local(
                         [j[1][0], j[1][1]],
                         [jac(2, 0), jac(2, 1)],
                     ];
-                    r = j3[0][0] * res[0] + j3[1][0] * res[1] + j3[2][0] * res[2];
-                    s = j3[0][1] * res[0] + j3[1][1] * res[1] + j3[2][1] * res[2];
-                    for a in 0..2 {
-                        for b in 0..2 {
-                            j[a][b] = (0..3).map(|k| j3[k][a] * j3[k][b]).sum();
-                        }
-                    }
+                    // J^T r and J^T J, summed as described on
+                    // [`global_to_local`].
+                    let tdot = |a: usize, x: [f64; 3]| {
+                        j3[2][a].mul_add(x[2], j3[0][a] * x[0] + j3[1][a] * x[1])
+                    };
+                    r = tdot(0, res);
+                    s = tdot(1, res);
+                    j = [0, 1].map(|a| [0, 1].map(|b| tdot(a, [j3[0][b], j3[1][b], j3[2][b]])));
                 }
                 let d = solve2(j, [r, s]);
                 delta[0] = d[0];
@@ -273,6 +291,26 @@ pub fn point_in_element(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 404 face in the plane y = 0 of a 3D mesh, probed at its corner node
+    /// (HydrostaticNSVec-ISMIP-HOM-C, slave node 134 on its periodic master
+    /// face): the fused third product of `J^T r`, `J^T J` gives the pristine
+    /// release's v, 0.9999999999999984; the ordered sum gives ...87.
+    #[test]
+    fn surface_newton_in_3d_fuses_the_third_product() {
+        let shape = Shape::get(404).unwrap();
+        let face = [
+            [4482.75862069, 0.0, 928.571428571],
+            [4827.5862069, 0.0, 928.571428571],
+            [4827.5862069, 0.0, 1000.0],
+            [4482.75862069, 0.0, 1000.0],
+        ];
+        let p = [4827.5862069, 0.0, 1000.0];
+        let probe = point_in_element(shape, &face, p, PointTol::default(), false, 3);
+        assert!(probe.inside);
+        assert_eq!(probe.uvw[..2], [0.9999999999999988, 0.9999999999999984]);
+        assert_eq!(global_to_local(shape, &face, p, 3), probe.uvw);
+    }
 
     /// `LocalDistance`: zero inside, the overshoot of the local
     /// coordinates outside, `HUGE` when the bounding box rejects the point.
