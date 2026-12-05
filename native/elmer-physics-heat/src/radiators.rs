@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use elmer_core::{ElemId, Params, Value};
 use elmer_solver::{SolverCtx, SolverError};
+use crate::factor_mesh::{factor_nodes, FactorOrder};
 use elmer_viewfactors::{
     radiator_factors, radiator_factors_2d, saved_rows, surface_direction, CartSurface,
     ParentInfo, Radiator, RadiatorParams, RadiatorSurface,
@@ -172,8 +173,12 @@ impl Radiators {
             );
         }
 
+        // The node order of the mesh the factor program ran on, when the
+        // mesh was rewritten after it (crate::factor_mesh): the factors
+        // only; the areas keep the mesh's own order.
+        let order = FactorOrder::load(ctx)?;
         if ctx.mesh.dim() == 2 {
-            return Self::setup_2d(ctx, &radiating, &sources, powers).map(Some);
+            return Self::setup_2d(ctx, &radiating, order.as_ref(), &sources, powers).map(Some);
         }
 
         let mut open = false;
@@ -189,8 +194,9 @@ impl Radiators {
                 .bc_params(e)
                 .expect("radiating elements have a condition");
             open |= bc.logical("Radiation Boundary Open") == Some(true);
+            let fnodes = factor_nodes(ctx, order.as_ref(), e)?;
             specs.push(Spec {
-                nodes: el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect(),
+                nodes: fnodes.iter().map(|&n| ctx.mesh.coord(n)).collect(),
                 left: parent_info(ctx, el.parents[0], el.nodes),
                 right: parent_info(ctx, el.parents[1], el.nodes),
                 target: bc
@@ -305,6 +311,7 @@ impl Radiators {
     fn setup_2d(
         ctx: &SolverCtx<'_>,
         radiating: &[ElemId],
+        order: Option<&FactorOrder>,
         sources: &[Radiator],
         powers: Vec<f64>,
     ) -> Result<Self, SolverError> {
@@ -349,7 +356,8 @@ impl Radiators {
             }
             let bc = ctx.bc_params(e).expect("radiating elements have a condition");
             open |= bc.logical("Radiation Boundary Open") == Some(true);
-            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+            let fnodes = factor_nodes(ctx, order, e)?;
+            let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
             let left = parent_info(ctx, el.parents[0], el.nodes);
             let right = parent_info(ctx, el.parents[1], el.nodes);
             let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
@@ -363,7 +371,7 @@ impl Radiators {
                 (left.is_some_and(|l| l.1), right.is_some_and(|r| r.1)),
             )
             .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
-            specs.push((el.nodes.to_vec(), if dir > 0.0 { nrm } else { nrm.map(|c| -c) }));
+            specs.push((fnodes, if dir > 0.0 { nrm } else { nrm.map(|c| -c) }));
         }
         // ExtractMeshInfo: the nodes of the surfaces in node order.
         let mut used: Vec<u32> = specs.iter().flat_map(|s| s.0.iter().copied()).collect();

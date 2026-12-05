@@ -153,6 +153,32 @@ fn reynolds_init(params: &mut ParamMap, cdim: usize) {
     }
 }
 
+/// A test ran `ViewFactors` or `Radiators` on a mesh that a later ElmerGrid
+/// rewrote: the harness kept the earlier `mesh.boundary` beside the mesh
+/// (`elmer_physics_heat::SNAPSHOT_FILE`), and the heat solver sections are
+/// told the Mesh DB directory, so that their radiation factors follow its
+/// node order. Without the file nothing changes. The partitioned runner
+/// calls this too, with the Mesh DB directory (not `partitioning.N`).
+pub fn radiation_factor_mesh(model: &mut Model, mesh_dir: &Path) {
+    if !mesh_dir.join(elmer_physics_heat::SNAPSHOT_FILE).is_file() {
+        return;
+    }
+    for params in &mut model.solvers {
+        let heat = procedure_of(params)
+            .or_else(|| {
+                let eq = params.string("equation")?;
+                legacy_procedure(eq).map(|(l, e)| (l.to_string(), e.to_string()))
+            })
+            .is_some_and(|(lib, entry)| {
+                lib.eq_ignore_ascii_case(elmer_physics_heat::PROCEDURE.0)
+                    && entry.eq_ignore_ascii_case(elmer_physics_heat::PROCEDURE.1)
+            });
+        if heat {
+            params.insert(elmer_physics_heat::FACTORS_MESH_KEY, Value::Str(mesh_dir.to_string_lossy().into_owned()));
+        }
+    }
+}
+
 /// The solver sections' `_init` defaults (variables, exported fields and
 /// keywords a procedure's `_init` adds), applied before setup; the
 /// partitioned runner applies them too.
@@ -1253,6 +1279,7 @@ fn run_case_meshes(
             );
         }
     }
+    radiation_factor_mesh(&mut model, &mesh_dir);
     let director = mesh_dir.join("mesh.director");
     if director.exists() {
         for params in &mut model.solvers {
