@@ -430,6 +430,11 @@ fn structure_coupling_blocks(
         }
         c
     };
+    let fe = sim
+        .backends
+        .fe
+        .as_ref()
+        .ok_or_else(|| SolverError::NotWired("basis and quadrature for StructureCouplingAssembly (elmer-fe)".into()))?;
     let sv = sim.vars.by_id(var_ids[0]);
     let s_perm = sv
         .perm
@@ -467,6 +472,7 @@ fn structure_coupling_blocks(
             constrained_f: &constrained_f,
             constrained_s: &constrained_s,
             directors: directors.as_ref(),
+            fe,
         };
         let (head, tail) = systems.split_at_mut(j);
         let LinearSystem { rhs, mass, .. } = &mut head[0];
