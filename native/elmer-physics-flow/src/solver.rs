@@ -993,11 +993,11 @@ impl Solver for FlowSolver {
                 }
 
                 // MeshStabParams: StabParam with Mesh % Stabilize, else only
-                // ElementDiameter (mK stays zero).
-                // The stored ones: computed where the nodes were when last
-                // recomputed (Simulation::displace_stab).
-                let stab_xyz = ctx.sim.stab_coords(e).unwrap_or(&xyz[..]);
-                let (mk, hk) = elmer_fe::stab_param(el.etype, stab_xyz, dim, long_edge)
+                // ElementDiameter (mK stays zero), on the coordinates the
+                // element had when they were last computed: at load, or
+                // where a DisplaceMesh recomputed them.
+                let stab_xyz = ctx.stab_element_coords(e);
+                let (mk, hk) = elmer_fe::stab_param(el.etype, &stab_xyz, dim, long_edge)
                     .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                 let stab = StabParams {
                     hk: hk * h_scale,

@@ -1886,24 +1886,13 @@ impl Solver for ElasticSolver {
 /// `DisplaceMesh(Mesh, Displacement, sgn, StressPerm, STDOFs, UpdateDirs=dim)`
 /// through the runner's node mover (nothing without one). Backwards
 /// (:687), and forwards with `StabRecomp = .FALSE.` (:2782), it leaves the
-/// stored stabilization parameters as they were.
+/// stored stabilization parameters as they were
+/// ([`elmer_solver::Simulation::stab_element_coords`]).
 fn displace_mesh(ctx: &mut SolverCtx<'_>, sgn: f64, dim: usize) -> Result<(), SolverError> {
     let f = ctx.primary().ok_or_else(|| fatal("solver has no displacement variable"))?;
     let Some(perm) = f.perm else { return Ok(()) };
     let n = ctx.mesh.n_nodes().min(perm.len());
     let coords: Vec<[f64; 3]> = (0..ctx.mesh.n_nodes() as u32).map(|i| ctx.mesh.coord(i)).collect();
-    let mut new = coords.clone();
-    for (i, c) in new.iter_mut().enumerate().take(n) {
-        if perm[i] == elmer_core::NO_DOF {
-            continue;
-        }
-        let k = f.dofs * perm[i] as usize;
-        for (d, cd) in c.iter_mut().enumerate().take(dim.min(3)) {
-            *cd += sgn * f.values[k + d];
-        }
-    }
-    if elmer_physics_elastic::motion::displace_mesh(&coords, f.values, sgn, &perm[..n], f.dofs, dim).is_some() {
-        ctx.sim.displace_stab(ctx.mesh, &coords, &new, None);
-    }
+    elmer_physics_elastic::motion::displace_mesh(&coords, f.values, sgn, &perm[..n], f.dofs, dim);
     Ok(())
 }

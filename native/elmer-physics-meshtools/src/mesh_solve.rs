@@ -76,7 +76,8 @@ fn displace_by(
     }
     let has = |k: u32| perm.is_none_or(|p| p.get(k as usize).is_some_and(|&s| s != NO_DOF));
     let recompute: Option<&dyn Fn(u32) -> bool> = if sgn > 0.0 && stab { Some(&has) } else { None };
-    ctx.sim.displace_stab(ctx.mesh, &old, &new, recompute);
+    let m = ctx.mesh_ix();
+    ctx.sim.displace_stab(m, ctx.mesh, &new, recompute);
     apply_coords(CALLER, &old, &new)
 }
 

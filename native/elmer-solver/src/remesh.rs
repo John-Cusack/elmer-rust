@@ -221,6 +221,13 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
         self.check_swappable(interpolate, comm)?;
+        // MeshStabParams( NewMesh ) (MainUtils.F90:544).
+        let coords: Arc<[[f64; 3]]> = (0..new.n_nodes() as u32).map(|n| new.coord(n)).collect();
+        match self.stab_coords.first_mut() {
+            Some(c) => *c = coords,
+            None => self.stab_coords.push(coords),
+        }
+        self.stab_recomputed.retain(|&(m, _), _| m != 0);
         let projector = if interpolate {
             let opts = InterpOptions::from_params(&self.model.simulation, None);
             let loc = Locator::new(old, opts)
