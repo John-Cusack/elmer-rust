@@ -35,8 +35,17 @@
 //! Bricks only: the 8-node one, and the 27-node one whose geometry and
 //! nodal (scalar potential) basis are its own 27-node functions.
 //!
+//! Coil components (WhitneyAVSolver.F90:895-916) on the transient
+//! lowest-order Whitney basis: the conductivity of
+//! `GetElectricConductivityTensor(CoilBody)`, turned by the element's
+//! `RotM` in a foil winding (and by the zero `RotM` of a stranded coil),
+//! without the nodal conductor terms unless `Activate Constraint`, without
+//! `<C A, eta>` in a stranded coil. The circuit matrix of
+//! `CircuitsAndDynamics` is merged by `DefaultSolve`.
+//!
 //! Refused: the second-kind basis, other element types, the boundary terms of
-//! `LocalMatrixBC` / air gaps / thin lines, coils, velocities, `Fix Input
+//! `LocalMatrixBC` / air gaps / thin lines, coils of a steady or Piola
+//! solve, `Activate Constraint`, velocities, `Fix Input
 //! Current Density` over more than one nonlinear iteration and the options
 //! [`crate::steady`] refuses.
 
@@ -164,7 +173,19 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
     }
     if !model.components.is_empty() {
-        return Err(unsupported("Component sections (coils)"));
+        if st != "transient" || degree(sp) != 0 {
+            return Err(unsupported("Component sections (coils) outside a transient lowest-order Whitney solve"));
+        }
+        for cp in &model.components {
+            if cp.logical("activate constraint") == Some(true) {
+                return Err(unsupported("'Activate Constraint' (the automatic electrode BC)"));
+            }
+        }
+        for bf in &model.body_forces {
+            if has_prefix(bf, "electric potential") {
+                return Err(unsupported("body force 'electric potential' with coil components"));
+            }
+        }
     }
     for bf in &model.body_forces {
         for k in ["angular velocity", "lorentz velocity", "local lagrange gauge", "current density multiplier"] {
@@ -428,6 +449,15 @@ fn local_matrix(
     let has_function = crate::reluct::has_function(material);
     let tensor = if has_function { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
     let nu = if has_function || tensor.is_some() { 0.0 } else { reluctivity(material, &ctx.sim.model.constants).map_err(magneto)? };
+    // CoilBody, CoilType, RotM and ConstraintActive (WhitneyAVSolver.F90:
+    // 895-916): a stranded coil's RotM stays zero.
+    let coil = match crate::avharmonic::element_coil(ctx, e)? {
+        Some((ct, constraint, rotm)) if !ct.is_empty() => {
+            let rotm = if ct == "stranded" { Some(vec![[[0.0; 3]; 3]; n]) } else { rotm };
+            Some((ct, constraint, rotm))
+        }
+        _ => None,
+    };
     let sigma = conductivity(material).map_err(magneto)?;
     let mut load = [0.0; 7];
     let mut found_mag = false;
@@ -457,7 +487,16 @@ fn local_matrix(
             }
         }
     }
-    let co = BulkCoeffs { nu: vec![nu; n], sigma: vec![sigma; n], load: loads };
+    let sigma = match &coil {
+        Some((ct, ..)) => crate::wsolve::conductivity_tensor(ctx, e, false, Some(ct))?,
+        None => vec![sigma; n],
+    };
+    let co = BulkCoeffs { nu: vec![nu; n], sigma, load: loads };
+    let coil_terms = coil.as_ref().map(|(ct, constraint, rotm)| crate::local::CoilTerms {
+        constraint_active: *constraint,
+        stranded: ct == "stranded",
+        rotm: rotm.as_deref(),
+    });
     let lam = laminate_low_frequency(material, n)?;
     let nl = if has_function {
         Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function without the local solution"))?)
@@ -493,7 +532,7 @@ fn local_matrix(
             (None, Some(tn)) => Some(crate::reluct::interp_tensor(&basis[..n], tn)),
             (None, None) => None,
         };
-        let extra = PointExtra { a_t, jfix_pot: None, ..Default::default() };
+        let extra = PointExtra { a_t, jfix_pot: None, coil: coil_terms.as_ref(), ..Default::default() };
         add_bulk_point_ext(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co, &extra);
         if let Some((force, vec)) = jforce.as_mut() {
             let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
@@ -506,7 +545,7 @@ fn local_matrix(
             }
         }
         if let Some(m) = mass.as_mut() {
-            crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co);
+            crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co, coil_terms.as_ref());
             if let Some((thick, cond)) = &lam {
                 crate::local::add_laminate_mass_point(m, nd, np, &basis[..n], &ev.curl[..ev.dofs], ev.det, rule.s[t], thick, cond);
             }
@@ -930,16 +969,24 @@ fn thin_line_orientation(ctx: &SolverCtx<'_>, lines: &[[u32; 2]]) -> Result<Line
 }
 
 /// `ConstrainUnused`: rows with a zero diagonal become identity rows.
+/// With coil components they are also marked `ConstrainedDOF`, which the
+/// circuit matrix merge of `DefaultSolve` reads.
 fn constrain_unused(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let mark = !ctx.sim.model.components.is_empty();
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     let a = &mut sys.matrix;
     let diag = a.diag.clone().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
+    let mut rows = Vec::new();
     for r in 0..a.nrows {
         if a.values[diag[r]] == 0.0 {
             a.values[a.row_ptr[r]..a.row_ptr[r + 1]].fill(0.0);
             a.values[diag[r]] = 1.0;
             sys.rhs[r] = 0.0;
+            rows.push(r as u32);
         }
+    }
+    if mark {
+        ctx.mark_constrained(&rows);
     }
     Ok(())
 }
@@ -964,6 +1011,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     }
     let degree = degree(&sp);
     check(ctx, &sp)?;
+    if !ctx.sim.model.components.is_empty() {
+        // GetComponentParams reads the bodies' `Component`.
+        crate::circuits::add_components_to_body_lists(ctx)?;
+    }
     if ctx.solver_dofs().is_none() {
         return Err(SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"));
     }

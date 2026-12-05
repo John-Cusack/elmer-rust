@@ -102,6 +102,42 @@ pub(crate) fn local_field_of(ctx: &SolverCtx<'_>, id: VarId, e: ElemId) -> Resul
     }
 }
 
+/// The nodal values of the vector field `id` (`dofs` components, at most
+/// three used) at element `e`'s nodes, as `ListGetElementVectorSolution`
+/// (Lists.F90:8817-8851, 9113) reads them: its DG indexes for a DG field;
+/// `None` where a node has no value (`ActiveElement` false, the field
+/// then zero).
+pub(crate) fn local_vector_of(ctx: &SolverCtx<'_>, id: VarId, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    let v = ctx.sim.vars.by_id(id);
+    let nodes = ctx.mesh.element(e).nodes;
+    let rows: Vec<Option<usize>> = match v.kind {
+        FieldKind::Nodal => nodes.iter().map(|&k| v.slot(k)).collect(),
+        FieldKind::Dg => {
+            let dg = ctx.sim.dg_indexes.as_ref().ok_or_else(|| fatal(CALLER, "a DG field without DG indexes"))?;
+            let perm = v.perm.as_ref().ok_or_else(|| fatal(CALLER, "a DG field without a permutation"))?;
+            dg.index[e.0 as usize][..nodes.len()]
+                .iter()
+                .map(|&ix| match perm.get(ix as usize) {
+                    Some(&r) if r != NO_DOF => Some(r as usize),
+                    _ => None,
+                })
+                .collect()
+        }
+        k => return Err(unsupported(format!("the field {} of kind {k:?}", v.name))),
+    };
+    if rows.iter().any(|r| r.is_none()) {
+        return Ok(None);
+    }
+    Ok(Some(
+        rows.iter()
+            .map(|r| {
+                let r = r.expect("checked");
+                std::array::from_fn(|c| if c < v.dofs { v.values[v.dofs * r + c] } else { 0.0 })
+            })
+            .collect(),
+    ))
+}
+
 /// `GetWPotentialVar` (CircuitUtils.F90:783): `W Potential`, else `W`.
 pub(crate) fn w_potential_var(ctx: &SolverCtx<'_>) -> Option<VarId> {
     ctx.sim.vars.id("w potential").or_else(|| ctx.sim.vars.id("w"))

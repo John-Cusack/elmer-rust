@@ -148,10 +148,10 @@ fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError>
 }
 
 /// `(CoilType, ConstraintActive, RotM)` of a component's element.
-type ElementCoil = (String, bool, Option<Vec<[[f64; 3]; 3]>>);
+pub(crate) type ElementCoil = (String, bool, Option<Vec<[[f64; 3]; 3]>>);
 
 /// The coil of an element (:472-499).
-fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<ElementCoil>, SolverError> {
+pub(crate) fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<ElementCoil>, SolverError> {
     let Some(cp) = crate::circuits::component_params(ctx, e)? else { return Ok(None) };
     let constraint = cp.logical("activate constraint").unwrap_or(false);
     let Some(ct) = cp.string("coil type").map(elmer_core::normalize_key) else {
