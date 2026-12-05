@@ -1752,8 +1752,26 @@ impl<'a> SolverCtx<'a> {
             .system
             .as_mut()
             .ok_or_else(|| SolverError::fatal("Default1stOrderTimeGlobal", "call default_initialize first"))?;
-        let Some(mass) = sys.mass.as_ref() else {
-            return Ok(());
+        // MainUtils.F90:2175-2178: `Nonlinear Timestepping` allocates
+        // MassValues, zero, at the start, so the time terms run even when no
+        // element adds mass (FlowSolve's condensed transient bubbles
+        // integrate locally). `Linear System FCT` and `Apply Conforming BCs`
+        // allocate it too; they are left as they were.
+        let zero;
+        let mass = match sys.mass.as_ref() {
+            Some(m) => m,
+            None if slot.params.logical("nonlinear timestepping") == Some(true) => {
+                zero = elmer_core::CsrMatrix {
+                    nrows: sys.matrix.nrows,
+                    ncols: sys.matrix.ncols,
+                    row_ptr: sys.matrix.row_ptr.clone(),
+                    col_idx: sys.matrix.col_idx.clone(),
+                    values: vec![0.0; sys.matrix.values.len()],
+                    diag: sys.matrix.diag.clone(),
+                };
+                &zero
+            }
+            None => return Ok(()),
         };
         let h = crate::global_time::History { prev: &prev, dts: &dts, residual };
         crate::global_time::add_1st_order_time_crs(&mut sys.matrix, mass, &mut sys.rhs, dt, scheme, n, &h)
@@ -1809,7 +1827,7 @@ impl<'a> SolverCtx<'a> {
     /// a component) fixes its nodes at those values, except where `<name>
     /// Condition` is negative. Refused: `<name> DOFs`, the passive
     /// variants, p elements and the solver's own n-t system.
-    fn body_force_dirichlet(&self) -> Result<Vec<(u32, f64)>, SolverError> {
+    pub fn body_force_dirichlet(&self) -> Result<Vec<(u32, f64)>, SolverError> {
         let Some(id) = self.sim.slots[self.slot].variable else { return Ok(Vec::new()) };
         let v = self.sim.vars.by_id(id);
         let names = self.sim.vars.component_names(id);

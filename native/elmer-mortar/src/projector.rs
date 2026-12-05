@@ -117,7 +117,15 @@ pub struct ProjectorEnv<'a> {
     /// another partition (`PartIndex /= myPE`); `None` serially or without
     /// halo elements.
     pub halo: Option<&'a [bool]>,
+    /// Where `RotationalInterfaceMeshes` puts what it adds to the
+    /// Simulation section (MortarUtils.F90:7546, 7619-7621): `Rotor Radius`
+    /// and, when not 1, `Rotor Periods` of the last rotational or
+    /// cylindrical interface. `None` drops them.
+    pub rotor: Option<&'a std::cell::Cell<Option<RotorKeys>>>,
 }
+
+/// `Rotor Radius` and (when not 1) `Rotor Periods`.
+pub type RotorKeys = (f64, Option<i32>);
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
 /// USolver )` of the Piola basis at a p-reference point: the edge basis
@@ -342,6 +350,9 @@ pub fn periodic_projector(
     if rotational || cylindrical {
         (radius, full_circle, periods) =
             crate::level::rotational_interface_meshes(&mut b1, &mut b2, bc, env.simulation, cylindrical, env.log)?;
+        if let Some(r) = env.rotor {
+            r.set(Some((radius, periods.filter(|&i| i != 1))));
+        }
     } else if radial {
         crate::level::radial_interface_meshes(&mut b1, &mut b2, env.log);
     } else if flat {

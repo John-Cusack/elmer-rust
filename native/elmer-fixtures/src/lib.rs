@@ -50,6 +50,7 @@ pub mod sun_angle;
 pub mod p2nd_derivatives;
 pub mod mesh_colour;
 pub mod curved_bndry_pfem;
+pub mod density_fun;
 pub mod edge_element_test;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;

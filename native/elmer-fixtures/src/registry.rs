@@ -260,6 +260,10 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // `mgdyn_bh_relfun/reluctivity.F90`: the reluctivity of its material's
     // `my h-b curve`, stored in the IP variable `nu`.
     ("mgdyn_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb),
+    // `CompressIdealGas2/DensityFun.F90`: the ideal gas density and its
+    // pressure derivative, with the material's reference state.
+    ("CompressIdealGas2", "DensityFun", "GasDensity", |_, s, m| crate::density_fun::gas_density(s, m)),
+    ("CompressIdealGas2", "DensityFun", "GasDrhodp", |_, s, m| crate::density_fun::gas_drhodp(s, m)),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
