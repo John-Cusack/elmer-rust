@@ -15,10 +15,12 @@
 #![allow(clippy::needless_range_loop)]
 
 mod checksum;
+mod flow_line;
 mod marching;
 mod partition;
 pub mod mesh_solve;
 pub mod motion;
+mod nonphysical;
 mod phase_change;
 mod transient_phase;
 mod project;
@@ -28,6 +30,7 @@ mod structured;
 mod util;
 
 pub use checksum::{checksum, pseudo_norm, MeshChecksum};
+pub use flow_line::{flow_line_defaults, PROCEDURE as STRUCTURED_FLOW_LINE};
 pub use marching::{marching_defaults, MarchingOde};
 pub use project::StructuredProjectToPlane;
 pub use rigid::RigidMeshMapper;
@@ -45,6 +48,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("MeshChecksum", "MeshChecksum", checksum::factory);
     registry.register("MarchingODESolver", "MarchingODESolver", marching::factory);
     registry.register("MeshSolve", "MeshSolver", mesh_solve::factory);
+    registry.register(nonphysical::PROCEDURE.0, nonphysical::PROCEDURE.1, nonphysical::factory);
+    registry.register(flow_line::PROCEDURE.0, flow_line::PROCEDURE.1, flow_line::factory);
     registry.register("PartitionMesh", "PartitionMeshSolver", partition::factory);
     registry.register("SteadyPhaseChange", "SteadyPhaseChange", phase_change::factory);
     registry.register(TRANSIENT_PHASE_CHANGE.0, TRANSIENT_PHASE_CHANGE.1, transient_phase::factory);
