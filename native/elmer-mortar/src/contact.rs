@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, LinearOperator, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_solver::{SolverCtx, SolverError, Variable};
 
@@ -683,11 +683,13 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             x[dofs * j..dofs * j + cdofs].copy_from_slice(&r[..cdofs]);
         }
     }
-    // CalculateContactLoad: A x - b of the assembled system.
+    // CalculateContactLoad: A x - b of the assembled system, the product
+    // CalculateLoads' MatrixVectorMultiply (SolveCore.F90:364-428), i.e.
+    // CRS_MatrixVectorMultiply for the system's `A % ndeg` (its dofs).
     let load = {
         let sys = ctx.system().ok_or_else(|| fatal("no assembled system"))?;
         let mut r = vec![0.0; sys.matrix.nrows];
-        sys.matrix.apply(&x[..sys.matrix.nrows], &mut r);
+        elmer_solver::crs_matrix_vector_multiply(&sys.matrix, dofs, &x[..sys.matrix.nrows], &mut r);
         for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
             *ri -= bi;
         }
