@@ -814,6 +814,21 @@ pub fn solve_complex_iterative(
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
+    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
+    let precond = complex_precond(p, prec_src, log)?;
+    solve_complex_iterative_with(p, op, &*precond, b, x, log, comm)
+}
+
+/// [`solve_complex_iterative`] with the preconditioner given.
+pub(crate) fn solve_complex_iterative_with(
+    p: &ParamMap,
+    op: &dyn elmer_core::LinearOperator<Complex64>,
+    precond: &dyn Preconditioner<Complex64>,
+    b: &[Complex64],
+    x: &mut [Complex64],
+    log: &dyn elmer_core::Logger,
+    comm: &dyn Communicator,
+) -> Result<elmer_core::SolveStats, SolverError> {
     complex_backward_error(p)?;
     let m = p
         .string("linear system iterative method")
@@ -836,9 +851,7 @@ pub fn solve_complex_iterative(
         }
         _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
     };
-    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
-    let precond = complex_precond(p, prec_src, log)?;
-    Ok(solver.solve(op, &*precond, b, x, comm)?)
+    Ok(solver.solve(op, precond, b, x, comm)?)
 }
 
 /// IterSolve.F90:894-923 for a complex system: the componentwise backward
