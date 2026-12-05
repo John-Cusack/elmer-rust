@@ -609,12 +609,14 @@ fn diffusive_flux(
 /// (SaveScalars.F90:2788): the normal component of `u * velocity` with the
 /// velocity of `Flow Solution` for a scalar field, of the field itself for
 /// a vector field, interpolated on the boundary element. Without
-/// `Coefficient` the coefficient is one.
+/// `Coefficient` the coefficient is one. `comps` is the field, or the
+/// component fields of a component variable (`LocalVectorSolution` rows;
+/// the missing rows are zero).
 fn convective_flux(
     ctx: &SolverCtx<'_>,
     e: ElemId,
     parent: ElemId,
-    v: &VarView<'_>,
+    comps: &[&VarView<'_>],
     velo: Option<&VarView<'_>>,
     basis: &[f64],
 ) -> Result<f64, SolverError> {
@@ -624,6 +626,7 @@ fn convective_flux(
     let interp = |view: &VarView<'_>, k: usize| -> f64 {
         el.nodes.iter().zip(basis).map(|(&n, b)| b * view.slot(n as usize).map_or(0.0, |s| view.at(s, k))).sum()
     };
+    let v = comps[0];
     let mut flow = [0.0; 3];
     match velo {
         Some(w) => {
@@ -639,6 +642,11 @@ fn convective_flux(
                         b * u * vel
                     })
                     .sum();
+            }
+        }
+        None if comps.len() > 1 || v.ncomp == 1 => {
+            for (f, c) in flow.iter_mut().zip(comps).take(dim) {
+                *f = interp(c, 0);
             }
         }
         None => {
@@ -660,10 +668,20 @@ fn convective_flux(
 
 /// `BoundaryIntegrals` for `boundary int`, `boundary int mean`, `area`,
 /// `diffusive flux` and `convective flux`; per boundary condition, 0-based.
+///
+/// `others` are the `Var2`, `Var3` of a component variable (`convective
+/// flux` of `<name>` given as `<name> 1`, `<name> 2`, ..; `view` is `<name>
+/// 1`). BoundaryIntegrals reads them only while `NoDofs` is still one: the
+/// first boundary element with a boundary condition, masked or not, reads
+/// every component and sets `NoDofs`; from then on `GetVectorLocalSolution`
+/// of the one-dof `<name> 1` leaves the other rows zero
+/// (SaveScalars.F90:2529-2552), so the later elements see `<name> 1` alone.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn boundary_integrals(
     ctx: &SolverCtx<'_>,
     fe: &Fe,
     view: Option<&VarView<'_>>,
+    others: &[VarView<'_>],
     oper: &str,
     mask_name: &str,
     passive: Option<usize>,
@@ -697,10 +715,14 @@ pub(crate) fn boundary_integrals(
         }
         _ => None,
     };
+    // NoDofs > 1 once a component variable's components have been read.
+    let mut components_read = false;
     let nb = ctx.mesh.n_bulk() as u32;
     for t in nb..nb + ctx.mesh.n_boundary() as u32 {
         let e = ElemId(t);
         let Some(bc_ix) = ctx.bc_id(e) else { continue };
+        let all_components = !others.is_empty() && !area_only && !components_read;
+        components_read |= all_components;
         let bc = &ctx.sim.model.boundary_conditions[bc_ix - 1];
         if !bc_is_active(bc, mask_name) {
             continue;
@@ -738,7 +760,17 @@ pub(crate) fn boundary_integrals(
                 None => ip.s,
                 Some(v) if parent.is_some() => {
                     let flux = if oper == "convective flux" {
-                        convective_flux(ctx, e, parent.unwrap(), v, velo.as_ref(), &ip.basis)?
+                        if others.is_empty() {
+                            convective_flux(ctx, e, parent.unwrap(), &[v], velo.as_ref(), &ip.basis)?
+                        } else {
+                            // NoDofs > 1: the components as a vector, of which
+                            // only the first is still read after one element.
+                            let mut comps = vec![v];
+                            if all_components {
+                                comps.extend(others.iter());
+                            }
+                            convective_flux(ctx, e, parent.unwrap(), &comps, None, &ip.basis)?
+                        }
                     } else {
                         diffusive_flux(ctx, fe, e, parent.unwrap(), v, &ip.basis, tensors.as_deref())?
                     };
