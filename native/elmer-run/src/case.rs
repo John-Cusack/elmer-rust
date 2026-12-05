@@ -988,6 +988,114 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     Ok(Some(extruded))
 }
 
+/// One rank's share of `MeshExtrudeSlices` (MeshExtrusion.F90:1122) in a
+/// `Single Mesh` job of `np` ranks: the element layers are divided evenly,
+/// rank `rank` extrudes layers `first_layer..first_layer + layers` of the
+/// division, and only the first rank has the bottom plane, only the last
+/// the top. The mesh is that of the serial extrusion (bulk elements layer
+/// by layer, the side boundaries, the planes) with tags that are body and
+/// BC indices.
+pub struct ExtrudedSlice {
+    pub mesh: LevelsMesh,
+    pub first_layer: usize,
+    pub layers: usize,
+    /// Nodes and bulk elements of the extruded 2D mesh.
+    pub base_nodes: usize,
+    pub base_bulk: usize,
+}
+
+/// [`ExtrudedSlice`] of `mesh` for rank `rank` of `np`. Refused alongside:
+/// `Extruded Mesh Slices Separate`, `Extruded BCs Internal`, `Parallel
+/// Mesh Modulo`, `Coordinate Scaling`, the mesh transformations that
+/// come before the extrusion (discontinuous boundaries, `Mesh Levels`,
+/// `Follow * Boundary`), radiation, `Extruded Mesh Name` and `Extruded
+/// Child BC Zero`. Sets every body's `Extruded Child BCs`.
+pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: usize) -> Result<ExtrudedSlice, SolverError> {
+    const CALLER: &str = "MeshExtrudeSlices";
+    let sim = &model.simulation;
+    for k in ["extruded mesh slices separate", "extruded bcs internal"] {
+        if sim.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
+        }
+    }
+    for k in ["parallel mesh modulo", "coordinate scaling", "extruded mesh name"] {
+        if sim.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
+        }
+    }
+    if sim.integer("mesh levels").unwrap_or(1) > 1
+        || crate::follow::any_follow(&model.boundary_conditions)
+        || model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true))
+    {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices of a transformed mesh in parallel".into()));
+    }
+    // `SetDirichletBoundaries` zeroing the planes (BoundaryConditionUtils.F90:663-700).
+    if model.solvers.iter().any(|p| p.logical("extruded child bc zero") == Some(true)) {
+        return Err(SolverError::Unsupported("Extruded Child BC Zero".into()));
+    }
+    // The boundary elements of the slices have no `GElementIndex`, by which
+    // the radiation solvers order them.
+    if model.boundary_conditions.iter().any(|bc| bc.get("radiation").is_some()) {
+        return Err(SolverError::Unsupported("radiation on Extruded Mesh Slices in parallel".into()));
+    }
+    let err = |e: MeshLevelsError| match e {
+        MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
+        MeshLevelsError::Invalid(m) => SolverError::fatal(CALLER, m),
+    };
+    let mut density = |t: f64| mesh_density(&model.simulation, t);
+    let Some(mut opts) = ExtrudeOptions::from_params(&model.simulation, mesh.dim(), Some(&mut density)).map_err(err)? else {
+        return Err(SolverError::fatal(CALLER, "no Extruded Mesh keywords"));
+    };
+    // Each rank its own share of the division (nParExt = #np, nParMesh = 1).
+    let total = opts.layers();
+    if total % np != 0 {
+        return Err(SolverError::fatal(CALLER, format!("Number of element layers {total} not divisible by {np}")));
+    }
+    let layers = total / np;
+    if layers < 2 {
+        return Err(SolverError::fatal(CALLER, "At least two element layers needed in each partition!"));
+    }
+    let first_layer = rank * layers;
+    opts.w = opts.w[first_layer..=first_layer + layers].to_vec();
+    opts.bc_layers = vec![0, layers];
+    let mut out = extrude(&MappedTags::new(mesh, model), &opts).map_err(err)?;
+    // The bottom plane on the first rank, the top on the last: the planes
+    // are the last two blocks of one element per base bulk element.
+    let nb = mesh.n_bulk();
+    let len = out.elements.len();
+    // `Extruded Child BCs` (MeshExtrusion.F90:1504-1579, 1628-1658): each
+    // body's bottom and top plane BCs, -1 for a body without elements; the
+    // MAX over the ranks is what every rank's base mesh gives.
+    let max_body = out.elements[..nb].iter().map(|e| e.tag).max().unwrap_or(0).max(0) as usize;
+    if model.bodies.len() > max_body {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices with a Body past the mesh's largest body index".into()));
+    }
+    let mut child = vec![-1; 2 * max_body];
+    for (i, el) in out.elements[..nb].iter().enumerate() {
+        if el.tag > 0 {
+            let b = el.tag as usize - 1;
+            child[2 * b] = out.elements[len - 2 * nb + i].tag;
+            child[2 * b + 1] = out.elements[len - nb + i].tag;
+        }
+    }
+    for (b, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Extruded Child BCs", Value::Integer(child[2 * b..2 * b + 2].to_vec()));
+    }
+    if rank + 1 < np {
+        out.elements.truncate(len - nb);
+    }
+    if rank > 0 {
+        out.elements.drain(len - 2 * nb..len - nb);
+    }
+    for (i, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Target Bodies", Value::Integer(vec![i as i32 + 1]));
+    }
+    for (i, bc) in model.boundary_conditions.iter_mut().enumerate() {
+        bc.insert("Target Boundaries", Value::Integer(vec![i as i32 + 1]));
+    }
+    Ok(ExtrudedSlice { mesh: out, first_layer, layers, base_nodes: mesh.n_nodes(), base_bulk: nb })
+}
+
 /// A geometric multigrid solver's mesh hierarchy: with `Linear System
 /// Solver = Multigrid` and `MG Equal Split`, `AddEquationBasics`
 /// (MainUtils.F90) splits the solver's mesh `MG Levels - 1` times and moves
