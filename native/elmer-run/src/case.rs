@@ -1081,7 +1081,16 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     let Some(opts) = ExtrudeOptions::from_params(&model.simulation, current.dim(), Some(&mut density)).map_err(err)? else {
         if model.simulation.logical("increase element order") == Some(true) {
             *discont_perm = None;
-            return Ok(Some(increase_element_order(current).map_err(ops_err)?));
+            let mut quadratic = increase_element_order(current).map_err(ops_err)?;
+            // The curved boundaries are followed again after
+            // IncreaseElementOrder (the call site is not staged; the
+            // golden log of CurvedBoundaryCylHquadratic shows the two BCs'
+            // `SetP: F` after it), so the midside nodes lie on them, with
+            // the fit kept in the BC.
+            if crate::follow::any_follow(&model.boundary_conditions) {
+                crate::follow::follow_curved_boundary(&mut quadratic, model)?;
+            }
+            return Ok(Some(quadratic));
         }
         return Ok(split);
     };
