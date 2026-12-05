@@ -57,6 +57,7 @@ pub mod edge_element_test;
 pub mod edge_element_solve;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
+pub mod four_heaters;
 pub mod hooks;
 pub mod hrot;
 pub mod l2nd_derivatives;
