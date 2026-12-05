@@ -165,12 +165,14 @@ impl SolverDofs for PSetup {
         self.mesh.elements.get(e.0 as usize).map_or(0, |el| el.bdofs)
     }
 
-    /// `ElementBasisDegree` (not staged; these degrees reproduce every
-    /// `PMGSolve` residual of pmultg and SD_pmultg): the nodal functions
-    /// are linear, the `k`-th function of an edge has degree `k + 1`, and
-    /// the quadrilateral's bubble `phi_i(u) phi_j(v)` (`QuadBubblePBasis`,
-    /// `i` outer) has degree `i + j - 2` in the full scheme and `i + j` in
-    /// the serendipity one. Other p element types are refused.
+    /// `ElementBasisDegree(Element, BasisDegree)` (ElementBasis.F90): a
+    /// nodal element's functions have the type's `BasisFunctionDegree`
+    /// (only the linear types, degree 1, are served); a p element's nodal
+    /// functions are linear, the `k`-th function of an edge has degree
+    /// `k + 1` (`DO k=1,Edge % BDOFs`), and the quadrilateral's bubbles
+    /// (`CASE(404)`) have degree `2+i+j` for `i,j = 0..p-2` in the full
+    /// scheme and `i+j` for `i = 2..p-2`, `j = 2..p-i` in the serendipity
+    /// one. Other p element types are refused.
     fn element_basis_degree(&self, e: ElemId) -> Result<Vec<u32>, String> {
         let mut slots = Vec::new();
         PSetup::element_slots(self, e, &mut slots);
@@ -179,6 +181,10 @@ impl SolverDofs for PSetup {
         let n = el.nodes.len();
         let mut deg = vec![1u32; n];
         if !PSetup::is_p_element(self, e) {
+            // BasisDegree(1:n) = Element % Type % BasisFunctionDegree.
+            if !matches!(el.code, 101 | 202 | 303 | 404 | 504 | 605 | 706 | 808) {
+                return Err(format!("ElementBasisDegree of the higher-order nodal element type {}", el.code));
+            }
             return if nd == n { Ok(deg) } else { Err(format!("element {} has {nd} dofs on {n} nodes", e.0)) };
         }
         let spec = self.layout().element_spec(e.0 as usize).map_err(|err| err.to_string())?;
@@ -195,8 +201,8 @@ impl SolverDofs for PSetup {
                     deg.extend((2..=p - i).map(|j| (i + j) as u32));
                 }
             } else {
-                for i in 2..=p {
-                    deg.extend((2..=p).map(|j| (i + j - 2) as u32));
+                for i in 0..=p - 2 {
+                    deg.extend((0..=p - 2).map(|j| (2 + i + j) as u32));
                 }
             }
         }
