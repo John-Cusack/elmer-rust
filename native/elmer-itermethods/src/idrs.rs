@@ -2,6 +2,7 @@
 //! (`IterativeMethods.F90:1590`) and `ComplexIDRS` (`:3118`). The real variant
 //! adds residual smoothing and the robust mode.
 
+use crate::output;
 use crate::config::{IterMethodsConfig, PseudoComplex, RobustConfig};
 use crate::ops::{axmy, axpy, check_dims, diverged, dot, nrm2, pcond, residual};
 use crate::rng;
@@ -65,6 +66,7 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
         }
         self.history.0.clear();
         let cplx = T::IS_COMPLEX;
+        let output_every = output::interval(cfg.output_interval, comm);
         let n = b.len();
         let tol = cfg.tolerance;
         let max_tol = cfg.divergence_limit;
@@ -139,6 +141,7 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
         let mut jj = 0usize;
 
         let mut best_norm = f64::MAX.sqrt();
+        let mut best_iter = 0usize;
         let mut bad_count = 0usize;
         let mut best_x = vec![T::zero(); if robust.is_some() { n } else { 0 }];
 
@@ -233,6 +236,10 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
                     stop_val(&self.stop, x, &r)
                 };
                 self.history.push(errorind);
+                // IterativeMethods.F90:1804-1806 (complex :3297-3300).
+                if output::due(iter, output_every) {
+                    output::emit(&format!("{}{}", output::format_i(iter, 8), output::format_e(errorind, 11, 4)));
+                }
                 conv = errorind < tol;
                 div = diverged(errorind, max_tol);
                 if conv || div || iter == max_rounds {
@@ -275,10 +282,15 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
                 stop_val(&self.stop, x, &r)
             };
             self.history.push(errorind);
+            // IterativeMethods.F90:1879-1882 (complex :3355-3358).
+            if output::due(iter, output_every) {
+                output::emit(&format!("{}{}", output::format_i(iter, 8), output::format_e(errorind, 11, 4)));
+            }
 
             if let Some(rb) = robust {
                 // Keep the best iterate so far (with a small margin).
                 if errorind < rb.step_size * best_norm {
+                    best_iter = iter;
                     best_norm = errorind;
                     best_x.copy_from_slice(if smoothing { &x_s } else { x });
                     bad_count = 0;
@@ -308,6 +320,21 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
             }
             if best_norm < errorind {
                 x.copy_from_slice(&best_x);
+            }
+        }
+        // IterativeMethods.F90:1915-1932; the complex routine has no final
+        // line.
+        if !cplx && output_every != usize::MAX {
+            if robust.is_some() {
+                output::emit(&format!(
+                    "Idrs robust: {}{}{}{}",
+                    output::format_i(iter, 8),
+                    output::format_e(best_norm, 11, 4),
+                    output::format_i(best_iter, 8),
+                    output::format_e(errorind, 11, 4)
+                ));
+            } else {
+                output::emit(&format!("Idrs: {}{}", output::format_i(iter, 8), output::format_e(errorind, 11, 4)));
             }
         }
         Ok(finish(iter, errorind, conv, div, None))
