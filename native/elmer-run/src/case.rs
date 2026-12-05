@@ -1423,6 +1423,10 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
         elmer_physics_magneto::direction::init_section(p);
     }
+    // Wsolve_Init0: the DG `W Potential` and `W Vector E`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::wsolve::is_section(p)) {
+        elmer_physics_magneto::wsolve::init_section(p);
+    }
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
         elmer_physics_magneto::bsolver::init_section(p);
     }

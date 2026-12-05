@@ -251,7 +251,7 @@ pub(crate) fn interp(basis: &[f64], v: &[f64]) -> f64 {
 /// Complex `nd x nd` matrix and vector into Elmer's interleaved real local
 /// system (`(2p, 2q) = re`, `(2p, 2q+1) = -im`, `(2p+1, 2q) = im`,
 /// `(2p+1, 2q+1) = re`).
-fn interleave(stiff: &[Complex64], force: &[Complex64], nd: usize, out: &mut LocalSystem) {
+pub(crate) fn interleave(stiff: &[Complex64], force: &[Complex64], nd: usize, out: &mut LocalSystem) {
     let n = 2 * nd;
     *out = LocalSystem::zeros(n);
     for p in 0..nd {

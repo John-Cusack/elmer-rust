@@ -42,7 +42,7 @@ pub struct HarmonicSolution {
 }
 
 /// `Variable = P[P re:1 P im:1]`: the two component names.
-fn components(sp: &ParamMap) -> Result<(String, String), MagnetoError> {
+pub(crate) fn components(sp: &ParamMap) -> Result<(String, String), MagnetoError> {
     let spec = sp.string("variable").unwrap_or("AV[AV re:1 AV im:1]");
     let (_, inner) = spec
         .split_once('[')
@@ -304,6 +304,7 @@ pub fn solve_harmonic_ext(
             current_im: inputs.current_im.get(e).and_then(|c| c.as_deref()),
             jfix_collect: fix.is_some(),
             jfix_pot: pot.as_ref().map(|(re, im)| (&re[..], &im[..])),
+            coil: None,
         };
         let h = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co, lam.as_ref(), &src)?;
         let (loc, damp, stiff_im) = (h.loc, h.damp, h.stiff_im);

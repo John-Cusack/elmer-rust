@@ -647,7 +647,7 @@ pub(crate) fn edge_info_cdim(
 
 /// `DefaultDirichletBCs` for `<var> {e}`: the slots of the boundary face's
 /// edges and face DOFs in the parent, all zero.
-fn edge_dirichlet(
+pub(crate) fn edge_dirichlet(
     ctx: &SolverCtx<'_>,
     var: &str,
     degree: u8,
