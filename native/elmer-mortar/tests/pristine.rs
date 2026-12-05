@@ -101,6 +101,7 @@ fn check_kind(name: &str, kind: Kind) {
             dim: mesh.dim(),
             perm: &perm.perm,
             n_rows: perm.n_dofs * dofs,
+            flip: None,
         };
         let cm = generate_constraint_matrix(&bcs, &projectors, &t, &NullLogger)
             .unwrap()

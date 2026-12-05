@@ -250,6 +250,12 @@ impl Solver for WhitneyAv {
         if transient && !self.harmonic {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
+        // `Apply Conforming BCs`: the conformed layout (mapped edge dofs
+        // share their partner's slot) is assembled by the framework too,
+        // DefaultUpdateEquations applying the flips.
+        if !self.harmonic && ctx.params().logical("apply conforming bcs") == Some(true) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the
