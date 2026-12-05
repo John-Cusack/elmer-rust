@@ -1,9 +1,10 @@
 //! Block solves of small coupled systems: correctness of the solution
 //! (residual of the monolithic system), the Jacobi/Gauss-Seidel difference,
 //! `Block Structure`, `Block Order`, the block Jacobi/Gauss-Seidel outer
-//! iteration, a system assembled per block, and the refusals.
+//! iteration, a system assembled per block, the refusals, and the in-place
+//! scaling round trip of a block solved on its own matrix.
 
-use elmer_block::{block_solve, block_solve_system, BlockError, BlockOptions, BlockSystem, ElmerInner};
+use elmer_block::{block_solve, block_solve_system, BlockError, BlockOptions, BlockSystem, ElmerInner, InnerSolver};
 use elmer_core::{CsrMatrix, LinearOperator, NullLogger, ParamMap, SerialComm, Value};
 
 /// A 1D chain of `nodes` nodes with `dofs` components: a Laplacian per
@@ -363,4 +364,46 @@ fn assembled_blocks_match_the_split_solve() {
         BlockSystem::from_blocks(2, vec![None, None, None, None]),
         Err(BlockError::Fatal { .. })
     ));
+}
+
+#[test]
+fn a_live_block_is_scaled_back_in_place() {
+    // SolveLinearSystem scales the block's own matrix and scales it back in
+    // place (MatrixScaling.F90:255, :737), which leaves some entries an ulp
+    // off; `solve` scales a copy and leaves its matrix as it was.
+    let mut a = coupled(9, 2);
+    for (k, v) in a.values.iter_mut().enumerate() {
+        *v *= 1.0 + 0.037 * (k % 7) as f64;
+    }
+    let b = rhs(a.nrows);
+    let p = params(&[
+        ("Linear System Solver", Value::Str("iterative".into())),
+        ("Linear System Iterative Method", Value::Str("bicgstab".into())),
+        ("Linear System Preconditioning", Value::Str("ilu0".into())),
+        ("Linear System Max Iterations", Value::Integer(vec![500])),
+        ("Linear System Convergence Tolerance", Value::real(1e-10)),
+    ]);
+    let shared = a.clone();
+    let mut x1 = vec![0.0; a.nrows];
+    ElmerInner::new(&NullLogger, &SerialComm, true)
+        .solve(0, &p, &shared, &b, &mut x1)
+        .unwrap();
+    assert_eq!(shared.values, a.values);
+
+    let mut live = a.clone();
+    let mut x2 = vec![0.0; a.nrows];
+    ElmerInner::new(&NullLogger, &SerialComm, true)
+        .solve_live(0, &p, &mut live, &b, &mut x2)
+        .unwrap();
+    assert_eq!(x1, x2);
+    let mut expect = a.clone();
+    let (mut bs, mut xs) = (b.clone(), vec![0.0; a.nrows]);
+    let opts = elmer_sparse::ScaleOptions {
+        rhs_scaling: true,
+        ..Default::default()
+    };
+    let scaling = elmer_sparse::scale_system(&mut expect, Some(&mut bs[..]), Some(&mut xs[..]), &opts);
+    scaling.unscale(&mut expect, Some(&mut bs[..]), Some(&mut xs[..]));
+    assert_eq!(live.values, expect.values);
+    assert_ne!(live.values, a.values, "the round trip leaves some entries an ulp off");
 }
