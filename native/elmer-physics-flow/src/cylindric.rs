@@ -4,17 +4,22 @@
 //! third component, four dofs per basis function (`u_r`, `u_z`, `u_phi`, p).
 //!
 //! Ported: the p-bubble formulation (`Stabilization Method = pbubbles` on
-//! p elements whose bubbles are condensed locally), Stokes and Navier-Stokes
-//! with Picard or Newton linearization, the `Gradp Discretization` variant,
-//! body forces; and [`ns_condensate`] (`NSCondensate`, MatrixAssembly.F90:777).
-//! The stabilized, legacy-bubble and P2/P1 formulations, compressible and
-//! pseudo-compressible models, porous drag, potential and Lorentz forces are
-//! refused by the solver.
+//! p elements whose bubbles are condensed locally), the stabilized one
+//! (`Stabilization Method = stabilized`: the `SU` / `SW` residual and
+//! weight terms, `Tau` and `Delta`, NavierStokesCylindrical.F90:229-552,
+//! 755-776, 852-858), Stokes and Navier-Stokes with Picard or Newton
+//! linearization, the `Gradp Discretization` variant, body forces, the
+//! Lorentz force (:340-374); and [`ns_condensate`] (`NSCondensate`,
+//! MatrixAssembly.F90:777). The legacy-bubble and P2/P1 formulations,
+//! compressible and pseudo-compressible models, porous drag and potential
+//! forces are refused by the solver.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, QuadPoint};
 use elmer_fe::{CoordinateKind, CoordinateSystem};
 
+use crate::bulk::StabParams;
 use crate::error::FlowError;
+use crate::lorentz::{lorentz_force, LorentzNodal};
 
 /// What `NavierStokesCylindricalCompose` reads for one element.
 pub struct CylindricBulkInput<'a> {
@@ -34,6 +39,11 @@ pub struct CylindricBulkInput<'a> {
     /// `Element % BDOFs`: the bubble functions after the `n` vertex ones
     /// (`PBubbles`, `NBasis = n + BDOFs`).
     pub bubbles: usize,
+    /// `Stabilization Method = stabilized`: the element's `hK` and
+    /// `StabilizationMK`; `None` for pbubbles.
+    pub stab: Option<StabParams>,
+    /// `MagneticForce`: the nodal data of `LorentzForce`.
+    pub lorentz: Option<LorentzNodal<'a>>,
 }
 
 /// The local stiffness matrix and force vector of one bulk element,
@@ -80,6 +90,17 @@ pub fn cylindric_bulk_local(
         s
     };
 
+    // dNodalBasisdx: dnodal[k][a] is the gradient of basis a at node k.
+    let mut dnodal = Vec::new();
+    if inp.stab.is_some() {
+        let def = elmer_fe::element_type(inp.etype.0).map_err(|e| FlowError::Unsupported(e.to_string()))?;
+        for k in 0..n {
+            let uvw = [def.node_u[k], def.node_v[k], def.node_w[k]];
+            basis.eval(inp.etype, inp.xyz, uvw, &mut be).map_err(FlowError::Basis)?;
+            dnodal.push(be.dbasis_dx[..n].to_vec());
+        }
+    }
+
     for qp in points {
         basis.eval(inp.etype, inp.xyz, qp.uvw, &mut be).map_err(FlowError::Basis)?;
         if be.basis.len() < nbasis {
@@ -109,11 +130,35 @@ pub fn cylindric_bulk_local(
                 }
             }
         }
+        let lrf = inp.lorentz.as_ref().map(|l| lorentz_force(l, &phi[..n], &dphi[..n], inp.xyz, true));
         let mut force = [0.0; 4];
         for (i, f) in force.iter_mut().enumerate() {
             *f = sum_n(&|k| inp.load[k][i] * phi[k]);
         }
+        if let Some(lrf) = lrf {
+            for i in 0..3 {
+                force[i] += lrf[i] / density;
+            }
+        }
         let viscosity = sum_n(&|k| inp.viscosity[k] * phi[k]);
+        let stab = inp.stab.map(|st| {
+            stabilization(&StabInput {
+                st,
+                n,
+                phi,
+                dphi,
+                dnodal: &dnodal,
+                viscosity_n: inp.viscosity,
+                viscosity,
+                density,
+                velo,
+                dvelodx,
+                metric,
+                ci: &ci,
+                convect: inp.convect,
+                newton: inp.newton,
+            })
+        });
 
         for p in 0..nbasis {
             for q in 0..nbasis {
@@ -177,6 +222,27 @@ pub fn cylindric_bulk_local(
                         a[3][0] += symb(1, 3, 3) * bq * base_p;
                     }
                 }
+                // Stabilization (:755-776); `Mass` only matters transient.
+                if let Some(st) = &stab {
+                    let (tau, delta) = (st.tau, st.delta);
+                    for i in 1..=3 {
+                        for j in 1..=4 {
+                            for k in 1..=4 {
+                                a[j - 1][k - 1] += tau * st.su[q][i - 1][k - 1] * st.sw[p][i - 1][j - 1];
+                            }
+                        }
+                        for j in 1..=3 {
+                            a[j - 1][i - 1] += delta * dq[i - 1] * metric[j - 1] * dp[j - 1];
+                            for l in [1, 3] {
+                                a[l - 1][i - 1] -= delta * dq[i - 1] * metric[j - 1] * symb(j, j, l) * bp;
+                                a[j - 1][l - 1] += delta * symb(l, i, i) * bq * metric[j - 1] * dp[j - 1];
+                                for m in [1, 3] {
+                                    a[m - 1][l - 1] -= delta * symb(l, i, i) * bq * metric[j - 1] * symb(j, j, m) * bp;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (i, row) in a.iter().enumerate() {
                     for (j, &v) in row.iter().enumerate() {
                         out.stiff[(C * p + i) * nd + C * q + j] += s * v;
@@ -199,9 +265,30 @@ pub fn cylindric_bulk_local(
             force[2] += symb(3, 1, 3) * uvelo[0] * uvelo[2];
             force[2] += symb(1, 3, 3) * uvelo[2] * uvelo[0];
         }
-        for p in 0..nbasis {
-            for (i, &f) in force.iter().enumerate() {
-                out.force[C * p + i] += s * (density * f * phi[p]);
+        match &stab {
+            None => {
+                for p in 0..nbasis {
+                    for (i, &f) in force.iter().enumerate() {
+                        out.force[C * p + i] += s * (density * f * phi[p]);
+                    }
+                }
+            }
+            Some(st) => {
+                // :846-866.
+                for p in 0..nbasis {
+                    let mut load = [0.0; 4];
+                    for (l, &f) in load.iter_mut().zip(&force) {
+                        *l += density * f * phi[p];
+                    }
+                    for i in 0..3 {
+                        for (j, l) in load.iter_mut().enumerate() {
+                            *l += st.tau * density * force[i] * st.sw[p][i][j];
+                        }
+                    }
+                    for (i, &l) in load.iter().enumerate() {
+                        out.force[C * p + i] += s * l;
+                    }
+                }
             }
         }
     }
@@ -217,6 +304,157 @@ pub fn cylindric_bulk_local(
         out.stiff[k * nd + k] = 1.0;
     }
     Ok(())
+}
+
+/// What the stabilization parameters and `SU` / `SW` take at one point.
+struct StabInput<'a> {
+    st: StabParams,
+    n: usize,
+    phi: &'a [f64],
+    dphi: &'a [[f64; 3]],
+    dnodal: &'a [Vec<[f64; 3]>],
+    viscosity_n: &'a [f64],
+    viscosity: f64,
+    density: f64,
+    velo: [f64; 3],
+    dvelodx: [[f64; 3]; 3],
+    metric: [f64; 3],
+    ci: &'a elmer_fe::CoordinateInfo,
+    convect: bool,
+    newton: bool,
+}
+
+/// `Tau`, `Delta`, `SU(p,i,j)` and `SW(p,i,j)` (0-based) at one point.
+struct Stab {
+    tau: f64,
+    delta: f64,
+    su: Vec<[[f64; 4]; 4]>,
+    sw: Vec<[[f64; 4]; 4]>,
+}
+
+/// NavierStokesCylindrical.F90:399-552 with `DIM = 3` and cylindric
+/// symmetry; the Fortran's 1-based indices are kept in the loops.
+fn stabilization(inp: &StabInput<'_>) -> Stab {
+    let StabInput { st, n, phi, dphi, dnodal, viscosity, density, velo, dvelodx, metric, ci, convect, newton, .. } = *inp;
+    let (hk, mk) = (st.hk, st.mk);
+    let symb = |i: usize, j: usize, k: usize| ci.symbols[i - 1][j - 1][k - 1];
+    let dsymb = |i: usize, j: usize, k: usize, l: usize| ci.dsymbols[i - 1][j - 1][k - 1][l - 1];
+    let mut dvisc = [0.0; 3];
+    for (i, d) in dvisc.iter_mut().enumerate() {
+        *d = (0..n).fold(0.0, |acc, k| acc + inp.viscosity_n[k] * dphi[k][i]);
+    }
+    let (tau, delta);
+    if convect {
+        let mut vnorm = 0.0;
+        for i in 0..3 {
+            vnorm += velo[i] * velo[i] / metric[i];
+        }
+        let vnorm = f64::max(vnorm.sqrt(), 1.0e-12);
+        let re = f64::min(1.0, density * mk * hk * vnorm / (4.0 * viscosity));
+        tau = if vnorm != 0.0 { hk * re / (2.0 * density * vnorm) } else { 0.0 };
+        delta = density * 1.0 * re * hk * vnorm;
+    } else {
+        delta = 0.0;
+        tau = mk * (hk * hk) / (8.0 * viscosity);
+    }
+    // SUM(dNodalBasisdx(p,1:n,j) * dBasisdx(1:n,i)).
+    let nd = |p: usize, j: usize, i: usize| (0..n).fold(0.0, |acc, k| acc + dnodal[k][p][j - 1] * dphi[k][i - 1]);
+    let m = |i: usize| metric[i - 1];
+    let dv = |i: usize| dvisc[i - 1];
+    let mu = viscosity;
+    let mut su = vec![[[0.0; 4]; 4]; n];
+    let mut sw = vec![[[0.0; 4]; 4]; n];
+    for p in 0..n {
+        let b = phi[p];
+        let db = |i: usize| dphi[p][i - 1];
+        let u = &mut su[p];
+        for i in 1..=3 {
+            u[i - 1][3] += m(i) * db(i);
+            if convect {
+                for j in 1..=3 {
+                    u[i - 1][i - 1] += density * db(j) * velo[j - 1];
+                    if newton {
+                        u[i - 1][j - 1] += density * dvelodx[i - 1][j - 1] * b;
+                    }
+                    for k in [1, 3] {
+                        u[i - 1][k - 1] += density * symb(k, j, i) * b * velo[j - 1];
+                        if newton {
+                            u[i - 1][j - 1] += density * symb(k, j, i) * velo[k - 1] * b;
+                        }
+                    }
+                }
+            }
+            for j in 1..=3 {
+                u[i - 1][i - 1] -= dv(j) * m(j) * db(j);
+                u[i - 1][j - 1] -= dv(j) * m(i) * db(i);
+                u[i - 1][i - 1] -= mu * m(j) * nd(p, j, j);
+                u[i - 1][j - 1] -= mu * m(i) * nd(p, j, i);
+            }
+            for j in [1, 3] {
+                for l in [1, 3] {
+                    u[i - 1][i - 1] += mu * m(j) * symb(j, j, l) * db(l);
+                    u[i - 1][l - 1] -= mu * m(j) * symb(l, j, i) * db(j);
+                    u[i - 1][l - 1] -= mu * m(j) * symb(l, j, i) * db(j);
+                    u[i - 1][l - 1] -= mu * m(j) * dsymb(l, j, i, j) * b;
+                    u[i - 1][j - 1] += mu * m(i) * symb(j, i, l) * db(l);
+                    u[i - 1][l - 1] -= mu * m(i) * symb(l, j, j) * db(i);
+                    u[i - 1][l - 1] -= mu * m(i) * symb(l, i, j) * db(j);
+                    u[i - 1][l - 1] -= mu * m(i) * dsymb(l, j, j, i) * b;
+                    for mm in [1, 3] {
+                        u[i - 1][l - 1] -= mu * m(j) * symb(j, mm, i) * symb(l, j, mm) * b;
+                        u[i - 1][l - 1] += mu * m(j) * symb(j, j, mm) * symb(l, mm, i) * b;
+                        u[i - 1][l - 1] -= mu * m(i) * symb(mm, i, j) * symb(l, j, mm) * b;
+                        u[i - 1][l - 1] += mu * m(i) * symb(j, i, mm) * symb(l, mm, j) * b;
+                    }
+                }
+                for l in [1, 3] {
+                    u[i - 1][l - 1] -= dv(j) * (m(j) * b * symb(j, l, i) + m(i) * b * symb(i, l, j));
+                }
+            }
+        }
+        let w = &mut sw[p];
+        for i in 1..=3 {
+            if convect {
+                w[i - 1][3] += density * db(i);
+                for j in 1..=3 {
+                    w[i - 1][i - 1] += density * db(j) * velo[j - 1];
+                    for k in [1, 3] {
+                        w[i - 1][k - 1] -= density * symb(i, j, k) * b * velo[j - 1];
+                    }
+                }
+            } else {
+                w[i - 1][3] += db(i);
+            }
+            for j in 1..=3 {
+                w[i - 1][i - 1] += dv(j) * m(j) * db(j);
+                w[i - 1][j - 1] += dv(j) * m(j) * db(i);
+                w[i - 1][i - 1] -= mu * m(j) * nd(p, j, j);
+                w[i - 1][j - 1] -= mu * m(j) * nd(p, j, i);
+            }
+            for j in [1, 3] {
+                for l in [1, 3] {
+                    w[i - 1][i - 1] -= mu * m(j) * symb(j, j, l) * db(l);
+                    w[i - 1][l - 1] -= mu * m(j) * symb(i, j, l) * db(j);
+                    w[i - 1][l - 1] -= mu * m(j) * symb(i, j, l) * db(j);
+                    w[i - 1][l - 1] -= mu * m(j) * dsymb(i, j, l, j) * b;
+                    w[i - 1][j - 1] -= mu * m(j) * symb(i, j, l) * db(l);
+                    w[i - 1][l - 1] -= mu * m(j) * symb(i, j, l) * db(j);
+                    w[i - 1][l - 1] -= mu * m(j) * symb(j, j, l) * db(i);
+                    w[i - 1][l - 1] -= mu * m(j) * dsymb(i, j, l, j) * b;
+                    for mm in [1, 3] {
+                        w[i - 1][l - 1] += mu * m(j) * symb(i, j, mm) * symb(mm, j, l) * b;
+                        w[i - 1][l - 1] += mu * m(j) * symb(j, j, mm) * symb(mm, i, l) * b;
+                        w[i - 1][l - 1] += mu * m(j) * symb(j, j, mm) * symb(mm, i, l) * b;
+                        w[i - 1][l - 1] += mu * m(j) * symb(i, j, mm) * symb(mm, j, l) * b;
+                    }
+                }
+                for l in [1, 3] {
+                    w[i - 1][l - 1] += dv(j) * (m(j) * b * symb(i, j, l) + m(i) * b * symb(j, i, l));
+                }
+            }
+        }
+    }
+    Stab { tau, delta, su, sw }
 }
 
 /// `NSCondensate( N, Nb, dim, K, F )`: eliminates the `dim` velocity dofs of
