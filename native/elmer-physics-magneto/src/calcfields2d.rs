@@ -676,8 +676,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
     let mut omega = 0.0;
     let mut status = MetricStatus::default();
-    // `dt` of a transient run, for `PSOL = (SOL - SOL(Tstep=-1)) / dt`.
-    let dt = if transient {
+    // `dt` of a transient Piola run, for `PSOL = (SOL - SOL(Tstep=-1)) / dt`.
+    let piola_dt = if transient {
         Some(ctx.scalar("timestep size").ok_or_else(|| SolverError::fatal(CALLER, "a transient run without a timestep size"))?)
     } else {
         None
@@ -811,7 +811,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         let (ips, np) = match &edge {
             None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
             Some(EdgeTarget::Whitney(case, lay)) => edge_points(ctx, pvar, vdofs, case, lay, e, omega, &mut status)?,
-            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, dt)?,
+            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
         for (j, ip) in ips.iter().enumerate() {
             let (s, basis, b, ev, vp_ip) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp);
