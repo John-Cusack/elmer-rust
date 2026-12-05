@@ -740,6 +740,16 @@ impl Projector {
         } else {
             ctx.params().clone()
         };
+        // In a partitioned run the projector's `PSolver % Matrix` is a
+        // nodal matrix of the solver's mesh (`CreateMatrix`, Stress.F90:2458)
+        // solved in parallel by DefaultSolve: its rows take the nodes' global
+        // numbers through the displacement's permutation, one dof each. A p
+        // element layout is not numbered this way; its solve stays refused.
+        if ctx.solver_dofs().is_none() {
+            if let (Some(b), Some(perm)) = (ctx.sim.backends.assembly.as_ref(), ctx.primary().and_then(|f| f.perm)) {
+                b.register_other(&elmer_solver::Perm { perm: perm.to_vec(), n_slots: a.nrows }, 1, &a);
+            }
+        }
         Ok(match ctx.sim.backends.linear.select_for(&params, &a, ctx.log)? {
             elmer_solver::backend::LinearSolverChoice::Direct(mut d) => {
                 d.factor(&a).map_err(|e| elmer_solver::SolverError::fatal("NodalProjectorSolve", e.to_string()))?;

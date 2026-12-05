@@ -940,18 +940,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             x[dofs * j..dofs * j + cdofs].copy_from_slice(&r[..cdofs]);
         }
     }
-    // CalculateContactLoad: A x - b of the assembled system, the product
-    // CalculateLoads' MatrixVectorMultiply (SolveCore.F90:364-428), i.e.
-    // CRS_MatrixVectorMultiply for the system's `A % ndeg` (its dofs).
-    let load = {
-        let sys = ctx.system().ok_or_else(|| fatal("no assembled system"))?;
-        let mut r = vec![0.0; sys.matrix.nrows];
-        elmer_solver::crs_matrix_vector_multiply(&sys.matrix, dofs, &x[..sys.matrix.nrows], &mut r);
-        for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
-            *ri -= bi;
-        }
-        r
-    };
+    // CalculateContactLoad: CalculateLoads' A x - b of the assembled system,
+    // in parallel summed to every copy of a shared dof.
+    let load = ctx.system_loads(&x)?.ok_or_else(|| fatal("no assembled system"))?;
     if let Some(v) = ctx.sim.vars.get_mut(&format!("{name} contact load")) {
         let m = v.values.len().min(load.len());
         v.values[..m].copy_from_slice(&load[..m]);
