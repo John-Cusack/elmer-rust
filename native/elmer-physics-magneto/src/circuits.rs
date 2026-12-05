@@ -23,9 +23,13 @@
 //! Refused: 3D harmonic stranded coils, electrodynamics (time order
 //! 2), rotating machines, skin (`Layer Electric Conductivity`) boundaries,
 //! components on boundary elements, eigen analysis, `Export Circuit
-//! Variables`, `EEC Frequency`, `Save Circuit Matrix`, parallel runs,
-//! periodic meshes and rebuilding the model when the FEM system changes
-//! size.
+//! Variables`, `EEC Frequency`, `Save Circuit Matrix`, periodic meshes and
+//! rebuilding the model when the FEM system changes size. In a partitioned
+//! run, 2D harmonic circuits only: the owner of each circuit row
+//! (`SetCircuitsParallelInfo`) assembles its basic and component
+//! equations, every partition its elements' couplings, and the element
+//! integrals (areas, resistance, conductance) are summed over the
+//! partitions; transient and 3D circuits and halo elements are refused.
 
 use std::collections::BTreeSet;
 
@@ -412,6 +416,10 @@ fn set_boundary_areas(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     for t in nb..nb + nbnd {
         nbc = nbc.max(ctx.mesh.element(ElemId(t as u32)).tag.max(0) as usize);
     }
+    // `ParallelReduction(nBC, 2)` (CircuitUtils.F90:1755).
+    let mut g = [nbc as f64];
+    ctx.comm.max_f64(&mut g);
+    let nbc = g[0] as usize;
     let mut areas = vec![0.0; nbc];
     for t in nb..nb + nbnd {
         let e = ElemId(t as u32);
@@ -422,6 +430,11 @@ fn set_boundary_areas(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         if id > 0 {
             areas[id as usize - 1] += element_area(ctx, e)?;
         }
+    }
+    // Partial sums over the partition's elements (CircuitUtils.F90:1783-
+    // 1787, `CircuitsPartitionedMesh`).
+    if ctx.comm.size() > 1 {
+        ctx.comm.sum_f64(&mut areas);
     }
     for bc in ctx.sim.model.boundary_conditions.iter_mut() {
         let id = bc.integer("boundary id").unwrap_or(0);
@@ -489,12 +502,12 @@ fn component_id_of(name: &str) -> Result<usize, SolverError> {
 }
 
 /// `AddVariableToCircuit` (CircuitUtils.F90:2138).
-fn add_variable_to_circuit(circuit: &mut Circuit, v: usize, tot_n: &mut usize) -> Result<(), SolverError> {
+fn add_variable_to_circuit(circuit: &mut Circuit, v: usize, tot_n: &mut usize, k: usize, npes: usize) -> Result<(), SolverError> {
     let harmonic = circuit.harmonic;
     let cv = &mut circuit.variables[v];
-    // Partition 0 for the first circuit, the last for the others: 0 in a
-    // serial run.
-    cv.owner = 0;
+    // Partition 0 for the first circuit, the last for the others
+    // (CircuitUtils.F90:2167-2171): 0 in a serial run.
+    cv.owner = if k == 1 { 0 } else { npes as i32 - 1 };
     if circuit.use_perm {
         let id = *circuit
             .perm
@@ -524,11 +537,24 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
     } else {
         ctx.info(caller, "Initializing electric circuits for transient simulation", 6);
     }
-    if ctx.comm.size() > 1 {
-        return Err(unsupported("parallel circuits"));
-    }
-    ctx.info(caller, "Assuming serial electric circuits", 12);
+    // `Solver % Parallel`: a partitioned run (a `Single Mesh` run reaches
+    // here with a serial communicator).
+    let parallel = ctx.comm.size() > 1;
     let dim = ctx.mesh.dim();
+    if parallel {
+        if !harmonic {
+            return Err(unsupported("transient circuits in parallel"));
+        }
+        if dim != 2 {
+            return Err(unsupported(format!("circuits on a {dim}D mesh in parallel")));
+        }
+        if ctx.sim.halo_elements().is_some() {
+            return Err(unsupported("circuits with halo elements in parallel"));
+        }
+        ctx.info(caller, "Assuming parallel electric circuits", 12);
+    } else {
+        ctx.info(caller, "Assuming serial electric circuits", 12);
+    }
     if dim != 2 && dim != 3 {
         return Err(unsupported(format!("circuits on a {dim}D mesh")));
     }
@@ -604,7 +630,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
         solver_id: sid,
         asolver_id: Some(a + 1),
         harmonic,
-        parallel: false,
+        parallel,
         mult_name,
         matc_prefix: prefix.clone(),
         ..Default::default()
@@ -618,6 +644,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
             source: vec![String::new(); n],
             perm: vec![0; n],
             harmonic,
+            parallel,
             a: vec![0.0; n * n],
             b: vec![0.0; n * n],
             mre: vec![0.0; n * n],
@@ -644,7 +671,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), Solv
         add_component_values_to_lists(ctx, &c)?;
         for i in 0..n {
             if !(c.variables[i].is_ivar || c.variables[i].is_vvar) {
-                add_variable_to_circuit(&mut c, i, &mut tot_n)?;
+                add_variable_to_circuit(&mut c, i, &mut tot_n, p, ctx.comm.size())?;
             }
         }
         // ReadCoefficientMatrices.
@@ -828,8 +855,8 @@ fn read_components(ctx: &mut SolverCtx<'_>, c: &mut Circuit, p: usize, tot_n: &m
         c.variables[iv].pdofs = ipdofs;
         c.variables[vv].dofs = vdofs;
         c.variables[vv].pdofs = vpdofs;
-        add_variable_to_circuit(c, iv, tot_n)?;
-        add_variable_to_circuit(c, vv, tot_n)?;
+        add_variable_to_circuit(c, iv, tot_n, p, ctx.comm.size())?;
+        add_variable_to_circuit(c, vv, tot_n, p, ctx.comm.size())?;
     }
     Ok(())
 }
@@ -866,6 +893,12 @@ fn electrode_area(ctx: &mut SolverCtx<'_>, cp: &ParamMap, comp: &Component, k: u
         if el_assoc_to_comp(ctx, e, comp) {
             area += element_area(ctx, e)?;
         }
+    }
+    // `ParallelReduction(Comp % ElArea)` (CircuitUtils.F90:2026-2028).
+    if ctx.comm.size() > 1 {
+        let mut a = [area];
+        ctx.comm.sum_f64(&mut a);
+        area = a[0];
     }
     if let Some(p) = ctx.sim.model.components.get_mut(comp.component_id - 1) {
         p.insert("Electrode Area", Value::real(area));
@@ -1030,7 +1063,14 @@ fn circuits_summary(ctx: &SolverCtx<'_>, model: &CircuitModel) {
         ctx.info(CALLER, &hdr, 5);
         for comp in &c.components {
             let ctype = if comp.coil_type.is_empty() { &comp.component_type } else { &comp.coil_type };
-            let (n_elem, n_bc) = (comp.elem_idx.len(), comp.bc_elem_idx.len());
+            let (mut n_elem, mut n_bc) = (comp.elem_idx.len(), comp.bc_elem_idx.len());
+            // Partial counts on a partitioned mesh (CircuitUtils.F90:2964-
+            // 2968); the 3D support count is not reached in parallel.
+            if ctx.comm.size() > 1 {
+                let mut v = [n_elem as f64, n_bc as f64];
+                ctx.comm.sum_f64(&mut v);
+                (n_elem, n_bc) = (v[0].round() as usize, v[1].round() as usize);
+            }
             let cp = ctx.sim.model.components.get(comp.component_id - 1);
             let cres = if cp.is_some_and(|p| p.get("resistance").is_some()) {
                 "keyword"
@@ -1203,8 +1243,14 @@ fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Resul
     // AddIndex and ReIndex.
     let add_index = |j: usize| if harm { 2 * j } else { j };
     let re_index = |j: usize| if harm { 2 * j - 1 } else { j };
+    let me = ctx.comm.rank() as i32;
     for c in &model.circuits {
         for (i, cv) in c.variables.iter().enumerate() {
+            // Only the owner holds a basic circuit row in parallel
+            // (CreateBasicCircuitEquations, CircuitUtils.F90:3316-3318).
+            if model.parallel && cv.owner != me {
+                continue;
+            }
             let row = cv.value_id + nm;
             for (j, cw) in c.variables.iter().enumerate() {
                 if c.a[i * c.n + j] != 0.0 || c.b[i * c.n + j] != 0.0 {
@@ -1372,7 +1418,12 @@ fn add_basic_circuit_equations(
     let params = ctx.params();
     let bf = ctx.sim.model.body_forces.first();
     let im = Complex64::new(0.0, 1.0);
+    let me = ctx.comm.rank() as i32;
     for i in 0..c.n {
+        // CircuitsAndDynamics.F90:1553-1555.
+        if c.parallel && c.variables[i].owner != me {
+            continue;
+        }
         let row = c.variables[i].value_id + nm;
         let src = c.source[i].trim().to_string();
         if !src.is_empty() {
@@ -1452,13 +1503,19 @@ fn add_component_equations_and_couplings(
                 None => comp.use_coil_resistance = false,
             }
         }
+        // The component's own equation on the owner of its voltage only
+        // (CircuitsAndDynamics.F90:1654).
+        let owns = !c.parallel || cvar.owner == ctx.comm.rank() as i32;
         if comp.component_type == "resistor" {
-            ctx.info(CALLER, &format!("Writing resistor equation, component {}", k + 1), 7);
-            cm.add_cmplx(vvar, ivar, comp.resistance, 0.0)?;
-            cm.add_cmplx(vvar, vvar, -1.0, 0.0)?;
+            if owns {
+                ctx.info(CALLER, &format!("Writing resistor equation, component {}", k + 1), 7);
+                cm.add_cmplx(vvar, ivar, comp.resistance, 0.0)?;
+                cm.add_cmplx(vvar, vvar, -1.0, 0.0)?;
+            }
             continue;
         }
         match comp.coil_type.as_str() {
+            _ if !owns => {}
             "stranded" => {
                 if comp.use_coil_resistance {
                     ctx.info(CALLER, &format!("Using coil resistance for component {}", k + 1), 7);
@@ -1501,6 +1558,19 @@ fn add_component_equations_and_couplings(
             add_component_element_contributions(ctx, e, &mut comp, &c.variables, nm, perm, omega, cm)?;
         }
         c.components[k] = comp;
+    }
+    // An integrated resistance and the conductance are partial sums on a
+    // partitioned mesh; a `Resistance` keyword is the whole value
+    // (CircuitsAndDynamics.F90:1730-1745).
+    if ctx.comm.size() > 1 {
+        let mut v: Vec<f64> = c.components.iter().flat_map(|comp| [comp.resistance, comp.conductance]).collect();
+        ctx.comm.sum_f64(&mut v);
+        for (comp, rc) in c.components.iter_mut().zip(v.chunks(2)) {
+            if !comp.use_coil_resistance {
+                comp.resistance = rc[0];
+            }
+            comp.conductance = rc[1];
+        }
     }
     Ok(())
 }
@@ -2152,6 +2222,42 @@ fn check_stale(ctx: &SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     Ok(())
 }
 
+/// `SetCircuitsParallelInfo` (CircuitUtils.F90:3037), harmonic: the
+/// owner of each circuit row, the `Owner` of its variable (`RowOwner` of
+/// the rows `ValueId + AddIndex(j-1)` and `+ AddImIndex(j-1)`). Every
+/// partition is a neighbour of every circuit row, the owner first, which
+/// the partitioned solve takes as every rank holding a copy.
+fn set_circuits_parallel_info(ctx: &SolverCtx<'_>, model: &CircuitModel) -> Result<Vec<usize>, SolverError> {
+    let np = ctx.comm.size();
+    let owner = circuit_row_owners(model, np)?;
+    if ctx.comm.rank() == 0 {
+        for i in 0..np {
+            ctx.info("SetCircuitsParallelInfo", &format!("owners: {} {}", i + 1, owner.iter().filter(|&&o| o == i).count()), 9);
+        }
+    }
+    Ok(owner)
+}
+
+/// `CM % RowOwner` of the circuit rows (see [`set_circuits_parallel_info`]).
+fn circuit_row_owners(model: &CircuitModel, np: usize) -> Result<Vec<usize>, SolverError> {
+    const CALLER: &str = "SetCircuitsParallelInfo";
+    let mut owner: Vec<Option<usize>> = vec![None; model.circuit_tot_n];
+    for c in &model.circuits {
+        for cv in &c.variables {
+            let o = usize::try_from(cv.owner).ok().filter(|&o| o < np).ok_or_else(|| SolverError::fatal(CALLER, "circuit variable owner out of range"))?;
+            for j in 0..cv.dofs {
+                for r in [cv.value_id - 1 + 2 * j, cv.value_id + 2 * j] {
+                    *owner.get_mut(r).ok_or_else(|| SolverError::fatal(CALLER, "circuit row out of range"))? = Some(o);
+                }
+            }
+        }
+    }
+    owner
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| unsupported("circuit rows without a circuit variable in parallel"))
+}
+
 /// `CircuitsAndDynamicsHarmonic`.
 pub struct CircuitsHarmonic;
 
@@ -2190,7 +2296,11 @@ impl Solver for CircuitsHarmonic {
                 add_basic_circuit_equations(ctx, c, nm, omega, &mut cm)?;
                 add_component_equations_and_couplings(ctx, c, nm, &perm, omega, &mut cm)?;
             }
-            ctx.sim.slots[a_ix].add_matrix = Some(cm.into_add_matrix());
+            let mut add = cm.into_add_matrix();
+            if model.parallel {
+                add.row_owner = set_circuits_parallel_info(ctx, &model)?;
+            }
+            ctx.sim.slots[a_ix].add_matrix = Some(add);
             ctx.sim.circuits.models.insert(sid, model);
         } else {
             // No circuit matrix: Elmer returns before DefaultFinish.
@@ -3063,6 +3173,18 @@ impl Solver for CircuitsOutput {
                 return Err(SolverError::fatal(CALLER, "Lagrange multiplier shorter than the circuit unknowns"));
             }
             crt.copy_from_slice(&v[..tot_n]);
+            // Each circuit unknown from its owner, summed over the
+            // partitions (CircuitsAndDynamics.F90:2797-2804).
+            if model.parallel {
+                let owner = circuit_row_owners(&model, ctx.comm.size())?;
+                let me = ctx.comm.rank();
+                for (x, &o) in crt.iter_mut().zip(&owner) {
+                    if o != me {
+                        *x = 0.0;
+                    }
+                }
+                ctx.comm.sum_f64(&mut crt);
+            }
         }
         let time = ctx.sim.vars.scalar("time").unwrap_or(0.0);
         let mut results: Vec<(String, f64, u8)> = Vec::new();
@@ -3130,6 +3252,25 @@ impl Solver for CircuitsOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SetCircuitsParallelInfo`'s `RowOwner`: the re and im rows of each
+    /// circuit dof go to its variable's owner, the first circuit's to
+    /// partition 0 and a later one's to the last (AddVariableToCircuit);
+    /// a row no variable claims is refused.
+    #[test]
+    fn circuit_rows_take_their_variables_owner() {
+        let mut first = Circuit { n: 2, harmonic: true, variables: vec![CircuitVariable { dofs: 1, ..Default::default() }; 2], ..Default::default() };
+        let mut second = Circuit { n: 1, harmonic: true, variables: vec![CircuitVariable { dofs: 1, ..Default::default() }], ..Default::default() };
+        let mut tot_n = 0;
+        for v in 0..2 {
+            add_variable_to_circuit(&mut first, v, &mut tot_n, 1, 3).unwrap();
+        }
+        add_variable_to_circuit(&mut second, 0, &mut tot_n, 2, 3).unwrap();
+        let mut model = CircuitModel { circuit_tot_n: tot_n, circuits: vec![first, second], ..Default::default() };
+        assert_eq!(circuit_row_owners(&model, 3).unwrap(), vec![0, 0, 0, 0, 2, 2]);
+        model.circuit_tot_n += 2;
+        assert!(circuit_row_owners(&model, 3).is_err());
+    }
 
     fn section(entries: &[(&str, Value)]) -> ParamMap {
         let mut p = ParamMap::new();
