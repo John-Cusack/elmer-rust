@@ -263,6 +263,12 @@ impl Solver for WhitneyAv {
         if !self.harmonic && ctx.params().logical("apply conforming bcs") == Some(true) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
+        // `Apply Mortar BCs`: the `Mortar BC` projectors are the framework's
+        // linear constraints (DefaultSolve -> SolveWithLinearRestriction),
+        // so the steady solve is the framework-assembled one too.
+        if !self.harmonic && ctx.params().logical("apply mortar bcs") == Some(true) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the
