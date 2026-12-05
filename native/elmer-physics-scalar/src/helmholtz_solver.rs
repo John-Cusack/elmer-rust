@@ -239,6 +239,8 @@ impl Solver for HelmholtzSolver {
                     ctx.default_update_prec(&prec_local, e)?;
                 }
             }
+            // HelmholtzSolve.F90:365.
+            ctx.default_finish_bulk_assembly()?;
 
             for &e in &bnd {
                 ctx.element_dofs(e, &mut dofs);
