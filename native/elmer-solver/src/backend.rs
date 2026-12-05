@@ -772,6 +772,17 @@ pub trait ParCollection: Send + Sync {
     /// owner; the ranks that hold such a row sum their parts of it, as of
     /// any shared row. Collective.
     fn register(&self, base: &CsrMatrix<f64>, coll: &CsrMatrix<f64>, inv_perm: &[u32]) -> Result<(), SolverError>;
+
+    /// Makes `coll`, the collection matrix of `base` and an `AddMatrix`
+    /// whose rows past the base's are global unknowns (the circuit rows,
+    /// `ParallelDOFs`), solvable in parallel: every rank holds each such
+    /// row, owned by `owner[i]` (`CM % RowOwner`), and they are numbered
+    /// past the base's greatest global number (`SetupExtraDOFs`'
+    /// `Global_dof` rows). Collective.
+    fn register_global(&self, base: &CsrMatrix<f64>, coll: &CsrMatrix<f64>, owner: &[usize]) -> Result<(), SolverError> {
+        let _ = (base, coll, owner);
+        Err(SolverError::Unsupported("global (circuit) rows in a partitioned run".into()))
+    }
 }
 
 /// The three places the library calls into mortar contact during a

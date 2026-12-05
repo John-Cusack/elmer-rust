@@ -404,11 +404,11 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
 
 /// The number of extra dofs (`A % ExtraDOFs`, the constraint rows of a
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
-pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
+pub const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
 
 /// `A % ParallelDOFs` of a collection matrix with an `AddMatrix`: the rows
 /// the circuit block of the Circuit preconditioner spans.
-pub(crate) const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";
+pub const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";
 
 /// `Linear System Preconditioning = Circuit` (CircuitPrec, VankaCreate.F90:
 /// 689, :758) on a system without circuit rows: `CircuitPrecCreate` leaves

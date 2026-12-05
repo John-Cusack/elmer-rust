@@ -3007,8 +3007,12 @@ impl<'a> SolverCtx<'a> {
             if local.is_some() {
                 return Err(SolverError::Unsupported("an AddMatrix (circuit rows) with linear constraints".into()));
             }
-            if sim.backends.collection.is_some() || comm.size() > 1 {
-                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) in a partitioned run".into()));
+            // In a partitioned run the circuit rows need their owners
+            // (`SetCircuitsParallelInfo`) and the parallel numbering of
+            // the collection matrix (`SetupExtraDOFs`).
+            let owners = add_rows.map_or(0, |a| a.row_owner.len());
+            if comm.size() > 1 && (sim.backends.collection.is_none() || add_nrows < n || owners != add_nrows - n) {
+                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) in a partitioned run without its row owners".into()));
             }
         }
         let no_rows;
@@ -3042,6 +3046,9 @@ impl<'a> SolverCtx<'a> {
                         return Err(SolverError::Unsupported("an AddMatrix smaller than its system".into()));
                     }
                     let (a, b) = crate::circuits::collection(&sys.matrix, &sys.rhs, add, &slot.asm.constrained, p, log);
+                    if let (Some(pc), true) = (&sim.backends.collection, comm.size() > 1) {
+                        pc.register_global(&sys.matrix, &a, &add.row_owner)?;
+                    }
                     let mut x = var.values.clone();
                     x.resize(a.nrows, 0.0);
                     if let Some((_, init)) = &mult {
