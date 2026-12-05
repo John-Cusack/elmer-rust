@@ -44,6 +44,53 @@ pub struct StressBoundaryInput<'a> {
     pub stride: usize,
 }
 
+/// `NormalVector(Boundary, Nodes, u, v)` (ElementGeometry.F90:634-751)
+/// before its orientation check: of a line in a 2-D mesh `(-dy/du, dx/du,
+/// 0) / SQRT(dx/du**2 + dy/du**2)`, of a surface `dx/du x dx/dv` times
+/// `1/SQRT(Auu*Avv - Auv*Auv)`, the tangents `DOT_PRODUCT`s of the local
+/// derivatives (`NodalFirstDerivatives`) with the nodes. `None` for other
+/// elements and where Elmer would divide by zero.
+pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64) -> Option<[f64; 3]> {
+    let def = elmer_fe::element_type(etype.0).ok()?;
+    let n = def.n_nodes;
+    if xyz.len() < n {
+        return None;
+    }
+    let mut dl = vec![[0.0f64; 3]; n];
+    let dot = |dl: &[[f64; 3]], k: usize, c: usize| (0..n).fold(0.0, |acc, i| acc + dl[i][k] * xyz[i][c]);
+    match def.dim {
+        1 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, 0.0, 0.0, &mut dl);
+            let (dxdu, dydu) = (dot(&dl, 0, 0), dot(&dl, 0, 1));
+            let det = dxdu * dxdu + dydu * dydu;
+            if det <= 0.0 {
+                return None;
+            }
+            let det = 1.0 / det.sqrt();
+            Some([-dydu * det, dxdu * det, 0.0])
+        }
+        2 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            let (dxdu, dydu, dzdu) = (dot(&dl, 0, 0), dot(&dl, 0, 1), dot(&dl, 0, 2));
+            let (dxdv, dydv, dzdv) = (dot(&dl, 1, 0), dot(&dl, 1, 1), dot(&dl, 1, 2));
+            let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+            let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+            let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+            let a = auu * avv - auv * auv;
+            if a <= 0.0 {
+                return None;
+            }
+            let det = 1.0 / a.sqrt();
+            Some([
+                (dydu * dzdv - dydv * dzdu) * det,
+                (dxdv * dzdu - dxdu * dzdv) * det,
+                (dxdu * dydv - dxdv * dydu) * det,
+            ])
+        }
+        _ => None,
+    }
+}
+
 /// Unit normal at a point from the tangential gradients the basis returns:
 /// `sum_k x_k (x) grad N_k` is the projector onto the tangent space.
 fn normal_from_projector(
