@@ -51,6 +51,10 @@ struct Copy {
     /// The mesh the field lives on.
     source: usize,
     stale: bool,
+    /// Read only by the solvers that list it as an `Interpolated Field`:
+    /// interpolated when one of them is about to run (their
+    /// `VariableGet`), not before every solver of the mesh.
+    lazy: bool,
 }
 
 /// The run's solver-specific meshes and their parked variable lists.
@@ -136,11 +140,18 @@ impl Simulation {
         }
     }
 
-    /// The mesh index of a solver section: 0 without `Mesh`, else the
-    /// solver mesh of that name.
+    /// The mesh index of a solver section: 0 without `Mesh` or with the
+    /// first mesh's name (`Mesh with the same name has already been loaded`,
+    /// ModelDescription.F90:3270-3306, unless `Mesh Enforce Local Copy`),
+    /// else the solver mesh of that name.
     pub(crate) fn mesh_index_of(&self, params: &elmer_core::ParamMap) -> Result<usize, SolverError> {
         let Some(text) = params.string("mesh") else { return Ok(0) };
         let name = solver_mesh_name(text).unwrap_or(text.trim());
+        if params.logical("mesh enforce local copy") != Some(true)
+            && self.model.header.string("mesh name").is_some_and(|n| n.trim() == name)
+        {
+            return Ok(0);
+        }
         self.meshes
             .list
             .iter()
@@ -171,6 +182,7 @@ impl Simulation {
     /// Makes mesh `m`'s variable list the active one ([`Simulation::vars`]),
     /// carrying the global variables over.
     pub(crate) fn enter_mesh(&mut self, m: usize) {
+        crate::node_mover::set_active_mesh(m);
         let a = self.meshes.active;
         if a == m || self.meshes.list.is_empty() {
             return;
@@ -207,19 +219,29 @@ impl Simulation {
             })
             .collect();
         let mut wanted: Vec<String> = Vec::new();
+        let mut lazy: Vec<String> = Vec::new();
+        let mut eager: Vec<String> = Vec::new();
         // The fields an output solver of this mesh names (`Scalar Field n`,
-        // `Vector Field n` of ResultOutputSolver, `Variable n` of SaveData).
+        // `Vector Field n` of ResultOutputSolver, `Variable n` of SaveData),
+        // and the `Interpolated Field n` a solver section lists for the
+        // fields its procedure reads with `VariableGet( Solver % Mesh %
+        // Variables, Name )` (a test-local solver's, set by its fixture).
         // Mesh2MeshSolver's `Variable i` are fields of its own mesh only
         // (`VariableGet( ThisMesh % Variables, Name, ThisOnly = .TRUE. )`).
         for slot in self.slots.iter().filter(|s| s.mesh_ix == m && !crate::mesh2mesh::is_section(&s.params)) {
             for (k, v) in &slot.params.0 {
                 let mut w = k.rsplitn(2, ' ');
                 let (Some(num), Some(head)) = (w.next(), w.next()) else { continue };
-                if !num.bytes().all(|c| c.is_ascii_digit()) || !["scalar field", "vector field", "variable"].contains(&head) {
+                if !num.bytes().all(|c| c.is_ascii_digit()) || !["scalar field", "vector field", "variable", "interpolated field"].contains(&head) {
                     continue;
                 }
                 if let Value::Str(name) | Value::File(name) = v {
                     let name = elmer_core::normalize_key(name.trim_matches('"'));
+                    if head == "interpolated field" {
+                        lazy.push(name.clone());
+                    } else {
+                        eager.push(name.clone());
+                    }
                     if !wanted.contains(&name) {
                         wanted.push(name);
                     }
@@ -234,6 +256,7 @@ impl Simulation {
                 if let Value::Dependent(d) = v {
                     for dep in &d.variables {
                         let dep = elmer_core::normalize_key(dep);
+                        eager.push(dep.clone());
                         if !wanted.contains(&dep) {
                             wanted.push(dep);
                         }
@@ -251,6 +274,7 @@ impl Simulation {
                 if let Value::Dependent(d) = v {
                     for dep in &d.variables {
                         let dep = elmer_core::normalize_key(dep);
+                        eager.push(dep.clone());
                         if !wanted.contains(&dep) {
                             wanted.push(dep);
                         }
@@ -289,19 +313,43 @@ impl Simulation {
             let n = mesh.n_nodes();
             let perm: Arc<[u32]> = (0..n as u32).collect::<Vec<_>>().into();
             self.vars.add(Variable::new(&name, FieldKind::Nodal, 1, Some(perm), vec![0.0; n]))?;
-            self.meshes.copies.push(Copy { mesh: m, name, source, stale: true });
+            // Lazy when only `Interpolated Field` lists ask for it.
+            let only_lazy = lazy.contains(&name) && !eager.contains(&name);
+            self.meshes.copies.push(Copy { mesh: m, name, source, stale: true, lazy: only_lazy });
         }
         Ok(())
     }
 
     /// Interpolates the stale copies on the active mesh (`mesh`) from the
     /// meshes their fields live on; `first` is the run's first mesh.
+    /// A lazy copy only when slot `reader`, about to run, lists it.
     pub(crate) fn refresh_mesh_copies(&mut self, mesh: &dyn MeshView, first: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
+        self.refresh_mesh_copies_for(mesh, first, log, None)
+    }
+
+    pub(crate) fn refresh_mesh_copies_for(
+        &mut self,
+        mesh: &dyn MeshView,
+        first: &dyn MeshView,
+        log: &dyn Logger,
+        reader: Option<usize>,
+    ) -> Result<(), SolverError> {
         let m = self.meshes.active;
         for i in 0..self.meshes.copies.len() {
             let c = &self.meshes.copies[i];
             if c.mesh != m || !c.stale {
                 continue;
+            }
+            if c.lazy {
+                let listed = reader.is_some_and(|ix| {
+                    self.slots[ix].params.0.iter().any(|(k, v)| {
+                        k.starts_with("interpolated field ")
+                            && matches!(v, Value::Str(n) | Value::File(n) if elmer_core::normalize_key(n.trim_matches('"')) == c.name)
+                    })
+                });
+                if !listed {
+                    continue;
+                }
             }
             let (name, source) = (c.name.clone(), c.source);
             if !self.meshes.projectors.contains_key(&(source, m)) {

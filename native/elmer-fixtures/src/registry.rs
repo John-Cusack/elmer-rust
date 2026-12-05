@@ -33,6 +33,7 @@ use crate::benchmark_shell;
 use crate::block_lin_elast;
 use crate::bentonite;
 use crate::edge_element_test;
+use crate::edge_element_solve;
 use crate::edge_fe_interpolation;
 use crate::hooks::{BlockPoissonBulk, PoissonBoundary, PoissonBulk};
 use crate::hrot;
@@ -45,6 +46,9 @@ use crate::poisson_solver;
 use crate::compute_error;
 use crate::face_fe_interpolation;
 use crate::count_solver;
+use crate::calculate_fraction;
+use crate::cylinder_normal;
+use crate::difference;
 use crate::keyword_compare;
 use crate::sun_angle;
 use crate::mesh_colour;
@@ -429,6 +433,14 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // The same `Poisson.f90` as SD_PoissonPFEM's, on solver-specific meshes.
     ("SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("SD_SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    // `EdgeElementInterpolation/EdgeElementSolve.f90`.
+    ("EdgeElementInterpolation", "EdgeElementSolve", "EdgeElementSolver", Hook::Solver(edge_element_solve::factory)),
+    // `ParticleFallingBlock/CalculateFraction.F90`.
+    ("ParticleFallingBlock", "CalculateFraction", "CalculateFraction", Hook::Solver(calculate_fraction::factory)),
+    // `Shell_With_NormalSolver/CylinderNormalSolver.F90`.
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", Hook::Solver(cylinder_normal::factory)),
+    // `L2norm/Difference.f90`.
+    ("L2norm", "./Difference", "DifferenceSolver", Hook::Solver(difference::factory)),
     ("1sttime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::first_factory)),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::second_factory)),
 ];
@@ -439,6 +451,8 @@ type SectionInit = fn(&mut ParamMap);
 /// `<Proc>_init` routines that only edit their solver section, before its
 /// variable exists: `(case, library, entry, edit)`.
 const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
+    ("L2norm", "Difference", "DifferenceSolver", difference::init_section),
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", cylinder_normal::init_section),
     ("ElementUnitTest_h1", "SingleElements", "SingleElements", single_elements::init_section),
     ("SunAngle", "SunAngle", "SunAngleSolver", sun_angle::init_section),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", time_integrate::init_second),

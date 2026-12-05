@@ -816,7 +816,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 38] = [
+    const P_DOFS: [(&str, &str); 39] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -854,6 +854,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("modelmixedpoisson", "mixedpoisson"),
         ("facefeinterpolationtest", "bestapproximationsolver"),
         ("edgeelementtest", "edgeelementsolver"),
+        // The `EdgeElementInterpolation` plugin.
+        ("edgeelementsolve", "edgeelementsolver"),
         ("edgefeinterpolationtest", "bestapproximationsolver"),
         ("magnetodynamics", "whitneyavsolver"),
         ("hrot", "hrotsolver"),
@@ -1324,12 +1326,12 @@ fn run_case_meshes(
         Some(m) => m,
         None => mesh,
     };
-    let mesh = MovableMesh::new(mesh);
-    let _motion = mesh.install();
+    let movable = MovableMesh::new(mesh);
+    let _motion = movable.install();
     // User functions read `Model % Nodes`: the moving coordinates.
     let current_coords = crate::motion::CurrentCoords::default();
-    current_coords.set(mesh.coords());
-    let mesh: &dyn MeshView = &mesh;
+    current_coords.set(movable.coords());
+    let mesh: &dyn MeshView = &movable;
     let mut outputs = prepare_vtu_output(&mut model, &case_dir, &mesh_dir, size > 1)?;
     // The Output File directory: `Mesh % Name` under the case (the mesh
     // directory itself when the Mesh DB is "." "<name>").
@@ -1413,8 +1415,9 @@ fn run_case_meshes(
     }
     let mut sim = Simulation::new(model);
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
+    // Movable: `Displace Mesh` of a solver on it moves its nodes.
     for (name, m) in solver_meshes {
-        sim.add_solver_mesh(&name, Arc::from(m));
+        sim.add_solver_mesh(&name, movable.solver_mesh(m));
     }
     sim.backends.fe = Some(fe_backend(coords.dim));
     // Solver sections with a non-nodal `Element`; `p:%f` degrees are

@@ -196,7 +196,7 @@ impl Frontend for SifFrontend {
         // the Mesh DB directory (ElmerSolver.F90:3886). The name is the part
         // of the mesh path after its last `/` (ModelDescription.F90:3131-3155).
         let base = name.trim_end_matches('/').rsplit('/').next().unwrap_or(&name).to_string();
-        model.header.insert("Mesh Name", elmer_core::Value::Str(base));
+        model.header.insert("Mesh Name", elmer_core::Value::Str(base.clone()));
         // `OutputPath` (ModelDescription.F90): the Header's `Results
         // Directory`, where SaveData puts its files without an `Output
         // Directory`.
@@ -225,6 +225,11 @@ impl Frontend for SifFrontend {
         for s in &model.solvers {
             let Some(name) = elmer_core::Params::string(s, "mesh").and_then(elmer_solver::multimesh::solver_mesh_name) else { continue };
             if solver_meshes.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            // The first mesh's name: the solver shares it
+            // (ModelDescription.F90:3270-3306).
+            if name == base && elmer_core::Params::logical(s, "mesh enforce local copy") != Some(true) {
                 continue;
             }
             let dir = case_dir.join(&db).join(name);
