@@ -52,6 +52,7 @@ mod bulk_vec;
 mod condense;
 mod distance;
 mod error;
+mod factor_mesh;
 mod legacy;
 mod legacy_compose;
 mod linear_forms;
@@ -70,6 +71,7 @@ pub use bulk::heat_bulk_local;
 pub use bulk_vec::heat_bulk_local_vec;
 pub use distance::{DistanceSolver1, DISTANCE1_PROCEDURE};
 pub use error::HeatError;
+pub use factor_mesh::{FACTORS_MESH_KEY, SNAPSHOT_FILE};
 pub use elmer_fe::ElementInfoVec;
 pub use material::{
     CompressModel, Compressibility, Conductivity, HeatBcAtNodes, HeatBoundaryConfig, InfinityBc,

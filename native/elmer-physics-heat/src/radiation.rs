@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use elmer_core::{BasisEval, CsrMatrix, ElemId, ElementBasis, Params, Quadrature, NO_DOF};
 use elmer_solver::{SolverCtx, SolverError};
+use crate::factor_mesh::{factor_nodes, FactorOrder};
 use elmer_viewfactors::{
     gebhart_factors_with, line_direction, normalize_factors_with, GebhartMatrix, saved_rows, surface_direction,
     view_factors_3d, view_factors_axis, CartSurface, GebhartInput, ParentInfo, RadiatorParams,
@@ -165,11 +166,14 @@ impl VfSurface {
     }
 }
 
-/// The `ViewFactors` surface of the boundary element `e`: its global node
+/// The `ViewFactors` surface of the boundary element `e` of `nodes` (in the
+/// order the factor program saw them, [`factor_nodes`]): its global node
 /// numbers and (rewritten) coordinates.
+#[allow(clippy::too_many_arguments)]
 fn vf_surface(
     ctx: &SolverCtx<'_>,
     e: ElemId,
+    nodes: &[u32],
     vf_coord: &dyn Fn(u32) -> Result<[f64; 3], SolverError>,
     vf_index: &dyn Fn(u32) -> usize,
     left: Option<(ParentInfo, bool)>,
@@ -188,13 +192,13 @@ fn vf_surface(
             ctx.mesh.dim()
         )));
     }
-    let mut xyz = Vec::with_capacity(el.nodes.len());
-    for &k in el.nodes {
+    let mut xyz = Vec::with_capacity(nodes.len());
+    for &k in nodes {
         xyz.push(vf_coord(k)?);
     }
     Ok(VfSurface {
         code,
-        nodes: el.nodes.iter().map(|&k| vf_index(k)).collect(),
+        nodes: nodes.iter().map(|&k| vf_index(k)).collect(),
         xyz,
         left,
         right,
@@ -555,6 +559,10 @@ impl DiffuseGray {
                 foreign.len()
             )));
         }
+        // The node order of the mesh the factor program ran on, when the
+        // mesh was rewritten after it (crate::factor_mesh): the factors
+        // only; the assembly keeps the mesh's own order.
+        let order = FactorOrder::load(ctx)?;
         // GetBodyRadiationSurfaceInfo counts a `Radiator BC` boundary among
         // the radiation surfaces too, which the factors here do not.
         let (radiosity, _) = crate::radiosity::model_flags(ctx.params());
@@ -693,8 +701,9 @@ impl DiffuseGray {
             let left = parent_info(ctx, el.parents[0], el.nodes);
             let right = parent_info(ctx, el.parents[1], el.nodes);
             let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
+            let fnodes = factor_nodes(ctx, order.as_ref(), e)?;
             if !axisym {
-                let sf = vf_surface(ctx, e, &vf_coord, &vf_index, left, right, target)?;
+                let sf = vf_surface(ctx, e, &fnodes, &vf_coord, &vf_index, left, right, target)?;
                 let nrm = normal_vector(sf.code, &sf.xyz)?;
                 let dir = surface_direction(
                     nrm,
@@ -708,10 +717,10 @@ impl DiffuseGray {
                 dirs[k] = if dir > 0.0 { 1.0 } else { -1.0 };
                 continue;
             }
-            if el.nodes.len() != 2 {
+            if fnodes.len() != 2 {
                 return Err(unsupported("diffuse gray radiation on higher order elements"));
             }
-            let (a, b) = (vf_coord(el.nodes[0])?, vf_coord(el.nodes[1])?);
+            let (a, b) = (vf_coord(fnodes[0])?, vf_coord(fnodes[1])?);
             let dir = line_direction(
                 a,
                 b,
@@ -754,7 +763,8 @@ impl DiffuseGray {
                         (parent_info(ctx, el.parents[0], el.nodes), parent_info(ctx, el.parents[1], el.nodes))
                     };
                     let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
-                    specs.push(vf_surface(ctx, e, &vf_coord, &vf_index, left, right, target)?);
+                    let fnodes = factor_nodes(ctx, order.as_ref(), e)?;
+                    specs.push(vf_surface(ctx, e, &fnodes, &vf_coord, &vf_index, left, right, target)?);
                 }
                 let dirs: Vec<f64> = surfaces.iter().map(|e| dir_of[&e.0]).collect();
                 let mut vf = cartesian_factors(&specs, &dirs, &planes, n_global, &params, combine, ctx.mesh.dim(), min_vf)?;
@@ -786,9 +796,12 @@ impl DiffuseGray {
                         .bc_params(e)
                         .expect("radiating elements have a condition");
                     open |= bc.logical("Radiation Boundary Open") == Some(true);
-                    let (n1, n2) = (el.nodes[0], el.nodes[1]);
+                    // The factor program's node order for its own geometry,
+                    // the mesh's for RadiationFactors' areas.
+                    let fnodes = factor_nodes(ctx, order.as_ref(), e)?;
+                    let (n1, n2) = (fnodes[0], fnodes[1]);
                     let (a, b) = (vf_coord(n1)?, vf_coord(n2)?);
-                    let (ea, eb) = (ctx.mesh.coord(n1), ctx.mesh.coord(n2));
+                    let (ea, eb) = (ctx.mesh.coord(el.nodes[0]), ctx.mesh.coord(el.nodes[1]));
                     if dir_of[&e.0] > 0.0 {
                         surf.extend([vf_index(n2), vf_index(n1)]);
                     } else {

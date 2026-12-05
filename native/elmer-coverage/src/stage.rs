@@ -30,14 +30,18 @@ pub enum Step {
     /// external tool (GPL, not ported) as ElmerGrid is. Adaptive remeshing
     /// runs it again from the solver, through the child's `PATH`.
     Mesh2D(Vec<String>),
-    /// `${VIEWFACTORS_BIN}` in a serial run: the heat solver computes the
-    /// factors itself, but from the mesh files as they are, not from the
-    /// `f20.12` rewrite RadiationFactors makes when it runs `ViewFactors`
-    /// (the runner tells the child with `ELMER_VIEWFACTORS_PRESTEP`).
+    /// `${VIEWFACTORS_BIN}`: the heat solver computes the factors itself,
+    /// but from the mesh files as they are, not from the `f20.12` rewrite
+    /// RadiationFactors makes when it runs `ViewFactors` (the runner tells
+    /// the child with `ELMER_VIEWFACTORS_PRESTEP`). Staging snapshots the
+    /// boundary files here ([`snapshot_boundaries`]).
     ViewFactors,
+    /// `${RADIATORS_BIN}` in a serial run: the heat solver computes the
+    /// radiator factors itself; staging snapshots the boundary files here
+    /// ([`snapshot_boundaries`]).
+    Radiators,
     /// Any other tool the test runs first; the native path has no
-    /// equivalent (`Mesh2D`, ...). `ViewFactors` and `Radiators` need no
-    /// step in a serial run: the heat solver computes their factors itself.
+    /// equivalent (`Mesh2D`, ...).
     Other(String),
 }
 
@@ -151,7 +155,7 @@ pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
                     // `RadiationParallelMeshDistribute`).
                     Some("${RADIATORS_BIN}") if nprocs > 1 => steps.push(Step::Other("Radiators".into())),
                     Some("${VIEWFACTORS_BIN}") => steps.push(Step::ViewFactors),
-                    Some("${RADIATORS_BIN}") => {}
+                    Some("${RADIATORS_BIN}") => steps.push(Step::Radiators),
                     Some("${MESH2D_BIN}") if nprocs > 1 => steps.push(Step::Other("Mesh2D".into())),
                     Some("${MESH2D_BIN}") => steps.push(Step::Mesh2D(cmd[1..].to_vec())),
                     Some(other) => steps.push(Step::Other(other.trim_matches(&['$', '{', '}'][..]).to_string())),
@@ -335,6 +339,9 @@ pub fn stage(test: &QuickTest, steps: &[Step], scratch: &Path, elmergrid: &Path,
                 let _ = fs::remove_file(&p);
             }
         }
+        if matches!(step, Step::ViewFactors | Step::Radiators) {
+            snapshot_boundaries(&dir)?;
+        }
         if let Step::Mesh2D(args) = step {
             let mut cmd = Command::new("nice");
             cmd.args(["-n", "10"]).arg(mesh2d).args(args).current_dir(&dir);
@@ -359,6 +366,36 @@ pub fn stage(test: &QuickTest, steps: &[Step], scratch: &Path, elmergrid: &Path,
         }
     }
     Ok(dir)
+}
+
+/// The boundary file name the factor programs read.
+const BOUNDARY_FILE: &str = "mesh.boundary";
+
+/// `ViewFactors` and `Radiators` compute their factor files from the mesh as
+/// it is when they run; a later ElmerGrid may rewrite `mesh.boundary` with
+/// each element's nodes in another order. The heat solver computes the
+/// factors in process from the final mesh, so every `mesh.boundary` of the
+/// run directory and its immediate subdirectories is copied beside itself
+/// as `elmer_physics_heat::SNAPSHOT_FILE`, whose node order the factors
+/// then follow. A snapshot already there (an earlier factor step) is kept.
+pub fn snapshot_boundaries(dir: &Path) -> Result<(), String> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let entries = fs::read_dir(dir).map_err(|e| format!("snapshot {}: {e}", dir.display()))?;
+    for e in entries {
+        let e = e.map_err(|e| format!("snapshot {}: {e}", dir.display()))?;
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            dirs.push(e.path());
+        }
+    }
+    dirs.sort();
+    for d in dirs {
+        let from = d.join(BOUNDARY_FILE);
+        let to = d.join(elmer_physics_heat::SNAPSHOT_FILE);
+        if from.is_file() && !to.exists() {
+            fs::copy(&from, &to).map_err(|e| format!("snapshot {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// A relative path that stays inside the run directory, or `None`.
@@ -482,6 +519,39 @@ mod tests {
         let text = "execute_process(COMMAND ${VIEWFACTORS_BIN} a)\nexecute_process(COMMAND ${MESH2D_BIN} k.mif .)\n";
         assert_eq!(steps(text, 1, Path::new("/s")), vec![Step::ViewFactors, Step::Mesh2D(vec!["k.mif".into(), ".".into()])]);
         assert_eq!(steps(text, 2, Path::new("/s")), vec![Step::ViewFactors, Step::Other("Mesh2D".into())]);
+    }
+
+    /// radiator2d's recipe: a serial `Radiators` is a step between the two
+    /// ElmerGrid calls; a partitioned one stays refused.
+    #[test]
+    fn radiators_step() {
+        let text = "execute_process(COMMAND ${ELMERGRID_BIN} 1 2 radiator)\nexecute_process(COMMAND ${RADIATORS_BIN})\nexecute_process(COMMAND ${ELMERGRID_BIN} 2 2 radiator -metis ${MPIEXEC_NTASKS} 3)\nRUN_ELMER_TEST()\n";
+        let grid = |a: &[&str]| Step::ElmerGrid(a.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            steps(text, 1, Path::new("/s")),
+            vec![grid(&["1", "2", "radiator"]), Step::Radiators, grid(&["2", "2", "radiator", "-metis", "1", "3"]), Step::Solve(None)]
+        );
+        assert_eq!(steps(text, 2, Path::new("/s"))[1], Step::Other("Radiators".into()));
+    }
+
+    /// A factor step snapshots `mesh.boundary` of the run directory and its
+    /// immediate subdirectories, and keeps the first snapshot.
+    #[test]
+    fn factor_step_snapshots_boundaries() {
+        let d = tmp("snapshot");
+        fs::create_dir_all(d.join("radiation/partitioning.2")).unwrap();
+        fs::write(d.join("radiation/mesh.boundary"), "first").unwrap();
+        fs::write(d.join("radiation/partitioning.2/mesh.boundary"), "deep").unwrap();
+        fs::write(d.join("mesh.boundary"), "top").unwrap();
+        snapshot_boundaries(&d).unwrap();
+        let snap = |p: &str| fs::read_to_string(d.join(p).join(elmer_physics_heat::SNAPSHOT_FILE)).ok();
+        assert_eq!(snap("radiation").as_deref(), Some("first"));
+        assert_eq!(snap(".").as_deref(), Some("top"));
+        assert_eq!(snap("radiation/partitioning.2"), None);
+        fs::write(d.join("radiation/mesh.boundary"), "rewritten").unwrap();
+        snapshot_boundaries(&d).unwrap();
+        assert_eq!(snap("radiation").as_deref(), Some("first"));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
