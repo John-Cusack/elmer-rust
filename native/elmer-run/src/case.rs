@@ -1065,6 +1065,55 @@ pub fn conforming_map(
     Ok(generate_conforming_map(&env)?)
 }
 
+/// `ConformingEdgePerm` of the `Conforming BC` boundaries on the mesh
+/// edges of a solver's dof layout ([`elmer_mortar::extend_conforming_map`]).
+struct ConformingEdgesBackend {
+    coord_dim: usize,
+}
+
+impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
+    fn extend(
+        &self,
+        model: &Model,
+        mesh: &dyn MeshView,
+        dofs: &dyn elmer_solver::SolverDofs,
+        map: &elmer_solver::conforming::ConformingMap,
+        log: &dyn Logger,
+    ) -> Result<elmer_solver::conforming::ConformingMap, SolverError> {
+        // `Mesh % Edges(e) % NodeIndexes` from the elements' edges.
+        let n_edges = dofs.n_edges();
+        let mut edge_nodes = vec![[u32::MAX; 2]; n_edges];
+        for e in 0..mesh.n_bulk() + mesh.n_boundary() {
+            for (k, nodes) in dofs.element_edges(elmer_core::ElemId(e as u32)).unwrap_or_default() {
+                if let Some(slot) = edge_nodes.get_mut(k as usize) {
+                    *slot = nodes;
+                }
+            }
+        }
+        if edge_nodes.iter().any(|n| n[0] == u32::MAX) {
+            return Err(SolverError::fatal("ConformingEdgePerm", "a mesh edge on no element"));
+        }
+        let (max_edge_dofs, max_face_dofs) = dofs.max_edge_face_dofs();
+        let face_of = |e: elmer_core::ElemId| dofs.boundary_face(e);
+        let edges = elmer_mortar::ConformingEdgeMesh { edge_nodes: &edge_nodes, max_edge_dofs, max_face_dofs, face_of: &face_of };
+        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+        let bc_of = |tag: i32| model.bc_of_tag(tag);
+        let env = ProjectorEnv {
+            mesh,
+            bcs: &bcs,
+            bc_of: &bc_of,
+            simulation: &model.simulation,
+            solver: model.solvers.first().map(|s| s as &dyn Params),
+            coord_dim: self.coord_dim,
+            log,
+            discont_perm: None,
+            edges: None,
+            halo: None,
+        };
+        Ok(elmer_mortar::extend_conforming_map(&env, &edges, map)?)
+    }
+}
+
 /// `SetNormalizedKeywords` (MainUtils.F90:226) for the `-distribute`
 /// keywords: `CalculateEntityWeights` (SolverBasics.F90:10444) sums each
 /// body's, body force's, material's (bulk elements) and boundary
@@ -1411,6 +1460,9 @@ fn run_case_meshes(
     sim.backends.dofs = Some(Box::new(PDofsBackend::new().with_matc(degree)));
     if let Some(periodic) = periodic {
         sim.backends.assembly = Some(Box::new(periodic));
+    }
+    if conforming.is_some() {
+        sim.backends.conforming_edges = Some(Arc::new(ConformingEdgesBackend { coord_dim: coords.dim }));
     }
     sim.backends.conforming = conforming.map(Arc::new);
     // Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact).
