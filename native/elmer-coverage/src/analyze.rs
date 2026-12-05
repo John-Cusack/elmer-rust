@@ -38,6 +38,10 @@ pub fn sort_blockers(blockers: &mut Vec<String>) {
 }
 
 /// `./Poisson`, `Poisson.so`, `poisson` -> `poisson`.
+/// Elmer library modules (`fem/src/modules`) that some cases replace with
+/// a module of their own under the same name.
+const SHADOWED_LIBRARY_MODULES: [&str; 1] = ["poisson"];
+
 fn module_stem(lib: &str) -> String {
     let s = normalize_key(lib);
     let s = s.rsplit('/').next().unwrap_or(&s);
@@ -120,8 +124,17 @@ pub fn blockers(model: &Model, registry: &elmer_solver::SolverRegistry, local_mo
         }
         match procedure_of(p) {
             Some((lib, entry)) => {
-                let ported = registry.get(&lib, &entry).is_some();
-                if !ported && (local.contains(&module_stem(&lib)) || lib.starts_with("./")) {
+                let local_lib = local.contains(&module_stem(&lib)) || lib.starts_with("./");
+                // Load.c searches the case directory first: a case's own
+                // module shadows the library one of the same name, and only
+                // the case's fixture serves it.
+                let shadowed = local_lib
+                    && SHADOWED_LIBRARY_MODULES.contains(&module_stem(&lib).as_str())
+                    && !elmer_fixtures::registry::hook_procedures(case)
+                        .iter()
+                        .any(|(l, e)| module_stem(l) == module_stem(&lib) && e.eq_ignore_ascii_case(&entry));
+                let ported = registry.get(&lib, &entry).is_some() && !shadowed;
+                if !ported && local_lib {
                     out.push(format!("plugin: {}", module_stem(&lib)));
                 } else if registry.get(&lib, &entry).is_none() {
                     out.push(format!("solver: {} {}", module_stem(&lib), normalize_key(&entry)));
@@ -341,6 +354,12 @@ mod tests {
             // by elmer-run, so neither is a blocker.
             vec!["plugin: poisson", "solver: implicit legacy solver `magnetic induction`"]
         );
+        // Without a module of its own the case runs the library Poisson; a
+        // case whose own Poisson has a fixture runs that.
+        let b = blockers(&model, &reg, &[], "");
+        assert_eq!(b, vec!["solver: implicit legacy solver `magnetic induction`"]);
+        let b = blockers(&model, &elmer_run::solver_registry_for("ExtrudedMesh"), &["Poisson".to_string()], "ExtrudedMesh");
+        assert_eq!(b, vec!["solver: implicit legacy solver `magnetic induction`"]);
     }
 
     #[test]
