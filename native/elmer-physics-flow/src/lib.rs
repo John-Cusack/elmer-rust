@@ -50,10 +50,10 @@ pub mod walls;
 
 pub use boundary::{flow_boundary_local, outward_normal, FlowBoundaryInput};
 pub use bulk::{
-    flow_bulk_local, spalart_allmaras_viscosity, sst_viscosity, Discretization, FlowBulkInput, KeViscosity, SstViscosity,
-    StabParams,
+    flow_bulk_local, spalart_allmaras_viscosity, sst_viscosity, Discretization, FlowBulkInput, KeViscosity, PressureDependent,
+    SstViscosity, StabParams,
 };
-pub use cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
+pub use cylindric::{cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBulkInput};
 pub use error::FlowError;
 pub use solver::{factory, install_fe, register, FeProvider, FlowSolver};
 

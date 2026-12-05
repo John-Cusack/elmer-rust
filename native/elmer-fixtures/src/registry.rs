@@ -200,6 +200,10 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // same `Viscosity`.
     ("levelset2", "MyStuff", "Viscosity", viscosity_fixture),
     ("LevelsetFallingDrop", "DropStuff", "Viscosity", viscosity_fixture),
+    // `CompressIdealGas2/DensityFun.F90`: the ideal gas density and its
+    // pressure derivative, with the material's reference state.
+    ("CompressIdealGas2", "DensityFun", "GasDensity", crate::density_fun::gas_density),
+    ("CompressIdealGas2", "DensityFun", "GasDrhodp", crate::density_fun::gas_drhodp),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside

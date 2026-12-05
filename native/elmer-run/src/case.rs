@@ -1094,6 +1094,7 @@ fn periodic_assembly(
         discont_perm,
         edges: None,
         halo: None,
+        rotor: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -1124,6 +1125,7 @@ pub fn conforming_map(
         discont_perm: None,
         edges: None,
         halo: None,
+        rotor: None,
     };
     Ok(generate_conforming_map(&env)?)
 }

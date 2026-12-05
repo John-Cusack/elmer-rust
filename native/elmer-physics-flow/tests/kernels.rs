@@ -4,7 +4,7 @@
 
 use elmer_core::{ElementType, LocalSystem};
 use elmer_fe::{ElmerQuadrature, LagrangeBasis};
-use elmer_physics_flow::{flow_bulk_local, outward_normal, Discretization, FlowBulkInput, StabParams};
+use elmer_physics_flow::{flow_bulk_local, outward_normal, Discretization, FlowBulkInput, PressureDependent, StabParams};
 
 #[test]
 fn normals_point_away_from_the_parent() {
@@ -47,6 +47,7 @@ fn input<'a>(
         porous: None,
         potential: None,
         thermal: false,
+        pressure_dependent: None,
         p2p1: false,
         etype: et,
         xyz,
@@ -293,5 +294,36 @@ fn p2p1_pressure_on_the_corners() {
     for p in 0..4 {
         let div: f64 = (0..8).map(|q| out.stiff[at(p, 2) * nd + at(q, 0)] * 0.3 - out.stiff[at(p, 2) * nd + at(q, 1)] * 0.2).sum();
         assert!(div.abs() < 1e-13, "continuity {p}: {div}");
+    }
+}
+
+/// `Compressibility Model = pressure dependent` on legacy bubbles: the
+/// pressure mass is `drho/dp` times the velocity mass over `rho` (both
+/// `Basis(q) Basis(p)`), and at rest under a uniform pressure the
+/// `drho/dp` continuity terms vanish, leaving the pressure block empty.
+#[test]
+fn pressure_dependent_mass_is_drhodp() {
+    let xyz = quad();
+    let velocity = vec![[0.0; 3]; 4];
+    let load = vec![[0.0; 4]; 4];
+    let rho = vec![1.3; 4];
+    let pressure = vec![2.0e4; 4];
+    let drhodp = vec![4.0e-6; 4];
+    let mut inp = input(404, &xyz, &velocity, &load, &rho, true, false, 0.0);
+    inp.bubbles = true;
+    inp.want_mass = true;
+    inp.pressure_dependent = Some(PressureDependent { pressure: &pressure, drhodp: &drhodp });
+    let mut out = LocalSystem::zeros(0);
+    flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &inp, &mut out).unwrap();
+    let nd = out.n;
+    assert_eq!(nd, 8 * 3);
+    let m = out.mass.as_ref().unwrap();
+    for p in 0..8 {
+        for q in 0..8 {
+            let mu = m[(p * 3) * nd + q * 3];
+            let mp = m[(p * 3 + 2) * nd + q * 3 + 2];
+            assert!((mp - 4.0e-6 / 1.3 * mu).abs() < 1e-14 * mu.abs().max(1e-12), "({p},{q}): {mp} vs {mu}");
+            assert_eq!(out.stiff[(p * 3 + 2) * nd + q * 3 + 2], 0.0);
+        }
     }
 }
