@@ -822,7 +822,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 39] = [
+    const P_DOFS: [(&str, &str); 40] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -848,6 +848,7 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("statelecsolvevec", "statelecsolver"),
         ("stresssolve", "stresssolver"),
         ("stokes", "stokessolver"),
+        ("compressiblens", "compressiblens"),
         ("stokes1", "stokessolver"),
         ("q1q0", "stokessolver"),
         ("poisson", "poissonsolver"),
