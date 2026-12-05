@@ -495,9 +495,11 @@ impl Preconditioner<f64> for CircuitPrecReal {
 /// ILU(n) of the whole matrix (IterSolve.F90:1135, `CRS_ComplexIncompleteLU`
 /// without a `ConstraintMatrix`). Applied, the ILU solve gives every dof,
 /// then the circuit dofs are overwritten by the direct (UMFPACK) solve of
-/// the circuit block on the residual's circuit part. Serial only.
+/// the circuit block on the residual's circuit part. Without `Linear
+/// System ILU Order` no ILU is made (ILUn = -1) and `CRS_ComplexLUSolve`
+/// returns its input (CRSMatrix.F90:5499): the identity. Serial only.
 struct CircuitPrecComplex {
-    ilu: Ilu<Complex64>,
+    ilu: Option<Ilu<Complex64>>,
     /// The first circuit dof, complex: `(ndim - ExtraDOFs) / 2`.
     offset: usize,
     /// The circuit block's real order (`CircuitMatrix % NumberOfRows`).
@@ -507,7 +509,10 @@ struct CircuitPrecComplex {
 
 impl CircuitPrecComplex {
     fn new(p: &ParamMap, a: &CsrMatrix<Complex64>, extra: usize, cdofs: usize, log: &dyn elmer_core::Logger) -> Result<Self, SolverError> {
-        let ilu = Ilu::ilu_n(a, circuit_ilu_level(p)?)?;
+        let ilu = match p.integer("linear system ilu order") {
+            Some(_) => Some(Ilu::ilu_n(a, circuit_ilu_level(p)?)?),
+            None => None,
+        };
         let ndim = 2 * a.nrows;
         if extra > ndim || !extra.is_multiple_of(2) || !cdofs.is_multiple_of(2) || extra != cdofs {
             return Err(SolverError::Unsupported("the Circuit preconditioner with uneven circuit rows".into()));
@@ -567,7 +572,10 @@ fn circuit_block(a: &CsrMatrix<Complex64>, nm: usize, n: usize) -> CsrMatrix<f64
 impl Preconditioner<Complex64> for CircuitPrecComplex {
     fn apply(&self, r: &[Complex64], z: &mut [Complex64]) {
         // CRS_ComplexLUPrecondition(u, v).
-        self.ilu.apply(r, z);
+        match &self.ilu {
+            Some(ilu) => ilu.apply(r, z),
+            None => z.copy_from_slice(r),
+        }
         let m = self.n / 2;
         let mut rv: Vec<f64> = r[self.offset..self.offset + m].iter().flat_map(|c| [c.re, c.im]).collect();
         let lu = self.lu.lock().unwrap_or_else(|e| e.into_inner());

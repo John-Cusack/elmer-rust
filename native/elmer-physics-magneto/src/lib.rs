@@ -30,6 +30,7 @@
 //! approximated.
 #![forbid(unsafe_code)]
 
+pub mod avharmonic;
 pub mod bsolver;
 pub mod calcfields;
 pub mod calcfields2d;
@@ -59,6 +60,7 @@ pub mod topology;
 pub mod zlapack;
 pub mod vectorhelmholtz;
 pub mod vhnodal;
+pub mod wsolve;
 pub(crate) mod zirka;
 
 pub use calcfields::{calc_fields, CalcFieldsResult, Potential};
