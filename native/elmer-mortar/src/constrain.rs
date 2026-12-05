@@ -124,6 +124,50 @@ pub fn periodic_scale(bc: &dyn Params, name: &str) -> Option<f64> {
     }
 }
 
+/// The explicit branch of `SetPeriodicBoundariesPass1`
+/// (BoundaryConditionUtils.F90:2160-2183): each slave dof of a `Periodic BC
+/// Explicit` boundary becomes a Dirichlet dof with the value
+/// `-scale * sum_l P(i,l) u(master_l)` of the field's current values
+/// `values` (the dof layout of `t`), lagging one solve behind. Returned in
+/// boundary order, a later value for the same dof replacing the earlier,
+/// to be set before the boundary conditions' own Dirichlet values.
+pub fn explicit_periodic_values(
+    bcs: &[&dyn Params],
+    projectors: &[Option<Projector>],
+    t: &PeriodicTarget<'_>,
+    values: &[f64],
+) -> Vec<(u32, f64)> {
+    let row = |node: u32| -> Option<usize> {
+        let s = *t.perm.get(node as usize)?;
+        (s != NO_DOF).then(|| t.ndofs * s as usize + t.dof)
+    };
+    let mut out = Vec::new();
+    for (bc, p) in bcs.iter().zip(projectors) {
+        if !periodic_active(*bc, t.name) || !flag(*bc, "periodic bc explicit") {
+            continue;
+        }
+        // The `Scale` of pass 1; a boundary without one is not set.
+        let (Some(scale), Some(p)) = (periodic_scale(*bc, t.name), p) else {
+            continue;
+        };
+        for i in 0..p.n_rows() {
+            let ii = p.inv_perm[i];
+            if ii == NO_DOF {
+                continue;
+            }
+            let Some(k) = row(ii) else { continue };
+            let mut v = 0.0;
+            for (c, w) in p.row(i) {
+                if let Some(m) = row(c) {
+                    v -= scale * w * values[m];
+                }
+            }
+            out.push((k as u32, v));
+        }
+    }
+    out
+}
+
 /// `AddToMatrixElement` on the CSR structure `(row_ptr, cols)` with
 /// coefficients `values`: a missing entry is an error unless the value is
 /// zero.
@@ -171,21 +215,26 @@ pub fn set_periodic_boundaries(
             periodic_active(*bc, t.name) && !flag(*bc, "periodic bc use lagrange coefficient")
         })
         .collect();
+    // An explicit boundary is a Dirichlet value of the solver's
+    // ([`explicit_periodic_values`]); both passes skip it.
+    let explicit = active
+        .iter()
+        .zip(bcs)
+        .any(|(&on, bc)| on && flag(*bc, "periodic bc explicit"));
+    let active: Vec<bool> = active
+        .iter()
+        .zip(bcs)
+        .map(|(&on, bc)| on && !flag(*bc, "periodic bc explicit"))
+        .collect();
     if !active.iter().any(|&x| x) {
         return Ok(0);
     }
-    for (bc, &on) in bcs.iter().zip(&active) {
-        if !on {
-            continue;
-        }
-        // SetPeriodicBoundariesPass1 hands a Lagrange boundary to the
-        // solver's constraints (`MortarBCs`) and pass 2 skips it.
-        if flag(*bc, "periodic bc use lagrange coefficient") {
-            continue;
-        }
-        if flag(*bc, "periodic bc explicit") {
-            return Err(MortarError::Unsupported("periodic bc explicit".into()));
-        }
+    if explicit {
+        // Pass 1's explicit branch skips the nodes an earlier implicit
+        // boundary has done (`Done(ii)`): not ported.
+        return Err(MortarError::Unsupported(
+            "Periodic BC Explicit together with implicit periodic BCs of the same field".into(),
+        ));
     }
     let row = |node: u32| -> Option<usize> {
         let s = t.perm[node as usize];
@@ -305,4 +354,50 @@ pub fn set_periodic_boundaries(
         }
     }
     Ok(done.iter().filter(|&&d| d).count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{ParamMap, Value};
+
+    fn projector(rows: Vec<usize>, cols: Vec<u32>, values: Vec<f64>, inv_perm: Vec<u32>) -> Projector {
+        Projector {
+            rows,
+            cols,
+            values,
+            inv_perm,
+            projector_bc: 0,
+            galerkin: false,
+            slave_scale: 1.0,
+            master_scale: 1.0,
+            mortar_perm: false,
+            rhs: None,
+            diag: None,
+            active: None,
+            child: None,
+            nitsche: false,
+        }
+    }
+
+    /// `Periodic BC Explicit`: the slave node takes the projected master
+    /// values (`-Scale * P u` with `Scale = -1`), the antisymmetric one
+    /// their negative; a boundary without `Periodic BC Explicit` gives none.
+    #[test]
+    fn explicit_periodic_values_project_the_master_values() {
+        // Slave node 0 is half node 1 (slot 1, value 4) and half node 2
+        // (slot 0, value 10); node slots reversed.
+        let p = projector(vec![0, 2], vec![1, 2], vec![0.5, 0.5], vec![0]);
+        let perm = [2u32, 1, 0];
+        let values = [10.0, 4.0, 2.0];
+        let t = PeriodicTarget { name: "temperature", dof: 0, ndofs: 1, perm: &perm, jump_weights: None };
+        let mut bc = ParamMap::new();
+        bc.insert("periodic bc temperature", Value::Logical(true));
+        let projectors = [Some(p)];
+        assert!(explicit_periodic_values(&[&bc], &projectors, &t, &values).is_empty());
+        bc.insert("periodic bc explicit", Value::Logical(true));
+        assert_eq!(explicit_periodic_values(&[&bc], &projectors, &t, &values), vec![(2, 7.0)]);
+        bc.insert("antisymmetric bc", Value::Logical(true));
+        assert_eq!(explicit_periodic_values(&[&bc], &projectors, &t, &values), vec![(2, -7.0)]);
+    }
 }

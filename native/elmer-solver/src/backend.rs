@@ -361,6 +361,13 @@ pub trait AssemblyBackend: Send + Sync {
     /// the periodic passes. Ignored by default.
     fn set_periodic_jump_weights(&self, _name: &str, _weights: &[f64]) {}
 
+    /// The Dirichlet values of `Periodic BC Explicit` boundaries
+    /// (`SetPeriodicBoundariesPass1`) for the solver section `params`, from
+    /// the variable's current `values`. None by default.
+    fn explicit_periodic_values(&self, _params: &ParamMap, _values: &[f64]) -> Result<Vec<(u32, f64)>, SolverError> {
+        Ok(Vec::new())
+    }
+
     /// Fallible [`apply_dirichlet`](Self::apply_dirichlet).
     fn try_apply_dirichlet(
         &self,
