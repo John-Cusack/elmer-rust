@@ -107,20 +107,30 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
 /// `Frequency` (times 2 pi) then `Angular Frequency` in Simulation, then in
 /// the solver section, then in the equation and the material of the first
 /// active element.
-fn angular_frequency(ctx: &SolverCtx<'_>) -> Option<f64> {
-    fn from(p: &ParamMap) -> Option<f64> {
-        p.real("frequency")
-            .map(|f| 2.0 * std::f64::consts::PI * f)
-            .or_else(|| p.real("angular frequency"))
-    }
-    from(ctx.simulation_params())
-        .or_else(|| from(ctx.params()))
-        .or_else(|| {
-            let bp = ctx.body_params(ctx.active_elements().next()?)?;
-            bp.equation
-                .and_then(from)
-                .or_else(|| bp.material.and_then(from))
+fn angular_frequency(ctx: &SolverCtx<'_>) -> Result<Option<f64>, SolverError> {
+    // `ListGetCReal`: a keyword may depend on a variable (`run`, ...).
+    fn from(ctx: &SolverCtx<'_>, p: &ParamMap) -> Result<Option<f64>, SolverError> {
+        Ok(match ctx.creal(p, "frequency")? {
+            Some(f) => Some(2.0 * std::f64::consts::PI * f),
+            None => ctx.creal(p, "angular frequency")?,
         })
+    }
+    if let Some(w) = from(ctx, ctx.simulation_params())? {
+        return Ok(Some(w));
+    }
+    if let Some(w) = from(ctx, ctx.params())? {
+        return Ok(Some(w));
+    }
+    let Some(bp) = ctx.active_elements().next().and_then(|e| ctx.body_params(e)) else { return Ok(None) };
+    if let Some(eq) = bp.equation {
+        if let Some(w) = from(ctx, eq)? {
+            return Ok(Some(w));
+        }
+    }
+    match bp.material {
+        Some(m) => from(ctx, m),
+        None => Ok(None),
+    }
 }
 
 impl Solver for HelmholtzSolver {
@@ -158,7 +168,7 @@ impl Solver for HelmholtzSolver {
         check_supported(ctx)?;
         let axi = axisymmetric(ctx)?;
         let dim = ctx.mesh.dim();
-        let omega = angular_frequency(ctx)
+        let omega = angular_frequency(ctx)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Could not figure out Frequency!"))?;
         ctx.sim.model.simulation.insert(
             "res: Frequency",

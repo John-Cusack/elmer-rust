@@ -149,9 +149,10 @@ fn check_stabilization(p: &ParamMap) -> Result<(), SolverError> {
         "pbubbles" => Ok(()),
         // Legacy bubbles; the solver checks the coordinates and elements.
         "bubbles" => Ok(()),
-        "p2/p1" | "p2p1" | "vms" => {
-            Err(unsupported(format!("Stabilization Method = {method}")))
-        }
+        // P2/P1 on second-order elements (NavierStokesCompose's P2P1);
+        // the solver checks the elements.
+        "p2/p1" | "p2p1" => Ok(()),
+        "vms" => Err(unsupported(format!("Stabilization Method = {method}"))),
         other => Err(SolverError::fatal(CALLER, format!("Unknown \"stabilization method\": {other}"))),
     }
 }
@@ -798,6 +799,25 @@ impl Solver for FlowSolver {
                 // compressible model whatever the method (and FlowSolve.F90:1128
                 // condenses them).
                 let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal);
+                // FlowSolve.F90:1140 turns a P2/P1 solve into bubbles from the
+                // first linear element on (StabilizeFlag stays 'bubbles').
+                let p2p1 = matches!(stabilize_flag.as_str(), "p2/p1" | "p2p1");
+                if p2p1 {
+                    if cyl || thermal || pe.is_some() {
+                        return Err(unsupported(
+                            "P2/P1 in Cylindric Symmetric coordinates, with a thermal compressibility or on p elements",
+                        ));
+                    }
+                    if transient {
+                        return Err(unsupported("transient P2/P1"));
+                    }
+                    if !matches!(el.etype.0, 306 | 408 | 409) {
+                        return Err(unsupported(format!(
+                            "P2/P1 on element type {} (the linear ones switch to bubbles; 3D midface pressures)",
+                            el.etype.0
+                        )));
+                    }
+                }
                 if bubbles {
                     if pe.is_some() {
                         return Err(unsupported("Bubbles on p elements (element bubbles)"));
@@ -967,6 +987,7 @@ impl Solver for FlowSolver {
                     porous: porous.as_deref(),
                     potential: self.potential.as_ref().map(|(f, k)| (f.as_slice(), k.as_slice())),
                     thermal,
+                    p2p1,
                     power_law: power_law.then_some(PowerLaw {
                         exponent: &exponent,
                         critical: critical.as_deref(),
@@ -1152,8 +1173,47 @@ impl Solver for FlowSolver {
                 }
             }
         }
+        if !cyl && matches!(stabilize_flag.as_str(), "p2/p1" | "p2p1") {
+            p2p1_pressures(ctx, &elems, dim)?;
+        }
         Ok(())
     }
+}
+
+/// FlowSolve.F90:1533-1610: the pressures left at zero at the nodes the
+/// linear pressure does not use are interpolated, for visualization: the
+/// mid-edge nodes from the ends of their edge, the centre of a 409 element
+/// from its corners. Elements are checked by the assembly (306, 408, 409).
+fn p2p1_pressures(ctx: &mut SolverCtx<'_>, elems: &[ElemId], dim: usize) -> Result<(), SolverError> {
+    let c = dim + 1;
+    for &e in elems {
+        let el = ctx.mesh.element(e);
+        let nodes = el.nodes.to_vec();
+        let fam = el.etype.family();
+        // GetEdgeMap and MidEdgeNodes.
+        let (edges, mids): (&[[usize; 2]], &[usize]) = match fam {
+            3 => (&[[0, 1], [1, 2], [2, 0]], &[3, 4, 5]),
+            4 => (&[[0, 1], [1, 2], [2, 3], [3, 0]], &[4, 5, 6, 7]),
+            f => return Err(unsupported(format!("P2/P1 pressure interpolation on family {f}"))),
+        };
+        let v = ctx.primary_mut().ok_or_else(|| SolverError::fatal(CALLER, "no flow variable"))?;
+        let perm = v.perm.ok_or_else(|| SolverError::fatal(CALLER, "no flow permutation"))?;
+        let idx = |k: usize| c * perm[nodes[k] as usize] as usize + dim;
+        let (mid_idx, end_idx): (Vec<usize>, Vec<[usize; 2]>) =
+            (mids.iter().map(|&m| idx(m)).collect(), edges.iter().map(|ed| [idx(ed[0]), idx(ed[1])]).collect());
+        let centre = (fam == 4 && nodes.len() == 9).then(|| ((0..4).map(idx).collect::<Vec<_>>(), idx(8)));
+        for (m, [i, j]) in mid_idx.into_iter().zip(end_idx) {
+            v.values[m] = 0.5 * (v.values[i] + v.values[j]);
+        }
+        if let Some((corners, m)) = centre {
+            let mut res = 0.0;
+            for i in corners {
+                res += v.values[i];
+            }
+            v.values[m] = 0.25 * res;
+        }
+    }
+    Ok(())
 }
 
 /// `SetImplicitFriction(Model, Solver, 'Implicit Friction Coefficient')`
