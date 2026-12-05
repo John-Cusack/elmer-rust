@@ -52,4 +52,10 @@ pub trait MeshView: Sync {
     fn edge_order(&self) -> Option<&[u64]> {
         None
     }
+    /// A partitioned 3D mesh's global number of each face, in the order
+    /// `FindMeshFaces3D` creates the faces: `ElmerSolver_mpi` sorts its
+    /// face table by these (`SParFaceNumbering`). `None` keeps that order.
+    fn face_order(&self) -> Option<&[u64]> {
+        None
+    }
 }

@@ -199,6 +199,9 @@ pub(crate) fn complex_solve(
     let mut pv: Option<Vec<f64>> = prec.filter(|v| v.len() == a.values.len()).map(<[f64]>::to_vec);
     let mut asc = a.clone();
     let mut bsc = b.to_vec();
+    if scaling_of(p) && p.logical("linear system row equilibration") == Some(true) {
+        return Err(SolverError::Unsupported("Linear System Row Equilibration with Linear System Complex in parallel".into()));
+    }
     let scaling = if scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal") {
         let d = complex_diagonal(ex, &layout, a);
         for i in 0..n {
