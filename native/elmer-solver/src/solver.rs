@@ -2723,17 +2723,24 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::fatal("DefaultSolve", "solver has no variable"))?;
         // The bound of an MPRGP solve (`Var % LowerLimit` / `UpperLimit`).
         let lim = slot.limiter.as_ref().and_then(|l| l.mprgp_bound());
-        let p = &slot.params;
         // The preconditioner of a matrix's first solve is computed whatever
         // `Linear System Precondition Recompute` and friends say; a later
         // solve would reuse it, which the preconditioner factory refuses.
+        // IterSolve.F90:1108-1118: with `No Precondition Recompute`, or
+        // `Linear System Refactorize = False` and no `Linear System
+        // Precondition Recompute` above 1, the ILU (`A % ILUValues`) of the
+        // first solve is kept for every later one: the kept preconditioner
+        // of a real iterative solve with an ILU preconditioner.
         let first_solve;
-        let p = if slot.linear_solves == 0 && crate::linsys::precond_reuse(p) {
+        let p = &slot.params;
+        let keep_ilu = crate::linsys::keeps_ilu(p);
+        let p = if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
             first_solve = crate::linsys::without_precond_reuse(p);
             &first_solve
         } else {
             p
         };
+        let kept_ilu = if keep_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
         slot.linear_solves += 1;
         for k in [
             "nonlinear system acceleration scaled",
@@ -3007,6 +3014,11 @@ impl<'a> SolverCtx<'a> {
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
+        if kept_ilu.is_some() && (ca.is_some() || eliminate || block_plan.is_some() || mg.is_some()) {
+            return Err(SolverError::Unsupported(
+                "a kept ILU (Linear System Refactorize = False) with linear constraints, EliminateDirichlet, a block or multigrid solve".into(),
+            ));
+        }
         if anderson.is_some() && (ca.is_some() || eliminate) {
             return Err(SolverError::Unsupported("Nonlinear System Acceleration with linear constraints or EliminateDirichlet".into()));
         }
@@ -3109,7 +3121,7 @@ impl<'a> SolverCtx<'a> {
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
                 alias: if eliminate { None } else { block_plan.as_ref().and_then(|b| b.alias()) },
-                precond: None,
+                precond: kept_ilu.as_ref(),
                 prec_values: prec_values.as_deref(),
                 limits: lim.as_ref().map(|(c, u)| (&c[..], *u)),
             };
@@ -3152,6 +3164,9 @@ impl<'a> SolverCtx<'a> {
         }
         if let Some(b) = block_plan {
             sim.finish_block_solve(b);
+        }
+        if let Some(k) = kept_ilu {
+            sim.slots[slot_ix].kept_ilu = k;
         }
         sim.slots[slot_ix].anderson = anderson;
         sim.update_2nd_order(slot_ix, n)?;

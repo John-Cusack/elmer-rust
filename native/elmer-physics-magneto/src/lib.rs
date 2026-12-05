@@ -39,6 +39,7 @@ pub mod direction;
 pub mod emport;
 pub mod emwave;
 pub mod error;
+pub mod fourierloss;
 pub mod harmonic;
 pub(crate) mod jfix;
 pub mod helmholtz_bem;

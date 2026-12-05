@@ -115,7 +115,7 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         }
     }
     for m in case.materials.iter().flatten() {
-        for k in ["laminate stack model", "magnetization", "h-b curve", "electric permittivity"] {
+        for k in ["magnetization", "h-b curve", "electric permittivity"] {
             if has_prefix(m, k) {
                 return Err(MagnetoError::unsupported(format!("material '{k}'")));
             }
@@ -140,6 +140,28 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         }
     }
     Ok(())
+}
+
+/// `Laminate Stack Model` of a material (WhitneyAVHarmonicSolver.F90:525-551):
+/// `Laminate Thickness` and `Laminate Stack Conductivity` (constants) at the
+/// `n` nodes, with `omega`. An unknown model only warns in Elmer and adds
+/// nothing; that is refused here.
+fn laminate(material: &ParamMap, n: usize, omega: f64) -> Result<Option<local::Laminate>, MagnetoError> {
+    let Some(model) = material.string("laminate stack model") else {
+        if material.get("laminate stack model").is_some() {
+            return Err(MagnetoError::unsupported("a 'Laminate Stack Model' that is not a string"));
+        }
+        return Ok(None);
+    };
+    let model = match elmer_core::normalize_key(model).as_str() {
+        "low-frequency model" => local::LaminateModel::LowFrequency,
+        "wide-frequency-band model" => local::LaminateModel::WideFrequencyBand,
+        _ => return Err(MagnetoError::unsupported(format!("Laminate Stack Model '{model}'"))),
+    };
+    let fatal = |m: &str| MagnetoError::Input(format!("WhitneyAVHarmonicSolver: {m}"));
+    let thick = const_real(material, "laminate thickness")?.ok_or_else(|| fatal("Laminate Thickness not found!"))?;
+    let cond = const_real(material, "laminate stack conductivity")?.ok_or_else(|| fatal("Laminate Stack Conductivity not found!"))?;
+    Ok(Some(local::Laminate { model, thick: vec![thick; n], cond: vec![cond; n], omega }))
 }
 
 /// `WhitneyAVHarmonicSolver` for solver section `solver_id`, one
@@ -204,14 +226,16 @@ pub fn solve_harmonic_ordered(case: &Case, solver_id: usize, order: Option<&[u32
             sigma: vec![sigma; nn],
             load: vec![load; nn],
         };
+        let lam = laminate(material, nn, omega)?;
         let (xyz, gindex) = geometry(case, &el.nodes);
-        let (loc, damp) = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co)?;
+        let (loc, damp, stiff_im) = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co, lam.as_ref())?;
         // STIFF = -omega^2 MASS + i omega DAMP + STIFF with MASS = 0.
         let stiff: Vec<Complex64> = loc
             .stiff
             .iter()
             .zip(&damp)
-            .map(|(&k, &d)| Complex64::new(k, omega * d))
+            .zip(&stiff_im)
+            .map(|((&k, &d), &ki)| Complex64::new(k, omega * d + ki))
             .collect();
         let force: Vec<Complex64> = loc.force.iter().map(|&f| Complex64::new(f, 0.0)).collect();
         glue(&mut a, &mut rhs, &lay.elem_dofs[k], &stiff, &force);
@@ -458,15 +482,17 @@ fn solve_complex(
         .map(elmer_core::normalize_key)
         .unwrap_or_else(|| "bicgstab".into());
     let mut solver: Box<dyn IterativeSolver<Complex64>> = match method.as_str() {
-        "bicgstabl" | "gcr" | "idrs" => {
+        // IterSolve.F90:753-760: "The complex BiCGStab2 does not convince,
+        // use BiCGStabl instead" (its `BiCGstabl polynomial degree`).
+        "bicgstabl" | "bicgstab2" | "gcr" | "idrs" => {
             let cfg = elmer_itermethods::IterMethodsConfig::from_params(sp)?;
             match method.as_str() {
-                "bicgstabl" => Box::new(elmer_itermethods::BiCgStabL::<Complex64>::new(&cfg)),
+                "bicgstabl" | "bicgstab2" => Box::new(elmer_itermethods::BiCgStabL::<Complex64>::new(&cfg)),
                 "gcr" => Box::new(elmer_itermethods::Gcr::<Complex64>::new(&cfg)),
                 _ => Box::new(elmer_itermethods::Idrs::<Complex64>::new(&cfg)),
             }
         }
-        "jacobi" | "richardson" | "sgs" | "bicgstab2" => {
+        "jacobi" | "richardson" | "sgs" => {
             return Err(MagnetoError::unsupported(format!("complex iterative method {method}")))
         }
         _ => Box::new(elmer_krylov::Huti::<Complex64>::new(

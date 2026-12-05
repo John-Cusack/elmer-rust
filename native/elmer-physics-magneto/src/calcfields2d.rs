@@ -135,6 +135,20 @@ pub fn init_section(model: &mut Model, i: usize, dim: usize) {
     } else {
         elmer_solver::results::add_result(&mut model.simulation, "res: ElectroMagnetic Field Energy", 0.0);
     }
+    if logical(&model.solvers[i], "show angular frequency") == Some(true) {
+        elmer_solver::results::add_result(&mut model.simulation, "res: Angular Frequency", 0.0);
+    }
+    // CalcFields.F90:227-239.
+    if model.boundary_conditions.iter().any(|b| logical(b, "magnetic flux average") == Some(true)) {
+        let sim = &mut model.simulation;
+        elmer_solver::results::add_result(sim, "res: Magnetic Flux Average", 0.0);
+        elmer_solver::results::add_result(sim, "res: Magnetic Flux Density Average", 0.0);
+        if t.vdofs != 1 {
+            elmer_solver::results::add_result(sim, "res: Magnetic Flux im Average", 0.0);
+            elmer_solver::results::add_result(sim, "res: Magnetic Flux Density im Average", 0.0);
+        }
+        elmer_solver::results::add_result(sim, "res: Magnetic Flux Area", 0.0);
+    }
     let sp = &mut model.solvers[i];
     let add_new = |sp: &mut ParamMap, k: &str, v: Value| {
         if sp.get(k).is_none() {
@@ -432,7 +446,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "precomputed electric potential",
         "loss estimation",
         "calculate flux linkage",
-        "show angular frequency",
     ] {
         if logical(&sp, k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
@@ -449,9 +462,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     if has_coils && !(transient && !t.hcurl) {
         return Err(unsupported("coil components outside a transient nodal 2D target"));
     }
-    if m.boundary_conditions.iter().any(|b| logical(b, "magnetic flux average") == Some(true)) {
-        return Err(unsupported("'Magnetic Flux Average'"));
-    }
     if m.materials.iter().any(|mt| mt.get("reluctivity function").is_some()) && t.vdofs == 2 {
         return Err(SolverError::fatal(CALLER, "Reluctivity Function not implemented in complex cases!"));
     }
@@ -463,12 +473,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     if logical(&psp, "eigen analysis") == Some(true) || psp.get("matrix multiplier name").is_some() {
         return Err(unsupported("an eigen or topology-optimisation target"));
     }
-    // A transient edge target: the Piola one only (its WhitneyAVSolver
-    // refuses all but the first-order time derivative, `pSolver % TimeOrder
-    // == 1`). Transient nodal targets are checked below.
-    if transient && t.hcurl && !crate::piola::is_piola(&psp) {
-        return Err(unsupported("a transient run of a non-Piola edge target"));
-    }
+    // A transient edge target: its WhitneyAVSolver refuses all but the
+    // first-order time derivative (`pSolver % TimeOrder == 1`). Transient
+    // nodal targets are checked below.
     let axi = match ctx.simulation_params().string("coordinate system").map(elmer_core::normalize_key) {
         None => false,
         Some(s) if s == "cartesian" || s == "cartesian 2d" || s == "cartesian 3d" => false,
@@ -834,7 +841,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
                     }
                 }
-                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, &mut status)?
+                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, dt, &mut status)?
             }
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
@@ -1249,6 +1256,19 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             return Err(unsupported("component forces from the elemental 'Nodal Force E' (ReduceElementalVar)"));
         }
     }
+    // CalcFields.F90:2848-2852: the `Omega` of the last element.
+    if logical(&sp, "show angular frequency") == Some(true) {
+        let msg = format!(" Angular Frequency: {}", elmer_sparse::save::list_f64(omega));
+        ctx.info(CALLER, msg.trim_end(), 4);
+        elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Angular Frequency", omega);
+    }
+    // CalcFields.F90:2879-2956; `Area < EPSILON(Area)` returns from
+    // CalcFields.
+    if ctx.sim.model.boundary_conditions.iter().any(|b| logical(b, "magnetic flux average") == Some(true))
+        && !flux_average(ctx, pvar, vdofs, &edge)?
+    {
+        return Ok(());
+    }
     if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin line crossection area").is_some()) {
         thin_line_power(ctx, pvar, &edge, vdofs)?;
     }
@@ -1603,6 +1623,7 @@ fn edge_points(
     e: ElemId,
     omega: f64,
     motion: &crate::local::Motion,
+    dt: Option<f64>,
     status: &mut MetricStatus,
 ) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = &case.mesh.bulk[e.0 as usize];
@@ -1628,6 +1649,17 @@ fn edge_points(
     if slots.len() != np + eids.len() || slots.contains(&elmer_core::NO_DOF) {
         return Err(SolverError::fatal(CALLER, "the potential's element DOFs do not match its layout"));
     }
+    if dt.is_some() && vdofs != 1 {
+        return Err(unsupported("a transient complex target"));
+    }
+    // PSOL = (SOL - SOL(Tstep=-1)) / dt of the edge DOFs.
+    let psol_e = match dt {
+        Some(_) => {
+            let sol: Vec<f64> = slots[np..].iter().map(|&k| pv.values[k as usize]).collect();
+            time_derivative(pv, &slots[np..], &sol, dt)?
+        }
+        None => None,
+    };
     let mut solv = vec![vec![0.0; np]; vdofs];
     let mut sole = vec![vec![0.0; eids.len()]; vdofs];
     for k in 0..vdofs {
@@ -1671,6 +1703,15 @@ fn edge_points(
             for c in 0..3 {
                 ef[0][c] = omega * a_im[c] - g_re[c];
                 ef[1][c] = -omega * a_re[c] - g_im[c];
+            }
+        } else if let Some(ps) = &psol_e {
+            // The real transient case (CalcFields.F90:1592-1600): `E =
+            // -MATMUL(PSOL(np+1:nd), WBasis)`, then `- grad V`.
+            let a = mv(ps, &pt.w);
+            let g = mv(&solv[0], &pt.dbasis[..np]);
+            for c in 0..3 {
+                ef[0][c] = -a[c];
+                ef[0][c] -= g[c];
             }
         } else if np > 0 {
             let g = mv(&solv[0], &pt.dbasis[..np]);
@@ -1824,6 +1865,212 @@ fn time_derivative(pv: &elmer_solver::Variable, slots: &[u32], sol: &[f64], dt: 
         .first()
         .ok_or_else(|| SolverError::fatal(CALLER, "the potential has no previous time level"))?;
     Ok(Some(slots.iter().zip(sol).map(|(&k, x)| (x - prev[k as usize]) / dt).collect()))
+}
+
+/// `Magnetic Flux Average` (CalcFields.F90:2879-2956, `calcAverageFlux`
+/// :3936): over the boundary elements of a BC with the flag, the mesh face
+/// (`GetBoundaryFaceIndex`), its DOFs in the target's layout (nodes, then
+/// the face edges `(k, k+1)` of `FixFaceEdges`), at `GaussPoints(Face)`:
+/// `Flux(k) += s SUM(Normal * MATMUL(SOL(k, np+1:nd), RotWBasis))` and
+/// `Area += s`, with `NormalVector(Face, Nodes, u, v, .TRUE.)`. Only
+/// triangular faces created by a linear tetrahedron, of the lowest-order
+/// Whitney target, serial. `false` when the area is below `EPSILON` (the
+/// warning, then CalcFields returns).
+fn flux_average(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, vdofs: usize, edge: &Option<EdgeTarget>) -> Result<bool, SolverError> {
+    if matches!(edge, Some(EdgeTarget::Piola(_))) {
+        ctx.warn(CALLER, "Magnetic Flux Average: The feature is not yet available for Piola transformed basis functions");
+        return Ok(true);
+    }
+    if !matches!(edge, Some(EdgeTarget::Whitney(..))) {
+        return Err(unsupported("'Magnetic Flux Average' of a nodal target"));
+    }
+    if ctx.mesh.dim() != 3 {
+        return Err(unsupported("'Magnetic Flux Average' in 2D"));
+    }
+    if ctx.comm.size() > 1 {
+        return Err(unsupported("'Magnetic Flux Average' in parallel"));
+    }
+    let target = ctx
+        .sim
+        .slots
+        .iter()
+        .position(|s| s.variable == Some(pvar))
+        .and_then(|ix| ctx.sim.slot_dofs(ix))
+        .ok_or_else(|| unsupported("'Magnetic Flux Average' without the target's element DOFs"))?;
+    let mut status = MetricStatus::default();
+    let (mut flux, mut area) = ([0.0f64; 2], 0.0f64);
+    let nb = ctx.mesh.n_bulk();
+    let mut slots = Vec::new();
+    for i in nb..nb + ctx.mesh.n_boundary() {
+        let b = ElemId(i as u32);
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        if logical(bc, "magnetic flux average") != Some(true) {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        match el.etype.0 {
+            101 => continue,
+            303 | 404 => {}
+            t => return Err(unsupported(format!("'Magnetic Flux Average' on boundary elements of type {t}"))),
+        }
+        // The face's parents: `Left` the bulk element that created it (the
+        // lowest-numbered), `Right` the other.
+        let mut parents: Vec<ElemId> = el.parents.iter().flatten().copied().filter(|p| (p.0 as usize) < nb).collect();
+        parents.sort_unstable_by_key(|p| p.0);
+        let Some(&left) = parents.first() else {
+            return Err(SolverError::fatal(CALLER, "Magnetic Flux Average: Boundary Element has not got a parent element."));
+        };
+        let right = parents.get(1).copied();
+        let lp = ctx.mesh.element(left);
+        let fam = lp.etype.0 / 100;
+        let face = face_of_parent(lp.etype.0, lp.nodes, el.nodes)?;
+        let nf = face.len();
+        // ActiveBoundaryElement(Face): the target's DOFs of the face.
+        target.element_slots(left, &mut slots);
+        let pmap = crate::topology::edge_map(fam);
+        let pn = lp.nodes.len();
+        let pnp = if slots.len() == pn + pmap.len() {
+            pn
+        } else if slots.len() == pmap.len() {
+            0
+        } else {
+            return Err(SolverError::fatal(CALLER, "the potential's element DOFs do not match its layout"));
+        };
+        if slots.contains(&elmer_core::NO_DOF) {
+            continue;
+        }
+        let np = if pnp > 0 { nf } else { 0 };
+        let mut fslots: Vec<u32> = Vec::with_capacity(np + nf);
+        if np > 0 {
+            for &k in &face {
+                let j = lp.nodes.iter().position(|&x| x == k).expect("face node on its parent");
+                fslots.push(slots[j]);
+            }
+        }
+        // FixFaceEdges: the edge of face nodes (k, k+1) at EdgeIndexes(k).
+        for k in 0..nf {
+            let (a, c) = (face[k], face[(k + 1) % nf]);
+            let j = pmap
+                .iter()
+                .position(|t| {
+                    let (x, y) = (lp.nodes[t[0]], lp.nodes[t[1]]);
+                    (x, y) == (a, c) || (y, x) == (a, c)
+                })
+                .expect("face edge on its parent");
+            fslots.push(slots[pnp + j]);
+        }
+        let pv = ctx.sim.vars.by_id(pvar);
+        let sol: Vec<Vec<f64>> = (0..vdofs).map(|k| fslots.iter().map(|&s| pv.values[vdofs * s as usize + k]).collect()).collect();
+        let xyz: Vec<[f64; 3]> = face.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = face.iter().map(|&k| ctx.node_gid(k) as i64).collect();
+        let code: u16 = if nf == 3 { 303 } else { 404 };
+        // CheckNormalDirection's element: the larger body id of two, else
+        // Right; its centre against the face's.
+        let parent = match right {
+            Some(r) => {
+                let body = |p: ElemId| ctx.sim.model.body_of_tag(ctx.mesh.element(p).tag);
+                if body(left) > body(r) {
+                    left
+                } else {
+                    r
+                }
+            }
+            None => left,
+        };
+        let pe = ctx.mesh.element(parent);
+        let pc: [f64; 3] = std::array::from_fn(|a| pe.nodes.iter().map(|&k| ctx.mesh.coord(k)[a]).sum::<f64>() / pe.nodes.len() as f64);
+        let fc: [f64; 3] = std::array::from_fn(|a| xyz.iter().map(|x| x[a]).sum::<f64>() / nf as f64);
+        let rule = elmer_fe::quadrature::gauss_points(elmer_core::ElementType(code), None).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+        for t in 0..rule.len() {
+            let (u, v) = (rule.u[t], rule.v[t]);
+            // NormalVector(Face, Nodes, u, v, .TRUE.).
+            let (du, dv): (Vec<f64>, Vec<f64>) = if nf == 3 {
+                (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0])
+            } else {
+                (
+                    vec![-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0],
+                    vec![-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0],
+                )
+            };
+            let dot = |d: &[f64], a: usize| d.iter().zip(&xyz).fold(0.0, |s, (di, xi)| s + di * xi[a]);
+            let (xu, yu, zu) = (dot(&du, 0), dot(&du, 1), dot(&du, 2));
+            let (xv, yv, zv) = (dot(&dv, 0), dot(&dv, 1), dot(&dv, 2));
+            let auu = xu * xu + yu * yu + zu * zu;
+            let auv = xu * xv + yu * yv + zu * zv;
+            let avv = xv * xv + yv * yv + zv * zv;
+            let det = 1.0 / (auu * avv - auv * auv).sqrt();
+            let mut normal = [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det];
+            if (0..3).map(|a| (pc[a] - fc[a]) * normal[a]).sum::<f64>() > 0.0 {
+                normal = normal.map(|c| -c);
+            }
+            let pt = crate::local::eval_point(code, &xyz, &gindex, [u, v, rule.w[t]], &mut status)
+                .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+            let s = rule.s[t] * pt.det_j;
+            for (k, fk) in flux.iter_mut().enumerate().take(vdofs) {
+                let mut bk = [0.0f64; 3];
+                for (c, bc) in bk.iter_mut().enumerate() {
+                    let mut acc = 0.0;
+                    for (x, r) in sol[k][np..].iter().zip(&pt.curl) {
+                        acc += x * r[c];
+                    }
+                    *bc = acc;
+                }
+                let mut dotp = 0.0;
+                for c in 0..3 {
+                    dotp += normal[c] * bk[c];
+                }
+                *fk += s * dotp;
+            }
+            area += s;
+        }
+    }
+    if area < f64::EPSILON {
+        ctx.warn(CALLER, "Magnetic Flux Average Computation: Area < Epsilon(Area)");
+        return Ok(false);
+    }
+    let avg = [flux[0] / area, flux[1] / area];
+    let lf = elmer_sparse::save::list_f64;
+    let sim_res = |ctx: &mut SolverCtx<'_>, label: &str, key: &str, v: f64| {
+        let msg = format!(" {label}: {}", lf(v));
+        ctx.info(CALLER, msg.trim_end(), 4);
+        elmer_solver::results::add_result(&mut ctx.sim.model.simulation, key, v);
+    };
+    sim_res(ctx, "Magnetic Flux Average", "res: Magnetic Flux Average", flux[0]);
+    if vdofs == 2 {
+        sim_res(ctx, "Magnetic Flux im Average", "res: Magnetic Flux im Average", flux[1]);
+    }
+    sim_res(ctx, "Magnetic Flux Density Average", "res: Magnetic Flux Density Average", avg[0]);
+    if vdofs == 2 {
+        sim_res(ctx, "Magnetic Flux Density im Average", "res: Magnetic Flux Density im Average", avg[1]);
+    }
+    sim_res(ctx, "Magnetic Flux Area", "res: Magnetic Flux Area", area);
+    Ok(true)
+}
+
+/// The node order of the mesh face boundary element `nodes` stands for:
+/// `FindMeshFaces3D` (MeshBasics.F90:4175-4197, 4497-4500) stores it in the
+/// face map order of the bulk element `pnodes` (of type `ptype`) that
+/// created it.
+fn face_of_parent(ptype: u16, pnodes: &[u32], nodes: &[u32]) -> Result<Vec<u32>, SolverError> {
+    const TETRA: [&[usize]; 4] = [&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
+    const WEDGE: [&[usize]; 5] = [&[0, 1, 2], &[3, 4, 5], &[0, 1, 4, 3], &[2, 1, 4, 5], &[2, 0, 3, 5]];
+    const BRICK: [&[usize]; 6] = [&[0, 1, 2, 3], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+    let maps: &[&[usize]] = match ptype {
+        504 => &TETRA,
+        706 => &WEDGE,
+        808 => &BRICK,
+        t => return Err(unsupported(format!("'Magnetic Flux Average' on a face created by element type {t}"))),
+    };
+    let mut own = nodes.to_vec();
+    own.sort_unstable();
+    maps.iter()
+        .map(|f| f.iter().map(|&j| pnodes[j]).collect::<Vec<u32>>())
+        .find(|f| {
+            let mut s = f.clone();
+            s.sort_unstable();
+            s == own
+        })
+        .ok_or_else(|| SolverError::fatal(CALLER, "a flux face not on its parent"))
 }
 
 /// The thin lines' Joule power (CalcFields.F90:2958-3070) of a real Piola
