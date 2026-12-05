@@ -38,6 +38,8 @@ pub mod error;
 pub mod fix_tangent;
 pub mod free_surface;
 pub mod fs_solver;
+pub mod lorentz;
+pub mod magnetic;
 pub mod adv_react;
 pub mod parstokes;
 pub mod poisson_dg;
