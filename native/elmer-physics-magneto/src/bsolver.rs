@@ -6,15 +6,15 @@
 //! heating `sigma |E|^2 / 2` and the current density `sigma E`, `E = -i
 //! omega A`, less `grads_coeff V` in a massive coil and `grads_coeff
 //! V(alpha)` in a foil winding, or `N_j I / sigma` in a stranded coil (the
-//! circuit unknowns from the target solver's Lagrange multiplier). Each is
+//! circuit unknowns from the target solver's Lagrange multiplier; `sigma`
+//! the complex `sigma 33` of a stranded homogenization model). Each is
 //! the L2 projection onto the solver's own variable (DG with
 //! `Discontinuous Galerkin`), one `DefaultSolve` per component of the same
 //! mass matrix, the solver norm the root of the sum of their squared
 //! norms. `Calculate Complex Power` and `Calculate Body Current` (with the
 //! Joule heating) give the per-body and per-component `res:` values.
 //!
-//! [`init_section`] is `Bsolver_init`. Refused: the stranded
-//! homogenization model, foil in-plane proximity, `Loss Estimation`, the
+//! [`init_section`] is `Bsolver_init`. Refused: foil in-plane proximity, `Loss Estimation`, the
 //! homogenization parameters, average flux density, Lorentz forces, the
 //! extended Bertotti and user core losses, slices and times, and Dirichlet
 //! conditions on the solver's variable (Elmer applies them to the last load
@@ -147,9 +147,30 @@ enum Coil {
     Foil(usize, usize, f64),
 }
 
+/// `StrandedHomogenization` of a stranded coil (MagnetoDynamics2D.F90:
+/// 3285-3298): the component's `sigma 33` and `sigma 33 im` at the
+/// element's nodes (zero where not given), `None` without the model.
+#[allow(clippy::type_complexity)]
+fn homogenization_sigma(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<(Vec<f64>, Vec<f64>)>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let coil = cp.string("coil type").map(elmer_core::normalize_key).unwrap_or_default();
+    if coil != "stranded" || cp.logical("homogenization model") != Some(true) {
+        return Ok(None);
+    }
+    let n = ctx.mesh.element(e).nodes.len();
+    let re = ctx.real_at_nodes(cp, "sigma 33", e)?;
+    let imv = ctx.real_at_nodes(cp, "sigma 33 im", e)?;
+    if re.is_none() && imv.is_none() {
+        return Err(SolverError::fatal(CALLER, "Homogenization Model Sigma 33 not found!"));
+    }
+    Ok(Some((re.unwrap_or_else(|| vec![0.0; n]), imv.unwrap_or_else(|| vec![0.0; n]))))
+}
+
 /// The coil of a bulk element (`GetComponentParams(Element)`, the body's
-/// `Component`), `None` outside coils. The stranded homogenization model
-/// and foil in-plane proximity (laminate losses) are refused.
+/// `Component`), `None` outside coils. Foil in-plane proximity (laminate
+/// losses) is refused.
 fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<Coil>, SolverError> {
     let Some(bp) = ctx.body_params(e) else { return Ok(None) };
     let Some(k) = bp.body.integer("component") else { return Ok(None) };
@@ -169,9 +190,6 @@ fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<Coil>, SolverEr
             let n_j = real("stranded coil n_j", "Stranded Coil N_j")?;
             let re = ctx.creal(cp, "current multiplier re")?.unwrap_or(0.0);
             let imv = ctx.creal(cp, "current multiplier im")?.unwrap_or(0.0);
-            if cp.logical("homogenization model") == Some(true) {
-                return Err(unsupported("the stranded coil Homogenization Model"));
-            }
             Ok(Some(Coil::Stranded(ivar, n_j, Complex64::new(re, 0.0) + Complex64::new(0.0, 1.0) * imv)))
         }
         "massive" => Ok(Some(Coil::Massive(int("circuit voltage variable id", "Circuit Voltage Variable Id")?))),
@@ -328,6 +346,13 @@ impl Solver for BSolver {
             } else {
                 None
             };
+            let sigma33 = if matches!(coil, Some(Coil::Stranded(..))) { homogenization_sigma(ctx, e)? } else { None };
+            if complex_power && sigma33.is_some() {
+                return Err(SolverError::fatal(
+                    CALLER,
+                    "Calculate Complex Power for Stranded & Homogenization model is not implemented.",
+                ));
+            }
             // LagrangeVar % Values(Id), 1-based.
             let lag = |id: usize| -> Result<f64, SolverError> {
                 let l = lagrange.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "Lagrange multiplier of the circuits not found"))?;
@@ -424,9 +449,14 @@ impl Solver for BSolver {
                     }
                 }
                 if tot_dofs > 4 {
-                    // CondAtIp (real), PotAtIp = -i omega A (0 in a
+                    // CondAtIp (complex under the stranded homogenization
+                    // model's sigma 33), PotAtIp = -i omega A (0 in a
                     // stranded coil), with the coil's circuit term.
-                    let c = interp(basis, &cond);
+                    let (c, c_im) = match &sigma33 {
+                        Some((re, imv)) => (interp(basis, re), interp(basis, imv)),
+                        None => (interp(basis, &cond), 0.0),
+                    };
+                    let cond_c = Complex64::new(c, 0.0) + Complex64::new(0.0, 1.0) * c_im;
                     let (mut p1, mut p2) = if matches!(coil, Some(Coil::Stranded(..))) {
                         (0.0, 0.0)
                     } else {
@@ -439,11 +469,10 @@ impl Solver for BSolver {
                     match coil {
                         Some(Coil::Stranded(_, n_j, mult)) => {
                             let current = Complex64::new(coil_values[0], coil_values[1]);
-                            let cond_at_ip = Complex64::new(c, 0.0);
                             let v = if mult != Complex64::new(0.0, 0.0) {
-                                crate::circuits::cdiv(mult * current * n_j, cond_at_ip)
+                                crate::circuits::cdiv(mult * current * n_j, cond_c)
                             } else {
-                                crate::circuits::cdiv(current * n_j, cond_at_ip)
+                                crate::circuits::cdiv(current * n_j, cond_c)
                             };
                             p1 += v.re;
                             p2 += v.im;
@@ -465,10 +494,17 @@ impl Solver for BSolver {
                         None => {}
                     }
                     b_at[4] = 0.5 * (p1 * p1 + p2 * p2);
+                    // REAL(CondAtIp * BAtIp(5)), CondAtIp * (p1 + i p2).
                     b_at[5] = c * b_at[4];
                     total_heating += weight * b_at[5];
-                    b_at[6] = c * p1;
-                    b_at[7] = c * p2;
+                    if sigma33.is_some() {
+                        let j = cond_c * Complex64::new(p1, p2);
+                        b_at[6] = j.re;
+                        b_at[7] = j.im;
+                    } else {
+                        b_at[6] = c * p1;
+                        b_at[7] = c * p2;
+                    }
                     let bid = body_id.unwrap_or(0);
                     if complex_power && (1..=n_bodies).contains(&bid) {
                         let mut power = Complex64::new(0.0, 0.0);
