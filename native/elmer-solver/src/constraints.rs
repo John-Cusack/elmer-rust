@@ -439,8 +439,9 @@ pub(crate) fn refuse_options(p: &ParamMap) -> Result<(), SolverError> {
             return Err(SolverError::Unsupported(format!("{k} with linear constraints")));
         }
     }
+    // `solution` skips the constraints (SolveCore.F90:6062-6066).
     if let Some(m) = p.string("nonlinear system convergence measure") {
-        if m != "norm" {
+        if m != "norm" && m != "solution" {
             return Err(SolverError::Unsupported(format!(
                 "Nonlinear System Convergence Measure = {m} with linear constraints"
             )));

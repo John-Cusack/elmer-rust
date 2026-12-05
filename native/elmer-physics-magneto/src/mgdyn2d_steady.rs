@@ -12,9 +12,20 @@
 //! `DefaultDirichletBCs` and the nonlinear iteration loop, and the
 //! `Coordinates` exported variable filled at the end.
 //!
+//! In a transient run (time order 1) the `sigma dA/dt` mass term of the
+//! conducting elements other than stranded coils goes to the global mass
+//! matrix (`Default1stOrderTime`), and the coil components of the circuits
+//! (`Component` of a body) are taken; the circuit rows come as the
+//! `AddMatrix` of `CircuitsAndDynamics`.
+//!
+//! Zirka hysteresis materials (`Zirka Material`) take `nu = dH/dB` of the
+//! cached curves and the load `-H . curl N + STIFF POT` at each nonlinear
+//! iteration, after `InitHysteresis`, and drive the hysteresis state at the
+//! end (`DriveHysteresis`, [`crate::zirka`]).
+//!
 //! [`init_section`] is `MagnetoDynamics2D_Init` (one DOF, default variable
-//! `Potential`). Refused: transient runs, H-B curves and Zirka materials,
-//! London equations, velocities, coils, handle assembly, mortar BCs,
+//! `Potential`). Refused: H-B curves, reluctivity functions, London
+//! equations in a steady-state run, velocities, coils in a steady-state run, handle assembly, mortar BCs,
 //! `Magnetic Flux Density` BCs, torque control and the lumped quantities of
 //! `CalculateLumpedTransient` (`R Inner`, `Rotor Radius`, `Calculate
 //! Potential`).
@@ -74,13 +85,12 @@ fn has_prefix(p: &ParamMap, prefix: &str) -> bool {
     p.0.keys().any(|k| k.starts_with(prefix))
 }
 
-fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
     let p = ctx.params();
     for k in [
         "electrodynamics model",
         "handle assembly",
         "skip degenerate elements",
-        "newton-raphson iteration",
         "constant mass matrix",
         "store basis functions",
         "solve adjoint equation",
@@ -94,8 +104,9 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     }
     let m = &ctx.sim.model;
     for mat in &m.materials {
-        for k in ["h-b curve", "london lambda", "zirka material", "reluctivity function"] {
-            if mat.get(k).is_some() {
+        for k in ["h-b curve", "london lambda", "reluctivity function"] {
+            // London Lambda is ported in a transient run only.
+            if mat.get(k).is_some() && !(transient && k == "london lambda") {
                 return Err(unsupported(format!("material '{k}'")));
             }
         }
@@ -113,8 +124,20 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     if m.simulation.get("number of times").is_some() || m.simulation.get("number of slices").is_some() {
         return Err(unsupported("slices or times (CalculateLumpedTransient)"));
     }
-    if m.components.iter().any(|c| c.get("coil type").is_some()) {
+    if !transient && m.components.iter().any(|c| c.get("coil type").is_some()) {
         return Err(unsupported("coil components"));
+    }
+    if transient {
+        for mat in &m.materials {
+            for k in ["permittivity", "electric conductivity"] {
+                if matches!(mat.get(k), Some(Value::Real { rows, cols, .. }) if rows * cols > 1) {
+                    return Err(unsupported(format!("a tensor '{k}'")));
+                }
+            }
+        }
+        if m.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true)) {
+            return Err(unsupported("'Calculate Potential' in a transient run (CalculateLumpedTransient)"));
+        }
     }
     for bc in &m.boundary_conditions {
         if has_prefix(bc, "magnetic flux density") {
@@ -292,11 +315,19 @@ pub(crate) fn outward_normal_line(xyz: &[[f64; 3]], parent: &[[f64; 3]]) -> [f64
 }
 
 impl Solver for MagnetoDynamics2DSteady {
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
-        if transient {
-            return Err(unsupported("a transient simulation"));
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        check_supported(ctx, transient)?;
+        if transient && ctx.sim.slots[slot_index(ctx)].time_order != 1 {
+            return Err(unsupported("a transient run of time order other than 1"));
         }
-        check_supported(ctx)?;
+        // DefaultStart, in a transient run (the steady-state path is kept
+        // as it was).
+        if transient {
+            ctx.info(CALLER, "------------------------------------------------", 4);
+            ctx.info(CALLER, "Solving equation for magnetic vector potential", 4);
+            ctx.info(CALLER, "------------------------------------------------", 4);
+            ctx.default_start()?;
+        }
         if ctx.primary().map(|v| v.dofs) != Some(1) {
             return Err(SolverError::fatal(CALLER, "the solver variable must have one component"));
         }
@@ -314,6 +345,13 @@ impl Solver for MagnetoDynamics2DSteady {
         let elems: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nb).collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let max_iter = ctx.params().integer("nonlinear system max iterations").unwrap_or(1).max(1);
+        // `Newton-Raphson Iteration` changes only the H-B curve terms (refused).
+        let has_zirka = crate::zirka::any_zirka(ctx);
+        let pvar = ctx.sim.slots[slot_index(ctx)].variable;
+        if has_zirka {
+            // InitHysteresis (MagnetoDynamics2D.F90:227-229).
+            crate::zirka::init_hysteresis(ctx, &elems)?;
+        }
         let mut dofs = Vec::new();
         for _ in 0..max_iter {
             ctx.default_initialize()?;
@@ -332,17 +370,99 @@ impl Solver for MagnetoDynamics2DSteady {
                         None => zero(),
                     })
                 };
-                let nu = reluctivity(ctx, material, e, mu0)?;
+                // A Zirka element: POT and its curves, instead of
+                // GetReluctivity.
+                let zirka_pot = match (crate::zirka::is_zirka(material), pvar) {
+                    (true, Some(v)) => Some(crate::zirka::local_solution(ctx, v, e)),
+                    (true, None) => return Err(SolverError::fatal(CALLER, "the solver has no variable")),
+                    (false, _) => None,
+                };
+                let nu = if zirka_pot.is_some() { vec![0.0; n] } else { reluctivity(ctx, material, e, mu0)? };
                 let m1 = at(Some(material), "magnetization 1")?;
                 let m2 = at(Some(material), "magnetization 2")?;
                 let load = at(body_force, "current density")?;
+                // Transient: C (`Electric Conductivity`) and the coil type
+                // of the element's component (GetComponentParams).
+                // LondonEquations starts .TRUE.; a massive coil takes its
+                // component's `London Equations` (GetLogical: .FALSE. when
+                // absent); then `London Lambda` must be found
+                // (MagnetoDynamics2D.F90:907-941).
+                let (cond, stranded, london) = if transient {
+                    let comp = match bp.body.integer("component") {
+                        Some(i) if i >= 1 => ctx.sim.model.components.get(i as usize - 1),
+                        _ => None,
+                    };
+                    let mut london_eq = true;
+                    let stranded = match comp.and_then(|c| c.string("coil type").map(|t| (c, elmer_core::normalize_key(t)))) {
+                        None => false,
+                        Some((_, t)) if t == "stranded" => true,
+                        Some((c, t)) if t == "massive" => {
+                            london_eq = c.logical("london equations") == Some(true);
+                            false
+                        }
+                        Some((_, t)) if t == "foil winding" => false,
+                        Some((_, t)) => {
+                            return Err(SolverError::fatal(CALLER, format!("Non existent Coil Type Chosen 1! ({t})")));
+                        }
+                    };
+                    let london = if london_eq && material.get("london lambda").is_some() {
+                        Some(at(Some(material), "london lambda")?)
+                    } else {
+                        None
+                    };
+                    (at(Some(material), "electric conductivity")?, stranded, london)
+                } else {
+                    (Vec::new(), false, None)
+                };
+                let mut mass = if transient { vec![0.0; n * n] } else { Vec::new() };
                 let mut stiff = vec![0.0; n * n];
                 let mut force = vec![0.0; n];
-                for pt in points(etype, &xyz, axi)? {
+                for (t, pt) in points(etype, &xyz, axi)?.iter().enumerate() {
                     let (b, db, x) = (&pt.basis[..n], &pt.dbasis[..n], pt.x);
                     let load_ip = interp(b, &load);
-                    let nu_ip = interp(b, &nu);
+                    // nu_tensor: diag(nu), or GetZirkaHBAtIP's dH/dB with H.
+                    let (nu_t, zirka_h) = match &zirka_pot {
+                        None => {
+                            let nu_ip = interp(b, &nu);
+                            ([[nu_ip, 0.0], [0.0, nu_ip]], None)
+                        }
+                        Some(pot) => {
+                            let mut ag = [0.0; 3];
+                            for (j, g) in ag.iter_mut().enumerate() {
+                                for p in 0..n {
+                                    *g += pot[p] * db[p][j];
+                                }
+                            }
+                            let mut b_ip = [ag[1], -ag[0]];
+                            if axi {
+                                let alocal = interp(b, pot);
+                                b_ip = [-b_ip[0], -b_ip[1]];
+                                b_ip[1] += alocal / x;
+                            }
+                            let (h, dhdb) = crate::zirka::hb_at_ip(ctx, e, t, b_ip)?;
+                            (dhdb, Some(h))
+                        }
+                    };
                     let m_ip = [interp(b, &m1), interp(b, &m2)];
+                    if transient {
+                        let c_ip = interp(b, &cond);
+                        if c_ip != 0.0 && !stranded {
+                            for p in 0..n {
+                                for q in 0..n {
+                                    mass[p * n + q] += pt.s_detj * c_ip * b[q] * b[p];
+                                }
+                            }
+                        }
+                        // (1/LondonLambda a, a').
+                        if let Some(lambda) = &london {
+                            let l_ip = interp(b, lambda);
+                            for p in 0..n {
+                                for q in 0..n {
+                                    stiff[p * n + q] += pt.s_detj / l_ip * b[q] * b[p];
+                                }
+                            }
+                        }
+                    }
                     // Bt = curl of the basis, Ht = nu_tensor Bt (diagonal).
                     let bt: Vec<[f64; 2]> = (0..n)
                         .map(|p| {
@@ -355,7 +475,7 @@ impl Solver for MagnetoDynamics2DSteady {
                         })
                         .collect();
                     for p in 0..n {
-                        let ht = [nu_ip * bt[p][0] + 0.0 * bt[p][1], 0.0 * bt[p][0] + nu_ip * bt[p][1]];
+                        let ht = [nu_t[0][0] * bt[p][0] + nu_t[0][1] * bt[p][1], nu_t[1][0] * bt[p][0] + nu_t[1][1] * bt[p][1]];
                         for q in 0..n {
                             // MATMUL(Ht, TRANSPOSE(Bt))(p, q).
                             let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
@@ -370,8 +490,29 @@ impl Solver for MagnetoDynamics2DSteady {
                         };
                         force[p] += pt.s_detj * f;
                     }
+                    // FORCE - (H . Bt) s detJ.
+                    if let Some(h) = zirka_h {
+                        for p in 0..n {
+                            force[p] -= (h[0] * bt[p][0] + h[1] * bt[p][1]) * pt.s * pt.det_j;
+                        }
+                    }
                 }
-                let ls = LocalSystem { n, stiff, mass: None, damp: None, force };
+                // FORCE + MATMUL(STIFF, POT).
+                if let Some(pot) = &zirka_pot {
+                    for p in 0..n {
+                        let mut v = 0.0;
+                        for q in 0..n {
+                            v += stiff[p * n + q] * pot[q];
+                        }
+                        force[p] += v;
+                    }
+                }
+                let mut ls = LocalSystem { n, stiff, mass: None, damp: None, force };
+                if transient {
+                    // Default1stOrderTime (the global mass matrix).
+                    ls.mass = Some(mass);
+                    ctx.default_first_order_time(&mut ls, e, dt)?;
+                }
                 ctx.default_update(&ls, e)?;
             }
             ctx.default_finish_bulk_assembly()?;
@@ -471,6 +612,11 @@ impl Solver for MagnetoDynamics2DSteady {
         if !axi {
             self.calculate_lumped(ctx)?;
         }
+        if has_zirka {
+            if let Some(v) = pvar {
+                crate::zirka::drive_hysteresis(ctx, v, &elems)?;
+            }
+        }
         // The `Coordinates` exported variable, if any.
         if let Some(id) = ctx.sim.vars.id("coordinates") {
             let coords: Vec<[f64; 3]> = (0..ctx.mesh.n_nodes() as u32).map(|k| ctx.mesh.coord(k)).collect();
@@ -487,6 +633,15 @@ impl Solver for MagnetoDynamics2DSteady {
                 }
             }
         }
+        if transient {
+            ctx.default_finish()?;
+        }
         Ok(())
     }
+}
+
+/// The slot of the running solver.
+fn slot_index(ctx: &SolverCtx<'_>) -> usize {
+    let id = ctx.solver_id();
+    ctx.sim.slots.iter().position(|s| s.id == id).expect("every solver has a slot")
 }

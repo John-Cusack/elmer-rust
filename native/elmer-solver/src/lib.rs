@@ -73,6 +73,7 @@ pub mod sim;
 pub mod solver;
 pub mod time;
 pub mod variable;
+pub mod zirka;
 
 pub use assembly::ElmerAssembly;
 /// Elmer's file formats and Fortran edit descriptors, for the run's writers.

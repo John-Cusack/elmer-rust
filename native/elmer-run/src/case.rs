@@ -1357,6 +1357,10 @@ fn run_case_meshes(
     }
     // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
     elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)?;
+    // DirectionSolver_Init0: the elemental `<var> Direction`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
+        elmer_physics_magneto::direction::init_section(p);
+    }
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
         elmer_physics_magneto::bsolver::init_section(p);
     }

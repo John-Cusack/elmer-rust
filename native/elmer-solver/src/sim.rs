@@ -479,6 +479,9 @@ pub struct Simulation {
     /// The circuit models of the circuit solvers (`CurrentModel %
     /// CircuitModels`, [`crate::circuits`]).
     pub circuits: crate::circuits::Circuits,
+    /// The Zirka hysteresis models of the `Zirka Material`s
+    /// (`GetZirkaPointer`, [`crate::zirka`]).
+    pub zirka: crate::zirka::Zirka,
 }
 
 /// `mesh` with its elements' nodes in a p layout's order.
@@ -612,6 +615,7 @@ impl Simulation {
             meshes: Default::default(),
             restart_follows: false,
             circuits: Default::default(),
+            zirka: Default::default(),
         }
     }
 
@@ -2586,9 +2590,11 @@ impl Simulation {
                     self.compute_change(k, true, None, false, slot_mesh, log, comm)?;
                 }
                 if test_convergence {
-                    done[k] = self.slots[k]
-                        .variable
-                        .is_some_and(|id| self.vars.by_id(id).conv.steady_converged != 0);
+                    // A solver without `Variable` has the null variable of
+                    // AddEquationBasics (MainUtils.F90:1506), whose
+                    // `SteadyConverged` keeps its initial -1: ComputeChange
+                    // returns before it without values.
+                    done[k] = self.slots[k].variable.is_none_or(|id| self.vars.by_id(id).conv.steady_converged != 0);
                 }
                 if self.adaptive.finished && !done[k] {
                     log.info("SolveEquations", "Overriding convergence due to Adaptive Meshing Finished!", 4);
