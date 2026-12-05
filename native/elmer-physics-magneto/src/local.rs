@@ -149,9 +149,71 @@ pub fn bulk_matrix(
 /// there and `B`: the 3x3 tensor.
 pub(crate) type PointFunction<'a> = dyn FnMut(usize, &[f64], &[f64; 3]) -> Result<[[f64; 3]; 3], MagnetoError> + 'a;
 
+/// A body force's `Angular Velocity` and `Lorentz Velocity` at the nodes
+/// (`GetRealVector`), each `[component][node]`.
+#[derive(Default)]
+pub(crate) struct Motion {
+    pub omega: Option<[Vec<f64>; 3]>,
+    pub lorentz: Option<[Vec<f64>; 3]>,
+}
+
+impl Motion {
+    /// `v + w x r` at a point (CalcFields.F90:1436-1456 and
+    /// WhitneyAVSolver.F90:2203-2221): `SUM_k omega_k x (Basis(k) * x_k)`,
+    /// then the interpolated Lorentz velocity.
+    pub fn velocity(&self, basis: &[f64], xyz: &[[f64; 3]]) -> [f64; 3] {
+        let mut v = [0.0; 3];
+        if let Some(w) = &self.omega {
+            for (k, bk) in basis.iter().enumerate() {
+                let c = cross(&[w[0][k], w[1][k], w[2][k]], &[bk * xyz[k][0], bk * xyz[k][1], bk * xyz[k][2]]);
+                for (vi, ci) in v.iter_mut().zip(c) {
+                    *vi += ci;
+                }
+            }
+        }
+        if let Some(l) = &self.lorentz {
+            for (c, vc) in v.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (b, x) in basis.iter().zip(&l[c]) {
+                    acc += b * x;
+                }
+                *vc += acc;
+            }
+        }
+        v
+    }
+}
+
+/// `CrossProduct`.
+pub(crate) fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The steady Lagrange gauge of `LocalMatrix` (`SteadyGauge`,
+/// WhitneyAVSolver.F90:444, 520-529): `Lagrange Gauge Coefficient` and,
+/// with `HasStabC`, the `Lagrange Gauge Penalization Coefficient` and its
+/// `... Mass`.
+#[derive(Clone, Copy)]
+pub(crate) struct Gauge {
+    pub coeff: f64,
+    pub penalize: Option<(f64, f64)>,
+}
+
+/// What [`bulk_matrix_ext`] takes beyond the reluctivity function and
+/// the fixing potential: an `H-B Curve`, the steady Lagrange gauge and the
+/// steady motion terms.
+#[derive(Default)]
+pub(crate) struct ElemExtras<'a> {
+    pub hb: Option<&'a crate::material::HbCurve>,
+    pub gauge: Option<Gauge>,
+    pub motion: Option<&'a Motion>,
+}
+
 /// [`bulk_matrix`] of a material with a `Reluctivity Function` (`relfun`
 /// with the local solution `aloc`, `Aloc(1:nd)`, and Newton's `newton_eps`)
-/// and with the solved fixing potential `jfix_pot` (`JFixPot(1:n)`).
+/// or an `H-B Curve` (`hb`, Newton where `newton_eps` is given), with the
+/// solved fixing potential `jfix_pot` (`JFixPot(1:n)`) and the steady
+/// Lagrange `gauge`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bulk_matrix_ext(
     code: u16,
@@ -163,12 +225,14 @@ pub(crate) fn bulk_matrix_ext(
     aloc: &[f64],
     newton_eps: Option<f64>,
     jfix_pot: Option<&[f64]>,
+    ext: &ElemExtras<'_>,
 ) -> Result<Local, MagnetoError> {
+    let (hb, gauge) = (ext.hb, ext.gauge);
     let n = (code % 100) as usize;
     let ne = crate::topology::edge_map(code / 100).len();
     let nd = np + ne;
     let mut loc = Local::new(nd);
-    let newton = relfun.is_some() && newton_eps.is_some();
+    let newton = (relfun.is_some() || hb.is_some()) && newton_eps.is_some();
     let mut jac = newton.then(|| vec![0.0; nd * nd]);
     let rule = edge_rule(code)?;
     let mut status = MetricStatus::default();
@@ -186,7 +250,25 @@ pub(crate) fn bulk_matrix_ext(
             }
             None => None,
         };
-        let extra = PointExtra { a_t, jfix_pot };
+        // HasHBCurve (WhitneyAVSolver.F90:2157-2166): `mu = H(babs)/babs`
+        // and, Newton, `muder = (dH/dB - mu)/babs`.
+        let mu = match hb {
+            Some(c) => {
+                let (b_ip, babs) = b_at_point(&aloc[np..nd], curl);
+                if let Some(jac) = jac.as_mut() {
+                    let muder = c.dh(babs);
+                    let mu = c.h(babs) / babs;
+                    let muder = (muder - mu) / babs;
+                    add_hb_newton_point(jac, nd, np, curl, muder, &b_ip, babs, pt.det_j, rule.s[t]);
+                    Some(mu)
+                } else {
+                    Some(c.h(babs) / babs)
+                }
+            }
+            None => None,
+        };
+        let velo = ext.motion.map(|m| m.velocity(basis, xyz));
+        let extra = PointExtra { a_t, jfix_pot, mu, gauge, velo };
         add_bulk_point_ext(&mut loc, basis, &pt.dbasis[..n], &pt.w[..ne], curl, pt.det_j, rule.s[t], np, co, &extra);
     }
     if let Some(jac) = jac {
@@ -261,6 +343,12 @@ pub(crate) struct PointExtra<'a> {
     /// `JFixPot(1:n)` once the fixing potential has been solved: `L = L -
     /// MATMUL(JFixPot(1:n), dBasisdx(1:n,:))` (WhitneyAVSolver.F90:2268).
     pub jfix_pot: Option<&'a [f64]>,
+    /// The scalar `mu` of an `H-B Curve` in place of `SUM(Basis * Acoef)`.
+    pub mu: Option<f64>,
+    /// The steady Lagrange gauge.
+    pub gauge: Option<Gauge>,
+    /// `velo`, with `HasVelocity` in steady state.
+    pub velo: Option<[f64; 3]>,
 }
 
 /// `B_ip = MATMUL(Aloc(np+1:nd), RotWBasis(1:nd-np,:))` and `babs =
@@ -315,6 +403,21 @@ pub(crate) fn add_newton_point(
     }
 }
 
+/// The Newton term of an `H-B Curve` at one point (WhitneyAVSolver.F90:
+/// 2420-2422): `JAC(p,q) += muder * SUM(B_ip*RotWBasis(j,:)) *
+/// SUM(B_ip*RotWBasis(i,:)) * detJ * s / Babs`, `jac` row-major `nd x nd`.
+#[allow(clippy::too_many_arguments)]
+fn add_hb_newton_point(jac: &mut [f64], nd: usize, np: usize, curl: &[[f64; 3]], muder: f64, b_ip: &[f64; 3], babs: f64, det_j: f64, s: f64) {
+    let ne = curl.len();
+    for i in 0..ne {
+        let p = np + i;
+        for j in 0..ne {
+            let q = np + j;
+            jac[p * nd + q] += muder * dot(b_ip, &curl[j]) * dot(b_ip, &curl[i]) * det_j * s / babs;
+        }
+    }
+}
+
 /// `STIFF = STIFF + JAC` and `FORCE = FORCE + MATMUL(JAC, Aloc)` after the
 /// points (WhitneyAVSolver.F90:2560-2565).
 pub(crate) fn add_newton(loc: &mut Local, jac: &[f64], aloc: &[f64]) {
@@ -347,7 +450,7 @@ pub(crate) fn add_bulk_point_ext(
     extra: &PointExtra<'_>,
 ) {
     let ne = w.len();
-    let mu = interp(basis, &co.nu);
+    let mu = extra.mu.unwrap_or_else(|| interp(basis, &co.nu));
     let (c, mut l, m) = sources(basis, db, co);
     if let Some(pot) = extra.jfix_pot {
         let mut g = [0.0; 3];
@@ -374,6 +477,23 @@ pub(crate) fn add_bulk_point_ext(
         }
     }
 
+    // LORENTZ_EFFECT (WhitneyAVSolver.F90:2354-2391): `- <C (v x curl
+    // eta_j), grad v_p>` and `- <eta_i, C (v x curl eta_j)>`.
+    if let Some(velo) = extra.velo {
+        if csum > elmer_sparse::AEPS {
+            for (p, dp) in db.iter().enumerate().take(np) {
+                for (j, cj) in curl.iter().enumerate() {
+                    loc.add(p, np + j, -(dot(&matvec(&c, &cross(&velo, cj)), dp) * det_j * s));
+                }
+            }
+            for (i, wi) in w.iter().enumerate() {
+                for (j, cj) in curl.iter().enumerate() {
+                    loc.add(np + i, np + j, -(dot(wi, &matvec(&c, &cross(&velo, cj))) * det_j * s));
+                }
+            }
+        }
+    }
+
     // curl(nu curl A) and the sources.
     for i in 0..ne {
         let p = np + i;
@@ -382,6 +502,25 @@ pub(crate) fn add_bulk_point_ext(
             match &extra.a_t {
                 Some(a_t) => loc.add(p, np + j, dot(&curl[i], &matvec(a_t, &curl[j])) * det_j * s),
                 None => loc.add(p, np + j, mu * dot(&curl[i], &curl[j]) * det_j * s),
+            }
+        }
+    }
+
+    // The steady Lagrange gauge (WhitneyAVSolver.F90:2463-2481): `-c
+    // <grad v_j, eta_i>` both ways, then the penalization.
+    if let Some(g) = extra.gauge {
+        for (j, dj) in db.iter().enumerate().take(np) {
+            for (i, wi) in w.iter().enumerate() {
+                let v = g.coeff * dot(dj, wi) * det_j * s;
+                loc.add(j, np + i, -v);
+                loc.add(np + i, j, -v);
+            }
+        }
+        if let Some((pc, pm)) = g.penalize {
+            for q in 0..np {
+                for p in 0..np {
+                    loc.add(p, q, pc * dot(&db[q], &db[p]) * det_j * s + pm * basis[q] * basis[p] * det_j * s);
+                }
             }
         }
     }
