@@ -20,6 +20,9 @@ pub(crate) struct VarView<'a> {
     pub elemental: bool,
     /// A DG (`-dg`) field: `perm` is indexed by DG index, not node.
     pub dg: bool,
+    /// An integration-point (`-ip`) field: `perm` holds each element's
+    /// offset into the values (`perm[e]..perm[e + 1]`).
+    pub ip: bool,
 }
 
 impl<'a> VarView<'a> {
@@ -32,6 +35,7 @@ impl<'a> VarView<'a> {
             ncomp,
             elemental: v.kind == FieldKind::Elemental,
             dg: v.kind == FieldKind::Dg,
+            ip: v.kind == FieldKind::Ip,
         }
     }
 
@@ -90,9 +94,9 @@ pub(crate) fn resolve<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<
 }
 
 /// [`resolve`] as `SaveLine` reads a field (`EvaluateVariableAtGivenPoint`):
-/// a DG or an elemental variable too.
+/// a DG, an elemental or an integration-point variable too.
 pub(crate) fn resolve_line<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<Resolved<'a>>, SolverError> {
-    resolve_kinds(vars, name, &|k| matches!(k, FieldKind::Nodal | FieldKind::Dg | FieldKind::Elemental))
+    resolve_kinds(vars, name, &|k| matches!(k, FieldKind::Nodal | FieldKind::Dg | FieldKind::Elemental | FieldKind::Ip))
 }
 
 fn resolve_kinds<'a>(

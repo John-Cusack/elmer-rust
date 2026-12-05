@@ -359,13 +359,22 @@ fn polyline_rows(
                 (std::ptr::eq(vp, cp)).then_some(d)
             })
         });
-        if owner.is_some() && (c.view.elemental || c.view.dg) {
+        if owner.is_some() && (c.view.elemental || c.view.dg || c.view.ip) {
             return Err(SolverError::Unsupported(format!(
                 "{CALLER}: polyline values of the DG or elemental field '{}' of a p-element solver",
                 c.name
             )));
         }
-        if !c.view.elemental && !c.view.dg && owner.is_none() && c.view.n_perm() > ctx.mesh.n_nodes() {
+        // EvaluateVariableAtGivenPoint's IP branch takes `fip` only for a
+        // one-dof variable; with more dofs it reads whatever the previous
+        // call left there (ElementUtils.F90, `IF( Var % Dofs > 1 ) CONTINUE`).
+        if c.view.ip && c.view.stride > 1 {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: polyline values of the {}-component IP field '{}'",
+                c.view.stride, c.name
+            )));
+        }
+        if !c.view.elemental && !c.view.dg && !c.view.ip && owner.is_none() && c.view.n_perm() > ctx.mesh.n_nodes() {
             return Err(SolverError::Unsupported(format!(
                 "{CALLER}: polyline values of the non-nodal field '{}'",
                 c.name
@@ -384,6 +393,24 @@ fn polyline_rows(
     } else {
         None
     };
+    let fe = if cols.iter().any(|c| c.view.ip) {
+        Some(
+            ctx.sim
+                .backends
+                .fe
+                .as_ref()
+                .ok_or_else(|| SolverError::NotWired("basis and quadrature for IP variables (elmer-fe)".into()))?,
+        )
+    } else {
+        None
+    };
+    // `CSymmetry` of Ip2DgFieldInElement.
+    let axi = ctx
+        .sim
+        .model
+        .simulation
+        .string("coordinate system")
+        .is_some_and(|c| matches!(elmer_core::normalize_key(c).as_str(), "axi symmetric" | "cylindric symmetric"));
     let mut pslots = Vec::new();
     let mut peval = elmer_core::BasisEval::default();
     let mut rows = Vec::new();
@@ -489,6 +516,35 @@ fn polyline_rows(
                         let mut acc = 0.0;
                         for (k, &sl) in pslots.iter().enumerate() {
                             acc += peval.basis[k] * c.view.at(sl as usize, 0);
+                        }
+                        values.push(acc);
+                        continue;
+                    }
+                    // An IP field (EvaluateVariableAtGivenPoint's IpVar
+                    // branch): the element's `l` point values, `Var %
+                    // Values(i1+1:i2)` between `Var % Perm(ElementIndex)`
+                    // and `Var % Perm(ElementIndex+1)`, fitted to nodal
+                    // values by Ip2DgFieldInElement and summed with the
+                    // nodal basis at the point; 0 when the element has none.
+                    if c.view.ip {
+                        if ctx.sim.slots.iter().enumerate().any(|(ix, _)| ctx.sim.slot_dofs(ix).is_some_and(|d| d.is_p_element(e))) {
+                            return Err(SolverError::Unsupported(format!(
+                                "{CALLER}: polyline values of the IP field '{}' on a p element",
+                                c.name
+                            )));
+                        }
+                        let offs = c.view.perm.ok_or_else(|| SolverError::fatal(CALLER, "an IP field without offsets"))?;
+                        let t = e.0 as usize;
+                        let (i1, i2) = if offs.len() > t + 1 { (offs[t] as usize, offs[t + 1] as usize) } else { (0, 0) };
+                        if i2 <= i1 {
+                            values.push(0.0);
+                            continue;
+                        }
+                        let fe = fe.ok_or_else(|| SolverError::fatal(CALLER, "no element basis for an IP field"))?;
+                        let fdg = elmer_solver::ip_to_dg_in_element(fe, el.etype, &xyz, &c.view.values[i1..i2], 1, axi)?;
+                        let mut acc = 0.0;
+                        for k in 0..n {
+                            acc += basis[k] * fdg[0][k];
                         }
                         values.push(acc);
                         continue;
@@ -653,9 +709,13 @@ fn polyline_edge_rows(
     label: &dyn Fn(usize, usize) -> Vec<i64>,
     linepos: &mut f64,
 ) -> Result<(Vec<PolyRow>, usize), SolverError> {
+    if ctx.mesh.dim() == 3 {
+        return polyline_face_rows(ctx, plan, cols, label, linepos);
+    }
     if ctx.mesh.dim() != 2 {
         return Err(SolverError::Unsupported(format!(
-            "{CALLER}: polylines without Polyline Divisions in 3-D (face intersections)"
+            "{CALLER}: polylines without Polyline Divisions in {}-D",
+            ctx.mesh.dim()
         )));
     }
     if ctx.sim.model.boundary_conditions.iter().any(|b| b.get(&plan.mask).is_some()) {
@@ -664,7 +724,7 @@ fn polyline_edge_rows(
         )));
     }
     for c in cols {
-        if c.view.elemental || c.view.dg || c.view.n_perm() > ctx.mesh.n_nodes() {
+        if c.view.elemental || c.view.dg || c.view.ip || c.view.n_perm() > ctx.mesh.n_nodes() {
             return Err(SolverError::Unsupported(format!(
                 "{CALLER}: edge-intersection values of the non-nodal field '{}'",
                 c.name
@@ -768,6 +828,286 @@ fn polyline_edge_rows(
     if pos.windows(2).any(|w| (w[1] - w[0]).abs() < f64::EPSILON) {
         return Err(SolverError::Unsupported(format!(
             "{CALLER}: polyline points without Polyline Divisions at tied positions (the first line past the first visit)"
+        )));
+    }
+    Ok((rows, count))
+}
+
+/// `GlobalToLocalCoords` (SaveLine.F90:452-583) in 3-D: where the line
+/// `(l0, l1)` crosses the face with corners `p` (a quadrilateral as the
+/// triangles 1-2-3, then 1-4-3), as the face's local `(u, v)`. Each split
+/// whose system is not (almost) singular sets `linepos` to its `C(1)`, the
+/// position along the line, whether or not the point is inside.
+fn face_crossing(l0: [f64; 3], l1: [f64; 3], p: &[[f64; 3]], eps: f64, linepos: &mut f64) -> Result<Option<[f64; 2]>, SolverError> {
+    let eps2 = f64::MIN_POSITIVE.sqrt();
+    let corners = p.len().min(4);
+    for split in 0..=corners.saturating_sub(3) {
+        // A(i,j) column-major: the line, then two edges of the face.
+        let q = if split == 0 { p[1] } else { p[3] };
+        let mut a = [0.0; 9];
+        for i in 0..3 {
+            a[i] = l1[i] - l0[i];
+            a[i + 3] = p[0][i] - q[i];
+            a[i + 6] = p[0][i] - p[2][i];
+        }
+        let m = |i: usize, j: usize| a[(i - 1) + 3 * (j - 1)];
+        let det = m(1, 1) * (m(2, 2) * m(3, 3) - m(2, 3) * m(3, 2)) - m(1, 2) * (m(2, 1) * m(3, 3) - m(2, 3) * m(3, 1))
+            + m(1, 3) * (m(2, 1) * m(3, 2) - m(2, 2) * m(3, 1));
+        let row = |i: usize| 0.0 + m(i, 1).abs() + m(i, 2).abs() + m(i, 3).abs();
+        let abs = row(1) * row(2) * row(3);
+        if det.abs() <= eps * abs + eps2 {
+            continue;
+        }
+        let b = [p[0][0] - l0[0], p[0][1] - l0[1], p[0][2] - l0[2]];
+        if invert_matrix(&mut a, 3).is_none() {
+            return Err(SolverError::fatal("InvertMatrix", "inversion needs successful LU-decomposition"));
+        }
+        // MATMUL(A(1:3,1:3), B(1:3)).
+        let c: [f64; 3] = std::array::from_fn(|i| 0.0 + a[i] * b[0] + a[i + 3] * b[1] + a[i + 6] * b[2]);
+        *linepos = c[0];
+        // `ANY(C < 0) .OR. ANY(C > 1)`: a NaN passes.
+        #[allow(clippy::manual_range_contains)]
+        if c.iter().any(|&x| x < 0.0 || x > 1.0) {
+            continue;
+        }
+        if c[1] + c[2] > 1.0 {
+            continue;
+        }
+        return Ok(Some(if corners < 4 {
+            [c[1], c[2]]
+        } else if split == 0 {
+            [2.0 * (c[1] + c[2]) - 1.0, 2.0 * c[2] - 1.0]
+        } else {
+            [2.0 * c[2] - 1.0, 2.0 * (c[1] + c[2]) - 1.0]
+        }));
+    }
+    Ok(None)
+}
+
+/// `SavePolyLines` without `Polyline Divisions` in 3-D (SaveLine.F90:
+/// 1806-1856): each line is intersected with each face of `Mesh % Faces`
+/// (FindMeshFaces3D, MeshBasics.F90:4135: first-visit order, nodes as the
+/// first bulk parent's face map has them) and the fields evaluated on the
+/// face itself (EvaluateVariableAtGivenPoint, ElementUtils.F90:3735, with
+/// the face as `Element` and no `Parent`). A point at a node (`1 -
+/// MAXVAL(Basis) < 1e-3`) is saved once per line. Labels `MaxBoundary`
+/// plus the line, and the node nearest the point; the position is the
+/// crossing's `C(1)` plus `2*(Line-1)`.
+///
+/// The face has `ElementIndex` = its face number, so an elemental or IP
+/// field reads the entry of the bulk element with that number: `Var %
+/// Perm(face)` and, for IP, `Var % Perm(face)..Var % Perm(face+1)` fitted
+/// to the face triangle by Ip2DgFieldInElement (`GaussPoints(face, l)`). A
+/// DG field takes `PickDGIndexes` of the face: the DG indexes of its left,
+/// else right, parent at the face's nodes, the first parent all of whose
+/// DG indexes have a value.
+#[allow(clippy::needless_range_loop)]
+fn polyline_face_rows(
+    ctx: &SolverCtx<'_>,
+    plan: &LinePlan,
+    cols: &[Column<'_>],
+    label: &dyn Fn(usize, usize) -> Vec<i64>,
+    linepos: &mut f64,
+) -> Result<(Vec<PolyRow>, usize), SolverError> {
+    if plan.polyline_cols < 3 {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: 3-D face intersections with fewer than 3 Polyline Coordinates columns"
+        )));
+    }
+    if ctx.sim.model.boundary_conditions.iter().any(|b| b.get(&plan.mask).is_some()) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: polylines without Polyline Divisions together with Save Mask boundaries (MaxBoundary)"
+        )));
+    }
+    // FindMeshFaces3D's faces of the linear elements only: a quadratic
+    // element's faces carry its mid-edge nodes (and `corners = MIN(n,4)`).
+    let nb = ctx.mesh.n_bulk();
+    for e in (0..nb as u32).map(ElemId) {
+        let code = ctx.mesh.element(e).etype.0;
+        if !matches!(code, 504 | 706 | 808) {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: face intersections on element type {code} (only linear tetrahedra, wedges and bricks)"
+            )));
+        }
+        // `isActivePElement` of a face and the p basis on it.
+        if (0..ctx.sim.slots.len()).any(|ix| ctx.sim.slot_dofs(ix).is_some_and(|d| d.is_p_element(e))) {
+            return Err(SolverError::Unsupported(format!("{CALLER}: face intersections in a mesh with p elements")));
+        }
+    }
+    let n_elements = nb + ctx.mesh.n_boundary();
+    for c in cols {
+        if !c.view.elemental && !c.view.dg && !c.view.ip && c.view.n_perm() > ctx.mesh.n_nodes() {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: face-intersection values of the edge or non-nodal field '{}'",
+                c.name
+            )));
+        }
+        if c.view.ip && c.view.stride > 1 {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: polyline values of the {}-component IP field '{}'",
+                c.view.stride, c.name
+            )));
+        }
+        // CreateIpPerm: `IpOffset(NumberOfBulkElements +
+        // NumberOfBoundaryElements + 1)`; its size decides which faces read one.
+        if c.view.ip && c.view.perm.is_none_or(|p| p.len() != n_elements + 1) {
+            return Err(SolverError::fatal(CALLER, format!("the IP field '{}' without its element offsets", c.name)));
+        }
+        if c.view.elemental && c.view.perm.is_none() {
+            return Err(SolverError::fatal(CALLER, format!("the elemental field '{}' without a permutation", c.name)));
+        }
+    }
+    let dg = if cols.iter().any(|c| c.view.dg) {
+        Some(
+            ctx.sim
+                .dg_indexes
+                .as_ref()
+                .ok_or_else(|| SolverError::fatal(CALLER, "a DG field without the mesh's DG indexes"))?,
+        )
+    } else {
+        None
+    };
+    let fe = if cols.iter().any(|c| c.view.ip) {
+        Some(
+            ctx.sim
+                .backends
+                .fe
+                .as_ref()
+                .ok_or_else(|| SolverError::NotWired("basis and quadrature for IP variables (elmer-fe)".into()))?,
+        )
+    } else {
+        None
+    };
+    let axi = ctx
+        .sim
+        .model
+        .simulation
+        .string("coordinate system")
+        .is_some_and(|c| matches!(normalize_key(c).as_str(), "axi symmetric" | "cylindric symmetric"));
+    let faces = elmer_solver::dg_edges(ctx.mesh)?;
+    let mut rows = Vec::new();
+    let mut count = 0usize;
+    let mut basis = [0.0; 4];
+    for (li, &(l0, l1)) in plan.polylines.iter().enumerate() {
+        let line = li + 1;
+        let max_boundary = line;
+        let mut tag = vec![false; ctx.mesh.n_nodes() + 1];
+        for (f, (left, right, nodes)) in faces.iter().enumerate() {
+            let n = nodes.len();
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            let Some([u, v]) = face_crossing(l0, l1, &xyz, plan.det_epsilon, linepos)? else {
+                continue;
+            };
+            let code = if n == 3 { 303 } else { 404 };
+            let shape = Shape::get(code).ok_or_else(|| SolverError::fatal(CALLER, format!("no {code} element")))?;
+            shape.basis([u, v, 0.0], &mut basis[..n]);
+            let w = &basis[..n];
+            let mut maxind = 0;
+            for i in 1..n {
+                if w[maxind] < w[i] {
+                    maxind = i;
+                }
+            }
+            let node = nodes[maxind] as usize + 1;
+            if 1.0 - w[maxind] < 1.0e-3 {
+                if tag[node] {
+                    continue;
+                }
+                tag[node] = true;
+            }
+            count += 1;
+            *linepos += (2 * (line - 1)) as f64;
+            let mut values = Vec::with_capacity(3 + cols.len());
+            for d in 0..3 {
+                let mut acc = 0.0;
+                for k in 0..n {
+                    acc += w[k] * xyz[k][d];
+                }
+                values.push(acc);
+            }
+            for c in cols {
+                // The face's `ElementIndex` read as a bulk element's.
+                if c.view.elemental {
+                    let perm = c.view.perm.unwrap_or_default();
+                    if perm.len() < f + 1 {
+                        return Err(SolverError::Unsupported(format!(
+                            "{CALLER}: the elemental field '{}' at face {} past its permutation (read as a value index)",
+                            c.name,
+                            f + 1
+                        )));
+                    }
+                    values.push(c.view.slot(f).map_or(0.0, |s| c.view.at(s, 0)));
+                    continue;
+                }
+                if c.view.ip {
+                    let offs = c.view.perm.unwrap_or_default();
+                    let (i1, i2) = if offs.len() > f + 1 { (offs[f] as usize, offs[f + 1] as usize) } else { (0, 0) };
+                    if i2 <= i1 {
+                        values.push(0.0);
+                        continue;
+                    }
+                    let fe = fe.ok_or_else(|| SolverError::fatal(CALLER, "no element basis for an IP field"))?;
+                    let fdg = elmer_solver::ip_to_dg_in_element(fe, elmer_core::ElementType(code), &xyz, &c.view.values[i1..i2], 1, axi)?;
+                    let mut acc = 0.0;
+                    for k in 0..n {
+                        acc += w[k] * fdg[0][k];
+                    }
+                    values.push(acc);
+                    continue;
+                }
+                let slots: Option<Vec<usize>> = match dg.filter(|_| c.view.dg) {
+                    Some(ix) => {
+                        let mut picked = None;
+                        for p in [Some(*left), *right].into_iter().flatten() {
+                            let Some(pix) = ix.index.get(p.0 as usize) else {
+                                continue;
+                            };
+                            if pix.contains(&elmer_core::NO_DOF) {
+                                return Err(SolverError::fatal(CALLER, "a bulk element without its DG indexes"));
+                            }
+                            if pix.iter().any(|&d| c.view.slot(d as usize).is_none()) {
+                                continue;
+                            }
+                            let pel = ctx.mesh.element(p);
+                            let mut di = Vec::with_capacity(n);
+                            for &k in nodes {
+                                let j = pel.nodes.iter().position(|&q| q == k).ok_or_else(|| SolverError::fatal(CALLER, "a face node not in its parent"))?;
+                                di.push(pix[j]);
+                            }
+                            picked = Some(di);
+                            break;
+                        }
+                        let Some(di) = picked else {
+                            return Err(SolverError::Unsupported(format!(
+                                "{CALLER}: the DG field '{}' on a face with no parent having all its values (PickDGIndexes leaves the indexes unset)",
+                                c.name
+                            )));
+                        };
+                        di.iter().map(|&d| c.view.slot(d as usize)).collect()
+                    }
+                    None => nodes.iter().map(|&k| c.view.slot(k as usize)).collect(),
+                };
+                values.push(match slots {
+                    Some(sl) => {
+                        let mut acc = 0.0;
+                        for k in 0..n {
+                            acc += w[k] * c.view.at(sl[k], 0);
+                        }
+                        acc
+                    }
+                    None => 0.0,
+                });
+            }
+            rows.push(PolyRow { pos: *linepos, labels: label(max_boundary, node), values });
+        }
+    }
+    // CloseLineFile skips a row by comparing its neighbours in SortR's
+    // descending array while writing ascending: ties are not ported.
+    let mut pos: Vec<f64> = rows.iter().map(|r| r.pos).filter(|&p| p > 0.0).collect();
+    pos.sort_by(f64::total_cmp);
+    if pos.windows(2).any(|w| (w[1] - w[0]).abs() < f64::EPSILON) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: face-intersection points at tied positions along the lines"
         )));
     }
     Ok((rows, count))
@@ -893,9 +1233,9 @@ impl Solver for SaveLine {
         // The boundary-line nodes read a field at the node itself; DG and
         // elemental fields there are not ported.
         if !line.nodes.is_empty() {
-            if let Some(c) = cols.iter().find(|c| c.view.dg || c.view.elemental) {
+            if let Some(c) = cols.iter().find(|c| c.view.dg || c.view.elemental || c.view.ip) {
                 return Err(SolverError::Unsupported(format!(
-                    "{CALLER}: values of the DG or elemental field '{}' on boundary lines",
+                    "{CALLER}: values of the DG, elemental or IP field '{}' on boundary lines",
                     c.name
                 )));
             }
@@ -1019,7 +1359,7 @@ impl Solver for SaveLine {
 
 #[cfg(test)]
 mod edge_tests {
-    use super::{edge_crossing, invert_matrix};
+    use super::{edge_crossing, face_crossing, invert_matrix};
 
     #[test]
     fn invert_matrix_inverts_with_pivoting() {
@@ -1041,6 +1381,27 @@ mod edge_tests {
         assert_eq!(edge_crossing(l0, l1, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], eps).unwrap(), None);
         assert_eq!(edge_crossing(l0, l1, [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], eps).unwrap(), None);
         assert_eq!(edge_crossing(l0, l1, [0.0, 2.0, 0.0], [1.0, 2.0, 0.0], eps).unwrap(), None);
+    }
+
+    /// A line along z through (0.25, 0.25) crosses the triangle z = 0.5
+    /// with corners (0,0), (1,0), (0,1) at (u, v) = (0.25, 0.25), halfway
+    /// along; the unit square there at the quadrilateral's (-0.5, -0.5).
+    /// `linepos` is set even for a face that is missed.
+    #[test]
+    fn crossing_of_a_line_and_a_face() {
+        let (l0, l1) = ([0.25, 0.25, 0.0], [0.25, 0.25, 1.0]);
+        let eps = f64::from(1.0e-6f32);
+        let tri = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.0, 1.0, 0.5]];
+        let mut pos = 0.0;
+        assert_eq!(face_crossing(l0, l1, &tri, eps, &mut pos).unwrap(), Some([0.25, 0.25]));
+        assert_eq!(pos, 0.5);
+        let quad = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [1.0, 1.0, 0.5], [0.0, 1.0, 0.5]];
+        assert_eq!(face_crossing(l0, l1, &quad, eps, &mut pos).unwrap(), Some([-0.5, -0.5]));
+        let far = [[2.0, 0.0, 0.25], [3.0, 0.0, 0.25], [2.0, 1.0, 0.25]];
+        assert_eq!(face_crossing(l0, l1, &far, eps, &mut pos).unwrap(), None);
+        assert_eq!(pos, 0.25);
+        let parallel = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
+        assert_eq!(face_crossing(l0, l1, &parallel, eps, &mut pos).unwrap(), None);
     }
 }
 

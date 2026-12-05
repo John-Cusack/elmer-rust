@@ -1329,6 +1329,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             }
         }
     }
+    // What the `Reluctivity Function` procedures wrote at the points
+    // (CalcFields.F90:1717, `ListGetElementReal(mu_h, ..., GaussPoint = j,
+    // DummyVals = B(1,:))`): in Elmer the writes land during the loop.
+    ctx.apply_assignments()?;
     let surf_power = if vdofs == 2 && ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
         if dim == 3 {
             // FORCE(:,jh_k): the Joule heating column after the fields

@@ -1198,13 +1198,17 @@ fn ip_fields_as_dg(
     ctx: &SolverCtx<'_>,
     opts: &VtuOptions,
 ) -> Result<Vec<DgField>, SolverError> {
-    if opts.discontinuous_bodies {
-        if ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
-            return Err(SolverError::Unsupported(
-                "VTU output: integration-point fields with Discontinuous Bodies (CalculateBodyAverage)".into(),
-            ));
-        }
-        return Ok(Vec::new());
+    // With `Discontinuous Bodies` each projection is followed by
+    // `CalculateBodyAverage(Mesh, TmpSolDg, .FALSE.)` (VtuOutputSolver.F90:
+    // 979-991), which sets `TmpSolDg % DgAveraged`. `TmpSolDg` lives
+    // through the write, so the next field projected into it, and the
+    // appended data's second pass (`GOTO 100`, :2125-2127) that rewrites
+    // it, are not averaged: binary output writes the plain projections.
+    // ASCII output (one pass) would average the first one only.
+    if opts.discontinuous_bodies && opts.ascii && ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
+        return Err(SolverError::Unsupported(
+            "VTU output: integration-point fields with Discontinuous Bodies in ASCII output (CalculateBodyAverage of the first one)".into(),
+        ));
     }
     let Some(layout) = opts.dg_layout.as_ref() else { return Ok(Vec::new()) };
     let fe = ctx
