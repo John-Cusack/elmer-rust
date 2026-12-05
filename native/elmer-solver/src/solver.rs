@@ -2562,7 +2562,8 @@ impl<'a> SolverCtx<'a> {
             Some((v, r)) => (Some(v.as_mut_slice()), Some(r.as_mut_slice())),
             None => (None, None),
         };
-        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, &rows, &fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, &rows, &fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
             crate::eigen::dirichlet_mass(m, &fixed, &slot.params)?;
         }
@@ -2599,7 +2600,8 @@ impl<'a> SolverCtx<'a> {
             Some((v, r)) => (Some(v.as_mut_slice()), Some(r.as_mut_slice())),
             None => (None, None),
         };
-        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, rows, fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, rows, fixed, &dp)?;
         slot.asm.constrained = fixed.to_vec();
         Ok(())
     }
@@ -2629,7 +2631,8 @@ impl<'a> SolverCtx<'a> {
             .system
             .as_mut()
             .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
-        backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
             crate::eigen::dirichlet_mass(m, fixed, &slot.params)?;
         }
@@ -3127,9 +3130,12 @@ impl<'a> SolverCtx<'a> {
         }
 
         // SolveCore.F90:1254-1261: the interleaved real system of a complex
-        // one is solved in complex arithmetic. EnforceDirichletConditions
-        // scaled the Dirichlet rows by the real diagonal, where Elmer takes
-        // the complex one's modulus; that changes their scaling, not x.
+        // one is solved in complex arithmetic, and `A % COMPLEX` is set from
+        // `Linear System Complex` (SolverSlot::note_solve_linear_system).
+        // EnforceDirichletConditions scaled the Dirichlet rows before that:
+        // by the real diagonal while the flag was still false (the first
+        // solve), by the complex diagonal's modulus once set
+        // (MatrixScaling.F90:118-215, SolverSlot::dirichlet_params).
         let nullify = p.logical("linear system nullify guess") == Some(true)
             || (p.logical("linear system nullify first guess") == Some(true) && nonlin_iter.is_some_and(|i| i.round() <= 1.0));
         let nt_sys = slot.nt.clone().filter(|_| p.logical("back rotate n-t solution").unwrap_or(true));
@@ -3277,6 +3283,9 @@ impl<'a> SolverCtx<'a> {
                     acc.post_solve(x);
                 }
                 var.values_changed = true;
+                // `A % COMPLEX` as SolveLinearSystem left it (SolveCore.F90:
+                // 1254-1261, also when NonlinearAcceleration skipped the solve).
+                sim.slots[slot_ix].note_solve_linear_system();
                 // SolveCore.F90:1727-1741: the loads (and boundary fluxes) of
                 // the n-t system, then :1744-1748 the solution and the loads
                 // back to Cartesian components (`Back Rotate N-T Solution`,
