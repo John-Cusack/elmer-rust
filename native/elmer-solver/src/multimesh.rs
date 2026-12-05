@@ -34,6 +34,14 @@ use crate::error::SolverError;
 use crate::sim::{SaveCurrent, Simulation};
 use crate::variable::{VarHandle, Variable, VariableStore};
 
+/// The internal key, `<key> n` in a solver section, of a field the
+/// solver's procedure reads with `VariableGet` from another mesh: its copy
+/// is interpolated only when that solver is about to run. Set by a
+/// fixture's section edit; the `→` (outside Latin-1, which is all the sif
+/// reader produces) keeps a sif from spelling it, and it is lower case and
+/// single-spaced as `normalize_key` leaves it.
+pub const INTERPOLATED_FIELD_KEY: &str = "\u{2192}interpolated field";
+
 /// A mesh of the solvers that name it (`Mesh % Name`).
 pub struct SolverMesh {
     pub name: String,
@@ -48,7 +56,7 @@ struct Copy {
     /// The mesh the field lives on.
     source: usize,
     stale: bool,
-    /// Read only by the solvers that list it as an `Interpolated Field`:
+    /// Read only by the solvers that list it under [`INTERPOLATED_FIELD_KEY`]:
     /// interpolated when one of them is about to run (their
     /// `VariableGet`), not before every solver of the mesh.
     lazy: bool,
@@ -198,19 +206,20 @@ impl Simulation {
         let mut eager: Vec<String> = Vec::new();
         // The fields an output solver of this mesh names (`Scalar Field n`,
         // `Vector Field n` of ResultOutputSolver, `Variable n` of SaveData),
-        // and the `Interpolated Field n` a solver section lists for the
-        // fields its procedure reads with `VariableGet( Solver % Mesh %
-        // Variables, Name )` (a test-local solver's, set by its fixture).
+        // and the [`INTERPOLATED_FIELD_KEY`] `n` entries a solver section
+        // holds for the fields its procedure reads with `VariableGet(
+        // Solver % Mesh % Variables, Name )` (a test-local solver's, set by
+        // its fixture).
         for slot in self.slots.iter().filter(|s| s.mesh_ix == m) {
             for (k, v) in &slot.params.0 {
                 let mut w = k.rsplitn(2, ' ');
                 let (Some(num), Some(head)) = (w.next(), w.next()) else { continue };
-                if !num.bytes().all(|c| c.is_ascii_digit()) || !["scalar field", "vector field", "variable", "interpolated field"].contains(&head) {
+                if !num.bytes().all(|c| c.is_ascii_digit()) || !["scalar field", "vector field", "variable", INTERPOLATED_FIELD_KEY].contains(&head) {
                     continue;
                 }
                 if let Value::Str(name) | Value::File(name) = v {
                     let name = elmer_core::normalize_key(name.trim_matches('"'));
-                    if head == "interpolated field" {
+                    if head == INTERPOLATED_FIELD_KEY {
                         lazy.push(name.clone());
                     } else {
                         eager.push(name.clone());
@@ -281,7 +290,7 @@ impl Simulation {
             let n = mesh.n_nodes();
             let perm: Arc<[u32]> = (0..n as u32).collect::<Vec<_>>().into();
             self.vars.add(Variable::new(&name, FieldKind::Nodal, 1, Some(perm), vec![0.0; n]))?;
-            // Lazy when only `Interpolated Field` lists ask for it.
+            // Lazy when only `INTERPOLATED_FIELD_KEY` entries ask for it.
             let only_lazy = lazy.contains(&name) && !eager.contains(&name);
             self.meshes.copies.push(Copy { mesh: m, name, source, stale: true, lazy: only_lazy });
         }
@@ -311,7 +320,7 @@ impl Simulation {
             if c.lazy {
                 let listed = reader.is_some_and(|ix| {
                     self.slots[ix].params.0.iter().any(|(k, v)| {
-                        k.starts_with("interpolated field ")
+                        k.strip_prefix(INTERPOLATED_FIELD_KEY).is_some_and(|r| r.starts_with(' '))
                             && matches!(v, Value::Str(n) | Value::File(n) if elmer_core::normalize_key(n.trim_matches('"')) == c.name)
                     })
                 });
