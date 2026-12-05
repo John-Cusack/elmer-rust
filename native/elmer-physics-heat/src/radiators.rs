@@ -6,15 +6,16 @@
 //!
 //! The factors are computed on the first solve. Point radiators on triangle
 //! and quad surfaces of a 3D mesh are supported, with the `Viewfactor
-//! Symmetry` mirror planes, and line radiators.
+//! Symmetry` mirror planes, and line radiators; on the lines of a Cartesian
+//! 2D mesh point radiators (`LinearComputeRadiatorFactors`).
 
 use std::collections::HashMap;
 
 use elmer_core::{ElemId, Params, Value};
 use elmer_solver::{SolverCtx, SolverError};
 use elmer_viewfactors::{
-    radiator_factors, saved_rows, surface_areas, surface_direction, ParentInfo, Radiator,
-    RadiatorParams, RadiatorSurface,
+    radiator_factors, radiator_factors_2d, saved_rows, surface_direction, CartSurface,
+    ParentInfo, Radiator, RadiatorParams, RadiatorSurface,
 };
 
 const CALLER: &str = "RadiatorFactors";
@@ -61,31 +62,6 @@ pub(crate) fn is_radiator_bc(ctx: &SolverCtx<'_>, e: ElemId) -> bool {
     ctx.bc_params(e)
         .is_some_and(|bc| bc.logical("Radiator BC") == Some(true))
         && ctx.mesh.element(e).etype.family() > 1
-}
-
-/// The normal `NormalVector` returns for a 3- or 4-node surface element.
-fn element_normal(nodes: &[[f64; 3]]) -> [f64; 3] {
-    let (du, dv): (Vec<f64>, Vec<f64>) = if nodes.len() == 3 {
-        (0..3)
-            .map(|i| (nodes[1][i] - nodes[0][i], nodes[2][i] - nodes[0][i]))
-            .unzip()
-    } else {
-        (0..3)
-            .map(|i| {
-                (
-                    ((nodes[1][i] + nodes[2][i]) - (nodes[0][i] + nodes[3][i])) / 4.0,
-                    ((nodes[2][i] + nodes[3][i]) - (nodes[0][i] + nodes[1][i])) / 4.0,
-                )
-            })
-            .unzip()
-    };
-    let c = [
-        du[1] * dv[2] - du[2] * dv[1],
-        du[2] * dv[0] - du[0] * dv[2],
-        du[0] * dv[1] - du[1] * dv[0],
-    ];
-    let m = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
-    [c[0] / m, c[1] / m, c[2] / m]
 }
 
 /// `GetParentInfo` for a parent of a 3D boundary element.
@@ -152,9 +128,9 @@ impl Radiators {
         if radiating.is_empty() {
             return Ok(None);
         }
-        if ctx.mesh.dim() != 3 {
+        if !matches!(ctx.mesh.dim(), 2 | 3) {
             return Err(SolverError::Unsupported(
-                "radiators on a mesh that is not three dimensional".into(),
+                "radiators on a mesh that is neither two nor three dimensional".into(),
             ));
         }
         // The list of radiators: the first body force that has one, else the
@@ -196,6 +172,10 @@ impl Radiators {
             );
         }
 
+        if ctx.mesh.dim() == 2 {
+            return Self::setup_2d(ctx, &radiating, &sources, powers).map(Some);
+        }
+
         let mut open = false;
         let mut specs = Vec::with_capacity(radiating.len());
         for &e in &radiating {
@@ -230,7 +210,9 @@ impl Radiators {
         let surfaces: Vec<RadiatorSurface> = all
             .iter()
             .map(|s| {
-                let nrm = element_normal(&s.nodes);
+                // NormalVector at the element's centre, as ExtractMeshInfo
+                // takes it.
+                let nrm = crate::radiation::normal_vector(if s.nodes.len() == 3 { 303 } else { 404 }, &s.nodes)?;
                 let k = s.nodes.len() as f64;
                 let centre = [0, 1, 2].map(|i| s.nodes.iter().map(|p| p[i]).sum::<f64>() / k);
                 let dir = surface_direction(
@@ -263,8 +245,13 @@ impl Radiators {
         let mut n = surfaces.len();
         let mut f = radiator_factors(&surfaces, &sources, &params)
             .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
-        let areas = surface_areas(&surfaces[..n_orig], &params)
-            .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
+        // RadiationFactors' areas: ElementArea on the mesh.
+        let mut areas = Vec::with_capacity(n_orig);
+        for &e in &radiating {
+            let el = ctx.mesh.element(e);
+            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            areas.push(crate::radiation::element_area_cart(el.etype.0, &xyz, ctx.mesh.dim())?);
+        }
 
         // SymmetryReduction: fold the mirrored half of each doubling back.
         for _ in &planes {
@@ -305,6 +292,146 @@ impl Radiators {
             per_element,
             powers,
         }))
+    }
+
+    /// The Cartesian 2D path of the `ViewFactors -radiators` program: the
+    /// line elements (202) of the `radiating` boundaries, oriented by
+    /// `DirectedNormalVector`, `ExtractMeshInfo`'s compact node numbering,
+    /// `RadiatorFactors3D` (LinearComputeRadiatorFactors, the shadowing
+    /// lines combined by `Viewfactor Combine Elements`, default on), the
+    /// cut below `Minimum View Factor` (FindInitialMinMax), the row
+    /// normalisation of a closed set and the rows it saves; then
+    /// `ReadRadiatorFactorsFromFile`'s division by `ElementArea`.
+    fn setup_2d(
+        ctx: &SolverCtx<'_>,
+        radiating: &[ElemId],
+        sources: &[Radiator],
+        powers: Vec<f64>,
+    ) -> Result<Self, SolverError> {
+        let points: Vec<[f64; 3]> = sources
+            .iter()
+            .map(|r| match *r {
+                Radiator::Point(p) => Ok(p),
+                Radiator::Line { .. } => Err(SolverError::Unsupported(
+                    "line radiators (six column Radiator Coordinates) on a 2D mesh".into(),
+                )),
+            })
+            .collect::<Result<_, _>>()?;
+        if !symmetry_planes(ctx)?.is_empty() {
+            return Err(SolverError::Unsupported(
+                "\"Viewfactor Symmetry\" planes with radiators on a 2D mesh".into(),
+            ));
+        }
+        let p = ctx.params();
+        for key in [
+            "Viewfactor Surface Shadow Mesh",
+            "Viewfactor Volume Shadow Mesh",
+            "Viewfactor Mapping Solver",
+        ] {
+            if p.get(key).is_some() {
+                return Err(SolverError::Unsupported(format!("solver keyword \"{key}\" with radiators")));
+            }
+        }
+        if p.logical("Viewfactor Rigid Mesh Mapping") == Some(true) {
+            return Err(SolverError::Unsupported(
+                "solver keyword \"Viewfactor Rigid Mesh Mapping\" with radiators".into(),
+            ));
+        }
+        let mut open = false;
+        let mut specs = Vec::with_capacity(radiating.len());
+        for &e in radiating {
+            let el = ctx.mesh.element(e);
+            if el.etype.0 != 202 {
+                return Err(SolverError::Unsupported(format!(
+                    "radiators on boundary elements of type {} in a 2D mesh",
+                    el.etype.0
+                )));
+            }
+            let bc = ctx.bc_params(e).expect("radiating elements have a condition");
+            open |= bc.logical("Radiation Boundary Open") == Some(true);
+            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+            let left = parent_info(ctx, el.parents[0], el.nodes);
+            let right = parent_info(ctx, el.parents[1], el.nodes);
+            let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
+            let nrm = crate::radiation::normal_vector(202, &xyz)?;
+            let dir = surface_direction(
+                nrm,
+                crate::radiation::centre(&xyz),
+                left.map(|l| l.0),
+                right.map(|r| r.0),
+                target,
+                (left.is_some_and(|l| l.1), right.is_some_and(|r| r.1)),
+            )
+            .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+            specs.push((el.nodes.to_vec(), if dir > 0.0 { nrm } else { nrm.map(|c| -c) }));
+        }
+        // ExtractMeshInfo: the nodes of the surfaces in node order.
+        let mut used: Vec<u32> = specs.iter().flat_map(|s| s.0.iter().copied()).collect();
+        used.sort_unstable();
+        used.dedup();
+        let coord: Vec<[f64; 3]> = used.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let surfaces: Vec<CartSurface> = specs
+            .iter()
+            .map(|(nodes, normal)| CartSurface {
+                nodes: nodes
+                    .iter()
+                    .map(|k| used.binary_search(k).expect("a node of the surfaces"))
+                    .collect(),
+                normal: *normal,
+            })
+            .collect();
+        let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
+        let params = RadiatorParams::from_keywords(
+            p.real("Viewfactor Area Tolerance"),
+            p.real("Viewfactor Factor Tolerance"),
+            count("Viewfactor Number Of Rays"),
+            count("Viewfactor Line Integration Points"),
+            count("Viewfactor Quad Integration Points"),
+            count("Viewfactor Triangle Integration Points"),
+        );
+        let combine = p.logical("Viewfactor combine elements").unwrap_or(true);
+        let n = surfaces.len();
+        let nrad = points.len();
+        let mut f = radiator_factors_2d(&surfaces, &coord, &points, &params, combine)
+            .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
+        let min_factor = p.real("Minimum View Factor").unwrap_or(1.0e-20);
+        for x in &mut f {
+            if *x < min_factor {
+                *x = 0.0;
+            }
+        }
+        if !open {
+            for row in f.chunks_mut(n) {
+                let mut s = 0.0;
+                for x in row.iter() {
+                    s += x;
+                }
+                row.iter_mut().for_each(|x| *x /= s);
+            }
+        }
+        let rows = saved_rows(&f, n, nrad, min_factor, false);
+        // RadiationFactors' areas: ElementArea on the mesh.
+        let mut areas = Vec::with_capacity(n);
+        for &e in radiating {
+            let el = ctx.mesh.element(e);
+            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            areas.push(crate::radiation::element_area_cart(el.etype.0, &xyz, ctx.mesh.dim())?);
+        }
+        let mut per_element: HashMap<u32, Vec<f64>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            for &(j, v) in row {
+                per_element
+                    .entry(radiating[j].0)
+                    .or_insert_with(|| vec![0.0; nrad])[i] = v / areas[j];
+            }
+        }
+        Ok(Self { per_element, powers })
+    }
+
+    /// `Element % BoundaryInfo % Radiators`: the factor of each radiator per
+    /// unit area, for the elements the radiators see.
+    pub(crate) fn factors(&self, e: ElemId) -> Option<&[f64]> {
+        self.per_element.get(&e.0).map(Vec::as_slice)
     }
 
     /// `SUM(RadiatorPowers * Element % BoundaryInfo % Radiators)`.

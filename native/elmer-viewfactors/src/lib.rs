@@ -25,7 +25,7 @@ pub use gebhart::{gebhart_factors, gebhart_factors_with, Gebhart, GebhartInput, 
 pub use normalize::{normalize_factors, normalize_factors_with, saved_rows, IterSolv};
 pub use orient::{line_direction, surface_direction, ParentInfo};
 pub use radiator::{radiator_factors, surface_areas, Radiator, RadiatorParams, RadiatorSurface};
-pub use view3d::{view_factors_3d, CartSurface};
+pub use view3d::{radiator_factors_2d, view_factors_3d, CartSurface};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

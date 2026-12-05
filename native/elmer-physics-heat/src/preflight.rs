@@ -48,8 +48,6 @@ const fn flag(key: &'static str, reason: &'static str) -> Rule {
 }
 
 const SOLVER: &[Rule] = &[
-    flag("Radiosity Model", "radiation is not implemented"),
-    flag("Spectral Model", "radiation is not implemented"),
     flag(
         "Nonlinear System Linesearch",
         "DefaultLinesearch is not implemented",
@@ -197,6 +195,16 @@ pub fn check_supported(sections: &HeatSections<'_>) -> Result<(), HeatError> {
         });
     }
     if legacy {
+        // The radiosity model is HeatSolver's (LocalMatrixDiffuseGray).
+        for key in ["Radiosity Model", "Spectral Model"] {
+            if sections.solver.logical(key) == Some(true) {
+                return Err(HeatError::Unsupported {
+                    section: "solver",
+                    keyword: key.into(),
+                    reason: "the legacy assembly has no radiosity model",
+                });
+            }
+        }
         // HeatSolveLegacy: "For radiative point sources use HeatSolveVec".
         let radiators = sections.solver.get("Radiator Coordinates").is_some()
             || sections

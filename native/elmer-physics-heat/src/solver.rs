@@ -1044,7 +1044,12 @@ impl Solver for HeatSolver {
         // `AddEquationBasics` computes the Gebhart factors of a `Radiation
         // Solver` before the permutation (MainUtils.F90:1712-1721), so the
         // bandwidth optimisation sees their couplings.
-        if ctx.params().logical("Legacy Assembly") != Some(true) && self.diffuse.is_none() {
+        // With the radiosity model RadiationFactors waits for the first
+        // nonlinear iteration and adds no couplings.
+        if ctx.params().logical("Legacy Assembly") != Some(true)
+            && self.diffuse.is_none()
+            && !crate::radiosity::model_flags(ctx.params()).0
+        {
             let axisym = axisymmetric(ctx)?;
             let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
             let dg = DiffuseGray::setup(ctx, &bnd, axisym)?;
@@ -1137,10 +1142,6 @@ impl Solver for HeatSolver {
 
         for iter in 1..=maxiter {
             ctx.info(CALLER, &format!("Heat solver iteration: {iter}"), 4);
-            ctx.default_initialize()?;
-            if let Some(Some(dg)) = self.diffuse.as_mut() {
-                dg.extend_topology(ctx)?;
-            }
             let newton = {
                 let id = ctx.solver_id();
                 ctx.sim
@@ -1149,6 +1150,19 @@ impl Solver for HeatSolver {
                     .find(|s| s.id == id)
                     .is_some_and(|s| s.state.newton_active)
             };
+            // `IF(Radiosity) CALL RadiationFactors( Solver, .FALSE., Newton)`.
+            if let Some(Some(dg)) = self.diffuse.as_mut() {
+                if let Some(r) = dg.radiosity_mut() {
+                    r.compute(ctx, newton, self.radiators.as_ref().and_then(Option::as_ref))?;
+                }
+            }
+            ctx.default_initialize()?;
+            if let Some(Some(dg)) = self.diffuse.as_mut() {
+                dg.extend_topology(ctx)?;
+                if let Some(r) = dg.radiosity_mut() {
+                    r.pre_fields(ctx)?;
+                }
+            }
             let t4 = match self.diffuse {
                 // The imported surfaces of a partitioned run too.
                 Some(Some(_)) => {
@@ -1332,6 +1346,11 @@ impl Solver for HeatSolver {
         }
         // `DefaultFinish` (HeatSolve.F90): `Apply Explicit Control`.
         ctx.default_finish()?;
+        if let Some(Some(dg)) = self.diffuse.as_mut() {
+            if let Some(r) = dg.radiosity_mut() {
+                r.post_fields(ctx);
+            }
+        }
         // HeatSolve.F90:789: RefineMesh with HeatSolve's residuals.
         let p = ctx.params();
         if p.logical("adaptive mesh refinement") == Some(true) && p.logical("library adaptivity") != Some(true) {

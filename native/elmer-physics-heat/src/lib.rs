@@ -58,6 +58,7 @@ mod linear_forms;
 mod material;
 mod preflight;
 mod radiation;
+mod radiosity;
 mod radiators;
 mod solver;
 mod turbulence;

@@ -897,6 +897,15 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 impl Pcg {
+    /// The stream `vrand_init` sets up for thread 0 of rank 0, which the
+    /// serial radiator path draws from without reseeding.
+    fn init() -> Self {
+        Self {
+            state: 0x853c49e6748fea9b,
+            inc: 0xda3e39cb94b95bdb,
+        }
+    }
+
     /// `vrand_seed(vrand_pair_key(a, b, n))`.
     fn for_pair(a: usize, b: usize, n: usize) -> Self {
         let (lo, hi) = (a.min(b) as u64, a.max(b) as u64);
@@ -1284,6 +1293,125 @@ fn combine_2d(topo: &[[usize; 2]], coord: &[[f64; 3]]) -> Vec<[usize; 2]> {
         .collect()
 }
 
+/// `InitStuff`: the shadowing elements (in 2D with `combine` the collinear
+/// runs of the surfaces, `Combine2DRaytraceElements`) and their box tree
+/// (`InitVolumeBounds(2, N, RTElements)`).
+fn shared(
+    surfaces: &[CartSurface],
+    coord: &[[f64; 3]],
+    elements: &[(Kind, Poly)],
+    rules: Rules,
+    params: &RadiatorParams,
+    combine: bool,
+) -> Shared {
+    let rt: Vec<(Kind, Poly)> = if combine && elements[0].0 == Kind::Line {
+        let topo: Vec<[usize; 2]> = surfaces.iter().map(|s| [s.nodes[0], s.nodes[1]]).collect();
+        combine_2d(&topo, coord)
+            .into_iter()
+            .map(|t| (Kind::Line, poly_of(Kind::Line, &[coord[t[0]], coord[t[1]]], None)))
+            .collect()
+    } else {
+        elements.to_vec()
+    };
+    let all: Vec<usize> = (0..rt.len()).collect();
+    let mut volumes = vec![Volume {
+        bbox: volume_bbox(&all, &rt),
+        kids: None,
+        elements: all,
+    }];
+    volume_divide(&mut volumes, 0, 2, &rt, 0);
+    Shared {
+        rules,
+        p: *params,
+        pi: 2.0 * 0.0f64.acos(),
+        rt,
+        volumes,
+    }
+}
+
+/// `LinearComputeRadiatorFactors` and `ComputeViewFactorValue` in one: the
+/// sum over the leaves below the line `p` (of length `a`, at `level`) of
+/// `Area * ViewFactor` for the point radiator `src`, in the plane.
+fn line_radiator(sh: &Shared, rng: &mut Pcg, p: &Poly, a: f64, level: u32, src: [f64; 3]) -> f64 {
+    let pr = &sh.p;
+    if level & 1 == 0 {
+        // Fa = Fb: no normal for a point source.
+        let fa = ida_line(p, src, [0.0; 3], &sh.rules);
+        if fa < 1.0e-10 {
+            return 0.0;
+        }
+        if fa < pr.factor_eps || a < pr.area_eps {
+            let n_rays = pr.n_rays as f64;
+            let mut hit = n_rays;
+            for _ in 0..pr.n_rays {
+                let u = rng.next();
+                let f = [lin(u, &p[0]), lin(u, &p[1]), 0.0];
+                let g = [src[0] - f[0], src[1] - f[1], 0.0];
+                if sh.ray_blocked(f, g) {
+                    hit -= 1.0;
+                }
+            }
+            if hit == 0.0 {
+                return 0.0;
+            }
+            if hit == n_rays || fa < pr.factor_eps / 2.0 || a < pr.area_eps / 2.0 {
+                let f = hit * fa / (1.0 * n_rays);
+                let vf = f / a / sh.pi;
+                return a * vf;
+            }
+        }
+    }
+    let (l, r) = subdivide(Kind::Line, p, &sh.rules);
+    let (al, ar) = (area(Kind::Line, &l, &sh.rules), area(Kind::Line, &r, &sh.rules));
+    let s = line_radiator(sh, rng, &l, al, level + 1, src);
+    s + line_radiator(sh, rng, &r, ar, level + 1, src)
+}
+
+/// `radiatorfactors3d` for the lines (202) of a Cartesian 2D mesh: the raw
+/// radiator factors, row-major `radiators.len() * surfaces.len()`, of point
+/// radiators (their `z` unused, as in the C), before the normalisation to
+/// one that `ViewFactors` applies to a closed set. The rays are drawn from
+/// the one stream of `vrand_init`, element after element, radiator after
+/// radiator; blocking is tested as for the view factors (`combine` as in
+/// [`view_factors_3d`]).
+pub fn radiator_factors_2d(
+    surfaces: &[CartSurface],
+    coord: &[[f64; 3]],
+    radiators: &[[f64; 3]],
+    params: &RadiatorParams,
+    combine: bool,
+) -> Result<Vec<f64>, Error> {
+    let n = surfaces.len();
+    let rules = Rules::new(params)?;
+    let mut elements = Vec::with_capacity(n);
+    for s in surfaces {
+        if s.nodes.len() != 2 {
+            return Err(Error::Invalid(format!(
+                "2D radiator factors of an element of {} nodes",
+                s.nodes.len()
+            )));
+        }
+        let x = [coord[s.nodes[0]], coord[s.nodes[1]]];
+        elements.push((Kind::Line, poly_of(Kind::Line, &x, Some(s.normal))));
+    }
+    let mut out = vec![0.0; radiators.len() * n];
+    if n == 0 {
+        return Ok(out);
+    }
+    let sh = shared(surfaces, coord, &elements, rules, params, combine);
+    let areas: Vec<f64> = elements.iter().map(|e| area(Kind::Line, &e.1, &sh.rules)).collect();
+    let mut rng = Pcg::init();
+    for (i, src) in radiators.iter().enumerate() {
+        for (j, e) in elements.iter().enumerate() {
+            if areas[j] < 1.0e-10 {
+                continue;
+            }
+            out[i * n + j] = line_radiator(&sh, &mut rng, &e.1, areas[j], 0, *src);
+        }
+    }
+    Ok(out)
+}
+
 /// `viewfactors3d` on one process: the `n * n` row-major view factors of
 /// the `surfaces` (corner nodes in `coord`), `F[i][j]` the share of what
 /// `i` emits that reaches `j`. `combine` is `Viewfactor Combine Elements`
@@ -1307,34 +1435,7 @@ pub fn view_factors_3d(
     if n == 0 {
         return Ok(Vec::new());
     }
-
-    // InitStuff: the shadowing elements.
-    let rt: Vec<(Kind, Poly)> = if combine && elements[0].0 == Kind::Line {
-        let topo: Vec<[usize; 2]> = surfaces.iter().map(|s| [s.nodes[0], s.nodes[1]]).collect();
-        combine_2d(&topo, coord)
-            .into_iter()
-            .map(|t| (Kind::Line, poly_of(Kind::Line, &[coord[t[0]], coord[t[1]]], None)))
-            .collect()
-    } else {
-        elements.clone()
-    };
-
-    // InitVolumeBounds(2, N, RTElements).
-    let all: Vec<usize> = (0..rt.len()).collect();
-    let mut volumes = vec![Volume {
-        bbox: volume_bbox(&all, &rt),
-        kids: None,
-        elements: all,
-    }];
-    volume_divide(&mut volumes, 0, 2, &rt, 0);
-
-    let sh = Shared {
-        rules,
-        p: *params,
-        pi: 2.0 * 0.0f64.acos(),
-        rt,
-        volumes,
-    };
+    let sh = shared(surfaces, coord, &elements, rules, params, combine);
     let roots: Vec<Node> = elements
         .iter()
         .map(|&(kind, poly)| Node {
@@ -1461,5 +1562,40 @@ mod tests {
         let topo: Vec<[usize; 2]> = (0..8).map(|i| [i, (i + 1) % 8]).collect();
         let rt = combine_2d(&topo, &coord);
         assert_eq!(rt.len(), 4);
+    }
+
+    /// A point radiator at the centre of a square of eight lines facing in:
+    /// each half side takes an eighth of the circle, and the halves of a
+    /// side the same share.
+    #[test]
+    fn radiator_2d_centre_of_square() {
+        let coord = vec![
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.5, 0.0],
+        ];
+        let surfaces: Vec<CartSurface> = (0..8)
+            .map(|i| {
+                let (a, b) = (coord[i], coord[(i + 1) % 8]);
+                let (dx, dy): (f64, f64) = (b[0] - a[0], b[1] - a[1]);
+                let l = (dx * dx + dy * dy).sqrt();
+                CartSurface {
+                    nodes: vec![i, (i + 1) % 8],
+                    normal: [-dy / l, dx / l, 0.0],
+                }
+            })
+            .collect();
+        let params = RadiatorParams::from_keywords(None, None, None, None, None, None);
+        let f = radiator_factors_2d(&surfaces, &coord, &[[0.5, 0.5, 0.0]], &params, true).unwrap();
+        assert_eq!(f.len(), 8);
+        for (j, x) in f.iter().enumerate() {
+            assert!((x - 0.125).abs() < 1.0e-3, "{j}: {x}");
+        }
+        assert!((f[0] - f[1]).abs() < 1.0e-12);
     }
 }
