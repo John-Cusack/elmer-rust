@@ -133,9 +133,9 @@ pub fn prepare_vtu_output(
             opts.unsupported.push("eigen or constraint mode files with Reference Values".into());
         }
         // VtuOutputSolver.F90:525-542: `Eigen Vector Component` when there
-        // are modes (`MaxModes > 0`); only mode files carry them here.
+        // are modes (`MaxModes > 0`).
         let mut eigen_mode = 0;
-        if mode_files && max_modes(model, params) > 0 {
+        if !ignore_modes && max_modes(model, params) > 0 {
             if let Some(c) = params.string("eigen vector component") {
                 eigen_mode = match c.trim() {
                     "re" => 0,
@@ -465,11 +465,11 @@ fn prepare_discontinuous(ctx: &mut SolverCtx<'_>, opts: &mut VtuOptions) -> Resu
     Ok(())
 }
 
-/// `MaxModes` of VtuOutputSolver (F90:506-528): the section's `Eigen System
-/// Values`, else the largest `Eigen System Values` / `Harmonic System
+/// `MaxModes` of VtuOutputSolver (F90:506-528): the section's `Number of
+/// EigenModes`, else its `Eigen System Values`, else the largest `Eigen System Values` / `Harmonic System
 /// Values` (or `Scanning Loops` with `Save Scanning Modes`) of any solver.
 fn max_modes(model: &Model, p: &ParamMap) -> usize {
-    if let Some(n) = p.integer("eigen system values") {
+    if let Some(n) = p.integer("number of eigenmodes").or_else(|| p.integer("eigen system values")) {
         return n.max(0) as usize;
     }
     let mut m = 0;
@@ -607,18 +607,17 @@ impl Solver for VtuSolver {
         }
         // Without `Eigen Analysis`, Elmer adds `<name> EigenMode<i>` /
         // `ConstraintMode<i>` arrays to the one piece. Written here: the
-        // constraint modes of a frozen variable ([`frozen_mode_fields`]).
+        // constraint modes of a frozen variable ([`frozen_mode_fields`]) and
+        // the eigenmodes ([`eigen_mode_fields`]).
         let frozen = frozen_variables(ctx.sim);
-        if !ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false) {
-            let mm = max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]);
-            let has_modes = ctx.sim.vars.iter().any(|(id, v)| {
-                v.output
-                    && ((mm > 0 && !v.eigen_vectors.is_empty())
-                        || (!v.constraint_modes.is_empty() && !frozen.contains(&id)))
-            });
+        let ignore_modes = ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false);
+        let mm = if ignore_modes { 0 } else { max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]) };
+        if !ignore_modes {
+            let has_modes =
+                ctx.sim.vars.iter().any(|(id, v)| v.output && !v.constraint_modes.is_empty() && !frozen.contains(&id));
             if has_modes {
                 return Err(SolverError::Unsupported(
-                    "VTU output: eigen or constraint modes as extra fields of one piece (no Eigen Analysis in the output section)".into(),
+                    "VTU output: constraint modes as extra fields of one piece (no Eigen Analysis in the output section)".into(),
                 ));
             }
         }
@@ -640,7 +639,9 @@ impl Solver for VtuSolver {
             }
         }
         prepare_discontinuous(ctx, &mut owned)?;
-        let mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        let mut mode_fields =
+            eigen_mode_fields(ctx.sim, mm, self.out.eigen_mode, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        mode_fields.extend(frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?);
         let opts = &owned;
         let index = self.indexer.advance(opts);
         let naming = VtuNaming {
@@ -1101,6 +1102,126 @@ fn frozen_mode_fields(
                 let mname = format!("{} ConstraintMode{}", name.trim(), i + 1);
                 out.push(mname.clone());
                 extra.push((mname, v.dofs, perm.clone(), mode.clone()));
+            }
+        }
+        *list = out;
+    }
+    Ok(extra)
+}
+
+/// The eigenmodes of a one-piece write (VtuOutputSolver.F90:1063-1068,
+/// :1172-1199, :1287-1309): a listed field whose variable (or `name 1`
+/// component) has eigenvectors is written as its first `min(MaxModes,
+/// modes)` modes, `<name> EigenMode<i>` (`HarmonicMode<i>` for a solver
+/// with `Harmonic System Values`), in place of its values (`iField0 = 1`),
+/// each `PickComplex(zval, EigenVectorMode)`. The modes of a component
+/// field are its strided slices of the parent's modes.
+fn eigen_mode_fields(
+    sim: &Simulation,
+    mm: usize,
+    eigen_mode: u8,
+    params: &ParamMap,
+    opts: &mut VtuOptions,
+) -> Result<Vec<DgField>, SolverError> {
+    if mm == 0 {
+        return Ok(Vec::new());
+    }
+    let store = &sim.vars;
+    let has_modes = |id: VarId| !store.by_id(id).eigen_vectors.is_empty();
+    let parent_of = |h: VarHandle| match h {
+        VarHandle::Primary(id) | VarHandle::Component { parent: id, .. } => id,
+    };
+    let any = opts
+        .scalar_fields
+        .iter()
+        .chain(&opts.vector_fields)
+        .any(|n| field_variable(store, n).is_some_and(has_modes));
+    if !any {
+        return Ok(Vec::new());
+    }
+    if params.get("active eigenmodes").is_some() {
+        return Err(SolverError::Unsupported("VTU output: Active EigenModes in one piece".into()));
+    }
+    if eigen_mode == 3 {
+        return Err(SolverError::Unsupported("VTU output: Eigen Vector Component = complex in one piece".into()));
+    }
+    if opts.scalar_complements.iter().chain(&opts.vector_complements).any(Option::is_some) {
+        return Err(SolverError::Unsupported("VTU output: Scalar/Vector Field Complement with eigenmodes in one piece".into()));
+    }
+    let mut extra = Vec::new();
+    for list in [&mut opts.scalar_fields, &mut opts.vector_fields] {
+        let mut out = Vec::with_capacity(list.len());
+        for name in list.drain(..) {
+            // `name` itself, else its components `name 1..3`.
+            let (handles, packed): (Vec<VarHandle>, bool) = match store.resolve(&name) {
+                Some(h) => (vec![h], true),
+                None => (
+                    (1..=3).map_while(|k| store.resolve(&format!("{} {k}", name.trim()))).collect(),
+                    false,
+                ),
+            };
+            let Some(&first) = handles.first() else {
+                out.push(name);
+                continue;
+            };
+            let id = parent_of(first);
+            if !has_modes(id) {
+                out.push(name);
+                continue;
+            }
+            let v = store.by_id(id);
+            if v.kind != FieldKind::Nodal {
+                return Err(SolverError::Unsupported(format!("VTU output: eigenmodes of the non-nodal field {name}")));
+            }
+            let harmonic = sim
+                .slots
+                .iter()
+                .any(|s| s.variable == Some(id) && s.params.get("harmonic system values").is_some());
+            let what = if harmonic { "HarmonicMode" } else { "EigenMode" };
+            let perm: Vec<u32> = match v.perm.as_deref() {
+                Some(p) => p.to_vec(),
+                None => (0..(v.values.len() / v.dofs.max(1)) as u32).collect(),
+            };
+            let slice = |mode: &[f64], h: VarHandle| -> (usize, Vec<f64>) {
+                match h {
+                    VarHandle::Primary(_) => (v.dofs, mode.to_vec()),
+                    VarHandle::Component { component, .. } => {
+                        (1, mode.iter().skip(component).step_by(v.dofs.max(1)).copied().collect())
+                    }
+                }
+            };
+            // `PickComplex(zval, EigenVectorMode)`; `ABS` is the modulus.
+            let modes: Vec<Vec<f64>> = v
+                .eigen_vectors
+                .iter()
+                .take(mm)
+                .map(|m| {
+                    m.iter()
+                        .map(|z| match eigen_mode {
+                            0 => z.re,
+                            2 => z.norm(),
+                            _ => z.im,
+                        })
+                        .collect()
+                })
+                .collect();
+            for (i, mode) in modes.iter().enumerate() {
+                let mname = format!("{} {what}{}", name.trim(), i + 1);
+                out.push(mname.clone());
+                if packed {
+                    let (dofs, vals) = slice(mode, first);
+                    extra.push((mname, dofs, perm.clone(), vals));
+                } else {
+                    for (k, &h) in handles.iter().enumerate() {
+                        if parent_of(h) != id {
+                            return Err(SolverError::Unsupported(format!(
+                                "VTU output: eigenmodes of the component field {name} over several variables"
+                            )));
+                        }
+                        let (dofs, vals) = slice(mode, h);
+                        extra.push((format!("{mname} {}", k + 1), dofs, perm.clone(), vals));
+                    }
+                }
             }
         }
         *list = out;

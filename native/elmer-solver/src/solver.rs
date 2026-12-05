@@ -1431,20 +1431,42 @@ impl<'a> SolverCtx<'a> {
         if slot.params.logical("local matrix storage") != Some(true) {
             return Ok(None);
         }
-        for k in ["local matrix identical", "local matrix identical bodies"] {
-            if slot.params.logical(k) == Some(true) {
-                return Err(SolverError::Unsupported(format!("Local Matrix Storage with {k}")));
-            }
+        let identical = slot.params.logical("local matrix identical") == Some(true);
+        if !identical && slot.params.logical("local matrix identical bodies") == Some(true) {
+            return Err(SolverError::Unsupported("Local Matrix Storage with local matrix identical bodies".into()));
         }
         if slot.local_store.is_none() {
             self.log.info("DefaultStart", &format!("Allocating local storage of size: {}", slot.active.len()), 7);
-            slot.local_store = Some(crate::sim::LocalStore::new(&slot.active));
+            if identical {
+                self.log.info("DefaultStart", "Assuming all elements to be identical!", 4);
+            }
+            slot.local_store = Some(crate::sim::LocalStore::new(&slot.active, identical));
         }
         let store = slot.local_store.as_mut().expect("allocated");
         let Some(&ix) = store.inv.get(&e.0) else { return Ok(None) };
-        store.systems[ix] = Some((local.stiff.clone(), local.force.clone()));
+        // MatrixAssembly.F90:422-441: an element saves its own system, or
+        // takes that of the element it copies (`Local Matrix Identical`).
+        let copied = match store.source[ix] {
+            Some(src) if src != ix => {
+                let (k, f) = store.systems[src].as_ref().ok_or_else(|| {
+                    SolverError::fatal(CALLER, "the element a local matrix is copied from has not been assembled")
+                })?;
+                if k.len() != local.stiff.len() || f.len() != local.force.len() {
+                    return Err(SolverError::fatal(CALLER, "a copied local matrix differs in size"));
+                }
+                let mut out = local.clone();
+                out.stiff.copy_from_slice(k);
+                out.force.copy_from_slice(f);
+                Some(out)
+            }
+            _ => {
+                store.source[ix] = Some(ix);
+                store.systems[ix] = Some((local.stiff.clone(), local.force.clone()));
+                None
+            }
+        };
         let Some(name) = slot.params.string("matrix multiplier name").map(str::to_string) else {
-            return Ok(None);
+            return Ok(copied);
         };
         let invert = slot.params.logical("matrix multiplier invert") == Some(true);
         let rhs_name = slot.params.string("rhs multiplier name").map(str::to_string);
@@ -1464,7 +1486,7 @@ impl<'a> SolverCtx<'a> {
             };
             Ok(v.values.get(slot).copied())
         };
-        let mut out = local.clone();
+        let mut out = copied.unwrap_or_else(|| local.clone());
         if let Some(c) = factor(&self.sim.vars, &name)? {
             let c = if invert { 1.0 / c } else { c };
             for k in &mut out.stiff {

@@ -1553,6 +1553,10 @@ fn run_case_meshes(
             slot.set_instance(Box::new(crate::gmsh_reader::GmshOutputReader { case_dir: case_dir.to_path_buf() }));
             continue;
         }
+        if crate::find_optimum::is_section(params) {
+            slot.set_instance(Box::new(crate::find_optimum::with_case_dir(case_dir.to_path_buf())));
+            continue;
+        }
         // SaveProjection uses the projectors itself, without constraints.
         if crate::saveprojection::is_section(params) {
             slot.set_instance(Box::new(crate::saveprojection::SaveProjection {

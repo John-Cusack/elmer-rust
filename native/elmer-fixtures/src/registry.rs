@@ -84,6 +84,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircX", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_x))),
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircY", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_y))),
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
+    // `OptimizeSimplexFourHeaters/CostFunction.f90`: the FindOptimum cost.
+    ("OptimizeSimplexFourHeaters", "CostFunction", "CostFunction", |m| {
+        Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
+    }),
     ("1sttime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::First).into_fn())),
     ("2ndtime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::Second).into_fn())),
     // `KeywordCompare2/RealFunctionTests.F90` and `KeywordCompare3/

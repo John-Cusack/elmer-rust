@@ -38,6 +38,9 @@ pub enum ExecWhen {
     /// the timestep's ahead-of-time solvers, the corrector with the
     /// after-time ones.
     PredCorr,
+    /// `when created` (`SOLVER_EXEC_WHENCREATED`): run once by AddSolvers
+    /// as it is set up (ElmerSolver.F90:1601-1652), never again.
+    WhenCreated,
 }
 
 impl ExecWhen {
@@ -53,7 +56,8 @@ impl ExecWhen {
                 "before saving" => ExecWhen::BeforeSaving,
                 "after saving" => ExecWhen::AfterSaving,
                 "predictor-corrector" => ExecWhen::PredCorr,
-                "when created" | "after control" => {
+                "when created" => ExecWhen::WhenCreated,
+                "after control" => {
                     return Err(SolverError::Unsupported(format!("Exec Solver = {s}")))
                 }
                 _ => return Err(SolverError::fatal("AddExecWhenFlag", format!("Unknown \"exec solver\" flag: {s}"))),
@@ -74,6 +78,8 @@ impl ExecWhen {
             ExecWhen::AfterSaving
         } else if flag("predictor-corrector") {
             ExecWhen::PredCorr
+        } else if flag("when created") {
+            ExecWhen::WhenCreated
         } else {
             ExecWhen::Always
         })
@@ -142,19 +148,27 @@ pub struct LocalStore {
     pub inv: std::collections::HashMap<u32, usize>,
     /// `(K, F)` by active index, `K` row-major.
     pub systems: Vec<Option<(Vec<f64>, Vec<f64>)>>,
+    /// `LocalSystem(i) % eind`: the active index whose system element `i`
+    /// uses, `None` (Elmer's 0) for its own.
+    pub source: Vec<Option<usize>>,
 }
 
 impl LocalStore {
-    pub fn new(active: &[ElemId]) -> Self {
+    /// DefUtils.F90:4047-4067: with `identical` (`Local Matrix
+    /// Identical`) every element takes the first active element's system.
+    pub fn new(active: &[ElemId], identical: bool) -> Self {
         LocalStore {
             inv: active.iter().enumerate().map(|(i, e)| (e.0, i)).collect(),
             systems: vec![None; active.len()],
+            source: vec![identical.then_some(0); active.len()],
         }
     }
 
-    /// `GetLocalMatrixStorage`: the stored `(K, F)` of element `e`.
+    /// `GetLocalMatrixStorage` (MatrixAssembly.F90:529): the stored `(K, F)`
+    /// of element `e`, or of the element it copies.
     pub fn get(&self, e: ElemId) -> Option<(&[f64], &[f64])> {
         let i = *self.inv.get(&e.0)?;
+        let i = self.source[i].unwrap_or(i);
         self.systems[i].as_ref().map(|(k, f)| (k.as_slice(), f.as_slice()))
     }
 }
@@ -954,8 +968,17 @@ impl Simulation {
         // ([`Simulation::initial_conditions_after_restart`]).
         let after_restart = self.model.simulation.logical("restart before initial conditions") == Some(true);
         // AddSolvers: each solver on its mesh (`Solver % Mesh`), with that
-        // mesh's variable list.
-        for i in 0..self.model.solvers.len() {
+        // mesh's variable list. The `Exec Solver = when created` ones come
+        // first, each set up and run at once by `SingleSolver( Model,
+        // Solver, 0.0_dp, .FALSE. )` before the others are set up
+        // (ElmerSolver.F90:1601-1652).
+        let created = |p: &ParamMap| matches!(ExecWhen::from_params(p), Ok(ExecWhen::WhenCreated));
+        let n_solvers = self.model.solvers.len();
+        let order: Vec<usize> = (0..n_solvers)
+            .filter(|&i| created(&self.model.solvers[i]))
+            .chain((0..n_solvers).filter(|&i| !created(&self.model.solvers[i])))
+            .collect();
+        for i in order {
             let m = self.mesh_index_of(&self.model.solvers[i].clone())?;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -963,10 +986,27 @@ impl Simulation {
             self.enter_mesh(0);
             if let Some(mut slot) = built? {
                 slot.mesh_ix = m;
+                let when_created = slot.exec_when == ExecWhen::WhenCreated;
                 self.slots.push(slot);
+                if when_created {
+                    let ix = self.slots.len() - 1;
+                    self.enter_mesh(m);
+                    let r = self.init_slot(ix, mr.get(), log, comm);
+                    self.enter_mesh(0);
+                    r?;
+                    // The Fortran's `Level=5` sits inside the string, so the
+                    // message goes out at Info's default level 4 with it.
+                    log.info("AddSolvers", &format!("Executing solver {} immediately when created!,Level=5", i + 1), 4);
+                    self.solver_activate(ix, 0.0, false, mesh, log, comm)?;
+                }
             }
         }
+        // The slots in solver order again.
+        self.slots.sort_by_key(|s| s.id);
         for ix in 0..self.slots.len() {
+            if self.slots[ix].exec_when == ExecWhen::WhenCreated {
+                continue;
+            }
             let m = self.slots[ix].mesh_ix;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -2332,13 +2372,8 @@ impl Simulation {
                 SolverError::fatal("SolverActivate", "> Scanning Loops < should be an integer")
             })?),
         };
-        if loops.is_some() {
-            if p.logical("save scanning modes") == Some(true) {
-                return Err(SolverError::Unsupported("Save Scanning Modes".into()));
-            }
-            if self.vars.scalar("scan").is_none() {
-                return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
-            }
+        if loops.is_some() && self.vars.scalar("scan").is_none() {
+            return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
         }
         self.slots[ix].dt = dts * dt;
         // MainUtils.F90:1392, 1518: `Block Solver` runs BlockSolver around
@@ -2398,6 +2433,27 @@ impl Simulation {
                 // The `res:` results of user functions the solver evaluated.
                 self.apply_live_results();
                 r?;
+            }
+            // MainUtils.F90:5879-5900: `Save Scanning Modes` keeps the
+            // field of scan `s` as mode `s` with eigenvalue `s`; the modes
+            // are allocated for all `Scanning Loops` on the first scan.
+            if let Some(n_loops) = loops {
+                if self.slots[ix].params.logical("save scanning modes") == Some(true) {
+                    if let Some(id) = self.slots[ix].variable {
+                        let var = self.vars.by_id_mut(id);
+                        let n = var.values.len();
+                        let n_loops = usize::try_from(n_loops).unwrap_or(0);
+                        if var.eigen_values.len() != n_loops || var.eigen_vectors.iter().any(|v| v.len() != n) {
+                            var.eigen_values = vec![num_complex::Complex64::new(0.0, 0.0); n_loops];
+                            var.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); n]; n_loops];
+                        }
+                        let s = scan as usize - 1;
+                        var.eigen_values[s] = num_complex::Complex64::new(f64::from(scan), 0.0);
+                        for (z, &v) in var.eigen_vectors[s].iter_mut().zip(&var.values) {
+                            *z = num_complex::Complex64::new(v, 0.0);
+                        }
+                    }
+                }
             }
             // `Pre Solvers` and `Post Solvers` run from DefaultStart and
             // DefaultFinish; a procedure that calls neither would skip them.
