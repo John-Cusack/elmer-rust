@@ -282,19 +282,22 @@ struct Node {
     area: f64,
 }
 
-struct Rules {
-    u1: Vec<f64>,
-    s1: Vec<f64>,
-    uq: Vec<f64>,
-    vq: Vec<f64>,
-    sq: Vec<f64>,
-    ut: Vec<f64>,
-    vt: Vec<f64>,
-    st: Vec<f64>,
+/// The integration rules of `FillIPointArrays`: the 1D rule (`U_Integ1d`),
+/// the quad rule (`U_Integ`, `V_Integ`) and the triangle rule
+/// (`U_Integ3`, `V_Integ3`), with their weights.
+pub(crate) struct Rules {
+    pub(crate) u1: Vec<f64>,
+    pub(crate) s1: Vec<f64>,
+    pub(crate) uq: Vec<f64>,
+    pub(crate) vq: Vec<f64>,
+    pub(crate) sq: Vec<f64>,
+    pub(crate) ut: Vec<f64>,
+    pub(crate) vt: Vec<f64>,
+    pub(crate) st: Vec<f64>,
 }
 
 impl Rules {
-    fn new(p: &RadiatorParams) -> Result<Self, Error> {
+    pub(crate) fn new(p: &RadiatorParams) -> Result<Self, Error> {
         // The quad rule is the product of a square-root-of-N point 1D rule.
         let n1d = ((p.quad_points as f64).sqrt() + 0.5) as usize;
         let (uq1, sq1) = gauss_1d(n1d)?;

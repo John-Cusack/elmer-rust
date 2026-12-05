@@ -120,7 +120,7 @@ fn parent_info(
 
 /// The `Viewfactor Symmetry` planes, in the order `SymmetryDuplication`
 /// applies them: `(axis, plane)`.
-fn symmetry_planes(ctx: &SolverCtx<'_>) -> Result<Vec<(usize, f64)>, SolverError> {
+pub(crate) fn symmetry_planes(ctx: &SolverCtx<'_>) -> Result<Vec<(usize, f64)>, SolverError> {
     let p = ctx.params();
     let mut planes = Vec::new();
     for (i, axis) in ["x", "y", "z"].into_iter().enumerate() {

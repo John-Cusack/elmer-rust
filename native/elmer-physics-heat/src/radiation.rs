@@ -3,8 +3,11 @@
 //! prestep done in process by `elmer-viewfactors`) and the boundary
 //! assembly of `LocalMatrixDiffuseGray` (HeatSolve.F90:2774).
 //!
-//! Supported: axisymmetric two-node boundary elements, explicit Gebhart
-//! factors, open boundaries, the Newton and the Picard linearisation.
+//! Supported: axisymmetric two-node boundary elements (`viewaxis`), and in
+//! Cartesian coordinates two-node lines of a 2D mesh and linear triangles
+//! and quadrilaterals of a 3D one (`view3d`, by ray casting, with the
+//! `Viewfactor Symmetry` mirror planes), explicit Gebhart factors, open
+//! boundaries, the Newton and the Picard linearisation.
 //! Factors are computed once, on the first solve, from the emissivities
 //! and geometry of that moment (the Fortran's `FirstTime` call).
 
@@ -13,8 +16,8 @@ use std::collections::HashMap;
 use elmer_core::{BasisEval, CsrMatrix, ElemId, ElementBasis, Params, Quadrature, NO_DOF};
 use elmer_solver::{SolverCtx, SolverError};
 use elmer_viewfactors::{
-    gebhart_factors_with, line_direction, normalize_factors_with, GebhartMatrix, saved_rows, view_factors_axis,
-    GebhartInput, ParentInfo,
+    gebhart_factors_with, line_direction, normalize_factors_with, GebhartMatrix, saved_rows, surface_direction,
+    view_factors_3d, view_factors_axis, CartSurface, GebhartInput, ParentInfo, RadiatorParams,
 };
 
 const CALLER: &str = "RadiationFactors";
@@ -40,6 +43,291 @@ fn element_area_axis(a: [f64; 3], b: [f64; 3]) -> Result<f64, SolverError> {
         area += x * ev.det_j * ip.s[t];
     }
     Ok(area)
+}
+
+/// `ElementArea` (ElementUtils.F90:3346) of a boundary element in Cartesian
+/// coordinates: `SUM detJ s` over `GaussPoints(Element)`, `cdim` the
+/// coordinate system dimension.
+fn element_area_cart(code: u16, xyz: &[[f64; 3]], cdim: usize) -> Result<f64, SolverError> {
+    let fe = |e: elmer_fe::FeError| SolverError::fatal("ElementArea", e.to_string());
+    let def = elmer_fe::element_type(code).map_err(fe)?;
+    let ip = elmer_fe::gauss_points(elmer_core::ElementType(code), None).map_err(fe)?;
+    let mut st = elmer_fe::MetricStatus::default();
+    let mut ev = BasisEval::default();
+    let mut area = 0.0;
+    for t in 0..ip.s.len() {
+        elmer_fe::element_info(def, xyz, [ip.u[t], ip.v[t], ip.w[t]], cdim, &mut st, &mut ev).map_err(fe)?;
+        area += ev.det_j * ip.s[t];
+    }
+    Ok(area)
+}
+
+/// `NormalVector( Boundary, Nodes )` (ElementDescription.F90) at its default
+/// point, without the orientation check: for a line `(-y_u, x_u)`, for a
+/// surface `x_u x x_v`, both over the square root of the metric's
+/// determinant.
+fn normal_vector(code: u16, xyz: &[[f64; 3]]) -> Result<[f64; 3], SolverError> {
+    let def = elmer_fe::element_type(code).map_err(|e| SolverError::fatal("NormalVector", e.to_string()))?;
+    let n = def.n_nodes;
+    let (u, v) = if code / 100 == 3 { (1.0 / 3.0, 1.0 / 3.0) } else { (0.0, 0.0) };
+    let mut dl = vec![[0.0f64; 3]; n];
+    elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+    let dot = |k: usize, c: usize| {
+        let mut s = 0.0;
+        for i in 0..n {
+            s += dl[i][k] * xyz[i][c];
+        }
+        s
+    };
+    let (dxdu, dydu, dzdu) = (dot(0, 0), dot(0, 1), dot(0, 2));
+    if code / 100 == 2 {
+        let det = dxdu * dxdu + dydu * dydu;
+        if det <= 0.0 {
+            return Ok([0.0; 3]);
+        }
+        let det = 1.0 / det.sqrt();
+        return Ok([-dydu * det, dxdu * det, 0.0]);
+    }
+    let (dxdv, dydv, dzdv) = (dot(1, 0), dot(1, 1), dot(1, 2));
+    let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+    let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+    let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+    let det = 1.0 / (auu * avv - auv * auv).sqrt();
+    Ok([
+        (dydu * dzdv - dydv * dzdu) * det,
+        (dxdv * dzdu - dxdu * dzdv) * det,
+        (dxdu * dydv - dxdv * dydu) * det,
+    ])
+}
+
+/// `DirectedNormalVector`'s centre of an element: `SUM(x) / k`.
+fn centre(xyz: &[[f64; 3]]) -> [f64; 3] {
+    let k = xyz.len() as f64;
+    [0, 1, 2].map(|c| {
+        let mut s = 0.0;
+        for x in xyz {
+            s += x[c];
+        }
+        s / k
+    })
+}
+
+/// A radiating surface as `ViewFactors` sees it after `SymmetryDuplication`:
+/// the global (mirrored) node numbers, coordinates and parents.
+#[derive(Clone)]
+struct VfSurface {
+    code: u16,
+    nodes: Vec<usize>,
+    xyz: Vec<[f64; 3]>,
+    left: Option<(ParentInfo, bool)>,
+    right: Option<(ParentInfo, bool)>,
+    target: Option<i32>,
+}
+
+impl VfSurface {
+    /// `MirrorMesh` in `plane` of `axis`: node `k` becomes `k + nd`.
+    fn mirrored(&self, axis: usize, plane: f64, nd: usize) -> Self {
+        let flip = |mut p: [f64; 3]| {
+            p[axis] = 2.0 * plane - p[axis];
+            p
+        };
+        let parent = |p: Option<(ParentInfo, bool)>| {
+            p.map(|(mut i, r)| {
+                i.node = flip(i.node);
+                (i, r)
+            })
+        };
+        Self {
+            code: self.code,
+            nodes: self.nodes.iter().map(|&k| k + nd).collect(),
+            xyz: self.xyz.iter().copied().map(flip).collect(),
+            left: parent(self.left),
+            right: parent(self.right),
+            target: self.target,
+        }
+    }
+
+    /// `NormalVector` turned by `DirectedNormalVector`.
+    fn directed_normal(&self) -> Result<[f64; 3], SolverError> {
+        let nrm = normal_vector(self.code, &self.xyz)?;
+        let dir = surface_direction(
+            nrm,
+            centre(&self.xyz),
+            self.left.map(|l| l.0),
+            self.right.map(|r| r.0),
+            self.target,
+            (self.left.is_some_and(|l| l.1), self.right.is_some_and(|r| r.1)),
+        )
+        .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+        Ok(if dir > 0.0 { nrm } else { nrm.map(|c| -c) })
+    }
+}
+
+/// The `ViewFactors` surface of the boundary element `e`: its global node
+/// numbers and (rewritten) coordinates.
+fn vf_surface(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    vf_coord: &dyn Fn(u32) -> Result<[f64; 3], SolverError>,
+    vf_index: &dyn Fn(u32) -> usize,
+    left: Option<(ParentInfo, bool)>,
+    right: Option<(ParentInfo, bool)>,
+    target: Option<i32>,
+) -> Result<VfSurface, SolverError> {
+    let el = ctx.mesh.element(e);
+    let code = el.etype.0;
+    let fits = match ctx.mesh.dim() {
+        2 => code == 202,
+        _ => code == 303 || code == 404,
+    };
+    if !fits {
+        return Err(unsupported(&format!(
+            "Cartesian diffuse gray radiation on boundary elements of type {code} in a {}D mesh",
+            ctx.mesh.dim()
+        )));
+    }
+    let mut xyz = Vec::with_capacity(el.nodes.len());
+    for &k in el.nodes {
+        xyz.push(vf_coord(k)?);
+    }
+    Ok(VfSurface {
+        code,
+        nodes: el.nodes.iter().map(|&k| vf_index(k)).collect(),
+        xyz,
+        left,
+        right,
+        target,
+    })
+}
+
+/// The view factors and areas of one radiation body.
+struct CartFactors {
+    /// Row-major `n * n`, of the surfaces before mirroring.
+    factors: Vec<f64>,
+    /// `ElementArea` of every surface, the mirrored ones after them.
+    areas: Vec<f64>,
+}
+
+/// The Cartesian path of the `ViewFactors` program for the `specs` of one
+/// radiation body (oriented by `dirs`, the sign of `DirectedNormalVector`):
+/// `SymmetryDuplication` in the `planes` (node `k` of a copy is `k + nd`),
+/// the areas and directed normals, `ExtractMeshInfo`'s compact node
+/// numbering, `ViewFactors3D`, `SymmetryReduction`, and the factors below
+/// `min_vf` cut to zero (`FindInitialMinMax`).
+#[allow(clippy::too_many_arguments)]
+fn cartesian_factors(
+    specs: &[VfSurface],
+    dirs: &[f64],
+    planes: &[(usize, f64)],
+    nd: usize,
+    params: &RadiatorParams,
+    combine: bool,
+    cdim: usize,
+    min_vf: f64,
+) -> Result<CartFactors, SolverError> {
+    let n0 = specs.len();
+    let mut all = specs.to_vec();
+    let mut nd = nd;
+    for &(axis, plane) in planes {
+        let copies: Vec<VfSurface> = all.iter().map(|s| s.mirrored(axis, plane, nd)).collect();
+        all.extend(copies);
+        nd *= 2;
+    }
+    let mut areas = Vec::with_capacity(all.len());
+    let mut normals = Vec::with_capacity(all.len());
+    for (k, sf) in all.iter().enumerate() {
+        areas.push(element_area_cart(sf.code, &sf.xyz, cdim)?);
+        normals.push(if k < n0 {
+            let nrm = normal_vector(sf.code, &sf.xyz)?;
+            if dirs[k] > 0.0 {
+                nrm
+            } else {
+                nrm.map(|c| -c)
+            }
+        } else {
+            sf.directed_normal()?
+        });
+    }
+    let mut used: Vec<(usize, [f64; 3])> = all
+        .iter()
+        .flat_map(|sf| sf.nodes.iter().copied().zip(sf.xyz.iter().copied()))
+        .collect();
+    used.sort_by_key(|u| u.0);
+    used.dedup_by_key(|u| u.0);
+    let coord: Vec<[f64; 3]> = used.iter().map(|u| u.1).collect();
+    let compact = |k: usize| used.binary_search_by_key(&k, |u| u.0).expect("a node of the surfaces");
+    let surfaces: Vec<CartSurface> = all
+        .iter()
+        .zip(&normals)
+        .map(|(sf, &normal)| CartSurface {
+            nodes: sf.nodes.iter().map(|&k| compact(k)).collect(),
+            normal,
+        })
+        .collect();
+    let mut f = view_factors_3d(&surfaces, &coord, params, combine)
+        .map_err(|err| SolverError::Unsupported(format!("view factors: {err}")))?;
+    let mut n = all.len();
+    for _ in planes {
+        let half = n / 2;
+        let mut g = Vec::with_capacity(half * half);
+        for i in 0..half {
+            for j in 0..half {
+                g.push(f[i * n + j] + f[i * n + j + half]);
+            }
+        }
+        f = g;
+        n = half;
+    }
+    for x in &mut f {
+        if *x < min_vf {
+            *x = 0.0;
+        }
+    }
+    Ok(CartFactors { factors: f, areas })
+}
+
+/// The Cartesian view factor keywords that `GetCartParameters` and the
+/// main program read, refused where they ask for what is not ported.
+fn cartesian_params(ctx: &SolverCtx<'_>) -> Result<(RadiatorParams, bool), SolverError> {
+    let p = ctx.params();
+    if p.logical("Viewfactor Closed Form Integration") == Some(true) {
+        return Err(unsupported("\"Viewfactor Closed Form Integration\" (the closed form inner integral of view3d)"));
+    }
+    if let Some(s) = p.string("Viewfactor Shadowing") {
+        if !s.eq_ignore_ascii_case("ray casting") {
+            return Err(unsupported(&format!("\"Viewfactor Shadowing = {s}\" (only ray casting is ported)")));
+        }
+    }
+    for key in [
+        "Viewfactor Surface Shadow Mesh",
+        "Viewfactor Volume Shadow Mesh",
+        "Viewfactor Mapping Solver",
+    ] {
+        if p.get(key).is_some() {
+            return Err(unsupported(&format!("solver keyword \"{key}\"")));
+        }
+    }
+    for key in ["Viewfactor Use Symmetry", "Viewfactor Symmetry Eliminate Nodes"] {
+        if p.logical(key) == Some(true) {
+            return Err(unsupported(&format!("solver keyword \"{key}\"")));
+        }
+    }
+    let combine = p.logical("Viewfactor combine elements");
+    if ctx.mesh.dim() != 2 && combine == Some(true) {
+        return Err(unsupported(
+            "\"Viewfactor Combine Elements\" in 3D (the planar reduction of the shadow mesh)",
+        ));
+    }
+    let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
+    let params = RadiatorParams::from_keywords(
+        p.real("Viewfactor Area Tolerance"),
+        p.real("Viewfactor Factor Tolerance"),
+        count("Viewfactor Number Of Rays"),
+        count("Viewfactor Line Integration Points"),
+        count("Viewfactor Quad Integration Points"),
+        count("Viewfactor Triangle Integration Points"),
+    );
+    Ok((params, ctx.mesh.dim() == 2 && combine.unwrap_or(true)))
 }
 
 /// `fm_MatVec`: the dense row-major Jacobian of `NormalizeFactors`.
@@ -241,11 +529,20 @@ impl DiffuseGray {
                 foreign.len()
             )));
         }
-        if !axisym {
+        // GetBodyRadiationSurfaceInfo counts a `Radiator BC` boundary among
+        // the radiation surfaces too, which the factors here do not.
+        if bnd.iter().any(|&e| crate::radiators::is_radiator_bc(ctx, e) && !is_diffuse_gray(ctx, e)) {
             return Err(unsupported(
-                "diffuse gray radiation outside axisymmetric geometry: the Cartesian view \
-                 factors (view3d) are not ported",
+                "a Radiator BC boundary without diffuse gray radiation next to diffuse gray radiation",
             ));
+        }
+        if !axisym {
+            let cs = ctx.simulation_params().string("coordinate system").unwrap_or("cartesian");
+            if !elmer_core::normalize_key(cs).starts_with("cartesian") {
+                return Err(unsupported(&format!(
+                    "diffuse gray radiation in the coordinate system \"{cs}\""
+                )));
+            }
         }
         for key in [
             "Update View Factors",
@@ -313,12 +610,23 @@ impl DiffuseGray {
         let n_nodes = ctx.mesh.n_nodes();
         let vf_index = |n: u32| (ctx.node_gid(n) - 1) as usize;
         let n_global = (0..n_nodes as u32).map(|n| vf_index(n) + 1).max().unwrap_or(0);
-        let mut coord: Vec<f64> = vec![0.0; 2 * n_global];
-        for n in 0..n_nodes as u32 {
-            let x = vf_coord(n)?;
-            let g = vf_index(n);
-            coord[2 * g] = x[0];
-            coord[2 * g + 1] = x[1];
+        let mut coord: Vec<f64> = Vec::new();
+        if axisym {
+            coord = vec![0.0; 2 * n_global];
+            for n in 0..n_nodes as u32 {
+                let x = vf_coord(n)?;
+                let g = vf_index(n);
+                coord[2 * g] = x[0];
+                coord[2 * g + 1] = x[1];
+            }
+        }
+        // The Cartesian geometry: the parameters, and the mirror planes
+        // that the view factors see the mesh doubled in (SymmetryDuplication,
+        // folded back by SymmetryReduction).
+        let cart = if axisym { None } else { Some(cartesian_params(ctx)?) };
+        let planes = if axisym { Vec::new() } else { crate::radiators::symmetry_planes(ctx)? };
+        if parallel && !planes.is_empty() {
+            return Err(unsupported("\"Viewfactor Symmetry\" planes in a partitioned run"));
         }
         let divide = ctx
             .params()
@@ -346,14 +654,29 @@ impl DiffuseGray {
                 continue;
             }
             let el = ctx.mesh.element(e);
-            if el.nodes.len() != 2 {
-                return Err(unsupported("diffuse gray radiation on higher order elements"));
-            }
             let bc = ctx.bc_params(e).expect("radiating elements have a condition");
-            let (a, b) = (vf_coord(el.nodes[0])?, vf_coord(el.nodes[1])?);
             let left = parent_info(ctx, el.parents[0], el.nodes);
             let right = parent_info(ctx, el.parents[1], el.nodes);
             let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
+            if !axisym {
+                let sf = vf_surface(ctx, e, &vf_coord, &vf_index, left, right, target)?;
+                let nrm = normal_vector(sf.code, &sf.xyz)?;
+                let dir = surface_direction(
+                    nrm,
+                    centre(&sf.xyz),
+                    left.map(|l| l.0),
+                    right.map(|r| r.0),
+                    target,
+                    (left.is_some_and(|l| l.1), right.is_some_and(|r| r.1)),
+                )
+                .map_err(|err| SolverError::fatal("ViewFactors", err.to_string()))?;
+                dirs[k] = if dir > 0.0 { 1.0 } else { -1.0 };
+                continue;
+            }
+            if el.nodes.len() != 2 {
+                return Err(unsupported("diffuse gray radiation on higher order elements"));
+            }
+            let (a, b) = (vf_coord(el.nodes[0])?, vf_coord(el.nodes[1])?);
             let dir = line_direction(
                 a,
                 b,
@@ -381,39 +704,70 @@ impl DiffuseGray {
             if n == 0 {
                 continue;
             }
-            let mut surf = Vec::with_capacity(2 * n);
-            // `ViewFactors`' areas (rewritten coordinates) normalise the
-            // factors; RadiationFactors' own (`ElementArea` on the mesh)
-            // scale them.
-            let mut areas = Vec::with_capacity(n);
-            let mut vf_areas = Vec::with_capacity(n);
-            let mut open = false;
-            for &e in &surfaces {
-                let el = ctx.mesh.element(e);
-                if el.nodes.len() != 2 {
-                    return Err(unsupported(
-                        "diffuse gray radiation on higher order elements",
-                    ));
+            let rows;
+            let areas;
+            if let Some((params, combine)) = cart {
+                let mut open = false;
+                let mut specs = Vec::with_capacity(n);
+                for &e in &surfaces {
+                    let bc = ctx.bc_params(e).expect("radiating elements have a condition");
+                    open |= bc.logical("Radiation Boundary Open") == Some(true);
+                    let (left, right) = if foreign.contains(&e) {
+                        (None, None)
+                    } else {
+                        let el = ctx.mesh.element(e);
+                        (parent_info(ctx, el.parents[0], el.nodes), parent_info(ctx, el.parents[1], el.nodes))
+                    };
+                    let target = bc.integer("Radiation Target Body").or_else(|| bc.integer("Normal Target Body"));
+                    specs.push(vf_surface(ctx, e, &vf_coord, &vf_index, left, right, target)?);
                 }
-                let bc = ctx
-                    .bc_params(e)
-                    .expect("radiating elements have a condition");
-                open |= bc.logical("Radiation Boundary Open") == Some(true);
-                let (n1, n2) = (el.nodes[0], el.nodes[1]);
-                let (a, b) = (vf_coord(n1)?, vf_coord(n2)?);
-                let (ea, eb) = (ctx.mesh.coord(n1), ctx.mesh.coord(n2));
-                if dir_of[&e.0] > 0.0 {
-                    surf.extend([vf_index(n2), vf_index(n1)]);
-                } else {
-                    surf.extend([vf_index(n1), vf_index(n2)]);
+                let dirs: Vec<f64> = surfaces.iter().map(|e| dir_of[&e.0]).collect();
+                let mut vf = cartesian_factors(&specs, &dirs, &planes, n_global, &params, combine, ctx.mesh.dim(), min_vf)?;
+                normalize_factors_with(&mut vf.factors, &vf.areas[..n], open, &mut hut_itersolv);
+                rows = saved_rows(&vf.factors, n, n, min_vf, single);
+                let mut a = Vec::with_capacity(n);
+                for &e in &surfaces {
+                    let el = ctx.mesh.element(e);
+                    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+                    a.push(element_area_cart(el.etype.0, &xyz, ctx.mesh.dim())?);
                 }
-                vf_areas.push(element_area_axis(a, b)?);
-                areas.push(element_area_axis(ea, eb)?);
-            }
+                areas = a;
+            } else {
+                let mut surf = Vec::with_capacity(2 * n);
+                // `ViewFactors`' areas (rewritten coordinates) normalise the
+                // factors; RadiationFactors' own (`ElementArea` on the mesh)
+                // scale them.
+                let mut areas_axis = Vec::with_capacity(n);
+                let mut vf_areas = Vec::with_capacity(n);
+                let mut open = false;
+                for &e in &surfaces {
+                    let el = ctx.mesh.element(e);
+                    if el.nodes.len() != 2 {
+                        return Err(unsupported(
+                            "diffuse gray radiation on higher order elements",
+                        ));
+                    }
+                    let bc = ctx
+                        .bc_params(e)
+                        .expect("radiating elements have a condition");
+                    open |= bc.logical("Radiation Boundary Open") == Some(true);
+                    let (n1, n2) = (el.nodes[0], el.nodes[1]);
+                    let (a, b) = (vf_coord(n1)?, vf_coord(n2)?);
+                    let (ea, eb) = (ctx.mesh.coord(n1), ctx.mesh.coord(n2));
+                    if dir_of[&e.0] > 0.0 {
+                        surf.extend([vf_index(n2), vf_index(n1)]);
+                    } else {
+                        surf.extend([vf_index(n1), vf_index(n2)]);
+                    }
+                    vf_areas.push(element_area_axis(a, b)?);
+                    areas_axis.push(element_area_axis(ea, eb)?);
+                }
 
-            let mut vf = view_factors_axis(&surf, &coord, divide, combine);
-            normalize_factors_with(&mut vf, &vf_areas, open, &mut hut_itersolv);
-            let rows = saved_rows(&vf, n, n, min_vf, single);
+                let mut vf = view_factors_axis(&surf, &coord, divide, combine);
+                normalize_factors_with(&mut vf, &vf_areas, open, &mut hut_itersolv);
+                rows = saved_rows(&vf, n, n, min_vf, single);
+                areas = areas_axis;
+            }
 
             let max_area = areas.iter().copied().fold(f64::MIN, f64::max);
             let rel_areas: Vec<f64> = areas.iter().map(|a| a / max_area).collect();
@@ -546,7 +900,9 @@ impl DiffuseGray {
     }
 
     /// `LocalMatrixDiffuseGray` for boundary element `e`, added straight to
-    /// the system. `temps4` holds the element means of `T^4`, by element id.
+    /// the system. `temps4` holds the element means of `T^4`, by element id;
+    /// `radiators` the point radiators (`Radiator BC`), whose power reaches
+    /// `e` directly and, after reflection, through the Gebhart factors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn assemble(
         &self,
@@ -557,6 +913,7 @@ impl DiffuseGray {
         temps4: &HashMap<u32, f64>,
         newton: bool,
         stefan: f64,
+        radiators: Option<&crate::radiators::Radiators>,
     ) -> Result<(), SolverError> {
         let fact = &self.factors[&e.0];
         let el = ctx.mesh.element(e);
@@ -628,6 +985,20 @@ impl DiffuseGray {
         let mut text = 0.0;
         let mut couplings: Vec<(u32, u32, f64)> = Vec::new();
         let mut rhs_add: Vec<(u32, f64)> = Vec::new();
+        // `Radiators`: this element has radiator factors (and the model
+        // radiator powers); then those of the elements it sees count too,
+        // the part their reflectivity sends on, `(1-e_j)/e_j`: the power
+        // `SUM(Radiators*RadiatorPowers)` and the emissivity of each.
+        let own_radiators = radiators.and_then(|r| r.flux(e));
+        let reflected = |j: ElemId| -> Result<Option<(f64, f64)>, SolverError> {
+            let (Some(r), Some(_)) = (radiators, own_radiators) else {
+                return Ok(None);
+            };
+            let Some(q) = r.flux(j) else {
+                return Ok(None);
+            };
+            Ok(Some((q, optical(ctx, j)?.0)))
+        };
 
         if newton {
             for (s, phi) in &weights {
@@ -648,7 +1019,10 @@ impl DiffuseGray {
                 radiation_slots(ctx, j, &mut other)?;
                 let k = other.len() as f64;
                 let coeff = -4.0 * fj * tj.powi(3) * stefan;
-                let load = -3.0 * fj * tj.powi(4) * stefan;
+                let mut load = -3.0 * fj * tj.powi(4) * stefan;
+                if let Some((q, ej)) = reflected(j)? {
+                    load += fj * q * (1.0 - ej) / ej;
+                }
                 for p in 0..n {
                     for &q in &other {
                         couplings.push((slots[p], q, coeff * base[p] / k));
@@ -656,9 +1030,18 @@ impl DiffuseGray {
                     rhs_add.push((slots[p], load * base[p]));
                 }
             }
+            // The radiators' direct part (the radiosity model aside).
+            if let Some(q) = own_radiators {
+                for p in 0..n {
+                    force[p] += base[p] * emis1 * q;
+                }
+            }
         } else {
             for &(j, fj) in fact {
                 text += fj * temps4[&j.0] / emis1;
+                if let Some((q, ej)) = reflected(j)? {
+                    text += fj * q * (1.0 - ej) / ej / emis1 / stefan;
+                }
             }
         }
 
