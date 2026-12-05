@@ -36,6 +36,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::fourierloss::register(registry);
     crate::circuits::register(registry);
     crate::direction::register(registry);
+    crate::coordinate_transform::register(registry);
     crate::mgdyn2d_steady::register(registry);
     crate::statmag::register(registry);
     crate::emwave::register(registry);
