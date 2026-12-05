@@ -5,7 +5,10 @@
 //!   (ModelDescription.F90:3444-3448) and on an adaptive new mesh
 //!   (MainUtils.F90:544): `StabParam` with `UseLongEdge = Stabilization Use
 //!   Longest Element Edge` when `Mesh % Stabilize`, else `ElementDiameter`;
-//!   nothing under `Skip Mesh Stabilization`.
+//!   nothing under `Skip Mesh Stabilization`, which leaves the
+//!   `AllocateElement` values `hK = 0`, `StabilizationMK = 0`
+//!   (MeshIO.F90:72-74; GetElementType's recomputation of a zero `mK`,
+//!   ElemInfo.F90:117, is the element type's, not the element's).
 //! - `DisplaceMesh( Mesh, Update, sgn = 1, Perm, DOFs )` with the default
 //!   `StabRecomp` (MeshBasics.F90, after the node update) recomputes them at
 //!   the moved nodes, without `UseLongEdge`, for each bulk element none of
@@ -27,16 +30,22 @@ use elmer_core::{ElemId, MeshView, Params, NO_DOF};
 use crate::error::SolverError;
 use crate::sim::Simulation;
 
-/// What `Element % hK` and `Element % StabilizationMK` of one element were
-/// computed from: `StabParam( Element, Nodes, n, mK, hK, UseLongEdge )` at
-/// the element's nodes in `coords` when `stabilize` (`Mesh % Stabilize`),
-/// else `hK = ElementDiameter( Element, Nodes, UseLongEdge )` and a zero
-/// `mK`.
-pub struct StabSource<'a> {
-    /// The mesh's node coordinates at the computation.
-    pub coords: &'a [[f64; 3]],
-    pub long_edge: bool,
-    pub stabilize: bool,
+/// Where `Element % hK` and `Element % StabilizationMK` of one element
+/// come from.
+pub enum StabSource<'a> {
+    /// Never computed (`Skip Mesh Stabilization`): `AllocateElement`'s
+    /// `hK = 0` and `StabilizationMK = 0` (MeshIO.F90:72-74).
+    Unset,
+    /// `StabParam( Element, Nodes, n, mK, hK, UseLongEdge )` at the
+    /// element's nodes in `coords` when `stabilize` (`Mesh % Stabilize`),
+    /// else `hK = ElementDiameter( Element, Nodes, UseLongEdge )` and a
+    /// zero `mK`.
+    Computed {
+        /// The mesh's node coordinates at the computation.
+        coords: &'a [[f64; 3]],
+        long_edge: bool,
+        stabilize: bool,
+    },
 }
 
 /// The node coordinates and `UseLongEdge` of one computation.
@@ -74,9 +83,12 @@ impl MeshStab {
         }
     }
 
+    /// `None` for an element number beyond the mesh.
     pub(crate) fn source(&self, e: ElemId) -> Option<StabSource<'_>> {
-        let (coords, long_edge) = self.elems.get(e.0 as usize)?.as_ref()?;
-        Some(StabSource { coords, long_edge: *long_edge, stabilize: self.stabilize })
+        Some(match self.elems.get(e.0 as usize)? {
+            Some((coords, long_edge)) => StabSource::Computed { coords, long_edge: *long_edge, stabilize: self.stabilize },
+            None => StabSource::Unset,
+        })
     }
 
     pub(crate) fn n_elements(&self) -> usize {

@@ -211,10 +211,9 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
     }
 
-    /// What `Element % hK` and `Element % StabilizationMK` of element `e`
-    /// of the solver's mesh were computed from ([`crate::stab`]): `None`
-    /// when they never were (`Skip Mesh Stabilization`).
-    pub fn element_stab_source(&self, e: ElemId) -> Result<Option<crate::stab::StabSource<'_>>, SolverError> {
+    /// Where `Element % hK` and `Element % StabilizationMK` of element `e`
+    /// of the solver's mesh come from ([`crate::stab`]).
+    pub fn element_stab_source(&self, e: ElemId) -> Result<crate::stab::StabSource<'_>, SolverError> {
         let m = self.sim.slots[self.slot].mesh_ix;
         let stab = self
             .sim
@@ -222,7 +221,8 @@ impl<'a> SolverCtx<'a> {
             .get(m)
             .filter(|s| s.n_elements() == self.mesh.n_bulk() + self.mesh.n_boundary())
             .ok_or_else(|| SolverError::fatal("MeshStabParams", "no stabilization parameters for the solver's mesh"))?;
-        Ok(stab.source(e))
+        stab.source(e)
+            .ok_or_else(|| SolverError::fatal("MeshStabParams", format!("element {} beyond the solver's mesh", e.0)))
     }
 
     /// `DisplaceMesh( Solver % Mesh, .., 1, Perm, .. )`'s recomputation of
