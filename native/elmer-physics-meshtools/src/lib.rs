@@ -31,7 +31,7 @@ pub use checksum::{checksum, pseudo_norm, MeshChecksum};
 pub use marching::{marching_defaults, MarchingOde};
 pub use project::StructuredProjectToPlane;
 pub use rigid::RigidMeshMapper;
-pub use structure::{detect_extruded_structure, Structure, Want};
+pub use structure::{detect_extruded_structure, up_down_pointers, Structure, Want};
 pub use structured::StructuredMeshMapper;
 pub use transient_phase::transient_defaults;
 

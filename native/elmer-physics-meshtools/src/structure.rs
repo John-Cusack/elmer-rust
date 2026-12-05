@@ -130,6 +130,33 @@ pub fn extruded_coordinate(ctx: &mut SolverCtx<'_>, mask: &Mask, dir: usize) -> 
     Ok(())
 }
 
+/// `DetectExtrudedStructure(Mesh, Solver, UpNodePointer, DownNodePointer)`
+/// (MeshTransform.F90:52) as a solver asks for its own up and down pointers
+/// (HydrostaticNS.F90:1683): the axis of the section's `Active Coordinate`,
+/// negated by `Project To Bottom`, and its `Dot Product Tolerance` (default
+/// 1e-4), over the whole mesh. A mapping mask, `Mapping Original
+/// Coordinates` and `Mapping Coordinate Transformation` are refused.
+pub fn up_down_pointers(ctx: &SolverCtx<'_>, params: &ParamMap) -> Result<(Vec<usize>, Vec<usize>), SolverError> {
+    for key in ["mapping mask variable", "mapping mask name", "mapping coordinate transformation"] {
+        if params.get(key).is_some() {
+            return Err(SolverError::Unsupported(format!("{CALLER}: {key} for the up and down pointers of a solver")));
+        }
+    }
+    if params.logical("mapping original coordinates") == Some(true) {
+        return Err(SolverError::Unsupported(format!("{CALLER}: Mapping Original Coordinates")));
+    }
+    let active = params.integer("active coordinate").unwrap_or(0);
+    if !(1..=3).contains(&active) {
+        return Err(SolverError::fatal(CALLER, format!("Invalid value for Active Coordinate: {active}")));
+    }
+    let mut unit = [0.0; 3];
+    unit[active as usize - 1] = if params.logical("project to bottom") == Some(true) { -1.0 } else { 1.0 };
+    let eps = ctx.creal(params, "dot product tolerance")?.unwrap_or(1.0e-4);
+    ctx.info(CALLER, "Determining extruded structure", 6);
+    let s = detect_extruded_structure(ctx.mesh, &ctx.sim.model, unit, eps, Want::default(), None)?;
+    Ok((s.up, s.down))
+}
+
 /// `unit` is the axis (negated by `Project To Bottom`), `eps` the `Dot
 /// Product Tolerance`. With a `mask` only its nodes take part (an element
 /// counts when all its nodes are masked, boundary elements included); the
