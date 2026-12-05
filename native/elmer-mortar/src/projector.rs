@@ -144,7 +144,14 @@ pub struct EdgeEnv<'a> {
     /// `isActivePElement` of the solver's first element.
     pub p_elements: bool,
     pub basis: FaceEdgeBasis<'a>,
+    /// The 0-based global dof index (`Indexes - 1` of `mGetElementDOFs`)
+    /// of the first face dof of a boundary element's mesh face
+    /// (`Find_Face`); `None` when it has no mesh face.
+    pub face_dof0: FaceDof0<'a>,
 }
+
+/// See [`EdgeEnv::face_dof0`].
+pub type FaceDof0<'a> = &'a dyn Fn(elmer_core::ElemId) -> Option<usize>;
 
 impl ProjectorEnv<'_> {
     fn bc(&self, i: usize) -> &dyn Params {
@@ -194,11 +201,9 @@ pub fn nodal_projector(
 }
 
 /// Projector families of `PeriodicProjector` that are not ported (the
-/// radial, flat and plane ones are, see [`crate::level`]).
-const REFUSED: [&str; 6] = [
+/// radial, flat, plane and axial ones are, see [`crate::level`]).
+const REFUSED: [&str; 4] = [
     "normal projector",
-    "axial projector",
-    "anti axial projector",
     "sliding projector",
     "anti sliding projector",
     "stride projector",
@@ -300,7 +305,7 @@ pub fn periodic_projector(
 
     if let Some(k) = REFUSED.iter().find(|k| flag(bc, k)) {
         return Err(MortarError::Unsupported(format!(
-            "{k} (only the generic, radial, flat and plane projectors are ported)"
+            "{k} (only the generic, radial, flat, plane and axial projectors are ported)"
         )));
     }
     let anti_rotational = flag(bc, "anti rotational projector");
@@ -311,7 +316,9 @@ pub fn periodic_projector(
     let anti_plane = flag(bc, "anti plane projector");
     let plane = anti_plane || flag(bc, "plane projector");
     let cylindrical = flag(bc, "cylindrical projector");
-    let family = rotational || cylindrical || radial || flat || plane;
+    let anti_axial = flag(bc, "anti axial projector");
+    let axial = anti_axial || flag(bc, "axial projector");
+    let family = rotational || cylindrical || radial || flat || plane || axial;
     // `Mortar BC Scaling`, -1 by default for the anti projectors.
     let node_scale = bc
         .real("mortar bc scaling")
@@ -338,7 +345,7 @@ pub fn periodic_projector(
             Some(true) => {}
         }
     }
-    let (mut radius, mut full_circle, mut periods) = (1.0, false, None);
+    let (mut radius, mut full_circle, mut periods, mut axial_periods) = (1.0, false, None, None);
     if rotational || cylindrical {
         (radius, full_circle, periods) =
             crate::level::rotational_interface_meshes(&mut b1, &mut b2, bc, env.simulation, cylindrical, env.log)?;
@@ -346,6 +353,9 @@ pub fn periodic_projector(
         crate::level::radial_interface_meshes(&mut b1, &mut b2, env.log);
     } else if flat {
         crate::level::flat_interface_meshes(&mut b1, &mut b2, bc, env.coord_dim, env.log);
+    } else if axial {
+        crate::level::flat_interface_meshes(&mut b1, &mut b2, bc, env.coord_dim, env.log);
+        axial_periods = Some(crate::level::axial_interface_meshes(&b1, &b2, bc, env.log));
     } else if plane {
         crate::level::plane_interface_meshes(&mut b1, &mut b2, bc, env.coord_dim, env.coord_dim, env.log)?;
     }
@@ -382,13 +392,16 @@ pub fn periodic_projector(
             n_nodes: env.mesh.n_nodes(),
             coord_dim: env.coord_dim,
             node_scale,
-            repeating: rotational && !full_circle,
-            anti_repeating: rotational
+            // Repeating = (Rotational .OR. Axial) .AND. .NOT. FullCircle;
+            // the axial interface's full circle stays local.
+            repeating: (rotational || axial) && !full_circle,
+            anti_repeating: (rotational || axial)
                 && !full_circle
-                && bc.logical("antisymmetric bc").unwrap_or(anti_rotational),
+                && bc.logical("antisymmetric bc").unwrap_or(anti_rotational || anti_axial),
             full_circle,
             radius,
             periods,
+            axial_periods,
             do_nodes,
             edges: if do_edges { env.edges } else { None },
             halo: env.halo,

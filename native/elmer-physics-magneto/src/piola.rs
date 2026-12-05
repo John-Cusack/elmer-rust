@@ -224,8 +224,12 @@ fn zero_current_density(bc: &ParamMap) -> bool {
 
 /// `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the Piola basis: 27 points on
 /// the brick for either degree (the p-reference brick is the standard
-/// one), 11 on the p-reference tetrahedron (first order). Other element
-/// types are refused.
+/// one), 11 on the p-reference tetrahedron (first order), and 18 on the
+/// p-reference wedge (first order): `GaussPoints(Element, Np=18,
+/// PReferenceElement=.TRUE.)` takes `GaussPointsWedge2(6, 3)`
+/// (Integration.F90, `CASE (7)`), the 6-point p-reference triangle times
+/// the 3-point segment, the triangle's points outer. Other element types
+/// are refused.
 fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     if degree == 0 {
@@ -244,6 +248,27 @@ fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, Solver
                 p.v[i] = 3.0f64.sqrt() * vq + 1.0 / 3.0f64.sqrt() * wq;
                 p.w[i] = 8.0f64.sqrt() / 3.0f64.sqrt() * wq;
                 p.s[i] = 8.0f64.sqrt() * 2.0 * sq;
+            }
+            Ok(p)
+        }
+        706 if degree == 1 => {
+            let mut t = elmer_fe::quadrature::gauss_points_triangle(6).map_err(fatal)?;
+            let sqrt3 = 3.0f64.sqrt();
+            for i in 0..t.len() {
+                let (uq, vq, sq) = (t.u[i], t.v[i], t.s[i]);
+                t.u[i] = -1.0 + 2.0 * uq + vq;
+                t.v[i] = sqrt3 * vq;
+                t.s[i] = sqrt3 * 2.0 * sq;
+            }
+            let seg = elmer_fe::quadrature::gauss_points(ElementType(202), Some(3)).map_err(fatal)?;
+            let mut p = elmer_fe::quadrature::GaussRule { u: Vec::new(), v: Vec::new(), w: Vec::new(), s: Vec::new() };
+            for i in 0..t.len() {
+                for j in 0..seg.len() {
+                    p.u.push(t.u[i]);
+                    p.v.push(t.v[i]);
+                    p.w.push(seg.u[j]);
+                    p.s.push(t.s[i] * seg.s[j]);
+                }
             }
             Ok(p)
         }
@@ -708,10 +733,11 @@ fn edge_dirichlet(
         let faces: Vec<Vec<usize>> = match pel.etype.0 {
             504 => TETRA_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
             808 | 827 => BRICK_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
-            // The lowest-order basis (`degree 0`) has edge DOFs only; the
-            // corners of the wedge's faces (`WedgeFaceMap`, any order) just
-            // locate the boundary face in its parent.
-            706 if degree == 0 => vec![vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![2, 0, 3, 5]],
+            // The corners of the wedge's faces (`WedgeFaceMap`, any order)
+            // locate the boundary face in its parent. The lowest-order
+            // basis (`degree 0`) has edge DOFs only; the first-order Piola
+            // one adds its square faces' DOFs.
+            706 if degree <= 1 => vec![vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![2, 0, 3, 5]],
             c => return Err(unsupported(format!("'{prefix}' on a parent of type {c}"))),
         };
         // The face map holds corners; a quadratic boundary element lists its
@@ -733,13 +759,21 @@ fn edge_dirichlet(
             }
         }
         // The square face's own DOFs (a tetrahedron's faces have none in
-        // the first-order basis).
+        // the first-order basis, nor a wedge's triangles, which come first).
         if pel.etype.0 / 100 == 8 && degree > 0 {
             if nonzero {
                 return Err(unsupported("a nonzero edge Dirichlet value on bricks (SolveLocalFaceDOFs)"));
             }
             let first = np + edofs * emap.len() + fdofs * q;
             fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+        } else if pel.etype.0 == 706 && degree == 1 {
+            if q >= 2 {
+                if nonzero {
+                    return Err(unsupported("a nonzero edge Dirichlet value on wedge squares (SolveLocalFaceDOFs)"));
+                }
+                let first = np + edofs * emap.len() + fdofs * (q - 2);
+                fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+            }
         } else if degree == 2 {
             return Err(unsupported("second-order '{e}' conditions on tetrahedra"));
         }
