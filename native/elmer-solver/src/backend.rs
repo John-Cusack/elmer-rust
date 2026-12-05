@@ -100,6 +100,13 @@ pub trait SolverDofs: Send + Sync {
     fn n_edges(&self) -> usize {
         0
     }
+    /// Where the edge dofs sit in the full numbering of [`Self::perm`]:
+    /// `(MaxNDOFs * NumberOfNodes, MaxEdgeDOFs)`, edge `i`'s dof `j`
+    /// (0-based) at `offset + MaxEdgeDOFs * i + j`. `(0, 0)` without edge
+    /// dofs.
+    fn edge_layout(&self) -> (usize, usize) {
+        (0, 0)
+    }
     /// `Element % FaceIndexes` of element `e` (0-based global faces, in
     /// Elmer's face order) with each face's `NodeIndexes`; `None` when the
     /// mesh has no faces or the element none.
@@ -722,6 +729,17 @@ pub trait ParMatrixVector: Send + Sync {
     /// the others. `a` is a matrix registered for the partitioned solve, with
     /// the values to multiply by (`BulkValues` or `Values`). Collective.
     fn owned_residual(&self, a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError>;
+    /// `ParallelSumVector(A, v)`: each dof of `a`'s rows takes the sum of
+    /// its copies over the ranks holding it. Collective.
+    fn sum_shared(&self, a: &CsrMatrix<f64>, v: &mut [f64]) -> Result<(), SolverError> {
+        let _ = (a, v);
+        Err(SolverError::NotWired("ParallelSumVector of a matrix's dofs".into()))
+    }
+    /// `ParallelReduction(s)`: `s` summed over the ranks. Collective.
+    fn reduce_sum(&self, s: f64) -> Result<f64, SolverError> {
+        let _ = s;
+        Err(SolverError::NotWired("ParallelReduction".into()))
+    }
 }
 
 /// `SetupExtraDOFs` (ParallelUtils.F90) of a partitioned run: the parallel
