@@ -269,6 +269,17 @@ impl Solver for WhitneyAv {
         if !self.harmonic && ctx.params().logical("apply mortar bcs") == Some(true) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
+        // A partitioned run: Elmer's DefaultSolve is a distributed solve, so
+        // the steady solve is the framework-assembled one too. The own
+        // assemblies below solve serially, each rank its partition alone.
+        if ctx.comm.size() > 1 {
+            if self.harmonic {
+                return Err(SolverError::Unsupported(
+                    "WhitneyAVHarmonicSolver without coil components in parallel (its own assembly is solved serially)".into(),
+                ));
+            }
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the
@@ -284,15 +295,6 @@ impl Solver for WhitneyAv {
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
-        if ctx.comm.size() > 1 {
-            if let Some(sp) = case.solver(id) {
-                if crate::steady::jfix(&case, sp) {
-                    return Err(SolverError::Unsupported(
-                        "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
-                    ));
-                }
-            }
-        }
         if ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some()) {
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }

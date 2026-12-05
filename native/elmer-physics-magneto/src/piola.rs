@@ -128,7 +128,7 @@ fn jfix_on(ctx: &SolverCtx<'_>, sp: &ParamMap) -> bool {
 }
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
-    for k in crate::steady::REFUSED_SOLVER_KEYS.iter().chain(&["use lagrange gauge"]) {
+    for k in crate::steady::REFUSED_SOLVER_KEYS {
         if matches!(*k, "use piola transform" | "quadratic approximation" | "constant system") {
             continue;
         }
@@ -146,6 +146,17 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     let st = sim_type.trim().to_ascii_lowercase();
     if !st.starts_with("steady") && st != "transient" {
         return Err(unsupported(format!("Simulation Type = {sim_type}")));
+    }
+    // `SteadyGauge` (WhitneyAVSolver.F90:444): of the lowest-order basis on
+    // `n:1 e:1`, as the own steady assembly has it; `TransientGauge` (the
+    // collected constraint) is not ported.
+    if sp.logical("use lagrange gauge") == Some(true) {
+        if st == "transient" || degree(sp) != 0 {
+            return Err(unsupported("'Use Lagrange Gauge' in a transient run or with the Piola basis"));
+        }
+        if sp.logical("static conductivity") == Some(true) {
+            return Err(unsupported("the Lagrange gauge with Static Conductivity"));
+        }
     }
     if st == "transient" {
         if sp.logical("use global mass matrix") != Some(true) {
@@ -168,11 +179,6 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         if ctx.comm.size() > 1 && ctx.sim.halo_elements().is_some() {
             return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) with halo elements"));
         }
-        // The later nonlinear iterations reuse the potential in the source
-        // (`L - grad JFixPot`, WhitneyAVSolver.F90:2268): not ported.
-        if sp.integer("nonlinear system max iterations").is_some_and(|i| i > 1) {
-            return Err(unsupported("Fix Input Current Density with more than one nonlinear iteration"));
-        }
     }
     if !model.components.is_empty() {
         if st != "transient" || degree(sp) != 0 {
@@ -191,6 +197,11 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     }
     for bf in &model.body_forces {
         for k in ["angular velocity", "lorentz velocity", "local lagrange gauge", "current density multiplier"] {
+            // The steady motion terms (HasVelocity, WhitneyAVSolver.F90:
+            // 2131-2135, 2354-2391); the transient ones are not ported.
+            if st != "transient" && matches!(k, "angular velocity" | "lorentz velocity") {
+                continue;
+            }
             if has_prefix(bf, k) {
                 return Err(unsupported(format!("body force '{k}'")));
             }
@@ -429,7 +440,18 @@ struct Nonlin<'a> {
     newton_eps: Option<f64>,
 }
 
+/// What a steady `LocalMatrix` takes beyond the element: the
+/// `SteadyGauge` and, after the first nonlinear iteration, the solved
+/// fixing potential (`L = L - grad JFixPot`, WhitneyAVSolver.F90:2124,
+/// 2267-2268).
+#[derive(Default)]
+struct SteadyTerms<'a> {
+    gauge: Option<crate::local::Gauge>,
+    jfix: Option<&'a crate::jfix::Jfix>,
+}
+
 /// The bulk element's local system.
+#[allow(clippy::too_many_arguments)]
 fn local_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
@@ -438,6 +460,7 @@ fn local_matrix(
     transient: bool,
     fix: Option<&mut crate::jfix::Jfix>,
     nl: Option<&Nonlin<'_>>,
+    steady: &SteadyTerms<'_>,
 ) -> Result<(Local, usize, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let code = el.etype.0;
@@ -449,8 +472,14 @@ fn local_matrix(
     // `HasReluctivityFunction`, else `GetReluctivity(..., HasTensorReluctivity)`
     // (WhitneyAVSolver.F90:921-939).
     let has_function = crate::reluct::has_function(material);
-    let tensor = if has_function { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
-    let nu = if has_function || tensor.is_some() { 0.0 } else { reluctivity(material, &ctx.sim.model.constants).map_err(magneto)? };
+    // `HasHBCurve` (WhitneyAVSolver.F90:886).
+    let hb = if has_function { None } else { crate::material::hb_curve(material).map_err(magneto)? };
+    let tensor = if has_function || hb.is_some() { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
+    let nu = if has_function || hb.is_some() || tensor.is_some() {
+        0.0
+    } else {
+        reluctivity(material, &ctx.sim.model.constants).map_err(magneto)?
+    };
     // CoilBody, CoilType, RotM and ConstraintActive (WhitneyAVSolver.F90:
     // 895-916): a stranded coil's RotM stays zero.
     let coil = match crate::avharmonic::element_coil(ctx, e)? {
@@ -466,7 +495,17 @@ fn local_matrix(
     // `GetRealVector( BodyForce, Load(1:3,1:n), 'Current Density' )`
     // (WhitneyAVSolver.F90:872).
     let mut current: Option<Vec<[f64; 3]>> = None;
+    let mut motion: Option<crate::local::Motion> = None;
     if let Some(bf) = bp.body_force {
+        // HasAngularVelocity / HasLorentzVelocity (WhitneyAVSolver.F90:
+        // 2131-2135), steady only (`check`), constant over the element as
+        // the own steady assembly reads them.
+        let omega = const_vector(bf, "angular velocity").map_err(magneto)?;
+        let lorentz = const_vector(bf, "lorentz velocity").map_err(magneto)?;
+        if omega.is_some() || lorentz.is_some() {
+            let at_nodes = |v: [f64; 3]| [vec![v[0]; n], vec![v[1]; n], vec![v[2]; n]];
+            motion = Some(crate::local::Motion { omega: omega.map(at_nodes), lorentz: lorentz.map(at_nodes) });
+        }
         current = nodal_vector(ctx, bf, "current density", e)?;
         if let Some(m) = const_vector(bf, "magnetization").map_err(magneto)? {
             load[3..6].copy_from_slice(&m);
@@ -500,11 +539,13 @@ fn local_matrix(
         rotm: rotm.as_deref(),
     });
     let lam = laminate_low_frequency(material, n)?;
-    let nl = if has_function {
-        Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function without the local solution"))?)
+    let nl = if has_function || hb.is_some() {
+        Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function or H-B Curve without the local solution"))?)
     } else {
         None
     };
+    // `JFixPot(1:n)` once solved.
+    let jfix_pot = steady.jfix.and_then(|f| f.nodal_potential(el.nodes));
     let mut jac = nl.and_then(|s| s.newton_eps).map(|_| vec![0.0; nd * nd]);
     let rule = rule(code, degree)?;
     let mut loc = Local::new(nd);
@@ -521,7 +562,7 @@ fn local_matrix(
             Some(p) if p == 0 || p == n => p,
             _ => return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", ev.dofs))),
         };
-        let a_t = match (nl, &tensor) {
+        let a_t = match (nl.filter(|_| has_function), &tensor) {
             (Some(state), _) => {
                 let curl = &ev.curl[..ev.dofs];
                 let mut eval = |b: &[f64; 3]| crate::reluct::function_at(ctx, material, e, &basis, t + 1, b, CALLER);
@@ -534,7 +575,30 @@ fn local_matrix(
             (None, Some(tn)) => Some(crate::reluct::interp_tensor(&basis[..n], tn)),
             (None, None) => None,
         };
-        let extra = PointExtra { a_t, jfix_pot: None, coil: coil_terms.as_ref(), ..Default::default() };
+        // HasHBCurve (WhitneyAVSolver.F90:2157-2166): `mu = H(babs)/babs`
+        // and, Newton, `muder = (dH/dB - mu)/babs`.
+        let mu = match (&hb, nl) {
+            (Some(c), Some(state)) => {
+                let curl = &ev.curl[..ev.dofs];
+                let (b_ip, babs) = crate::local::b_at_point(&state.aloc[np..], curl);
+                let mu = c.h(babs) / babs;
+                if let Some(jac) = jac.as_mut() {
+                    let muder = (c.dh(babs) - mu) / babs;
+                    crate::local::add_hb_newton_point(jac, nd, np, curl, muder, &b_ip, babs, ev.det, rule.s[t]);
+                }
+                Some(mu)
+            }
+            _ => None,
+        };
+        let velo = motion.as_ref().map(|m| m.velocity(&basis[..n], &xyz));
+        let extra = PointExtra {
+            a_t,
+            jfix_pot: jfix_pot.as_deref(),
+            mu,
+            gauge: steady.gauge,
+            velo,
+            coil: coil_terms.as_ref(),
+        };
         add_bulk_point_ext(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co, &extra);
         if let Some((force, vec)) = jforce.as_mut() {
             let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
@@ -1106,8 +1170,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         None
     };
     // The nonlinear iteration (WhitneyAVSolver.F90:649-686) where a
-    // material has a `Reluctivity Function`; one `DoSolve` otherwise.
-    let nonlinear = ctx.sim.model.materials.iter().any(crate::reluct::has_function);
+    // material has a `Reluctivity Function` or an `H-B Curve`; one
+    // `DoSolve` otherwise.
+    let nonlinear = ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some());
+    // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529).
+    let gauge = if sp.logical("use lagrange gauge") == Some(true) && !transient {
+        let pc = ctx.creal(&sp, "lagrange gauge penalization coefficient")?;
+        let pm = ctx.creal(&sp, "lagrange gauge penalization coefficient mass")?;
+        Some(crate::local::Gauge {
+            coeff: ctx.creal(&sp, "lagrange gauge coefficient")?.unwrap_or(1.0),
+            penalize: (pc.is_some() || pm.is_some()).then(|| (pc.unwrap_or(0.0), pm.unwrap_or(0.0))),
+        })
+    } else {
+        None
+    };
     let (max_iter, min_iter) = if nonlinear {
         (
             sp.integer("nonlinear system max iterations").unwrap_or(1),
@@ -1184,8 +1260,15 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
                         .collect()
                 });
                 let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
-                let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
-                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;
+                // `JFixSolve` on the first iteration only; the solved
+                // potential in the source after it (WhitneyAVSolver.F90:704).
+                let (fix_now, jfix) = match fix.as_mut() {
+                    Some((f, _)) if i == 1 => (Some(f), None),
+                    Some((f, _)) => (None, Some(&*f)),
+                    None => (None, None),
+                };
+                let steady = SteadyTerms { gauge, jfix };
+                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref(), &steady)?;
                 nodal.insert(e.0, np);
                 // DefaultUpdateMass: the global mass matrix (`Use Global Mass
                 // Matrix`), whose time terms DefaultFinishAssembly adds.
