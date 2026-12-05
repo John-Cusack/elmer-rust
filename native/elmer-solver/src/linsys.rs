@@ -60,6 +60,7 @@ pub fn elmer_registry() -> LinearSolverRegistry {
     r.register_precond("diagonal", precond);
     r.register_precond("ilut", precond);
     r.register_precond("ilu", precond);
+    r.register_precond("circuit", precond);
     for k in 0..=9 {
         r.register_precond(&format!("ilu{k}"), precond);
     }
@@ -261,6 +262,9 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
         return Err(SolverError::Unsupported("Linear System ILU Factor".into()));
     }
     let name = normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
+    if name == "circuit" {
+        return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
+    }
     if name == "diagonal" {
         return Ok(Box::new(Ilu::diagonal(a)));
     }
@@ -301,6 +305,26 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
 /// The number of extra dofs (`A % ExtraDOFs`, the constraint rows of a
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
 pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
+
+/// `Linear System Preconditioning = Circuit` (CircuitPrec, VankaCreate.F90:
+/// 689, :758) on a system without circuit rows: `CircuitPrecCreate` leaves
+/// the circuit matrix empty and the preconditioner is the ILU(n) of
+/// `Linear System ILU Order` (IterSolve.F90:1099, :1135, :1216), real or
+/// complex. Refused: no ILU order (no factorization is made then), extra
+/// (circuit or constraint) rows, and `Edge Basis`.
+fn circuit_ilu_order(p: &ParamMap) -> Result<usize, SolverError> {
+    if p.integer(EXTRA_DOFS_KEY).is_some_and(|e| e > 0) {
+        return Err(SolverError::Unsupported("the Circuit preconditioner on a system with extra rows".into()));
+    }
+    if p.logical("edge basis") == Some(true) {
+        return Err(SolverError::Unsupported("the Circuit preconditioner with Edge Basis".into()));
+    }
+    match p.integer("linear system ilu order") {
+        Some(k) if (0..=9).contains(&k) => Ok(k as usize),
+        Some(k) => Err(SolverError::Unsupported(format!("the Circuit preconditioner with ILU order {k}"))),
+        None => Err(SolverError::Unsupported("the Circuit preconditioner without Linear System ILU Order".into())),
+    }
+}
 
 /// The `PrecMat` of IterSolve.F90:1244-1258 (`NullEdges`, no
 /// `ConstraintMatrix`): rows from last to first, the diagonal 1 on the
@@ -494,6 +518,9 @@ fn complex_precond(
     if name == "none" {
         return Ok(Box::new(elmer_core::IdentityPrecond));
     }
+    if name == "circuit" {
+        return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
+    }
     if name == "diagonal" {
         return Ok(Box::new(Ilu::diagonal(a)));
     }
@@ -514,7 +541,7 @@ fn complex_precond(
         }
         return Ok(Box::new(Ilu::ilu_n(a, level as usize)?));
     }
-    if ["bilu", "multigrid", "vanka", "auxiliary space solver", "slave", "circuit"]
+    if ["bilu", "multigrid", "vanka", "auxiliary space solver", "slave"]
         .iter()
         .any(|k| name.starts_with(k))
     {
@@ -665,6 +692,18 @@ pub(crate) fn serial_direct_default(p: &ParamMap, comm: &dyn Communicator) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Circuit preconditioner without circuit rows is ILU(n); it is
+    /// refused without an ILU order and on a system with extra rows.
+    #[test]
+    fn circuit_preconditioner_is_ilu_n_without_circuit_rows() {
+        let mut p = ParamMap::default();
+        assert!(circuit_ilu_order(&p).is_err());
+        p.insert("Linear System ILU Order", elmer_core::Value::Integer(vec![2]));
+        assert_eq!(circuit_ilu_order(&p).unwrap(), 2);
+        p.insert(EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![3]));
+        assert!(circuit_ilu_order(&p).is_err());
+    }
 
     /// Complex `bicgstab2` is BiCGStab(l) (IterSolve.F90:753): the same
     /// iterates as `bicgstabl` with the same keywords.

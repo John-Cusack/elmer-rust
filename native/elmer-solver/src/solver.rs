@@ -2896,9 +2896,11 @@ impl<'a> SolverCtx<'a> {
                 prec_values: None,
                 limits: None,
             };
-            // The collection matrix's `ExtraDOFs` for the `Edge Basis` ILU.
+            // The collection matrix's `ExtraDOFs` for the `Edge Basis` ILU
+            // and the Circuit preconditioner.
             let pe;
-            let p = if p.logical("edge basis") == Some(true) && a.nrows > n {
+            let circuit = p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "circuit");
+            let p = if (p.logical("edge basis") == Some(true) || circuit) && a.nrows > n {
                 let mut q = p.clone();
                 q.insert(crate::linsys::EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![(a.nrows - n) as i32]));
                 pe = q;

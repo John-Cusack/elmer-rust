@@ -30,6 +30,7 @@
 //! approximated.
 #![forbid(unsafe_code)]
 
+pub mod bsolver;
 pub mod calcfields;
 pub mod calcfields2d;
 pub mod case;

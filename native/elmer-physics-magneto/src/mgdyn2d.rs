@@ -13,9 +13,13 @@
 //! `Reluctivity`, inverted as `Get2x2CMPLXTensorInverse` does), conductivity,
 //! current density and magnetization loads; `LocalMatrixBC` (air gap,
 //! surface current) and `LocalMatrixSkinBC`; Dirichlet conditions on the
-//! two components by name. Refused: H-B curves, coils, London equations,
-//! velocities, electrodynamics, the infinity BC, flux-density BCs,
-//! imaginary material values and transient restarts.
+//! two components by name; `SetMagneticFluxDensityBC` (a `Magnetic Flux
+//! Density` BC fixes `A = y Bx - x By` at its nodes, before the
+//! components' own values); a diagonal reluctivity tensor (`Relative
+//! Permeability(2)`, say) through `GetCMPLXTensor`. Refused: H-B curves,
+//! coils, London equations, velocities, electrodynamics, the infinity BC,
+//! full reluctivity tensors, imaginary material values and transient
+//! restarts.
 
 use std::sync::Arc;
 
@@ -87,9 +91,6 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         if bc.logical("infinity bc") == Some(true) {
             return Err(unsupported("Infinity BC (needs NormalVector)"));
         }
-        if has_prefix(bc, "magnetic flux density") {
-            return Err(unsupported("Magnetic Flux Density BC"));
-        }
     }
     Ok(())
 }
@@ -139,6 +140,50 @@ pub(crate) fn harmonic_reluctivity(ctx: &SolverCtx<'_>, material: &ParamMap, e: 
         "GetReluctivity",
         "Could not get either > Reluctivity > or > Relative Permeability < !",
     ))
+}
+
+/// `GetReluctivity` (MagnetoDynamics2DHarmonic, MagnetoDynamics2D.F90:2790)
+/// when the keyword it finds first (`Relative Permeability`, else
+/// `Permeability`, else `Reluctivity`) is a two-vector, which
+/// `GetCMPLXTensor` puts on the diagonal (its real part rounded to single
+/// precision, as [`harmonic_reluctivity`]); the permeabilities are then
+/// inverted as `Get2x2CMPLXTensorInverse` does, `1/det * a22` and `1/det *
+/// a11` with `det = a11 a22 - a12 a21`. Returns the 2x2 tensor per node, or
+/// `None` when the keyword is a scalar. A full tensor is refused.
+pub(crate) fn harmonic_reluctivity_tensor(
+    ctx: &SolverCtx<'_>,
+    material: &ParamMap,
+    e: ElemId,
+    mu0: f64,
+) -> Result<Option<Vec<[[f64; 2]; 2]>>, SolverError> {
+    let Some(key) = ["relative permeability", "permeability", "reluctivity"].into_iter().find(|k| material.get(k).is_some())
+    else {
+        return Ok(None);
+    };
+    if !matches!(material.get(key), Some(Value::Real { rows, cols, .. }) if rows * cols > 1) {
+        return Ok(None);
+    }
+    let Some((rows, cols, vals)) = ctx.real_array_at_nodes(material, key, e)? else {
+        return Ok(None);
+    };
+    if rows != 2 || cols != 1 {
+        return Err(unsupported(format!("a {rows}x{cols} '{key}' tensor (only a diagonal two-vector is ported)")));
+    }
+    let n = ctx.mesh.element(e).nodes.len();
+    Ok(Some((0..n).map(|j| diagonal_reluctivity(key, [vals[j * rows], vals[j * rows + 1]], mu0)).collect()))
+}
+
+/// One node of [`harmonic_reluctivity_tensor`]: the diagonal `d` of `key`
+/// (rounded to single precision) as the reluctivity tensor.
+fn diagonal_reluctivity(key: &str, d: [f64; 2], mu0: f64) -> [[f64; 2]; 2] {
+    let d = d.map(|x| f64::from(x as f32));
+    if key == "reluctivity" {
+        return [[d[0], 0.0], [0.0, d[1]]];
+    }
+    let scale = if key == "relative permeability" { mu0 } else { 1.0 };
+    let (a11, a22) = (scale * d[0], scale * d[1]);
+    let det = a11 * a22 - 0.0 * 0.0;
+    [[1.0 / det * a22, 0.0], [0.0, 1.0 / det * a11]]
 }
 
 /// `GetReluctivity` (MagnetoDynamics2D.F90:2790) for an isotropic scalar:
@@ -230,6 +275,8 @@ pub(crate) fn points(etype: ElementType, xyz: &[[f64; 3]], axi: bool) -> Result<
 /// Nodal coefficients of one bulk element.
 struct Bulk {
     nu: Vec<f64>,
+    /// A diagonal reluctivity tensor per node, which replaces `nu`.
+    nu_tensor: Option<Vec<[[f64; 2]; 2]>>,
     sigma: Vec<f64>,
     m1: Vec<f64>,
     m2: Vec<f64>,
@@ -266,11 +313,29 @@ fn bulk_local(etype: ElementType, xyz: &[[f64; 3]], axi: bool, c: &Bulk) -> Resu
                 v
             })
             .collect();
-        for p in 0..nd {
-            let ht = [nu * bt[p][0], nu * bt[p][1]];
-            for q in 0..nd {
-                let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
-                stiff[p * nd + q] += Complex64::new(pt.s_detj * k, 0.0);
+        if let Some(r) = &c.nu_tensor {
+            // nu_tensor(p,q) = SUM(Basis * R(p,q,:)), Ht(p,:) = MATMUL(nu_tensor, Bt(p,:)).
+            let mut t = [[0.0f64; 2]; 2];
+            for (i, ti) in t.iter_mut().enumerate() {
+                for (j, tij) in ti.iter_mut().enumerate() {
+                    let comp: Vec<f64> = r.iter().map(|m| m[i][j]).collect();
+                    *tij = interp(b, &comp);
+                }
+            }
+            for p in 0..nd {
+                let ht = [t[0][0] * bt[p][0] + t[0][1] * bt[p][1], t[1][0] * bt[p][0] + t[1][1] * bt[p][1]];
+                for q in 0..nd {
+                    let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
+                    stiff[p * nd + q] += Complex64::new(pt.s_detj * k, 0.0);
+                }
+            }
+        } else {
+            for p in 0..nd {
+                let ht = [nu * bt[p][0], nu * bt[p][1]];
+                for q in 0..nd {
+                    let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
+                    stiff[p * nd + q] += Complex64::new(pt.s_detj * k, 0.0);
+                }
             }
         }
         for p in 0..nd {
@@ -364,8 +429,13 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         None => zero(),
                     })
                 };
+                let nu_tensor = harmonic_reluctivity_tensor(ctx, material, e, mu0)?;
                 let c = Bulk {
-                    nu: harmonic_reluctivity(ctx, material, e, mu0)?,
+                    nu: match nu_tensor {
+                        Some(_) => vec![0.0; n],
+                        None => harmonic_reluctivity(ctx, material, e, mu0)?,
+                    },
+                    nu_tensor,
                     sigma: at(Some(material), "electric conductivity")?,
                     m1: at(Some(material), "magnetization 1")?,
                     m2: at(Some(material), "magnetization 2")?,
@@ -458,6 +528,41 @@ impl Solver for MagnetoDynamics2DHarmonic {
     }
 }
 
+/// `SetMagneticFluxDensityBC` (MagnetoDynamics2D.F90:2733): on every
+/// boundary element whose BC has a `Magnetic Flux Density` keyword,
+/// `UpdateDirichletDof` of `y Bx - x By` (and the `im` values) at each node,
+/// before `DefaultDirichletBCs`, whose values win where both set a dof.
+fn set_magnetic_flux_density_bc(
+    ctx: &SolverCtx<'_>,
+    perm: &[u32],
+    fixed: &mut std::collections::BTreeMap<u32, f64>,
+) -> Result<(), SolverError> {
+    let nb = ctx.mesh.n_bulk();
+    for t in nb..nb + ctx.mesh.n_boundary() {
+        let e = ElemId(t as u32);
+        let Some(bc) = ctx.bc_params(e) else { continue };
+        if !has_prefix(bc, "magnetic flux density") {
+            continue;
+        }
+        let n = ctx.mesh.element(e).nodes.len();
+        let get = |k: &str| -> Result<Vec<f64>, SolverError> { Ok(ctx.real_at_nodes(bc, k, e)?.unwrap_or_else(|| vec![0.0; n])) };
+        let bx = get("magnetic flux density 1")?;
+        let bxim = get("magnetic flux density 1 im")?;
+        let by = get("magnetic flux density 2")?;
+        let byim = get("magnetic flux density 2 im")?;
+        for (j, &node) in ctx.mesh.element(e).nodes.iter().enumerate() {
+            let [x, y, _] = ctx.mesh.coord(node);
+            let s = perm[node as usize];
+            if s == NO_DOF {
+                return Err(unsupported("a Magnetic Flux Density BC on a node outside the solver (Perm = 0)"));
+            }
+            fixed.insert(2 * s, y * bx[j] - x * by[j]);
+            fixed.insert(2 * s + 1, y * bxim[j] - x * byim[j]);
+        }
+    }
+    Ok(())
+}
+
 /// `DefaultDirichletBCs` for the two components by their names
 /// (`ComponentName(name, DOF)`): `Potential re` on the even rows,
 /// `Potential im` on the odd ones.
@@ -486,6 +591,7 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     };
     let perm = ctx.sim.slots[ix].perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "no perm"))?;
     let mut fixed = std::collections::BTreeMap::new();
+    set_magnetic_flux_density_bc(ctx, &perm, &mut fixed)?;
     let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
     for e in bnd {
         let Some(bc) = ctx.bc_params(e) else { continue };
@@ -516,4 +622,26 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
     backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A diagonal `Relative Permeability(2)` inverts entry by entry, and a
+    /// `Reluctivity(2)` is taken as it is.
+    #[test]
+    fn diagonal_permeability_inverts_per_axis() {
+        let mu0 = std::f64::consts::PI * 4.0e-7;
+        let t = diagonal_reluctivity("relative permeability", [2000.0, 1.0], mu0);
+        assert!((t[0][0] - 1.0 / (2000.0 * mu0)).abs() <= 1e-12 * t[0][0]);
+        assert!((t[1][1] - 1.0 / mu0).abs() <= 1e-12 * t[1][1]);
+        assert_eq!((t[0][1], t[1][0]), (0.0, 0.0));
+        let r = diagonal_reluctivity("reluctivity", [3.0, 5.0], mu0);
+        assert_eq!(r, [[3.0, 0.0], [0.0, 5.0]]);
+        // The real part is read in single precision.
+        let p = diagonal_reluctivity("permeability", [0.1, 0.1], mu0);
+        let a = f64::from(0.1f32);
+        assert_eq!(p[0][0], 1.0 / (a * a) * a);
+    }
 }
