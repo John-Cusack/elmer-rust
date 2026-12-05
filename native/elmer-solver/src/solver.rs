@@ -483,6 +483,12 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].dofs.as_deref()
     }
 
+    /// [`solver_dofs`](Self::solver_dofs) of solver `id` (1-based): what
+    /// `GetElementDOFs(.., USolver = Model % Solvers(id))` reads.
+    pub fn solver_dofs_of(&self, id: usize) -> Option<&dyn crate::SolverDofs> {
+        self.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.dofs.as_deref())
+    }
+
     /// `key` of `section` on boundary element `e` at the boundary points
     /// `uvw`, when it depends on an integration-point variable
     /// (`ListGetElementReal(.., GaussPoint)` with `EvaluateAtIp`); `None`
