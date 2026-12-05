@@ -827,7 +827,8 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         .system
         .as_mut()
         .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
-    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
+    let dp = elmer_solver::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &dp)?;
     Ok(())
 }
 
