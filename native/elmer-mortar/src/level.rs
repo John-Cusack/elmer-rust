@@ -18,8 +18,8 @@
 //! non-rotational interface (`AddNodalProjectorStrongGeneric`). Refused: the
 //! strong projector of a rotational interface or with edge dofs, the
 //! conforming strong one, p-elements, biorthogonal or dual bases of the weak
-//! projector, Nitsche and `Level Projector Condition`. The 3D surface
-//! integrator (`AddProjectorWeakGeneric`) is [`crate::generic`]'s.
+//! projector and Nitsche. The 3D surface integrator
+//! (`AddProjectorWeakGeneric`) is [`crate::generic`]'s.
 
 use std::collections::BTreeMap;
 
@@ -576,6 +576,11 @@ pub struct LevelOptions<'a> {
     /// In a parallel run, the parent mesh's elements of other partitions:
     /// only the slave elements of the partition's own give rows.
     pub halo: Option<&'a [bool]>,
+    /// The boundary condition's keywords at element nodes, for `Level
+    /// Projector Condition`.
+    pub bc_values: Option<crate::projector::BcNodeValues<'a>>,
+    /// `This`: the 1-based boundary condition of the slave side.
+    pub bc_index: usize,
 }
 
 /// `LevelProjector( BMesh1, BMesh2, .FALSE., .FALSE., .FALSE., 1, DoNodes,
@@ -619,9 +624,6 @@ pub fn level_projector(
     if strong_nodes && o.edges.is_some() {
         return Err(MortarError::Unsupported("the strong (node-to-segment) level projector with edge dofs".into()));
     }
-    if bc.get("level projector condition").is_some() {
-        return Err(MortarError::Unsupported("Level Projector Condition".into()));
-    }
     let mut mesh_dim = o.mesh_dim;
     if mesh_dim == 3 && b1.n_bulk() > 0 && b1.element(ElemId(0)).etype.family() == 2 {
         log.warn(CALLER, "Enforcing 1D integration for 1D boundary elements in 3D mesh!");
@@ -664,6 +666,28 @@ pub fn level_projector(
         if m > 0 {
             log.info(CALLER, &format!("Eliminating redundant nodes from projector: {m}"), 10);
         }
+    }
+    // MortarUtils.F90:3599-3620: `Level Projector Condition` at the slave
+    // elements' parent nodes; a node with a negative value leaves.
+    if o.do_nodes && bc.get("level projector condition").is_some() {
+        let eval = o.bc_values.ok_or_else(|| {
+            MortarError::Unsupported("Level Projector Condition where keywords cannot be evaluated".into())
+        })?;
+        let mut m = 0;
+        for e in 0..b1.n_bulk() {
+            let parent = b1.parent(e);
+            let cond = eval(o.bc_index, "level projector condition", parent)
+                .map_err(|m| MortarError::Fatal(format!("{CALLER}: {m}")))?
+                .ok_or_else(|| MortarError::Fatal(format!("{CALLER}: Level Projector Condition not found")))?;
+            for &(k, c) in &cond {
+                let k = k as usize;
+                if node_perm[k] != 0 && c < 0.0 {
+                    m += 1;
+                    node_perm[k] = 0;
+                }
+            }
+        }
+        log.info(CALLER, &format!("Eliminated nodes with negative condition: {m}"), 10);
     }
     let mut m = 0usize;
     for p in node_perm.iter_mut() {

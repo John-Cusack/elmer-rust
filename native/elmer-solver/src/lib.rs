@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod adjoint;
 mod anderson;
 pub mod backend;
 mod components;
@@ -36,6 +37,7 @@ mod amg;
 mod pmg;
 mod slaveprec;
 mod constraint_modes;
+pub mod craig_bampton;
 pub mod circuits;
 mod constraints;
 mod coupling_assembly;

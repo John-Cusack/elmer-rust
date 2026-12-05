@@ -21,7 +21,10 @@
 //! With `Linear System Limiter` the limits are only gathered for the linear
 //! solver (`PopulateLimiterValues`), and no dof is fixed.
 //!
-//! Refused: `Apply Limiter Loads After`, the conservative and downstream options,
+//! With `Apply Limiter Loads After` the nodal loads are added after the
+//! limiter has read the loads of the system (see `limiter_loads_after`).
+//!
+//! Refused: the conservative and downstream options,
 //! relative tolerances, the global active/passive conditions, given
 //! initial or active sets.
 //!
@@ -72,7 +75,6 @@ impl SolverCtx<'_> {
             return Ok(Vec::new());
         }
         for k in [
-            "apply limiter loads after",
             "apply limiter conservative add after iterations",
             "apply limiter conservative remove after iterations",
             "apply limiter remove downstream",

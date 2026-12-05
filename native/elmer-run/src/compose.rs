@@ -50,6 +50,7 @@ pub fn solver_registry() -> SolverRegistry {
     crate::find_optimum::register(&mut reg);
     elmer_solver::mesh2mesh::register(&mut reg);
     crate::nonphysical_mesh::register(&mut reg);
+    elmer_solver::craig_bampton::register(&mut reg);
     reg
 }
 
