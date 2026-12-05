@@ -30,9 +30,12 @@
 //! extremes and the third node are those of the whole boundary, so every
 //! rank fits the same circle.
 //!
+//! Without `Cylinder Normal` the axis is fitted first, from the boundary
+//! normals.
+//!
 //! Refused: the sphere, torus and function boundaries, circles on 3D
-//! boundaries, cylinders on 2D boundaries, cylinders without `Cylinder
-//! Normal` (the axis fit) and, in parallel, the polynomial patch fit.
+//! boundaries, cylinders on 2D boundaries and, in parallel, the axis fit
+//! and the polynomial patch fit.
 
 use elmer_core::{ElementBasis, MeshView, ParamMap, Params, Value};
 use elmer_mesh_levels::Mesh as LevelsMesh;
@@ -465,6 +468,67 @@ fn fit_circle(x: &[[f64; 3]], active: &[bool], axis: [f64; 3], r: &dyn FitReduce
     Ok((c, rad))
 }
 
+/// `NormalVector(Element, Nodes, Check = .FALSE.)` of a linear boundary
+/// triangle: `dx/du x dx/dv` over the square root of the metric's
+/// determinant, the derivatives summed in node order. The direction is
+/// not checked, so its sign is the node order's.
+fn triangle_normal(x: [[f64; 3]; 3]) -> [f64; 3] {
+    let (du, dv) = ([-1.0, 1.0, 0.0], [-1.0, 0.0, 1.0]);
+    let d = |w: [f64; 3], a: usize| (0..3).fold(0.0, |s, i| s + w[i] * x[i][a]);
+    let (xu, yu, zu) = (d(du, 0), d(du, 1), d(du, 2));
+    let (xv, yv, zv) = (d(dv, 0), d(dv, 1), d(dv, 2));
+    let auu = xu * xu + yu * yu + zu * zu;
+    let auv = xu * xv + yu * yv + zu * zv;
+    let avv = xv * xv + yv * yv + zv * zv;
+    let det = 1.0 / (auu * avv - auv * auv).sqrt();
+    [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det]
+}
+
+/// The axis part of `CylinderFit` (GeometryFitting.F90:154-217) without
+/// `Cylinder Normal`: `NiNj`, the sum of `n n^T` of the BC's elements'
+/// normals; the axis coordinate `AxisI` is the one of the smallest diagonal
+/// (the first of equals), and the axis is column `AxisI` of the inverse of
+/// `NiNj` with row `AxisI` made that of the identity (`InvertMatrix`),
+/// normalised.
+///
+/// Refused: boundary elements other than the linear triangle (the fit runs
+/// on the mesh as loaded; `NormalVector`'s point on other shapes is not
+/// staged).
+fn fit_axis(x: &[[f64; 3]], elements: &[&elmer_mesh_levels::Element]) -> Result<[f64; 3], SolverError> {
+    let mut ninj = [0.0f64; 9];
+    for el in elements {
+        if el.etype.0 != 303 {
+            return Err(SolverError::Unsupported(format!(
+                "the axis fit of CylinderFit on boundary elements of type {}",
+                el.etype.0
+            )));
+        }
+        let n = triangle_normal(std::array::from_fn(|k| x[el.nodes[k] as usize]));
+        for i in 0..3 {
+            for j in 0..3 {
+                ninj[3 * i + j] += n[i] * n[j];
+            }
+        }
+    }
+    let mut axis_i = 0;
+    for i in 1..3 {
+        if ninj[3 * i + i] < ninj[3 * axis_i + axis_i] {
+            axis_i = i;
+        }
+    }
+    // A(i, j) = NiNj(3*(i-1)+j), column-major for InvertMatrix.
+    let mut a = [0.0f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            a[i + 3 * j] = if i == axis_i { if j == axis_i { 1.0 } else { 0.0 } } else { ninj[3 * i + j] };
+        }
+    }
+    elmer_fe::invert_matrix(&mut a, 3).ok_or_else(|| SolverError::fatal("InvertMatrix", "LU-decomposition fails"))?;
+    let v = [a[3 * axis_i], a[1 + 3 * axis_i], a[2 + 3 * axis_i]];
+    let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    Ok(v.map(|c| c / s))
+}
+
 /// `CylinderFit(Mesh, BC, bc, 2, FitParams)` then `SetCurvedBoundary` in
 /// mode 1 (circle).
 fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn FitReduce) -> Result<(), SolverError> {
@@ -515,11 +579,11 @@ fn follow_circle(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn Fi
 /// `TangentDirections`.
 ///
 /// `Cylinder Normal`, `Cylinder Center` and `Cylinder Radius` together are
-/// used as given. Otherwise the circle is fitted for the given normal and
-/// the centre and radius are kept in the BC, as the Fortran adds them to
-/// its list, so later calls (each `Mesh Levels` split) reuse them. Without
-/// `Cylinder Normal` the Fortran first fits the axis from the boundary
-/// normals (`NormalVector`, `InvertMatrix`); that fit is refused.
+/// used as given. Otherwise the circle is fitted for the given normal, or
+/// for the axis fitted from the boundary normals ([`fit_axis`]) without
+/// one, and the centre, radius and fitted axis are kept in the BC, as the
+/// Fortran adds them to its list, so later calls (each `Mesh Levels` split,
+/// `Increase Element Order`) reuse them. Refused: the axis fit in parallel.
 fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn FitReduce) -> Result<(), SolverError> {
     let cdim = fit_dim(mesh, model, bc, r);
     if cdim == 0 {
@@ -539,19 +603,29 @@ fn follow_cylinder(mesh: &mut LevelsMesh, model: &mut Model, bc: usize, r: &dyn 
     let params = &model.boundary_conditions[bc - 1];
     let vec3 = |k: &str| reals(params, k).filter(|v| v.len() >= 3).map(|v| [v[0], v[1], v[2]]);
     let (normal, center, radius) = (vec3("cylinder normal"), vec3("cylinder center"), params.real("cylinder radius"));
-    let Some(nrm) = normal else {
-        return Err(SolverError::Unsupported(format!(
-            "Boundary Condition {bc}: Follow Cylinder Boundary without Cylinder Normal (the axis fit of CylinderFit)"
-        )));
-    };
-    let (orig, rad) = match (center, radius) {
-        (Some(c), Some(r)) => (c, r),
+    let (nrm, orig, rad) = match (normal, center, radius) {
+        (Some(n), Some(c), Some(r)) => (n, c, r),
         _ => {
+            let nrm = match normal {
+                Some(n) => n,
+                None => {
+                    if r.parallel() {
+                        return Err(SolverError::Unsupported(format!(
+                            "Boundary Condition {bc}: the axis fit of CylinderFit in parallel (its NiNj reduction)"
+                        )));
+                    }
+                    let elements: Vec<&elmer_mesh_levels::Element> = bc_elements(mesh, model, bc).collect();
+                    fit_axis(&mesh.coords, &elements)?
+                }
+            };
             let (c, rad) = fit_circle(&mesh.coords, &active, nrm, r)?;
             let bcp = &mut model.boundary_conditions[bc - 1];
             bcp.insert("Cylinder Center", column(&c));
+            if normal.is_none() {
+                bcp.insert("Cylinder Normal", column(&nrm));
+            }
             bcp.insert("Cylinder Radius", Value::Real { rows: 1, cols: 1, data: vec![rad] });
-            (c, rad)
+            (nrm, c, rad)
         }
     };
     // SetCurvedBoundary's DoneNode: the BC's nodes on any partition.
@@ -698,11 +772,32 @@ mod tests {
     }
 
     #[test]
-    fn a_cylinder_without_its_normal_is_refused() {
-        let mut mesh = LevelsMesh { dim: 3, coords: vec![[1.0, 0.0, 0.0]; 3], elements: vec![el(303, &[0, 1, 2], 1)], n_bulk: 0 };
+    fn a_cylinder_without_its_normal_fits_its_axis_from_the_boundary_normals() {
+        // Six triangles around the cylinder x^2 + (y - 1)^2 = 4 between
+        // z = 0 and z = 3: the axis is z, kept in the BC with the circle.
+        let ring = |z: f64| (0..3).map(move |k| {
+            let t = 2.0 * std::f64::consts::PI * k as f64 / 3.0 + 0.3;
+            [2.0 * t.cos(), 1.0 + 2.0 * t.sin(), z]
+        });
+        let coords: Vec<[f64; 3]> = ring(0.0).chain(ring(3.0)).collect();
+        let mut elements = Vec::new();
+        for k in 0..3u32 {
+            let m = (k + 1) % 3;
+            elements.push(el(303, &[k, m, k + 3], 1));
+            elements.push(el(303, &[m, m + 3, k + 3], 1));
+        }
+        let mut mesh = LevelsMesh { dim: 3, coords: coords.clone(), elements, n_bulk: 0 };
         let mut model = Model { boundary_conditions: vec![cylinder_bc(&[])], ..Default::default() };
-        let e = follow_curved_boundary(&mut mesh, &mut model).unwrap_err();
-        assert!(matches!(e, SolverError::Unsupported(ref m) if m.contains("without Cylinder Normal")), "{e:?}");
+        follow_curved_boundary(&mut mesh, &mut model).unwrap();
+        let bc = &model.boundary_conditions[0];
+        let n = reals(bc, "cylinder normal").unwrap();
+        assert!(n[0].abs() < 1e-12 && n[1].abs() < 1e-12 && (n[2].abs() - 1.0).abs() < 1e-12, "{n:?}");
+        let c = reals(bc, "cylinder center").unwrap();
+        assert!(c[0].abs() < 1e-12 && (c[1] - 1.0).abs() < 1e-12, "{c:?}");
+        assert!((bc.real("cylinder radius").unwrap() - 2.0).abs() < 1e-12);
+        for (p, w) in mesh.coords.iter().zip(&coords) {
+            assert!((0..3).all(|a| (p[a] - w[a]).abs() < 1e-12), "{p:?} vs {w:?}");
+        }
     }
 
     #[test]
