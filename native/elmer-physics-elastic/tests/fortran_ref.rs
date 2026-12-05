@@ -176,6 +176,7 @@ fn run(c: &Case) {
             parent_center: elem_center(&pxyz),
             np: None,
             stride: 0,
+            pseudo_traction: false,
         };
         let mut out = LocalSystem::zeros(0);
         stress_boundary_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
