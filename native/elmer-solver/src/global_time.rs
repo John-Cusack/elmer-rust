@@ -4,7 +4,8 @@
 //! time discretisation to the assembled system (`Default1stOrderTimeGlobal`
 //! -> `Add1stOrderTime_CRS`, SolverBasics.F90:417) with `BDF_CRS`,
 //! `VBDF_CRS` or `NewmarkBeta_CRS` (TimeIntegrate.F90), in their arithmetic
-//! order. MATRIX_CRS only, consistent (not lumped) mass. With `Nonlinear
+//! order. MATRIX_CRS only, consistent mass; `NewmarkBeta_CRS` also takes
+//! the `MassValuesLumped` that `Linear System FCT` makes. With `Nonlinear
 //! Timestepping` NewmarkBeta_CRS takes the previous step's residual
 //! (`A % BulkResidual`) in place of `A x_prev`.
 
@@ -24,10 +25,14 @@ pub(crate) struct History<'a> {
 }
 
 /// `Add1stOrderTime_CRS(Matrix, Force, dt, Solver)` for `order =
-/// MIN(DoneTime, Order)` previous solutions.
+/// MIN(DoneTime, Order)` previous solutions; `lumped` is `Matrix %
+/// MassValuesLumped` when associated (BDF_CRS reads it only under `Matrix %
+/// Lumped`, which is refused, so only NewmarkBeta_CRS takes it).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_1st_order_time_crs(
     a: &mut CsrMatrix<f64>,
     mass: &CsrMatrix<f64>,
+    lumped: Option<&[f64]>,
     force: &mut [f64],
     dt: f64,
     scheme: Scheme,
@@ -62,13 +67,18 @@ pub(crate) fn add_1st_order_time_crs(
                 Ok(())
             }
         }
-        Scheme::NewmarkBeta(beta) => {
-            match h.residual {
-                Some(r) => newmark_beta_crs_residual(dt, a, mass, force, &h.prev[0], r, beta),
-                None => newmark_beta_crs(dt, a, mass, force, &h.prev[0], beta),
+        Scheme::NewmarkBeta(beta) => match (lumped, h.residual) {
+            (Some(_), Some(_)) => Err(SolverError::Unsupported("Linear System FCT with Nonlinear Timestepping".into())),
+            (Some(ml), None) => newmark_beta_crs_lumped(dt, a, ml, force, &h.prev[0], beta),
+            (None, Some(r)) => {
+                newmark_beta_crs_residual(dt, a, mass, force, &h.prev[0], r, beta);
+                Ok(())
             }
-            Ok(())
-        }
+            (None, None) => {
+                newmark_beta_crs(dt, a, mass, force, &h.prev[0], beta);
+                Ok(())
+            }
+        },
         other => Err(SolverError::Unsupported(format!(
             "Use Global Mass Matrix with the time scheme {other:?}"
         ))),
@@ -184,6 +194,41 @@ fn vbdf_crs(
     }
 }
 
+/// `NewmarkBeta_CRS` with `MassValuesLumped` (TimeIntegrate.F90:887-899),
+/// no bulk residual: `Force(i) - (1-Beta) * (A u)_i + (1.0/dt) * ML(i) *
+/// u(i)`, then `Stiff = Beta * Stiff` and `(1.0/dt) * ML` on the diagonal.
+fn newmark_beta_crs_lumped(
+    dt: f64,
+    a: &mut CsrMatrix<f64>,
+    ml: &[f64],
+    force: &mut [f64],
+    prev: &[f64],
+    beta: f64,
+) -> Result<(), SolverError> {
+    let diag = match &a.diag {
+        Some(d) => d.clone(),
+        None => elmer_sparse::ops::find_diag(a),
+    };
+    if ml.len() != a.nrows || diag.contains(&elmer_sparse::ops::NO_DIAG) {
+        return Err(SolverError::fatal("NewmarkBeta_CRS", "the lumped mass does not fit the matrix"));
+    }
+    for i in 0..a.nrows {
+        let mut su = 0.0;
+        for j in a.row_ptr[i]..a.row_ptr[i + 1] {
+            su += a.values[j] * prev[a.col_idx[j] as usize];
+        }
+        let mu = ml[i] * prev[i];
+        force[i] = force[i] - (1.0 - beta) * su + (1.0 / dt) * mu;
+    }
+    for s in a.values.iter_mut() {
+        *s *= beta;
+    }
+    for (i, &d) in diag.iter().enumerate() {
+        a.values[d] += (1.0 / dt) * ml[i];
+    }
+    Ok(())
+}
+
 /// `NewmarkBeta_CRS`, consistent mass, no bulk residual.
 fn newmark_beta_crs(
     dt: f64,
@@ -259,7 +304,7 @@ mod tests {
             let (mut a, m) = system();
             let mut f = vec![0.5, 0.5];
             let h = History { prev: &prev, dts: &[], residual: None };
-            add_1st_order_time_crs(&mut a, &m, &mut f, 0.5, scheme, 1, &h).unwrap();
+            add_1st_order_time_crs(&mut a, &m, None, &mut f, 0.5, scheme, 1, &h).unwrap();
             assert_eq!(a.values, vec![6.0, 1.0, 1.0, 6.0]);
             assert_eq!(f, vec![0.5 + (2.0 + 3.0) / 0.5, 0.5 + (1.0 + 6.0) / 0.5]);
         }

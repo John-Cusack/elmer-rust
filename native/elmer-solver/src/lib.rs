@@ -48,6 +48,7 @@ pub use control::lu_solve;
 pub mod coupled;
 pub mod error;
 mod exported;
+mod fct;
 pub mod follow_p;
 pub mod gauss_adapt;
 /// `RANDOM_NUMBER` of the run's seeded stream (`EvenRandom`).

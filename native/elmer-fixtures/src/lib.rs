@@ -82,6 +82,7 @@ pub mod time_profile;
 pub mod travelling_heater;
 pub mod tresca;
 pub mod udf;
+pub mod zirka_udfs;
 
 use elmer_expr::FieldLookup;
 use elmer_solver::LiveModel;
@@ -119,6 +120,12 @@ pub trait ModelView: FieldLookup + Send + Sync {
     /// `ListAddConstReal(Model % Simulation, key, value)`: queued for the
     /// simulation to add ([`elmer_solver::LiveModel::add_result`]).
     fn add_result(&self, _key: &str, _value: f64) {}
+
+    /// `Model % Solver`, the section `ListGetSolverParams()` reads: its
+    /// 1-based solver id, `None` when unset.
+    fn current_solver(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The simulation's own view, kept current by `elmer-solver`.
@@ -141,6 +148,10 @@ impl ModelView for LiveModel {
 
     fn add_result(&self, key: &str, value: f64) {
         LiveModel::add_result(self, key, value);
+    }
+
+    fn current_solver(&self) -> Option<usize> {
+        LiveModel::current_solver(self)
     }
 }
 

@@ -264,12 +264,14 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // pressure derivative, with the material's reference state.
     ("CompressIdealGas2", "DensityFun", "GasDensity", |_, s, m| crate::density_fun::gas_density(s, m)),
     ("CompressIdealGas2", "DensityFun", "GasDrhodp", |_, s, m| crate::density_fun::gas_drhodp(s, m)),
+    // `Zirka/udfs.F90`: the boundary potential `x * a_mult(time)`.
+    ("Zirka", "udfs", "a", |v, s, m| crate::zirka_udfs::a(s, m, v)),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
 /// Viscosity` and `Levelset Bandwidth` (`ListGetConstReal`, 0 when
 /// missing) and the material of each element's body.
-fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView) -> Udf {
+fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView, _model: Arc<dyn ModelView>) -> Udf {
     let model = &sim.model;
     let materials = model
         .materials
@@ -468,7 +470,7 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // P Elements = False`.
     ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
-    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
+    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory_plain)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
     ("StokesProj", "Pressure", "PressureSolver", Hook::Solver(stokes_proj::pressure_factory)),
     ("StokesProj", "Velocity", "VelocitySolver", Hook::Solver(stokes_proj::velocity_factory)),

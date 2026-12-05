@@ -213,6 +213,9 @@ pub struct SolverSlot {
     /// that InitializeTimestep makes of them and the last solution.
     pub(crate) nlts_bulk: Option<(Vec<f64>, Vec<f64>)>,
     pub(crate) bulk_residual: Option<Vec<f64>>,
+    /// `A % FCT_D`, `A % BulkValues` and `A % MassValuesLumped` of the last
+    /// `CRS_FCTLowOrder` (`Linear System FCT`), for `FCT_Correction`.
+    pub(crate) fct: Option<crate::fct::FctData>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -297,6 +300,7 @@ impl SolverSlot {
             saved_bulk: None,
             nlts_bulk: None,
             bulk_residual: None,
+            fct: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
@@ -902,6 +906,14 @@ impl Simulation {
 
     /// Copies the current field values (and the Simulation section's
     /// constant reals) into the live model view, if any.
+    /// `Model % Solver => Solver` for the user functions that read
+    /// `ListGetSolverParams()` ([`LiveModel::current_solver`]).
+    pub(crate) fn set_current_solver(&self, id: usize) {
+        if let Some(l) = &self.live {
+            l.set_current_solver(id);
+        }
+    }
+
     pub(crate) fn publish_live(&self) {
         if let Some(l) = &self.live {
             l.publish(&self.vars);
@@ -1021,6 +1033,10 @@ impl Simulation {
             self.enter_mesh(0);
             r?;
         }
+        // AddSolvers (ElmerSolver.F90:1660-1677) leaves `CurrentModel %
+        // Solver` at the last solver it set up (`Exec Solver = When
+        // Created` is refused), which SetInitialConditions' functions see.
+        self.set_current_solver(self.model.solvers.len());
         // ElmerSolver.F90:578-585, after the initial conditions.
         for ix in 0..self.slots.len() {
             if self.slots[ix].params.logical("initialize exported variables") == Some(true) {
@@ -1068,6 +1084,13 @@ impl Simulation {
             return Ok(None);
         }
         let mut slot = SolverSlot::new(i + 1, params)?;
+        // AddEquationBasics (MainUtils.F90:1342-1350): matrix level flux
+        // corrected transport takes the global matrices for the time
+        // integration ("Enforcing use of global mass matrix needed by other
+        // features!"). Conforming BCs do the same below.
+        if crate::fct::active(&slot.params) {
+            slot.params.insert("Use Global Mass Matrix", Value::Logical(true));
+        }
         // MainUtils.F90:2575: `Eigen System Values` eigenpairs for an `Eigen
         // Analysis` solver (`Solver % NOFEigenValues`). The harmonic path
         // keeps its own bookkeeping.
@@ -2241,6 +2264,9 @@ impl Simulation {
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
+        // MainUtils.F90:5693: `Model % Solver => Solver`, before the exec
+        // condition.
+        self.set_current_solver(self.slots[ix].id);
         let p = &self.slots[ix].params;
         if p.get("start time").is_some() {
             return Err(SolverError::fatal("SolverActivate", "Use > Exec Condition = Real < instead of > Start Time <"));
