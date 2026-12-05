@@ -395,6 +395,55 @@ fn local_matrix(
     Ok(ls)
 }
 
+/// `W Potential` in the numbering of `Wsolve_Init0`'s DG solver
+/// (WPotentialSolver.F90:86-120). That solver exports it without `-dg`,
+/// so it shares the solver's own permutation, which `InitialPermutation`'s
+/// DG branch makes (Lists.F90:373-447; `Optimize Bandwidth = False`): the
+/// DG indexes of the active parents of the mesh edges (2D) or faces (3D),
+/// in mesh order, left then right, at first sight. In 3D the edges' Left
+/// and Right end up as faces (FindMeshEdges3D, MeshBasics.F90:243-300),
+/// which have no DG dofs, so only the face loop numbers. `-dg W Vector E`
+/// keeps `CreateDGPerm`'s numbering. The values move with the indexes.
+fn dg_solver_perm(ctx: &mut SolverCtx<'_>, pot: VarId, elems: &[ElemId]) -> Result<(), SolverError> {
+    let nb = ctx.mesh.n_bulk();
+    let mut active = vec![false; nb];
+    for e in elems.iter().filter(|e| (e.0 as usize) < nb) {
+        active[e.0 as usize] = true;
+    }
+    let dg = ctx.sim.dg_indexes.as_ref().ok_or_else(|| fatal("SaveElementWSolution()", "W Potential variable not found"))?;
+    let mut perm = vec![NO_DOF; dg.count];
+    let mut k = 0u32;
+    for (l, r, _) in elmer_solver::dg_edges(ctx.mesh)? {
+        for p in std::iter::once(l).chain(r).filter(|p| active[p.0 as usize]) {
+            for &d in &dg.index[p.0 as usize] {
+                if perm[d as usize] == NO_DOF {
+                    perm[d as usize] = k;
+                    k += 1;
+                }
+            }
+        }
+    }
+    let v = ctx.sim.vars.by_id_mut(pot);
+    let old = v.perm.as_ref().ok_or_else(|| fatal("SaveElementWSolution()", "W Potential without a permutation"))?;
+    if old.len() != perm.len() || old.iter().filter(|&&s| s != NO_DOF).count() != k as usize {
+        return Err(unsupported("W Potential over other elements than the solver's"));
+    }
+    if old.iter().zip(&perm).any(|(a, b)| (*a == NO_DOF) != (*b == NO_DOF)) {
+        return Err(unsupported("W Potential over other elements than the solver's"));
+    }
+    if old[..] != perm[..] {
+        let dofs = v.dofs;
+        let mut values = vec![0.0; v.values.len()];
+        for (&a, &b) in old.iter().zip(&perm).filter(|(a, _)| **a != NO_DOF) {
+            let (a, b) = (a as usize * dofs, b as usize * dofs);
+            values[b..b + dofs].copy_from_slice(&v.values[a..a + dofs]);
+        }
+        v.values = values;
+        v.perm = Some(perm.into());
+    }
+    Ok(())
+}
+
 /// `GetWNormsForBodies` (:567-626) and `SaveElementWSolution`
 /// (:426-563) over the active elements.
 fn save_w(ctx: &mut SolverCtx<'_>, varname: &str, elems: &[ElemId], dim: usize) -> Result<(), SolverError> {
@@ -452,6 +501,7 @@ fn save_w(ctx: &mut SolverCtx<'_>, varname: &str, elems: &[ElemId], dim: usize) 
     }
     let wnorm: Vec<f64> = coeff.iter().zip(&volume).map(|(c, v)| if *v != 0.0 { c / v } else { 0.0 }).collect();
     ctx.info("GetWnormsForBodies", "W norm computed in components.", 9);
+    dg_solver_perm(ctx, pot, elems)?;
 
     let mut writes: Vec<(VarId, usize, f64)> = Vec::new();
     {
