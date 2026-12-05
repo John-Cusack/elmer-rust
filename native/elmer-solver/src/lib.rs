@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod anderson;
 pub mod backend;
 mod components;
 mod block_alias;
