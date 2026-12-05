@@ -181,6 +181,11 @@ pub fn solve_steady_ordered(case: &Case, solver_id: usize, order: Option<&[u32]>
     solve_steady_with(case, solver_id, order, &[])
 }
 
+/// The solve of the assembled system `(A, b, x)` in place of
+/// [`solve_linear`]: the caller's `Linear System Block Mode` (BlockSolveExt
+/// from DefaultSolve's SolveSystem), on the system in Elmer's slot order.
+pub type SystemSolve<'a> = &'a dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) -> Result<(), MagnetoError>;
+
 /// [`solve_steady_ordered`] with the material `Magnetization` of each bulk
 /// element at its nodes (`material_mag[e]`, evaluated by the caller where
 /// it depends on fields), used where the body force gives none
@@ -226,6 +231,8 @@ pub struct SteadyInputs<'a> {
     /// constant zero, by the edge's sorted node pair: the integral of the
     /// tangential component from the smaller to the larger global node.
     pub edge_values: Option<&'a std::collections::HashMap<(u32, u32), f64>>,
+    /// The `Linear System Block Mode` solve of the assembled system.
+    pub system_solve: Option<SystemSolve<'a>>,
 }
 
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
@@ -515,7 +522,15 @@ pub fn solve_steady_ext(
     // The initial guess is the variable as it stands: Elmer stores the
     // Dirichlet values in `A % Dvalues` only (DefUtils.F90:6878,
     // BoundaryConditionUtils.F90:163), not in the solution vector.
-    solve_linear(sp, &mut a, &mut rhs, &mut x)?;
+    match inputs.system_solve {
+        Some(f) => {
+            if order.is_none() {
+                return Err(MagnetoError::unsupported("Linear System Block Mode without Elmer's DOF layout"));
+            }
+            f(&a, &rhs, &mut x)?;
+        }
+        None => solve_linear(sp, &mut a, &mut rhs, &mut x)?,
+    }
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);
     }
