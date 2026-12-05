@@ -190,6 +190,7 @@ impl Radiosity {
             .constants()
             .real("Stefan Boltzmann")
             .ok_or_else(|| SolverError::fatal("ListGetConstReal", "Requested property: [Stefan Boltzmann], not found".to_string()))?;
+        sync_imported_temperatures(ctx, &self.surfaces)?;
         let temps = self.surface_temperatures(ctx)?;
         // TabulateEmissivity.
         let n = self.surfaces.len();
@@ -781,6 +782,47 @@ impl Radiosity {
 /// or one per radiator, else `Radiator Power i`) and, with `temps`, the
 /// radiator temperatures likewise, from the first body force with
 /// `Radiator Coordinates`, else the solver section.
+/// In a partitioned run every rank holds the imported surfaces' nodes,
+/// shared with the partition that owns them, which RadiationFactors reads
+/// with the owners' temperatures (the imported nodes carry their owners'
+/// initial condition and solution). The owners' values are written into
+/// this rank's copies of the imported surfaces' nodes: the sum over the
+/// holders of each node's owned copy, the others zero. Collective.
+fn sync_imported_temperatures(ctx: &mut SolverCtx<'_>, surfaces: &[ElemId]) -> Result<(), SolverError> {
+    let Some(owned) = ctx.node_owned().map(<[bool]>::to_vec) else { return Ok(()) };
+    let imported: Vec<ElemId> = ctx.foreign_boundary_elements().filter(|e| surfaces.contains(e)).collect();
+    let f = ctx.primary().expect("heat solver has a variable");
+    if f.dofs != 1 {
+        return Err(unsupported("the radiosity model of a partitioned run with more than one dof per node"));
+    }
+    let slot = |n: usize| -> Option<usize> {
+        match f.perm {
+            Some(p) => (p[n] != NO_DOF).then(|| p[n] as usize),
+            None => Some(n),
+        }
+    };
+    let mut v = vec![0.0; owned.len()];
+    for (n, x) in v.iter_mut().enumerate() {
+        if owned[n] {
+            if let Some(k) = slot(n) {
+                *x = f.values[k];
+            }
+        }
+    }
+    let mut nodes: Vec<u32> = imported.iter().flat_map(|&e| ctx.mesh.element(e).nodes.iter().copied()).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let slots: Vec<(usize, Option<usize>)> = nodes.iter().map(|&n| (n as usize, slot(n as usize))).collect();
+    ctx.nodes_sum(&mut v)?;
+    let f = ctx.primary_mut().expect("heat solver has a variable");
+    for (n, k) in slots {
+        if let (Some(k), false) = (k, owned[n]) {
+            f.values[k] = v[n];
+        }
+    }
+    Ok(())
+}
+
 fn check_for_radiators(ctx: &SolverCtx<'_>, temps: bool) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
     let list = ctx
         .sim
