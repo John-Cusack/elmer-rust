@@ -3566,7 +3566,31 @@ pub(crate) fn solve_linear(
         // block branch for an even `ndeg` above 2, which is not ported.
         let block_crs = p.logical("linear system block crs") != Some(false);
         let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
-        let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true);
+        // `Linear System Preconditioning = multigrid` with `MG Method = p`:
+        // MultigridPrec over the scaled interleaved system (`GlobalMatrix`).
+        let pmg = crate::amg::wants_preconditioner(p)? == Some(crate::amg::MgPrec::PElement)
+            && p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "iterative");
+        let r = if pmg {
+            if prec_c.is_some() {
+                return Err(SolverError::Unsupported("p-multigrid with a preconditioning matrix".into()));
+            }
+            let degrees = block
+                .p_degrees
+                .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
+            let ar = crate::linsys::to_interleaved(&ac);
+            let q = crate::pmg::lowest_params(p);
+            let q_dm = crate::linsys::serial_direct_default(&q, comm);
+            let q = q_dm.as_ref().unwrap_or(&q);
+            let direct = match linear.select_for(q, &ar, log)? {
+                LinearSolverChoice::Direct(d) => d,
+                _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
+            };
+            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, direct)?;
+            let op = crate::matvec::ElmerComplexMatvec(&ac);
+            crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
+        } else {
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true)
+        };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
         }
@@ -3695,8 +3719,7 @@ pub(crate) fn solve_linear(
                     _ if pmg_prec => {
                         // The lowest level's direct solver (`mglowest:`
                         // namespace, the section's direct method).
-                        let mut q = p.clone();
-                        q.insert("Linear System Solver", elmer_core::Value::Str("direct".into()));
+                        let q = crate::pmg::lowest_params(p);
                         let q_dm = crate::linsys::serial_direct_default(&q, comm);
                         let q = q_dm.as_ref().unwrap_or(&q);
                         let degrees = block
