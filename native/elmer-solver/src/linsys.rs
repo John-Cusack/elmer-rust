@@ -239,6 +239,26 @@ pub fn precond_reuse(p: &ParamMap) -> bool {
         || p.logical("linear system refactorize") == Some(false)
 }
 
+/// IterSolve.F90:1108-1118 for a real iterative solve: the ILU kept from
+/// the matrix's first solve (`No Precondition Recompute`, or `Linear System
+/// Refactorize = False` with no `Linear System Precondition Recompute`
+/// above 1) with an `ilu[n]` or `ilut` preconditioner, which is all
+/// `A % ILUValues` holds. Not for complex, direct, block or multigrid
+/// solves, nor `Linear System ILU Factor`.
+pub fn keeps_ilu(p: &ParamMap) -> bool {
+    let kept = p.logical("no precondition recompute") == Some(true)
+        || (p.logical("linear system refactorize") == Some(false)
+            && p.integer("linear system precondition recompute").is_none_or(|n| n <= 1));
+    let iterative = p.string("linear system solver").is_some_and(|s| normalize_key(s) == "iterative");
+    let pc = normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
+    let ilu = pc == "ilut" || (pc.starts_with("ilu") && pc[3..].chars().all(|c| c.is_ascii_digit()));
+    kept && iterative
+        && ilu
+        && p.logical("linear system complex") != Some(true)
+        && p.real("linear system ilu factor").is_none_or(|f| f <= f64::EPSILON)
+        && p.string("linear system iterative method").is_none_or(|m| normalize_key(m) != "mprgp")
+}
+
 /// `p` without the [`precond_reuse`] keywords: for the first solve of a
 /// matrix, whose preconditioner is computed whatever they say.
 pub fn without_precond_reuse(p: &ParamMap) -> ParamMap {

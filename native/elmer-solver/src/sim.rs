@@ -190,6 +190,10 @@ pub struct SolverSlot {
     pub times_visited: usize,
     /// Linear solves of the solver's matrix so far (`Matrix % SolveCount`).
     pub(crate) linear_solves: usize,
+    /// `A % ILUValues` kept by `Linear System Refactorize = False` or `No
+    /// Precondition Recompute` (IterSolve.F90:1108-1118): the ILU of the
+    /// matrix's first iterative solve, for all its later ones.
+    pub(crate) kept_ilu: crate::solver::PrecondCache,
     /// `NonlinearAcceleration`'s SAVEd history ([`crate::anderson`]).
     pub(crate) anderson: Option<crate::anderson::Anderson>,
     /// `Solver % dt`: the step size of the current visit (`Timestep Scale`
@@ -277,6 +281,7 @@ impl SolverSlot {
             adams: Default::default(),
             times_visited: 0,
             linear_solves: 0,
+            kept_ilu: Default::default(),
             anderson: None,
             dt: 0.0,
             state: SolverState::default(),
