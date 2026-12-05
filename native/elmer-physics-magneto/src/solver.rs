@@ -106,7 +106,8 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
         }
         return;
     }
-    let e = if harmonic || static_cond { "n:1 e:1" } else { "n:0 e:1" };
+    // `b_Gauge` alone or with `b_StaticCond` also gives `n:1 e:1`.
+    let e = if harmonic || static_cond || on("use lagrange gauge") { "n:1 e:1" } else { "n:0 e:1" };
     params.insert("Element", Value::Str(e.into()));
 }
 
@@ -133,7 +134,7 @@ impl From<MagnetoError> for SolverError {
 /// V, then its edges) against `GetElementDOFs` of the framework layout.
 fn elmer_order(case: &Case, id: usize, harmonic: bool, d: &dyn elmer_solver::SolverDofs) -> Result<Vec<u32>, SolverError> {
     let sp = case.solver(id).ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "no solver section"))?;
-    let with_v = harmonic || crate::steady::static_conductivity(case, sp);
+    let with_v = harmonic || crate::steady::scalar_potential(case, sp);
     let lay = crate::layout::AvLayout::build(case, id, with_v)?;
     let refuse = |what: &str| SolverError::Unsupported(format!("WhitneyAVSolver: Elmer's DOF layout {what}"));
     if d.perm().n_slots != lay.n() {
@@ -255,7 +256,7 @@ impl Solver for WhitneyAv {
         if self.harmonic {
             let s = crate::harmonic::solve_harmonic_ordered(&case, id, order.as_deref())?;
             let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
-            store_solution(ctx, true, order.as_deref(), v, &s.node_slot, s.n_nodal, s.n_edges, 2)?;
+            store_solution(ctx, true, order.as_deref(), v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
             ctx.nonlinear_change()?;
             return Ok(());
         }
@@ -270,12 +271,14 @@ impl Solver for WhitneyAv {
                 }
             }
         }
-        if ctx.sim.model.materials.iter().any(crate::reluct::has_function) {
+        if ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some()) {
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
-        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, ..Default::default() };
+        let ev = edge_dirichlet_values(ctx)?;
+        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, edge_values: ev.as_ref(), ..Default::default() };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
-        store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, s.n_nodal, s.n_edges, 1)?;
+        let off = output_off(&case, id);
+        store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, jperm, jvalues)?;
         }
@@ -284,10 +287,60 @@ impl Solver for WhitneyAv {
     }
 }
 
+/// Edge DOF values by sorted node pair.
+type EdgeValues = std::collections::HashMap<(u32, u32), f64>;
+
+/// The `<var> {e}` Dirichlet values that are not a constant zero
+/// (`DefaultDirichletBCs` -> `VectorElementEdgeDOFs`, DefUtils.F90:6856,
+/// 7154), for each edge of a boundary face carrying one, by its sorted node
+/// pair: the lowest-order integral, taken from the smaller to the larger
+/// node, which is the sign `VectorElementEdgeDOFs` ends with. `None`
+/// without any.
+fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, SolverError> {
+    let var = elmer_core::normalize_key(ctx.variable_name().unwrap_or("AV"));
+    let var = var.split_whitespace().next().unwrap_or("av").to_string();
+    let prefix = format!("{var} {{e}}");
+    let zero = |bc: &ParamMap| {
+        bc.0.iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .all(|(_, v)| matches!(v, Value::Real { rows: 1, cols: 1, data } if data[0] == 0.0))
+    };
+    if ctx.sim.model.boundary_conditions.iter().all(zero) {
+        return Ok(None);
+    }
+    let mut map = std::collections::HashMap::new();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        if !bc.0.keys().any(|k| k.starts_with(&prefix)) || zero(bc) {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        if el.etype.0 / 100 != 3 {
+            continue;
+        }
+        for &[i, j] in crate::topology::edge_map(3) {
+            let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
+            let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
+            map.insert((lo, hi), v);
+        }
+    }
+    Ok(Some(map))
+}
+
+/// `WhitneyAVSolver_Init0` (WhitneyAVSolver.F90:163): steady without
+/// `Static Conductivity` (or the Lagrange gauge), `Variable Output = False`
+/// unless the sif gives it (`ListAddNewLogical`).
+fn output_off(case: &Case, id: usize) -> bool {
+    case.solver(id).is_some_and(|sp| {
+        sp.get("variable output").is_none() && !crate::steady::static_conductivity(case, sp) && sp.logical("use lagrange gauge") != Some(true)
+    })
+}
+
 /// The solved values into the solver's variable: Elmer's slot order with
 /// the framework layout (`order`), else the `AvLayout` order with its own
-/// perm; then `Norm Permutation` (steady) and `Variable Output = False`
-/// without the scalar potential.
+/// perm; then `Norm Permutation` (steady) and, with `nodal.1`, `Variable
+/// Output = False` ([`output_off`]). `nodal.0` is the nodal DOF count.
 #[allow(clippy::too_many_arguments)]
 fn store_solution(
     ctx: &mut SolverCtx<'_>,
@@ -295,7 +348,7 @@ fn store_solution(
     order: Option<&[u32]>,
     values: Vec<f64>,
     node_slot: &[u32],
-    n_nodal: usize,
+    (n_nodal, off): (usize, bool),
     n_edges: usize,
     dofs: usize,
 ) -> Result<(), SolverError> {
@@ -343,9 +396,7 @@ fn store_solution(
     }
     var.values = values;
     var.values_changed = true;
-    if !harmonic && n_nodal == 0 {
-        // WhitneyAVSolver_Init0: `Variable Output = False` without the
-        // scalar potential in steady state.
+    if !harmonic && off {
         var.output = false;
     }
     let slot = &mut ctx.sim.slots[ix];
@@ -403,10 +454,11 @@ fn solve_nonlinear(
         }
     }
     let n = {
-        let with_v = crate::steady::static_conductivity(case, &sp);
+        let with_v = crate::steady::scalar_potential(case, &sp);
         crate::layout::AvLayout::build(case, id, with_v)?.n()
     };
     let mut prev = layout_values(ctx, order, n);
+    let ev = edge_dirichlet_values(ctx)?;
     let mut fixpot: Option<(Vec<u32>, Vec<f64>)> = None;
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
@@ -425,6 +477,7 @@ fn solve_nonlinear(
                 Ok(crate::reluct::function_at(view, m, el, basis, t, b, CALLER)?)
             };
             let inputs = crate::steady::SteadyInputs {
+                edge_values: ev.as_ref(),
                 material_mag: mag,
                 current_density: current,
                 relfun: Some(&relfun),
@@ -436,7 +489,8 @@ fn solve_nonlinear(
         };
         // What the reluctivity functions wrote into variables.
         ctx.apply_assignments()?;
-        store_solution(ctx, false, order, s.values.clone(), &s.node_slot, s.n_nodal, s.n_edges, 1)?;
+        let off = output_off(case, id);
+        store_solution(ctx, false, order, s.values.clone(), &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, jperm.clone(), jvalues.clone())?;
             fixpot = Some((jperm, jvalues));

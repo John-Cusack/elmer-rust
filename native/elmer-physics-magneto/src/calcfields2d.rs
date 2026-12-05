@@ -442,9 +442,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         return Err(unsupported("'Calculate Elemental Mode'"));
     }
     let m = &ctx.sim.model;
-    if m.body_forces.iter().any(|b| has_prefix(b, "angular velocity") || has_prefix(b, "lorentz velocity")) {
-        return Err(unsupported("velocity body forces"));
-    }
+    // `LorentzConductivity` (CalcFields.F90:790).
+    let lorentz = m.body_forces.iter().any(|b| has_prefix(b, "angular velocity") || has_prefix(b, "lorentz velocity"));
     // Coils are ported for a transient nodal 2D target only (below).
     let has_coils = m.components.iter().any(|c| c.get("coil type").is_some());
     if has_coils && !(transient && !t.hcurl) {
@@ -544,9 +543,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let mfd = field("magnetic flux density", fdim * vdofs);
     let mfs = field("magnetic field strength", fdim * vdofs);
     let vp = field("magnetic vector potential", 3 * vdofs);
-    // `Electric Field` is exported for a transient or harmonic target
-    // (CalcFields.F90:356, 849).
-    let ef = if real && !transient {
+    // `Electric Field` is exported for a transient or harmonic target, or
+    // with a moving conductor (CalcFields.F90:356, 849).
+    let ef = if real && !transient && !lorentz {
         Field { nodal: None, elem: None, m: 3 }
     } else {
         field("electric field", 3 * vdofs)
@@ -656,7 +655,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             Some(EdgeTarget::Piola(degree))
         } else {
             let case = crate::Case::from_view(ctx.mesh, &ctx.sim.model);
-            let with_v = vdofs == 2 || crate::steady::static_conductivity(&case, &psp);
+            let with_v = vdofs == 2 || crate::steady::scalar_potential(&case, &psp);
             let lay = crate::layout::AvLayout::build(&case, t.index, with_v)?;
             if ctx.sim.vars.by_id(pvar).values.len() != vdofs * lay.n() {
                 return Err(SolverError::fatal(CALLER, "the potential has not been solved on the edge layout yet"));
@@ -675,6 +674,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let mut power = 0.0;
     let mut energy = [0.0f64; 3];
     let mut energy_known = true;
+    let mut hb_integ_problem = false;
     let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
     let mut omega = 0.0;
     let mut status = MetricStatus::default();
@@ -748,12 +748,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         // nodes or a constant scalar (`Nu = diag(R_ip)`), CalcFields.F90:
         // 1331-1349.
         let has_function = material.as_ref().is_some_and(crate::reluct::has_function);
-        let tensor = match (&material, has_function) {
+        // `HasHBCurve` (CalcFields.F90:1124), as WhitneyAVSolver_Init left it.
+        let hbc = match &material {
+            Some(mt) if !has_function => crate::material::hb_curve(mt)?,
+            _ => None,
+        };
+        if hbc.is_some() && edge.is_none() {
+            return Err(unsupported("an H-B Curve with a nodal potential"));
+        }
+        let tensor = match (&material, has_function || hbc.is_some()) {
             (Some(mt), false) => crate::reluct::nodal_tensor(ctx, mt, e, CALLER)?,
             _ => None,
         };
         let nu = match (&material, mfs.any()) {
-            _ if has_function || tensor.is_some() => Some(0.0),
+            _ if has_function || hbc.is_some() || tensor.is_some() => Some(0.0),
             (Some(mt), true) => Some(crate::material::reluctivity(mt, ctx.constants())?),
             (None, true) => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
             // Only the field energy needs it: without one the energy is
@@ -810,16 +818,50 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         } else {
             None
         };
+        if lorentz && !matches!(edge, Some(EdgeTarget::Whitney(..))) {
+            return Err(unsupported("velocity body forces without the lowest-order edge basis"));
+        }
         let (ips, np) = match &edge {
             None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
-            Some(EdgeTarget::Whitney(case, lay)) => edge_points(ctx, pvar, vdofs, case, lay, e, omega, &mut status)?,
+            Some(EdgeTarget::Whitney(case, lay)) => {
+                // HasAngularVelocity / HasLorenzVelocity (CalcFields.F90:1351-1357).
+                let mut motion = crate::local::Motion::default();
+                if let Some(bf) = &body_force {
+                    if has_prefix(bf, "angular velocity") {
+                        motion.omega = Some(vector_at_nodes(ctx, bf, "angular velocity", e, n)?);
+                    }
+                    if has_prefix(bf, "lorentz velocity") {
+                        motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
+                    }
+                }
+                edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, &mut status)?
+            }
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
         };
         for (j, ip) in ips.iter().enumerate() {
             let (s, basis, b, ev, vp_ip) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp);
             // Nu(1:3,1:3): the function at B (`DummyVals = B(1,:)`, point
             // j), the interpolated tensor, or diag(R_ip).
-            let nu_t: [[f64; 3]; 3] = if has_function {
+            // HasHBCurve (CalcFields.F90:1697-1716): `R_ip = H(babs)/babs`
+            // and `w_dens` the integral of the curve up to `babs`.
+            let mut hb_w = None;
+            let nu_t: [[f64; 3]; 3] = if let Some(c) = &hbc {
+                let mut ss = 0.0;
+                for k in 0..3 {
+                    ss += if real { b[0][k] * b[0][k] } else { b[0][k] * b[0][k] + b[1][k] * b[1][k] };
+                }
+                let babs = ss.sqrt().max(1.0e-8);
+                let r_ip = c.h(babs) / babs;
+                hb_w = Some(c.energy(babs).unwrap_or_else(|| {
+                    hb_integ_problem = true;
+                    0.0
+                }));
+                let mut d = [[0.0; 3]; 3];
+                for (k, dk) in d.iter_mut().enumerate() {
+                    dk[k] = r_ip;
+                }
+                d
+            } else if has_function {
                 let mt = material.as_ref().expect("a material with the function");
                 crate::reluct::function_at(ctx, mt, e, basis, j + 1, &b[0], CALLER)?
             } else if let Some(tn) = &tensor {
@@ -880,7 +922,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                 }
                 energy[0] += s * 0.5 * pr_ip.abs() * e2;
-                let w_dens = if real {
+                let w_dens = if let Some(w) = hb_w {
+                    w
+                } else if real {
                     let mut t = 0.0;
                     for k in 0..3 {
                         t += b[0][k] * nub(&b[0], k);
@@ -1099,6 +1143,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     } else {
         None
     };
+    if hb_integ_problem {
+        ctx.warn(CALLER, "Could not integrate over H-B curve for magnetic energy!");
+    }
     ctx.info(CALLER, &format!("Eddy current power: {}", elmer_solver::fortran_fmt::es(power, 15, 6)), 4);
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Eddy current power", power);
     if let Some(sp) = surf_power {
@@ -1555,6 +1602,7 @@ fn edge_points(
     lay: &crate::layout::AvLayout,
     e: ElemId,
     omega: f64,
+    motion: &crate::local::Motion,
     status: &mut MetricStatus,
 ) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = &case.mesh.bulk[e.0 as usize];
@@ -1630,9 +1678,32 @@ fn edge_points(
                 ef[0][c] = -g[c];
             }
         }
+        // `E = E + CrossProduct(rot_velo, B)` (CalcFields.F90:1576-1584).
+        if motion.omega.is_some() || motion.lorentz.is_some() {
+            let v = motion.velocity(&pt.basis[..n], &xyz);
+            for k in 0..vdofs {
+                let c = crate::local::cross(&v, &b[k]);
+                for (x, cx) in ef[k].iter_mut().zip(c) {
+                    *x += cx;
+                }
+            }
+        }
         out.push(Ip { s, basis: pt.basis[..n].to_vec(), db: pt.dbasis[..n].to_vec(), b, e: ef, vp });
     }
     Ok((out, np))
+}
+
+/// `GetRealVector(List, x(1:3,1:n), name)`: components `name 1..3` at the
+/// nodes, zero where absent.
+fn vector_at_nodes(ctx: &SolverCtx<'_>, p: &ParamMap, name: &str, e: ElemId, n: usize) -> Result<[Vec<f64>; 3], SolverError> {
+    if p.get(name).is_some() {
+        return Err(unsupported(format!("'{name}' given as an array")));
+    }
+    Ok([
+        scalar_at_nodes(ctx, p, &format!("{name} 1"), e, n)?,
+        scalar_at_nodes(ctx, p, &format!("{name} 2"), e, n)?,
+        scalar_at_nodes(ctx, p, &format!("{name} 3"), e, n)?,
+    ])
 }
 
 /// `GaussPointsPBrick(3,3,3)`: the 3-point Gauss rule in each direction,
