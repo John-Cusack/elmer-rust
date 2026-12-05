@@ -53,7 +53,8 @@ fn operators_that_are_not_implemented_are_refused_by_name() {
 fn keywords_that_are_not_implemented_are_refused_by_name() {
     for (key, value) in [
         ("Polyline Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0] }),
-        ("Exact Coordinates", yes()),
+        ("Save Coordinate Elements", Value::Integer(vec![1])),
+        ("Save Coordinate Indexes", Value::Integer(vec![1])),
         ("Simulation Timing", yes()),
         ("Json Format", yes()),
         ("Filename Numbering", yes()),

@@ -1046,18 +1046,40 @@ impl Solver for HeatSolver {
         // bandwidth optimisation sees their couplings.
         // With the radiosity model RadiationFactors waits for the first
         // nonlinear iteration and adds no couplings.
-        if ctx.params().logical("Legacy Assembly") != Some(true)
-            && self.diffuse.is_none()
-            && !crate::radiosity::model_flags(ctx.params()).0
-        {
-            let axisym = axisymmetric(ctx)?;
-            let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
-            let dg = DiffuseGray::setup(ctx, &bnd, axisym)?;
-            if let Some(dg) = &dg {
-                let extra = dg.couplings(ctx.mesh);
+        if ctx.params().logical("Legacy Assembly") != Some(true) && self.diffuse.is_none() {
+            let radiosity = crate::radiosity::model_flags(ctx.params()).0;
+            let mut extra = Vec::new();
+            if !radiosity {
+                let axisym = axisymmetric(ctx)?;
+                let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
+                let dg = DiffuseGray::setup(ctx, &bnd, axisym)?;
+                if let Some(dg) = &dg {
+                    extra = dg.couplings(ctx.mesh);
+                }
+                self.diffuse = Some(dg);
+            }
+            // InitialPermutation's radiation branch (Lists.F90, `Radiation
+            // Solver`) numbers the nodes of every RadiationCheck element
+            // that no active element has: a partitioned run's imported
+            // `Radiator BC` surfaces, and with the radiosity model (no
+            // couplings yet) its imported diffuse gray ones, in element order.
+            let mut more: Vec<ElemId> = ctx
+                .boundary_elements()
+                .chain(ctx.foreign_boundary_elements())
+                .filter(|&e| {
+                    let dg = crate::radiation::is_diffuse_gray(ctx, e);
+                    (is_radiator_bc(ctx, e) && !dg) || (radiosity && dg)
+                })
+                .collect();
+            more.sort_unstable_by_key(|e| e.0);
+            for e in more {
+                for &n in ctx.mesh.element(e).nodes {
+                    extra.push((n, Vec::new()));
+                }
+            }
+            if !extra.is_empty() {
                 ctx.reorder_perm(&extra)?;
             }
-            self.diffuse = Some(dg);
         }
         Ok(())
     }

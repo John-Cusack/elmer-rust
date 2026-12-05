@@ -10,7 +10,9 @@
 
 use std::path::PathBuf;
 
-use elmer_core::{normalize_key, FieldKind, ParamMap, Params, Value};
+use elmer_core::{normalize_key, ElemId, FieldKind, ParamMap, Params, Value};
+use elmer_interp::geom::{point_in_element, PointTol};
+use elmer_interp::shape::Shape;
 use elmer_saveio::fortran::{fortran_es_e, fortran_i};
 use elmer_saveio::savedata::{append_text, scalar_column_name, NamesMeta, ScalarScope, ScalarsWriter};
 use elmer_solver::fortran_fmt::g;
@@ -61,6 +63,20 @@ fn oper_to_par_oper(oper: &str) -> &'static str {
 /// the ranks, the rest are left as each rank has them. `None`: the
 /// operator is not one of them (`bounding box` reduces each extent with
 /// its own min or max).
+/// Whether `name` is a solver's own variable with a matrix (its primary
+/// variable or `<primary> Loads`): `Var % Solver % Matrix`, whose
+/// `ParallelInfo` BoundaryStatistics asks for each node's owner.
+fn solver_variable(ctx: &SolverCtx<'_>, name: &str) -> bool {
+    let name = normalize_key(name);
+    ctx.sim.slots.iter().any(|s| {
+        s.system.is_some()
+            && s.variable.is_some_and(|id| {
+                let v = &ctx.sim.vars.by_id(id).name;
+                *v == name || format!("{v} loads") == name
+            })
+    })
+}
+
 fn count_par_oper(oper: &str) -> Option<&'static str> {
     match oper {
         "nodes" | "elements" | "dofs" | "nans" | "partition checksum" | "partition neighbours checksum" => Some("sum"),
@@ -153,6 +169,8 @@ pub struct SaveScalars {
     meta: fn() -> NamesMeta,
     writer: Option<ScalarsWriter>,
     closest: Option<Vec<usize>>,
+    /// `Save Coordinate Elements` of exact coordinates (`ClosestIndex`).
+    closest_elements: Option<Vec<Option<ElemId>>>,
 }
 
 impl SaveScalars {
@@ -163,6 +181,7 @@ impl SaveScalars {
             meta,
             writer: None,
             closest: None,
+            closest_elements: None,
         }
     }
 
@@ -235,8 +254,12 @@ impl Solver for SaveScalars {
                     "SaveScalars: per-partition files in parallel (without Parallel Reduce)".into(),
                 ));
             }
-            if !self.plan.save_points.is_empty() || !self.plan.save_coordinates.is_empty() {
-                return Err(SolverError::Unsupported("SaveScalars: Save Points / Save Coordinates in parallel".into()));
+            // With `Parallel Reduce` the save coordinates are exact ones
+            // (SaveScalars.F90:347).
+            if !self.plan.save_points.is_empty() || (!reduce && !self.plan.save_coordinates.is_empty()) {
+                return Err(SolverError::Unsupported(
+                    "SaveScalars: Save Points, or Save Coordinates without Parallel Reduce, in parallel".into(),
+                ));
             }
         }
         let write_core = ctx.comm.rank() == 0;
@@ -429,6 +452,14 @@ impl SaveScalars {
                 .filter(|&m| m == "none" || ctx.sim.halo_elements().is_none() || op.oper.starts_with("partition "));
             if let (true, Some(map)) = (list.reduce, count_oper) {
                 list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
+            } else if list.reduce
+                && op.kind == OperKind::BoundaryStatistic
+                && matches!(op.oper.as_str(), "boundary sum" | "boundary dofs")
+                && solver_variable(ctx, &variable)
+            {
+                // `OperToParOperMap`: the sums over the ranks; each rank
+                // counts the nodes it owns (BoundaryStatistics).
+                list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| "sum".to_string(), normalize_key));
             } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
             }
@@ -532,6 +563,7 @@ impl SaveScalars {
                     }
                     let name = scalar_column_name(&op.oper, &variable, &ScalarScope::BcMask(mask_name.clone()));
                     list.add(&plan, ctx, &name, val, false)?;
+                    list.par_oper = None;
                 }
                 OperKind::BoundaryIntegral => {
                     let active: Vec<bool> = ctx
@@ -751,6 +783,10 @@ impl SaveScalars {
         if plan.save_points.is_empty() && plan.save_coordinates.is_empty() {
             return Ok(());
         }
+        let exact = plan.exact_coordinates || list.reduce;
+        if exact && list.reduce && !plan.exact_coordinates {
+            ctx.warn(CALLER, "Only Exact Save Coordinates works in parallel, enforcing...");
+        }
         let mut nodes: Vec<usize> = Vec::new();
         for &l in &plan.save_points {
             if l < 0 || l as usize > ctx.mesh.n_nodes() {
@@ -758,7 +794,7 @@ impl SaveScalars {
             }
             nodes.push(l as usize);
         }
-        if self.closest.is_none() {
+        if self.closest.is_none() && !exact {
             let mesh = ctx.mesh;
             let found = plan
                 .save_coordinates
@@ -825,11 +861,112 @@ impl SaveScalars {
                 }
             }
         }
-        ctx.info(
-            CALLER,
-            &format!("Tabulated all field values at {} points", plan.save_points.len() + plan.save_coordinates.len()),
-            3,
-        );
+        let n_coords = if exact { 0 } else { plan.save_coordinates.len() };
+        if plan.save_points.len() + n_coords > 0 {
+            ctx.info(CALLER, &format!("Tabulated all field values at {} points", plan.save_points.len() + n_coords), 3);
+        }
+        if exact {
+            self.exact_values(ctx, list, plan)?;
+        }
+        Ok(())
+    }
+
+    /// The values at `Exact Coordinates` (SaveScalars.F90:1106): every
+    /// output nodal variable of one dof, the mesh coordinates first,
+    /// interpolated in the element holding the point and named by its
+    /// global index. In parallel the ranks without the element give
+    /// `-HUGE`, and the element index and the values take their maximum.
+    fn exact_values(&mut self, ctx: &mut SolverCtx<'_>, list: &mut SaveList, plan: &ScalarPlan) -> Result<(), SolverError> {
+        if self.closest_elements.is_none() {
+            ctx.info(CALLER, "Searching for elements containing save coordinates", 8);
+            let found = plan
+                .save_coordinates
+                .iter()
+                .map(|&c| closest_element_in_mesh(ctx, c))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.closest_elements = Some(found);
+        }
+        let elements = self.closest_elements.clone().unwrap_or_default();
+        let mut vars: Vec<VarId> = Vec::new();
+        for (id, v) in ctx.sim.vars.iter() {
+            if !v.output || v.kind == FieldKind::Global || v.values.len() == v.dofs {
+                continue;
+            }
+            if v.kind != FieldKind::Nodal {
+                return Err(SolverError::Unsupported(format!(
+                    "SaveScalars: exact coordinate values of {:?} variable '{}'",
+                    v.kind, v.name
+                )));
+            }
+            if v.dofs > 1 {
+                return Err(SolverError::Unsupported(format!(
+                    "SaveScalars: exact coordinate values with the vector variable '{}'",
+                    v.name
+                )));
+            }
+            vars.push(id);
+        }
+        list.par_oper = Some("max".to_string());
+        for (k, &c) in plan.save_coordinates.iter().enumerate() {
+            let l = elements[k];
+            let mut lpar = [l.map_or(0.0, |e| ctx.element_gid(e) as f64)];
+            if list.reduce {
+                ctx.comm.max_f64(&mut lpar);
+            }
+            if lpar[0] == 0.0 {
+                continue;
+            }
+            let lpar = lpar[0] as u64;
+            // PointInElement( GlobalEps = 1, LocalEps = 0.1 ) for the
+            // local coordinates, then ElementInfo's basis.
+            let at = match l {
+                Some(e) => {
+                    let el = ctx.mesh.element(e);
+                    let shape = Shape::get(el.etype.0).ok_or_else(|| {
+                        SolverError::Unsupported(format!("SaveScalars: save coordinates in element type {}", el.etype.0))
+                    })?;
+                    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+                    let tol = PointTol { global: Some(1.0), local: Some(0.1), ..PointTol::default() };
+                    let probe = point_in_element(shape, &xyz, c, tol, false, ctx.mesh.dim());
+                    let mut basis = vec![0.0; xyz.len()];
+                    shape.basis(probe.uvw, &mut basis);
+                    Some((el.nodes.to_vec(), xyz, basis))
+                }
+                None => None,
+            };
+            let mut entries: Vec<(String, f64)> = Vec::new();
+            for d in 0..3 {
+                let val = at.as_ref().map_or(-f64::MAX, |(_, xyz, basis)| {
+                    let mut acc = 0.0;
+                    for (b, x) in basis.iter().zip(xyz) {
+                        acc += b * x[d];
+                    }
+                    acc
+                });
+                entries.push((format!("coordinate {}", d + 1), val));
+            }
+            for &id in &vars {
+                let v = ctx.sim.vars.by_id(id);
+                let val = at.as_ref().map_or(-f64::MAX, |(nodes, _, basis)| {
+                    let slots: Vec<Option<usize>> = nodes.iter().map(|&n| v.slot(n)).collect();
+                    if slots.iter().all(Option::is_some) {
+                        let mut acc = 0.0;
+                        for (b, s) in basis.iter().zip(&slots) {
+                            acc += b * v.values[s.expect("all present")];
+                        }
+                        acc
+                    } else {
+                        0.0
+                    }
+                });
+                entries.push((v.name.clone(), val));
+            }
+            for (name, val) in entries {
+                list.add(plan, ctx, &format!("value: {name} in element {lpar}"), val, false)?;
+            }
+        }
+        list.par_oper = None;
+        ctx.info(CALLER, &format!("Tabulated points within {} elements", plan.save_coordinates.len()), 3);
         Ok(())
     }
 
@@ -1032,4 +1169,52 @@ pub(crate) fn split_output_path(
     let display = format!("{dir}/{file}");
     let path = PathBuf::from(&display);
     Ok((display, path))
+}
+
+/// `ClosestElementInMesh` (MeshBasics.F90:6871): the first bulk element
+/// holding `c`, else the one closest in local coordinates when it passes
+/// a looser test; `None` on a rank where it is elsewhere. Collective.
+fn closest_element_in_mesh(ctx: &SolverCtx<'_>, c: [f64; 3]) -> Result<Option<ElemId>, SolverError> {
+    let dim = ctx.mesh.dim();
+    let probe = |e: ElemId, tol: PointTol| -> Result<elmer_interp::geom::Probe, SolverError> {
+        let el = ctx.mesh.element(e);
+        let shape = Shape::get(el.etype.0)
+            .ok_or_else(|| SolverError::Unsupported(format!("SaveScalars: save coordinates in element type {}", el.etype.0)))?;
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+        Ok(point_in_element(shape, &xyz, c, tol, false, dim))
+    };
+    let mut min_dist = f64::MAX;
+    let mut l = None;
+    let mut hit = false;
+    for e in (0..ctx.mesh.n_bulk() as u32).map(ElemId) {
+        let p = probe(e, PointTol::default())?;
+        if p.distance < min_dist {
+            min_dist = p.distance;
+            l = Some(e);
+        }
+        if p.inside {
+            hit = true;
+            break;
+        }
+    }
+    let mut hits = [if hit { 1.0 } else { 0.0 }];
+    ctx.comm.sum_f64(&mut hits);
+    if hits[0] < 0.5 {
+        let mut cands = [if l.is_some() { 1.0 } else { 0.0 }];
+        ctx.comm.sum_f64(&mut cands);
+        if let Some(e) = l {
+            let tol = if cands[0] > 1.5 {
+                PointTol { global: Some(1.0e-3), local: Some(1.0e-4), ..PointTol::default() }
+            } else {
+                PointTol { global: Some(1.0), local: Some(0.1), ..PointTol::default() }
+            };
+            hit = probe(e, tol)?.inside;
+        }
+        let mut hits = [if hit { 1.0 } else { 0.0 }];
+        ctx.comm.sum_f64(&mut hits);
+        if hits[0] < 0.5 {
+            ctx.warn("ClosestElementInMesh", &format!("Coordinate not found in any of the elements! {c:?}"));
+        }
+    }
+    Ok(if hit { l } else { None })
 }

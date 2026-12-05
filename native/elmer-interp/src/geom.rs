@@ -24,6 +24,9 @@ pub struct Probe {
     pub inside: bool,
     /// Local coordinates (after the optional Piola remapping).
     pub uvw: [f64; 3],
+    /// `LocalDistance`: the distance from the reference element in local
+    /// coordinates, `HUGE` when the bounding box test fails.
+    pub distance: f64,
 }
 
 /// Solve a 2x2 system as `SolveLinSys2x2`; a singular matrix leaves `x` zero.
@@ -226,6 +229,7 @@ pub fn point_in_element(
     let miss = Probe {
         inside: false,
         uvw: [0.0; 3],
+        distance: f64::MAX,
     };
     if eps1 >= 0.0 {
         for d in 0..3 {
@@ -245,7 +249,8 @@ pub fn point_in_element(
     }
     let mut uvw = global_to_local(shape, nodes, p, coord_dim);
     let family = shape.code() / 100;
-    let inside = local_distance(family, uvw) < eps0 + eps2;
+    let distance = local_distance(family, uvw);
+    let inside = distance < eps0 + eps2;
     if piola {
         let [u, v, w] = uvw;
         match family {
@@ -262,5 +267,25 @@ pub fn point_in_element(
             _ => {}
         }
     }
-    Probe { inside, uvw }
+    Probe { inside, uvw, distance }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LocalDistance`: zero inside, the overshoot of the local
+    /// coordinates outside, `HUGE` when the bounding box rejects the point.
+    #[test]
+    fn local_distance_of_a_probe() {
+        let shape = Shape::get(404).unwrap();
+        let sq = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let p = point_in_element(shape, &sq, [0.5, 0.5, 0.0], PointTol::default(), false, 2);
+        assert!(p.inside && p.distance == 0.0);
+        let tol = PointTol { global: Some(1.0), local: Some(0.1), ..PointTol::default() };
+        let p = point_in_element(shape, &sq, [1.25, 0.5, 0.0], tol, false, 2);
+        assert!(!p.inside && (p.distance - 0.5).abs() < 1e-12);
+        let p = point_in_element(shape, &sq, [3.0, 0.5, 0.0], PointTol::default(), false, 2);
+        assert!(!p.inside && p.distance == f64::MAX);
+    }
 }

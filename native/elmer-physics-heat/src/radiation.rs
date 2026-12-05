@@ -566,9 +566,6 @@ impl DiffuseGray {
         // GetBodyRadiationSurfaceInfo counts a `Radiator BC` boundary among
         // the radiation surfaces too, which the factors here do not.
         let (radiosity, _) = crate::radiosity::model_flags(ctx.params());
-        if radiosity && parallel {
-            return Err(unsupported("the radiosity model in a partitioned run"));
-        }
         if bnd.iter().any(|&e| crate::radiators::is_radiator_bc(ctx, e) && !is_diffuse_gray(ctx, e)) {
             return Err(unsupported(
                 "a Radiator BC boundary without diffuse gray radiation next to diffuse gray radiation",

@@ -15,8 +15,9 @@
 //! `LocalMatrixDiffuseGray` and `CalculateRadiosityFields`.
 //!
 //! Refused: `Accurate Spectral Newton`, `Radiosity Simple Temperature
-//! Dependence`, `Use Full Matrix for Radiation`, a DG solver, a partitioned
-//! run and more than one `Radiation Boundary`.
+//! Dependence`, `Use Full Matrix for Radiation`, a DG solver and more than
+//! one `Radiation Boundary`. A partitioned run solves on rank 0 for all
+//! ranks (`RadiationLinearSolver`'s first active task).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -189,6 +190,7 @@ impl Radiosity {
             .constants()
             .real("Stefan Boltzmann")
             .ok_or_else(|| SolverError::fatal("ListGetConstReal", "Requested property: [Stefan Boltzmann], not found".to_string()))?;
+        sync_imported_temperatures(ctx, &self.surfaces)?;
         let temps = self.surface_temperatures(ctx)?;
         // TabulateEmissivity.
         let n = self.surfaces.len();
@@ -293,10 +295,10 @@ impl Radiosity {
             }
         }
         let mut sol = vec![0.0; n];
-        self.linear_solve(&mut vals, &mut diag, &mut sol, &mut rhs, true)?;
+        self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut sol, &mut rhs, true)?;
         let sol_d = if newton {
             let mut x = vec![0.0; n];
-            self.linear_solve(&mut vals, &mut diag, &mut x, &mut rhs_d, false)?;
+            self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut x, &mut rhs_d, false)?;
             Some(x)
         } else {
             None
@@ -417,7 +419,7 @@ impl Radiosity {
                 }
             }
             totsum += qsum;
-            self.linear_solve(&mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
+            self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
             // ApproxNewton: only the surface's own dependence.
             let w = 4.0 / trad;
             for i in 0..n {
@@ -468,7 +470,7 @@ impl Radiosity {
                         }
                     }
                 }
-                self.linear_solve(&mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
+                self.linear_solve(Some(ctx.comm), &mut vals, &mut diag, &mut tmp, &mut rhs, true)?;
                 for i in 0..n {
                     sol[i] += tmp[i];
                     eff_temp[i] += trad * tmp[i];
@@ -488,8 +490,14 @@ impl Radiosity {
     /// `RadiationLinearSolver` (serial): scale the matrix to a unit
     /// diagonal (`scale`, else reuse the scaled `vals` and the square roots
     /// in `diag`) and the right-hand side to unit norm, solve, unscale.
+    ///
+    /// In a partitioned run every rank holds all the surfaces (the imported
+    /// ones too, in the same global order); Elmer solves on the first
+    /// active task and sends its solution to the others (by global element
+    /// index), which here is rank 0's `x` summed with zeros.
     fn linear_solve(
         &self,
+        comm: Option<&dyn elmer_core::Communicator>,
         vals: &mut [f64],
         diag: &mut [f64],
         x: &mut [f64],
@@ -542,6 +550,12 @@ impl Radiosity {
         for i in 0..n {
             x[i] = x[i] * bscal * diag[i];
         }
+        if let Some(c) = comm.filter(|c| c.size() > 1) {
+            if c.rank() != 0 {
+                x.iter_mut().for_each(|v| *v = 0.0);
+            }
+            c.sum_f64(x);
+        }
         Ok(())
     }
 
@@ -571,7 +585,9 @@ impl Radiosity {
                     return Ok(());
                 }
                 let mut mark = vec![false; ctx.mesh.n_nodes()];
-                let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
+                // The mesh's boundary elements: in a partitioned run with the
+                // imported radiating surfaces (RadiationParallelMeshDistribute).
+                let bnd: Vec<ElemId> = ctx.boundary_elements().chain(ctx.foreign_boundary_elements()).collect();
                 for e in bnd {
                     let Some(bc) = ctx.bc_params(e) else {
                         continue;
@@ -768,6 +784,47 @@ impl Radiosity {
 /// or one per radiator, else `Radiator Power i`) and, with `temps`, the
 /// radiator temperatures likewise, from the first body force with
 /// `Radiator Coordinates`, else the solver section.
+/// In a partitioned run every rank holds the imported surfaces' nodes,
+/// shared with the partition that owns them, which RadiationFactors reads
+/// with the owners' temperatures (the imported nodes carry their owners'
+/// initial condition and solution). The owners' values are written into
+/// this rank's copies of the imported surfaces' nodes: the sum over the
+/// holders of each node's owned copy, the others zero. Collective.
+fn sync_imported_temperatures(ctx: &mut SolverCtx<'_>, surfaces: &[ElemId]) -> Result<(), SolverError> {
+    let Some(owned) = ctx.node_owned().map(<[bool]>::to_vec) else { return Ok(()) };
+    let imported: Vec<ElemId> = ctx.foreign_boundary_elements().filter(|e| surfaces.contains(e)).collect();
+    let f = ctx.primary().expect("heat solver has a variable");
+    if f.dofs != 1 {
+        return Err(unsupported("the radiosity model of a partitioned run with more than one dof per node"));
+    }
+    let slot = |n: usize| -> Option<usize> {
+        match f.perm {
+            Some(p) => (p[n] != NO_DOF).then(|| p[n] as usize),
+            None => Some(n),
+        }
+    };
+    let mut v = vec![0.0; owned.len()];
+    for (n, x) in v.iter_mut().enumerate() {
+        if owned[n] {
+            if let Some(k) = slot(n) {
+                *x = f.values[k];
+            }
+        }
+    }
+    let mut nodes: Vec<u32> = imported.iter().flat_map(|&e| ctx.mesh.element(e).nodes.iter().copied()).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let slots: Vec<(usize, Option<usize>)> = nodes.iter().map(|&n| (n as usize, slot(n as usize))).collect();
+    ctx.nodes_sum(&mut v)?;
+    let f = ctx.primary_mut().expect("heat solver has a variable");
+    for (n, k) in slots {
+        if let (Some(k), false) = (k, owned[n]) {
+            f.values[k] = v[n];
+        }
+    }
+    Ok(())
+}
+
 fn check_for_radiators(ctx: &SolverCtx<'_>, temps: bool) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
     let list = ctx
         .sim
@@ -1006,7 +1063,7 @@ mod tests {
         let b = vec![-1.0, -2.0];
         let mut rhs = b.clone();
         let mut x = vec![0.0; 2];
-        rad.linear_solve(&mut vals, &mut diag, &mut x, &mut rhs, true).unwrap();
+        rad.linear_solve(None, &mut vals, &mut diag, &mut x, &mut rhs, true).unwrap();
         let mut ax = vec![0.0; 2];
         matvec(&rad.row_ptr, &rad.cols, &orig, &x, &mut ax);
         for (u, v) in ax.iter().zip(&b) {
@@ -1014,7 +1071,7 @@ mod tests {
         }
         let mut rhs2 = b.clone();
         let mut x2 = vec![0.0; 2];
-        rad.linear_solve(&mut vals, &mut diag, &mut x2, &mut rhs2, false).unwrap();
+        rad.linear_solve(None, &mut vals, &mut diag, &mut x2, &mut rhs2, false).unwrap();
         for (u, v) in x.iter().zip(&x2) {
             assert!((u - v).abs() < 1.0e-10 * v.abs());
         }

@@ -196,6 +196,9 @@ pub struct ScalarPlan {
     pub(crate) save_points: Vec<i32>,
     /// `Save Coordinates`, padded to three coordinates.
     pub(crate) save_coordinates: Vec<[f64; 3]>,
+    /// `Exact Coordinates`: values interpolated in the element holding each
+    /// save coordinate, not at the closest node.
+    pub(crate) exact_coordinates: bool,
     pub(crate) pseudo_norm: Option<PseudoNorm>,
     pub(crate) cost_function_index: Option<usize>,
     pub(crate) equation: Option<String>,
@@ -226,7 +229,8 @@ impl ScalarPlan {
             H,
             &[
                 ("polyline coordinates", "integrals over polylines"),
-                ("exact coordinates", "values at exact coordinates inside elements"),
+                ("save coordinate elements", "given elements of the save coordinates"),
+                ("save coordinate indexes", "given nodes of the save coordinates"),
                 ("simulation timing", "run-dependent timing columns"),
                 ("json format", "JSON side file"),
                 ("filename numbering", "numbered file names"),
@@ -317,6 +321,7 @@ impl ScalarPlan {
             results_prefix: p.string("scalars prefix").unwrap_or("res:").to_string(),
             save_points,
             save_coordinates,
+            exact_coordinates: logical_true(p, "exact coordinates"),
             pseudo_norm,
             cost_function_index: cost,
             equation: p.string("equation").map(str::to_string),
