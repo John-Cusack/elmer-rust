@@ -49,6 +49,8 @@
 
 use elmer_core::mesh::ElementType;
 
+mod grad;
+
 /// Edge basis storage as in Elmer's `EdgeBasis(:,3)` / `CurlBasis(54,3)`.
 type Mat = [[f64; 3]; 64];
 
@@ -3566,6 +3568,21 @@ pub fn edge_basis_reference(
     gindex: &[i64],
     uvw: [f64; 3],
 ) -> Result<EdgeEval, String> {
+    edge_basis_reference_v(etype, degree, false, gindex, uvw)
+}
+
+/// [`edge_basis_reference`] with `GradientVersion` (`Gradient Basis
+/// Functions`): of degree 2 the alternate first-kind basis whose edges carry
+/// a Whitney-type function and a gradient (triangles, quadrilaterals and
+/// prisms; the tetrahedron's is not ported). Of degree 1 it changes
+/// nothing.
+pub fn edge_basis_reference_v(
+    etype: ElementType,
+    degree: u8,
+    gradient: bool,
+    gindex: &[i64],
+    uvw: [f64; 3],
+) -> Result<EdgeEval, String> {
     let dofs = edge_dofs(etype, degree)?;
     let n = (etype.0 % 100) as usize;
     if gindex.len() < n {
@@ -3575,6 +3592,16 @@ pub fn edge_basis_reference(
     let mut eb: Mat = [[0.0; 3]; 64];
     let mut cb: Mat = [[0.0; 3]; 64];
     let so = degree == 2;
+    if so && gradient {
+        match etype.0 / 100 {
+            3 => grad::tri(u, v, gindex, &mut eb, &mut cb),
+            4 => grad::quad(u, v, gindex, &mut eb, &mut cb),
+            7 => grad::prism(u, v, w, gindex, &mut eb, &mut cb),
+            5 => return Err("Gradient Basis Functions of the second-order tetrahedron are not ported".into()),
+            _ => return Err("Gradient Basis Functions = True is not supported for the given element shape".into()),
+        }
+        return Ok(EdgeEval { dofs, det: 1.0, edge: eb[..dofs].to_vec(), curl: cb[..dofs].to_vec() });
+    }
     match etype.0 / 100 {
         3 => tri_family(so, u, v, w, gindex, &mut eb, &mut cb)?,
         4 => quad_family(so, u, v, w, gindex, &mut eb, &mut cb)?,
@@ -3666,6 +3693,20 @@ pub fn edge_element_info_nodal(
     degree: u8,
     cdim: usize,
 ) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    edge_element_info_nodal_v(etype, nodes, gindex, uvw, degree, false, cdim)
+}
+
+/// [`edge_element_info_nodal`] with `GradientVersion` (`Gradient Basis
+/// Functions`, see [`edge_basis_reference_v`]).
+pub fn edge_element_info_nodal_v(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    degree: u8,
+    gradient: bool,
+    cdim: usize,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
     let code = etype.0;
     if !supported(code) {
         return Err(format!("edge element type {code} is not supported"));
@@ -3675,7 +3716,7 @@ pub fn edge_element_info_nodal(
         return Err("fewer nodal coordinates than element nodes".into());
     }
     let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
-    edge_element_info_geometry(etype, &nodes[..n], gindex, uvw, degree, cdim, basis, dl)
+    edge_element_info_geometry_v(etype, &nodes[..n], gindex, uvw, degree, gradient, cdim, basis, dl)
 }
 
 /// [`edge_element_info_nodal`] on an element whose geometry has other
@@ -3695,6 +3736,21 @@ pub fn edge_element_info_geometry(
     basis: Vec<f64>,
     dl: Vec<[f64; 3]>,
 ) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    edge_element_info_geometry_v(etype, nodes, gindex, uvw, degree, false, cdim, basis, dl)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_element_info_geometry_v(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    degree: u8,
+    gradient: bool,
+    cdim: usize,
+    basis: Vec<f64>,
+    dl: Vec<[f64; 3]>,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
     let code = etype.0;
     if !supported(code) {
         return Err(format!("edge element type {code} is not supported"));
@@ -3707,7 +3763,7 @@ pub fn edge_element_info_geometry(
     if cdim < dim {
         return Err("coordinate dimension smaller than the element dimension".into());
     }
-    let mut ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    let mut ev = edge_basis_reference_v(etype, degree, gradient, gindex, uvw)?;
     let dofs = ev.dofs;
 
     // PiolaTransformationData
