@@ -149,6 +149,15 @@ impl FieldLookup for LiveModel {
         source.as_ref().and_then(|f| f(node)).unwrap_or_else(|| self.coords[node as usize])
     }
 
+    /// Component `k` of `var` (a dof of a multi-dof field, or of a global
+    /// vector as `Var % Values(k+1)`).
+    fn component_values(&self, var: &str, k: usize, nodes: &[u32], out: &mut [f64]) {
+        let vars = self.vars.read().unwrap_or_else(PoisonError::into_inner);
+        for (o, &n) in out.iter_mut().zip(nodes) {
+            *o = crate::expr::component(&vars, var, k, n, None).unwrap_or(elmer_expr::MISSING);
+        }
+    }
+
     fn time(&self) -> f64 {
         self.vars
             .read()

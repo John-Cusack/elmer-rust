@@ -1093,7 +1093,11 @@ impl Simulation {
                 && slot.params.get("procedure").is_none()
                 && slot.params.logical("assembly solver") != Some(true));
         if let Some(vs) = slot.params.string("variable").filter(|_| !coupled).map(str::to_string) {
-            let spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            let mut spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            // `Variable Global = True` is `-global` (MainUtils.F90:1527).
+            if slot.params.logical("variable global") == Some(true) {
+                spec.kind = FieldKind::Global;
+            }
             self.publish_live();
             self.add_solver_variable(&mut slot, &spec, mesh, apply_ics)?;
             if let Some(id) = slot.variable {
@@ -1425,6 +1429,8 @@ impl Simulation {
         if self.model.simulation.logical("initialize dirichlet conditions") == Some(false) {
             return Ok(());
         }
+        // User functions see every variable the solvers created.
+        self.publish_live();
         let transient = self.is_transient();
         let names = self.vars.names_in_order();
         let nb = mesh.n_bulk() as u32;
@@ -1801,7 +1807,11 @@ impl Simulation {
             let params = self.slots[ix].params.clone();
             let mut specs = Vec::new();
             if let (Some(vs), Some(_)) = (params.string("variable"), self.slots[ix].variable) {
-                specs.push(parse_variable_spec(vs, params.integer("variable dofs"))?);
+                let mut spec = parse_variable_spec(vs, params.integer("variable dofs"))?;
+                if params.logical("variable global") == Some(true) {
+                    spec.kind = FieldKind::Global;
+                }
+                specs.push(spec);
             }
             for l in 1.. {
                 let key = format!("exported variable {l}");

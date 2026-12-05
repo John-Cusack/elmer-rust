@@ -19,6 +19,7 @@ mod gauss1d;
 pub mod info;
 pub mod info_vec;
 pub mod libmvec;
+pub mod linear_forms;
 mod lapack;
 mod lu;
 pub mod metric;
