@@ -2406,13 +2406,8 @@ impl Simulation {
                 SolverError::fatal("SolverActivate", "> Scanning Loops < should be an integer")
             })?),
         };
-        if loops.is_some() {
-            if p.logical("save scanning modes") == Some(true) {
-                return Err(SolverError::Unsupported("Save Scanning Modes".into()));
-            }
-            if self.vars.scalar("scan").is_none() {
-                return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
-            }
+        if loops.is_some() && self.vars.scalar("scan").is_none() {
+            return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
         }
         self.slots[ix].dt = dts * dt;
         // MainUtils.F90:1392, 1518: `Block Solver` runs BlockSolver around
@@ -2495,8 +2490,42 @@ impl Simulation {
             if let Some(Value::Integer(list)) = self.slots[ix].params.get("update components").cloned() {
                 self.update_dependent_components(&list, mesh, log, comm)?;
             }
+            if let Some(n) = loops.filter(|_| self.slots[ix].params.logical("save scanning modes") == Some(true)) {
+                self.save_scanning_mode(ix, scan, n, log)?;
+            }
             self.slots[ix].times_visited += 1;
         }
+        Ok(())
+    }
+
+    /// `Save Scanning Modes` (MainUtils.F90:5880-5900): after scanning round
+    /// `scan` of `loops`, the solver variable's values become its
+    /// `EigenVectors(scan, :)` (real) with `EigenValues(scan) = scan`. The
+    /// tables are made at the first round (`Creating modes over scanned
+    /// fields`), `loops` modes of the variable's size; its components see
+    /// the strided columns (resolved through the parent here).
+    fn save_scanning_mode(&mut self, ix: usize, scan: i32, loops: i32, log: &dyn Logger) -> Result<(), SolverError> {
+        let Some(id) = self.slots[ix].variable else {
+            return Err(SolverError::fatal("SolverActivate", "Save Scanning Modes without a solver variable"));
+        };
+        let v = self.vars.by_id_mut(id);
+        let n = v.values.len();
+        let loops = loops.max(0) as usize;
+        if v.eigen_values.is_empty() {
+            log.info("MainUtils", "Creating modes over scanned fields", 8);
+            v.eigen_values = vec![num_complex::Complex64::new(0.0, 0.0); loops];
+            v.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); n]; loops];
+        }
+        let k = scan as usize;
+        if k == 0 || k > v.eigen_values.len() || v.eigen_vectors.iter().any(|m| m.len() != n) {
+            return Err(SolverError::Unsupported(format!(
+                "Save Scanning Modes: mode {k} of {} into modes of another size or count",
+                v.name
+            )));
+        }
+        v.eigen_values[k - 1] = num_complex::Complex64::new(k as f64, 0.0);
+        let row: Vec<num_complex::Complex64> = v.values.iter().map(|&x| num_complex::Complex64::new(x, 0.0)).collect();
+        v.eigen_vectors[k - 1] = row;
         Ok(())
     }
 
