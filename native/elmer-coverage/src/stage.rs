@@ -153,7 +153,6 @@ pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
                     // run first imports every radiating boundary element
                     // into each partition (elmer-mpi-run,
                     // `RadiationParallelMeshDistribute`).
-                    Some("${RADIATORS_BIN}") if nprocs > 1 => steps.push(Step::Other("Radiators".into())),
                     Some("${VIEWFACTORS_BIN}") => steps.push(Step::ViewFactors),
                     Some("${RADIATORS_BIN}") => steps.push(Step::Radiators),
                     Some("${MESH2D_BIN}") if nprocs > 1 => steps.push(Step::Other("Mesh2D".into())),
@@ -521,8 +520,8 @@ mod tests {
         assert_eq!(steps(text, 2, Path::new("/s")), vec![Step::ViewFactors, Step::Other("Mesh2D".into())]);
     }
 
-    /// radiator2d's recipe: a serial `Radiators` is a step between the two
-    /// ElmerGrid calls; a partitioned one stays refused.
+    /// radiator2d's recipe: `Radiators` is a step between the two ElmerGrid
+    /// calls, serial or partitioned.
     #[test]
     fn radiators_step() {
         let text = "execute_process(COMMAND ${ELMERGRID_BIN} 1 2 radiator)\nexecute_process(COMMAND ${RADIATORS_BIN})\nexecute_process(COMMAND ${ELMERGRID_BIN} 2 2 radiator -metis ${MPIEXEC_NTASKS} 3)\nRUN_ELMER_TEST()\n";
@@ -531,7 +530,7 @@ mod tests {
             steps(text, 1, Path::new("/s")),
             vec![grid(&["1", "2", "radiator"]), Step::Radiators, grid(&["2", "2", "radiator", "-metis", "1", "3"]), Step::Solve(None)]
         );
-        assert_eq!(steps(text, 2, Path::new("/s"))[1], Step::Other("Radiators".into()));
+        assert_eq!(steps(text, 2, Path::new("/s"))[1], Step::Radiators);
     }
 
     /// A factor step snapshots `mesh.boundary` of the run directory and its
