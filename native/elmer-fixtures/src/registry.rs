@@ -271,7 +271,7 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
 /// Viscosity` and `Levelset Bandwidth` (`ListGetConstReal`, 0 when
 /// missing) and the material of each element's body.
-fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView, _model: Arc<dyn ModelView>) -> Udf {
+fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView) -> Udf {
     let model = &sim.model;
     let materials = model
         .materials
