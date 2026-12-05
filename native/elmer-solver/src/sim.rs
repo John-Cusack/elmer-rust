@@ -190,6 +190,8 @@ pub struct SolverSlot {
     pub times_visited: usize,
     /// Linear solves of the solver's matrix so far (`Matrix % SolveCount`).
     pub(crate) linear_solves: usize,
+    /// `NonlinearAcceleration`'s SAVEd history ([`crate::anderson`]).
+    pub(crate) anderson: Option<crate::anderson::Anderson>,
     /// `Solver % dt`: the step size of the current visit (`Timestep Scale`
     /// applied).
     pub dt: f64,
@@ -272,6 +274,7 @@ impl SolverSlot {
             adams: Default::default(),
             times_visited: 0,
             linear_solves: 0,
+            anderson: None,
             dt: 0.0,
             state: SolverState::default(),
             system: None,

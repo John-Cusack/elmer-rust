@@ -2591,6 +2591,29 @@ impl<'a> SolverCtx<'a> {
         let (mesh, log, comm, slot_ix) = (self.mesh, self.log, self.comm, self.slot);
         let sim = &mut *self.sim;
         let nonlin_iter = sim.vars.scalar("nonlin iter");
+        // `Nonlinear System Acceleration`: the SAVEd history, taken here and
+        // put back on the way out.
+        let mut anderson = None;
+        if sim.slots[slot_ix].params.logical("nonlinear system acceleration") == Some(true) {
+            let p = &sim.slots[slot_ix].params;
+            if p.logical("linear system residual mode") == Some(true) {
+                return Err(SolverError::Unsupported("Nonlinear System Acceleration with Linear System Residual Mode".into()));
+            }
+            if comm.size() > 1 {
+                return Err(SolverError::Unsupported("Nonlinear System Acceleration in parallel".into()));
+            }
+            if sim.slots.iter().enumerate().any(|(i, s)| i != slot_ix && s.params.logical("nonlinear system acceleration") == Some(true)) {
+                return Err(SolverError::fatal("NonlinearAcceleration", "Current implementation only supports one solver!"));
+            }
+            anderson = match sim.slots[slot_ix].anderson.take() {
+                Some(a) => Some(a),
+                None => {
+                    let n = sim.slots[slot_ix].system.as_ref().map_or(0, |s| s.matrix.nrows);
+                    log.info("NonlinearAcceleration", "Allocating structures for solution history", 8);
+                    Some(crate::anderson::Anderson::new(&sim.slots[slot_ix].params, n)?)
+                }
+            };
+        }
         let schur = schur_matrix(sim, slot_ix, &sim.slots[slot_ix].params);
         let mg = crate::multigrid::transfers(sim, slot_ix, mesh)?;
         let eliminate = before_linsolve(&sim.slots[slot_ix].params)?;
@@ -2623,7 +2646,7 @@ impl<'a> SolverCtx<'a> {
         };
         slot.linear_solves += 1;
         for k in [
-            "nonlinear system acceleration",
+            "nonlinear system acceleration scaled",
             "nonlinear system compute change in scaled system",
             "linear system normalize guess",
         ] {
@@ -2832,6 +2855,7 @@ impl<'a> SolverCtx<'a> {
             let var = sim.vars.by_id_mut(id);
             var.conv.norm = 0.0;
             var.conv.nonlin_converged = 1;
+            sim.slots[slot_ix].anderson = anderson;
             sim.update_2nd_order(slot_ix, n)?;
             sim.publish_live();
             sim.run_slave_solvers(slot_ix, "Nonlinear Post Solvers", mesh, log, comm)?;
@@ -2850,6 +2874,9 @@ impl<'a> SolverCtx<'a> {
         }
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
+        }
+        if anderson.is_some() && (ca.is_some() || eliminate) {
+            return Err(SolverError::Unsupported("Nonlinear System Acceleration with linear constraints or EliminateDirichlet".into()));
         }
         if let (Some(a), Some(x)) = (&mut ca, &mut cx) {
             // A constraint block changes the split; no aliasing.
@@ -2954,8 +2981,22 @@ impl<'a> SolverCtx<'a> {
                 var.values_changed = true;
                 sim.compute_change(slot_ix, false, Some(n), false, mesh, log, comm)?;
             } else {
-                sim.slots[slot_ix].lin_converged =
-                    solve_linear(&sim.backends.linear, &env, p, &mut sys.matrix, b, x, bnorm, nullify, log, comm)?;
+                // SolveCore.F90:1530-1535 and :1718-1720: NonlinearAcceleration
+                // before the solve (which it may replace) and after it.
+                let no_solve = match anderson.as_mut() {
+                    Some(acc) => {
+                        let iter = nonlin_iter.ok_or_else(|| SolverError::fatal("NonlinearAcceleration", "nonlin iter not found"))?;
+                        acc.pre_solve(iter.round() as i64, x, b, crate::anderson::matvec(&sys.matrix, var.dofs))?
+                    }
+                    None => false,
+                };
+                if !no_solve {
+                    sim.slots[slot_ix].lin_converged =
+                        solve_linear(&sim.backends.linear, &env, p, &mut sys.matrix, b, x, bnorm, nullify, log, comm)?;
+                }
+                if let Some(acc) = anderson.as_mut() {
+                    acc.post_solve(x);
+                }
                 var.values_changed = true;
                 // SolveCore.F90:1727-1741: the loads (and boundary fluxes) of
                 // the n-t system, then :1744-1748 the solution and the loads
@@ -2972,6 +3013,7 @@ impl<'a> SolverCtx<'a> {
         if let Some(b) = block_plan {
             sim.finish_block_solve(b);
         }
+        sim.slots[slot_ix].anderson = anderson;
         sim.update_2nd_order(slot_ix, n)?;
         sim.publish_live();
         sim.run_slave_solvers(slot_ix, "Nonlinear Post Solvers", mesh, log, comm)?;
