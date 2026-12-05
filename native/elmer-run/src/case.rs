@@ -1742,6 +1742,10 @@ fn run_case_meshes(
             elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
         }
     }
+    // The `_Init` routines of BatterySolver, with SolidPhaseCons' own 1D
+    // mesh (CreateLineMesh) as a solver mesh.
+    let mut solver_meshes = solver_meshes;
+    crate::battery::init_sections(&mut model, &mut solver_meshes, log)?;
     let mut sim = Simulation::new(model);
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
     for (name, m) in solver_meshes {
