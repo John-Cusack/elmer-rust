@@ -329,13 +329,14 @@ pub(crate) fn solve_controlled(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverErr
                 .bulk
                 .as_ref()
                 .ok_or_else(|| SolverError::fatal("CalculateLoads", "\"BulkValues\" are not associated!"))?;
+            let ndeg = sim.vars.by_id(id).dofs;
             if i == 0 {
-                r0 = crate::loads::residual(&sys.matrix, values, &x0[..n], &rhs[..n]);
+                r0 = crate::loads::residual(&sys.matrix, ndeg, values, &x0[..n], &rhs[..n]);
             }
             // The control source stands in for BulkRhs.
             let mut fi = f[i].clone();
             fi.resize(n, 0.0);
-            dr = crate::loads::residual(&sys.matrix, values, &dx, &fi);
+            dr = crate::loads::residual(&sys.matrix, ndeg, values, &dx, &fi);
             (&r0, &dr)
         } else {
             (x0, &dx)

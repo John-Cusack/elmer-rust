@@ -4,7 +4,7 @@
 //! `<var> Loads` / `<var> Residual` fields computed from it after the solve
 //! (`CalculateLoads`, SolveCore.F90:364, called at :1739 and :1769).
 
-use elmer_core::{CsrMatrix, ElemId, LinearOperator, Logger, MeshView, ParamMap, Params, Value};
+use elmer_core::{CsrMatrix, ElemId, Logger, MeshView, ParamMap, Params, Value};
 
 use crate::error::SolverError;
 use crate::sim::{Simulation, VarSpec};
@@ -56,8 +56,10 @@ pub(crate) fn keeps_bulk(p: &ParamMap) -> Result<bool, SolverError> {
     }
 }
 
-/// `A x - b` over the first `n` rows.
-pub(crate) fn residual(a: &CsrMatrix<f64>, values: &[f64], x: &[f64], b: &[f64]) -> Vec<f64> {
+/// `A x - b` over the first `n` rows, the product `MatrixVectorMultiply`'s
+/// (`CRS_MatrixVectorMultiply` for a matrix of `A % ndeg = ndeg`,
+/// SolveCore.F90:428).
+pub(crate) fn residual(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64], b: &[f64]) -> Vec<f64> {
     let m = CsrMatrix {
         nrows: a.nrows,
         ncols: a.ncols,
@@ -67,7 +69,7 @@ pub(crate) fn residual(a: &CsrMatrix<f64>, values: &[f64], x: &[f64], b: &[f64])
         diag: None,
     };
     let mut r = vec![0.0; a.nrows];
-    m.apply(x, &mut r);
+    crate::matvec::crs_matrix_vector_multiply(&m, ndeg, x, &mut r);
     for (ri, bi) in r.iter_mut().zip(b) {
         *ri -= bi;
     }
@@ -397,6 +399,8 @@ impl Simulation {
         }
         let Some(sys) = slot.system.as_ref() else { return Ok(()) };
         let x = &self.vars.by_id(id).values[..n];
+        // `A % ndeg`: the dofs of the variable (CRS_CreateMatrix).
+        let ndeg = self.vars.by_id(id).dofs;
         let (values, rhs) = if from_bulk {
             let (values, rhs) = slot
                 .asm
@@ -410,7 +414,7 @@ impl Simulation {
         // SolveCore.F90:431-475: `x . (A x)` of the matrix the loads take,
         // over complex pairs with `Linear System Complex`.
         let energy = energy_on.then(|| {
-            let ax = residual(&sys.matrix, values, x, &vec![0.0; sys.matrix.nrows]);
+            let ax = residual(&sys.matrix, ndeg, values, x, &vec![0.0; sys.matrix.nrows]);
             if slot.params.logical("linear system complex") == Some(true) {
                 let (mut re, mut im) = (0.0, 0.0);
                 for i in 0..n / 2 {
@@ -427,7 +431,7 @@ impl Simulation {
             }
         });
         let var_name = self.vars.by_id(id).name.clone();
-        let mut r = residual(&sys.matrix, values, x, rhs);
+        let mut r = residual(&sys.matrix, ndeg, values, x, rhs);
         // In a partitioned run (a solver numbered by nodes): on the owned
         // rows the split matrix's product less the rhs summed over the
         // copies (ParallelInitSolve, whose ExchangeRHSIf adds the other
@@ -467,7 +471,7 @@ impl Simulation {
                 }
                 _ => {
                     let zero = vec![0.0; n];
-                    let mut y = residual(&sys.matrix, values, x, &zero);
+                    let mut y = residual(&sys.matrix, ndeg, values, x, &zero);
                     each_dof(&mut y, &|_, a| a)?;
                     let mut b = rhs.to_vec();
                     each_dof(&mut b, &|_, a| a)?;
