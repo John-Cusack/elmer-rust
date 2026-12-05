@@ -12,10 +12,55 @@
 //! slave index with it): `MultiGridTotal` is zero for a solver without a
 //! multigrid, so `InvLevel = Level`.
 
-use elmer_core::{CsrMatrix, ParamMap, Params, Value};
+use elmer_core::{Communicator, CsrMatrix, Logger, MeshView, ParamMap, Params, Value};
 use num_complex::Complex64 as C;
 
 use crate::error::SolverError;
+use crate::sim::Simulation;
+
+/// `Linear System Preconditioning = auxiliary space solver` or `slave`
+/// (IterSolve.F90:1095, `PRECOND_Slave`) of an iterative solve.
+pub(crate) fn wanted(p: &ParamMap) -> bool {
+    let iterative = p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "iterative");
+    let prec = p.string("linear system preconditioning").map(elmer_core::normalize_key);
+    iterative && matches!(prec.as_deref(), Some("auxiliary space solver") | Some("slave"))
+}
+
+/// The DefaultSolve options the auxiliary-space path does not combine with.
+pub(crate) fn refuse_with(eliminate: bool, acceleration: bool, nt: bool, prec_values: bool, residual_mode: bool) -> Result<(), SolverError> {
+    for (on, what) in [
+        (eliminate, "Before Linsolve = EliminateDirichlet"),
+        (acceleration, "Nonlinear System Acceleration"),
+        (nt, "a normal-tangential system"),
+        (prec_values, "a preconditioning matrix"),
+        (residual_mode, "Linear System Residual Mode"),
+    ] {
+        if on {
+            return Err(SolverError::Unsupported(format!("the auxiliary space preconditioner with {what}")));
+        }
+    }
+    Ok(())
+}
+
+/// SolveLinearSystem of the slot `master`'s system `a x = b` with the
+/// auxiliary space preconditioner. The system and the solution are out of
+/// the slot and its variable meanwhile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve(
+    _sim: &mut Simulation,
+    _master: usize,
+    _p: &ParamMap,
+    _a: &mut CsrMatrix<f64>,
+    _b: &[f64],
+    _x: &mut [f64],
+    _nullify: bool,
+    _mesh: &dyn MeshView,
+    _log: &dyn Logger,
+    _comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
+    // Wired to SlavePrecComplex in the following commit.
+    Err(SolverError::NotWired("preconditioner auxiliary space solver".into()))
+}
 
 // Wired into SlavePrecComplex in a following commit.
 #[allow(dead_code)]

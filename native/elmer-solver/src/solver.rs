@@ -3148,6 +3148,33 @@ impl<'a> SolverCtx<'a> {
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
             }
             log.info("SolveWithLinearRestriction", "All done", 10);
+        } else if crate::slaveprec::wanted(p) {
+            // `Linear System Preconditioning = auxiliary space solver`
+            // (IterSolve's SlavePrec): each Krylov step runs the `Prec
+            // Solvers`, which needs the whole simulation; the system and the
+            // solution leave their slot and variable for the solve and come
+            // back after it. Only this path does that.
+            crate::slaveprec::refuse_with(eliminate, anderson.is_some(), slot.nt.is_some(), prec_values.is_some(), residual_mode)?;
+            if block_plan.as_ref().and_then(|b| b.alias()).is_some() {
+                return Err(SolverError::Unsupported("the auxiliary space preconditioner of a shared block matrix".into()));
+            }
+            let p = p.clone();
+            let empty = elmer_core::CsrMatrix { nrows: 0, ncols: 0, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+            let mut matrix = std::mem::replace(&mut sys.matrix, empty);
+            let rhs = std::mem::take(&mut sys.rhs);
+            let mut x = std::mem::take(&mut var.values);
+            let r = crate::slaveprec::solve(sim, slot_ix, &p, &mut matrix, &rhs[..n], &mut x[..n], nullify, mesh, log, comm);
+            if let Some(s) = sim.slots[slot_ix].system.as_mut() {
+                s.matrix = matrix;
+                s.rhs = rhs;
+            }
+            let var = sim.vars.by_id_mut(id);
+            var.values = x;
+            var.values_changed = true;
+            sim.slots[slot_ix].lin_converged = r?;
+            sim.calculate_loads(slot_ix, n, true, mesh, log)?;
+            sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
+            sim.calculate_loads(slot_ix, n, false, mesh, log)?;
         } else {
             let x = &mut var.values[..n];
             let env = BlockEnv {
