@@ -146,8 +146,13 @@ pub fn solve_steady(case: &Case, solver_id: usize) -> Result<AvSolution, Magneto
 /// [`solve_steady`] solved in Elmer's slot order (see
 /// [`crate::harmonic::solve_harmonic_ordered`]); values in layout order.
 pub fn solve_steady_ordered(case: &Case, solver_id: usize, order: Option<&[u32]>) -> Result<AvSolution, MagnetoError> {
-    solve_steady_with(case, solver_id, order, &[])
+    solve_steady_with(case, solver_id, order, &[], None)
 }
+
+/// The solve of the assembled system `(A, b, x)` in place of
+/// [`solve_linear`]: the caller's `Linear System Block Mode` (BlockSolveExt
+/// from DefaultSolve's SolveSystem), on the system in Elmer's slot order.
+pub type SystemSolve<'a> = &'a dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) -> Result<(), MagnetoError>;
 
 /// [`solve_steady_ordered`] with the material `Magnetization` of each bulk
 /// element at its nodes (`material_mag[e]`, evaluated by the caller where
@@ -158,6 +163,7 @@ pub fn solve_steady_with(
     solver_id: usize,
     order: Option<&[u32]>,
     material_mag: &[Option<Vec<[f64; 3]>>],
+    system_solve: Option<SystemSolve<'_>>,
 ) -> Result<AvSolution, MagnetoError> {
     let sp = case
         .solver(solver_id)
@@ -356,7 +362,15 @@ pub fn solve_steady_with(
     for &(r, v) in &list {
         x[r as usize] = v;
     }
-    solve_linear(sp, &mut a, &mut rhs, &mut x)?;
+    match system_solve {
+        Some(f) => {
+            if order.is_none() {
+                return Err(MagnetoError::unsupported("Linear System Block Mode without Elmer's DOF layout"));
+            }
+            f(&a, &rhs, &mut x)?;
+        }
+        None => solve_linear(sp, &mut a, &mut rhs, &mut x)?,
+    }
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);
     }

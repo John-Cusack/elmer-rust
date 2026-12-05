@@ -483,6 +483,30 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].dofs.as_deref()
     }
 
+    /// `Linear System Block Mode` without `Block Solvers` (BlockSolveExt
+    /// splitting the solver's own matrix) for a system the solver assembled
+    /// and keeps itself, in its slot's dof order: `x` holds the initial
+    /// guess and gets the solution. Call
+    /// [`block_solve_own_done`](Self::block_solve_own_done) after it.
+    pub fn block_solve_own_system(
+        &self,
+        a: &elmer_core::CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<(), SolverError> {
+        crate::block_own::solve_system(self, a, b, x)
+    }
+
+    /// BlockSolveInt allocated the solver's block matrix (`TotMatrix`).
+    pub fn block_solve_own_done(&mut self) {
+        crate::block_own::mark_block_matrix(self.sim, self.slot);
+    }
+
+    /// Whether `default_solve` goes through `Linear System Block Mode`.
+    pub fn block_mode(&self) -> bool {
+        crate::block_mode::active(self.params())
+    }
+
     /// `key` of `section` on boundary element `e` at the boundary points
     /// `uvw`, when it depends on an integration-point variable
     /// (`ListGetElementReal(.., GaussPoint)` with `EvaluateAtIp`); `None`
@@ -2565,6 +2589,21 @@ impl<'a> SolverCtx<'a> {
         }
         // SolveSystem's BlockMode (SolveCore.F90:3242): BlockSolveExt in
         // place of SolveLinearSystem.
+        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535) comes before
+        // SolveSystem: the block solve of the harmonic system.
+        if crate::block_mode::active(self.params())
+            && self.params().logical("harmonic mode") == Some(true)
+            && self.params().logical("harmonic mode real") != Some(true)
+            && !crate::eigen::active(self)
+            && !crate::harmonic::active(self)
+        {
+            for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
+                if self.params().logical(k) == Some(true) {
+                    return Err(SolverError::Unsupported(format!("{k} with Linear System Block Mode")));
+                }
+            }
+            return crate::harmonic::harmonic_mode(self);
+        }
         if crate::block_mode::active(self.params()) {
             for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
                 if self.params().logical(k) == Some(true) {
