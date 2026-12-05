@@ -2859,8 +2859,11 @@ impl<'a> SolverCtx<'a> {
             if let (Some(nt), Some(perm)) = (slot.nt.as_ref(), var.perm.as_deref()) {
                 nt.rotate_all(&mut x0, perm, var.dofs, mesh.dim());
             }
+            // LinearSystemResidual (SolveCore.F90:2991-3015): the product is
+            // MatrixVectorMultiply's, CRS_MatrixVectorMultiply for the
+            // system's `A % ndeg` (its dofs).
             let mut r = vec![0.0; n];
-            elmer_core::LinearOperator::apply(&sys.matrix, &x0, &mut r);
+            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
             for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
                 *ri = bi - *ri;
             }
