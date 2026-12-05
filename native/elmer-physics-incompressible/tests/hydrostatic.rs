@@ -124,3 +124,21 @@ fn init_keywords() {
     assert_eq!(p.integer("active coordinate"), Some(3));
     assert_eq!(p.logical("bubbles in global system"), Some(false));
 }
+
+/// EffectiveViscosityVec's vectorized `s(1:ngp)**e`: each pair of points
+/// through libmvec's two-lane `pow`, an odd last point through the scalar
+/// one; the masked `ViscDerVec` stays scalar.
+#[test]
+fn glen_points_pair_through_libmvec_pow() {
+    let ss = [3.7e-9, 1.234e-7, 5.5e-12];
+    let v = GLEN.at_points(&ss);
+    let pa = 100f64.powf(-1.0 / 3.0);
+    let e = ((1.0 / 3.0) - 1.0) / 2.0;
+    for (t, &x) in ss.iter().enumerate() {
+        let s = x / 4.0;
+        let p = if t < 2 { elmer_fe::libmvec::svml_pow(s, e) } else { s.powf(e) };
+        assert_eq!(v[t].0, 0.5 * pa * p);
+        assert_eq!(v[t].1, GLEN.at(x).1);
+    }
+    assert_eq!(v[2], GLEN.at(ss[2]));
+}
