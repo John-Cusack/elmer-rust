@@ -51,6 +51,12 @@ pub trait SolverDofs: Send + Sync {
     /// the field a value that is not a procedure (the edge dofs of the
     /// parent's edge); empty when there are none.
     fn boundary_extra_slots(&self, e: ElemId, out: &mut Vec<u32>);
+    /// `Mesh % PeriodicFlip(Indexes(1:nd))` of element `e`'s dofs while
+    /// `Solver % PeriodicFlipActive` (`Apply Conforming BCs`, see
+    /// [`crate::conforming::ConformingDofs`]); empty otherwise, the default.
+    fn element_flips(&self, _e: ElemId, out: &mut Vec<bool>) {
+        out.clear();
+    }
     /// `ElementInfo` of element `e`.
     fn element_basis(&self, e: ElemId) -> Result<Box<dyn ElementBasis + Send + Sync>, String>;
     /// [`Self::element_basis`] evaluated as the scalar `ElementInfo` does,
@@ -115,6 +121,11 @@ pub trait SolverDofs: Send + Sync {
     /// the mesh: `MaxBDOFs * NumberOfBulkElements`, and `MaxEDOFs *
     /// NumberOfEdges + MaxFDOFs * NumberOfFaces`.
     fn ndeg_parts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    /// `Mesh % MaxEdgeDOFs` and `Mesh % MaxFaceDOFs` of this layout's
+    /// mesh tables. `(0, 0)` by default.
+    fn max_edge_face_dofs(&self) -> (usize, usize) {
         (0, 0)
     }
     /// `GaussPoints(Face)` of the mesh edge between `nodes` when the
@@ -600,10 +611,15 @@ pub struct Backends {
     /// Non-nodal (p-element) dof numbering, consulted for every solver;
     /// `None` numbers every solver by nodes.
     pub dofs: Option<Box<dyn DofsBackend>>,
-    /// The `Conforming BC` node map (`Mesh % PeriodicPerm`), which a solver
+    /// The `Conforming BC` map (`Mesh % PeriodicPerm`), which a solver
     /// with `Apply Conforming BCs` numbers its dofs by; `elmer-mortar`
-    /// builds it.
+    /// builds it, the nodes at load and the edges through
+    /// [`Self::conforming_edges`] when a solver with edge dofs first needs
+    /// them.
     pub conforming: Option<Arc<crate::conforming::ConformingMap>>,
+    /// `ConformingEdgePerm` of the `Conforming BC` boundaries, which needs
+    /// the mesh edges of a [`SolverDofs`] layout; `elmer-run` installs it.
+    pub conforming_edges: Option<Arc<dyn ConformingEdges>>,
     /// Mortar contact for solvers with `Apply Contact BCs`
     /// (`elmer-mortar`'s `DetermineContact`).
     pub contact: Option<Arc<dyn ContactBackend>>,
@@ -622,6 +638,22 @@ pub struct Backends {
     /// The rows a partitioned run gives the collection system of linear
     /// constraints; `None` in a serial run.
     pub collection: Option<Box<dyn ParCollection>>,
+}
+
+/// The edge part of `GeneratePeriodicProjectors`' conforming maps
+/// (`PeriodicPermutation` -> `ConformingEdgePerm`, MortarUtils.F90), run on
+/// the mesh edges of the layout `dofs`.
+pub trait ConformingEdges: Send + Sync {
+    /// `map` (the node map) grown to Elmer's `Ndeg` dof indexes with the
+    /// edge entries of every `Conforming BC` boundary, chains resolved.
+    fn extend(
+        &self,
+        model: &Model,
+        mesh: &dyn MeshView,
+        dofs: &dyn SolverDofs,
+        map: &crate::conforming::ConformingMap,
+        log: &dyn Logger,
+    ) -> Result<crate::conforming::ConformingMap, SolverError>;
 }
 
 /// The parallel part of `InterpolateMeshToMesh` (InterpolateMeshToMesh.F90):
@@ -746,6 +778,7 @@ impl Default for Backends {
             fe: None,
             dofs: None,
             conforming: None,
+            conforming_edges: None,
             contact: None,
             nodes: None,
             eigen: None,

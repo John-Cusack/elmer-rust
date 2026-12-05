@@ -183,9 +183,6 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
     // MortarSolver) take the `Mortar BC` boundaries.
     let mortar = sp.logical("apply mortar bcs") == Some(true);
-    if mortar && degree(sp) == 0 {
-        return Err(unsupported("mortar BCs on the non-Piola basis"));
-    }
     for bc in &model.boundary_conditions {
         for k in crate::steady::REFUSED_BC_PREFIXES.iter().chain(BC_TERMS) {
             if mortar && *k == "mortar bc" {
@@ -305,6 +302,9 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
     }
     if ctx.solver_dofs().is_none() {
         return Err(SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"));
+    }
+    if ctx.periodic_flip().is_some() {
+        return Err(unsupported("'{e}' initial conditions with antiperiodic conforming dofs"));
     }
     let nb = ctx.mesh.n_bulk();
     let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nb).collect();
@@ -512,8 +512,11 @@ fn add_fix_force(
             *f += (l[0] * w[0] + l[1] * w[1] + l[2] * w[2]) * ev.det * rule.s[t];
         }
     }
+    // DefaultUpdateForce negates a flipped dof's entry (`PeriodicFlipActive`).
+    let flips = ctx.conforming_flips(e).unwrap_or_default();
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     for (i, v) in force.iter().enumerate() {
+        let v = if flips.get(np + i).copied().unwrap_or(false) { -v } else { *v };
         sys.rhs[slots[np + i] as usize] += v;
     }
     Ok(())
@@ -531,6 +534,22 @@ pub fn face_edge_basis(
 ) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
     let (ev, basis, _) = edge_element_info_nodal(ElementType(code), nodes, gindex, uvw, 1, 3)?;
     Ok((ev.edge[..ev.dofs].to_vec(), basis))
+}
+
+/// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, dBasisdx )` and
+/// `GetEdgeBasis( Face, WBasis, RotWBasis, Basis, dBasisdx )` of a linear
+/// triangle or quadrilateral face at a point of its standard element, in
+/// a 3D coordinate system (the mortar level projector of the Whitney
+/// basis): the edge basis, oriented by `gindex`. The nodal basis is not
+/// returned.
+pub fn whitney_face_edge_basis(
+    code: u16,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+    let ev = elmer_fe_hp::edge::get_edge_basis(ElementType(code), nodes, gindex, uvw, 3)?;
+    Ok((ev.edge[..ev.dofs].to_vec(), Vec::new()))
 }
 
 /// The edge basis, nodal `Basis` and `dBasisdx` at a point.
@@ -620,6 +639,9 @@ fn edge_dirichlet(
         }
         if nonzero && degree == 2 {
             return Err(unsupported("a nonzero edge Dirichlet value of the second-order basis"));
+        }
+        if nonzero && ctx.periodic_flip().is_some() {
+            return Err(unsupported("a nonzero edge Dirichlet value with antiperiodic conforming dofs"));
         }
         let el = ctx.mesh.element(b);
         let fam = el.etype.0 / 100;
@@ -748,6 +770,9 @@ fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<()
         if el.etype.0 == 202 && ctx.bc_params(b).is_some_and(|bc| bc.get(key).is_some()) {
             lines.push([el.nodes[0], el.nodes[1]]);
         }
+    }
+    if !lines.is_empty() && ctx.periodic_flip().is_some() {
+        return Err(unsupported("thin lines with antiperiodic conforming dofs"));
     }
     let orientation = if lines.is_empty() { HashMap::new() } else { thin_line_orientation(ctx, &lines)? };
     for b in boundary {
@@ -992,7 +1017,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
                     return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
                 }
                 let nd = slots.len();
-                let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| slots.iter().map(|&k| v[k as usize]).collect());
+                // A flipped dof's value is its partner's negated
+                // (`PeriodicFlipActive`, DefUtils.F90:737-745).
+                let flips = ctx.conforming_flips(e).unwrap_or_default();
+                let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| if flips.get(i).copied().unwrap_or(false) { -v[k as usize] } else { v[k as usize] })
+                        .collect()
+                });
                 let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
                 let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
                 let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;

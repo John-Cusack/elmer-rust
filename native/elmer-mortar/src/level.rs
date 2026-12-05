@@ -579,15 +579,23 @@ pub fn level_projector(
         if !weak {
             return Err(MortarError::Unsupported("the strong edge level projector".into()));
         }
-        if !ed.piola || ed.second_order || ed.max_edge_dofs != 1 {
-            return Err(MortarError::Unsupported("edge level projectors of other than the lowest-order Piola basis".into()));
+        if ed.second_order || ed.max_edge_dofs != 1 {
+            return Err(MortarError::Unsupported("edge level projectors of other than a lowest-order basis".into()));
         }
         if mesh_dim != 3 {
             return Err(MortarError::Unsupported("edge level projectors of a 2D mesh".into()));
         }
+        // The Piola basis on linear triangles; `GetEdgeBasis` (the
+        // Whitney basis without the Piola transform) on linear triangles
+        // and quadrilaterals.
         for b in [b1, b2] {
-            if (0..b.n_bulk()).any(|e| b.element(ElemId(e as u32)).etype.0 != 303) {
-                return Err(MortarError::Unsupported("edge level projectors on other than linear triangles".into()));
+            let ok = |c: u16| c == 303 || (!ed.piola && c == 404);
+            if (0..b.n_bulk()).any(|e| !ok(b.element(ElemId(e as u32)).etype.0)) {
+                return Err(MortarError::Unsupported(if ed.piola {
+                    "Piola edge level projectors on other than linear triangles".into()
+                } else {
+                    "edge level projectors on other than linear triangles and quadrilaterals".into()
+                }));
             }
         }
         if flag(bc, "level projector eliminate edges greedy") {
@@ -620,9 +628,12 @@ pub fn level_projector(
         }
         log.info(CALLER, &format!("Number of active edges in projector: {me}"), 8);
         rows_total = edge_row0 + me;
-        // The first-order triangles have no face dofs (BDOFs = 0).
-        log.info(CALLER, &format!("Number of active faces in projector: {}", b1.n_bulk()), 8);
-        log.info(CALLER, "Number of active face DOFs in projector: 0", 8);
+        // The face rows of the Piola basis; the first-order triangles have
+        // no face dofs (BDOFs = 0).
+        if ed.piola {
+            log.info(CALLER, &format!("Number of active faces in projector: {}", b1.n_bulk()), 8);
+            log.info(CALLER, "Number of active face DOFs in projector: 0", 8);
+        }
     }
     log.info(CALLER, &format!("Max number of rows in projector: {rows_total}"), 10);
     let mut inv_perm = vec![elmer_core::NO_DOF; rows_total];
@@ -678,6 +689,7 @@ pub fn level_projector(
                 edge_coeff: real("projector edge multiplier").unwrap_or(1.0),
                 edge_scale: o.node_scale,
                 basis: ed.basis,
+                piola: ed.piola,
             }),
         };
         crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, log)?;

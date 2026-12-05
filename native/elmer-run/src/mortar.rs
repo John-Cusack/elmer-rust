@@ -107,7 +107,11 @@ impl MortarSolver {
             piola: on("use piola transform") || on("quadratic approximation") || on("second kind basis"),
             second_order: on("quadratic approximation"),
             p_elements: ctx.mesh.n_bulk() > 0 && d.is_p_element(elmer_core::ElemId(0)),
-            basis: &elmer_physics_magneto::piola::face_edge_basis,
+            basis: if on("use piola transform") || on("quadratic approximation") || on("second kind basis") {
+                &elmer_physics_magneto::piola::face_edge_basis
+            } else {
+                &elmer_physics_magneto::piola::whitney_face_edge_basis
+            },
         });
         let env = ProjectorEnv {
             mesh: ctx.mesh,
@@ -260,6 +264,7 @@ impl MortarSolver {
         let var = ctx.variable(name).ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let perm = var.perm.ok_or_else(|| SolverError::Unsupported("mortar BCs on a variable without Perm".into()))?;
         let components = ctx.component_names();
+        let flips = ctx.periodic_flip();
         let target = ConstraintTarget {
             solver: ctx.params(),
             name,
@@ -268,6 +273,7 @@ impl MortarSolver {
             dim: self.coord_dim,
             perm,
             n_rows: var.values.len(),
+            flip: flips.as_deref(),
         };
         let Some(c) = generate_constraint_matrix(&bcs, &projectors, &target, &NullLogger)? else {
             return Ok(None);

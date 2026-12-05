@@ -113,6 +113,10 @@ impl SolverDofs for PSetup {
         })
     }
 
+    fn max_edge_face_dofs(&self) -> (usize, usize) {
+        (self.mesh.max_edge_dofs, self.mesh.max_face_dofs)
+    }
+
     fn ndeg_parts(&self) -> (usize, usize) {
         let m = &self.mesh;
         let bdofs = m.elements[..m.n_bulk].iter().map(|e| e.bdofs).max().unwrap_or(0);
