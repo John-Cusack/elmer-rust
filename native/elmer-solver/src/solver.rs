@@ -3078,7 +3078,28 @@ impl<'a> SolverCtx<'a> {
                     }
                     crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?
                 } else {
-                    crate::constraints::collection(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, &slot.asm.constrained, p, log)
+                    // SolveCore.F90:5773-5776: `iperm`, the last mesh index
+                    // of each Perm slot (0 for none); only a slot whose iperm
+                    // is a node (or 0) makes its Dirichlet row `lambda = 0`.
+                    let nodal: Option<Vec<bool>> = var.perm.as_deref().map(|perm| {
+                        let mut iperm = vec![0usize; n / var.dofs.max(1) + 1];
+                        for (i, &q) in perm.iter().enumerate() {
+                            if q != NO_DOF && (q as usize) < iperm.len() {
+                                iperm[q as usize] = i + 1;
+                            }
+                        }
+                        iperm.iter().map(|&i| i <= mesh.n_nodes()).collect()
+                    });
+                    crate::constraints::collection(
+                        &sys.matrix,
+                        res.as_deref().unwrap_or(&sys.rhs),
+                        c,
+                        &slot.asm.constrained,
+                        nodal.as_deref(),
+                        var.dofs.max(1),
+                        p,
+                        log,
+                    )
                 };
                 // In parallel each partition eliminates its own constraint
                 // rows (EliminateLinearRestriction communicates nothing) and

@@ -154,8 +154,8 @@ pub struct MeshFace {
     /// the face.
     pub left: Option<u32>,
     pub right: Option<u32>,
-    /// `EdgeIndexes`, 0-based, in face-edge-map order (0 entries of the
-    /// Fortran are `u32::MAX` until set).
+    /// `EdgeIndexes`, 0-based (0 entries of the Fortran are `u32::MAX`
+    /// until set): edge `k` joins nodes `k` and `k+1` (`FixFaceEdges`).
     pub edges: Vec<u32>,
     pub pdefs: Option<PDefs>,
     /// `BDOFs`: face DOF count.
@@ -1071,7 +1071,32 @@ impl PMesh {
             self.elements[i].edges = idx;
         }
         self.edges = edges;
+        self.fix_face_edges();
         Ok(())
+    }
+
+    /// `FixFaceEdges` (MeshBasics.F90:4898-4932, the end of
+    /// `FindMeshEdges3D`): a face whose edges are all set gets at
+    /// `EdgeIndexes(k)` the edge joining its nodes `k` and `k+1`.
+    fn fix_face_edges(&mut self) {
+        for f in &mut self.faces {
+            let n = f.edges.len();
+            if f.edges.contains(&u32::MAX) {
+                continue;
+            }
+            let old = f.edges.clone();
+            for &e in &old {
+                let [a, b] = self.edges[e as usize].nodes;
+                let i1 = (a.min(b), a.max(b));
+                for k in 0..n {
+                    let (c, d) = (f.nodes[k], f.nodes[(k + 1) % n]);
+                    if i1 == (c.min(d), c.max(d)) {
+                        f.edges[k] = e;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// `SetMeshEdgeFaceDOFs` with `EdgeDOFs`/`FaceDOFs`/`inDOFs` present and
