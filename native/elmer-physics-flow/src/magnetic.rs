@@ -8,13 +8,15 @@
 //!
 //! Ported: Cartesian coordinates (`MaxwellCompose`, Maxwell.F90:57) and
 //! `Cylindric Symmetric` ones (`MaxwellAxiSCompose`, MaxwellAxiS.F90:60),
-//! `Magnetic Bodyforce` loads, steady runs.
+//! `Magnetic Bodyforce` loads, steady and transient runs (the mass matrix
+//! and `Default1stOrderTime`), and in Cartesian coordinates the `Electric
+//! Current` output (`Curl`, Differentials.F90:553).
 //!
-//! Refused: transient runs, other coordinate systems
-//! (`MaxwellGeneralCompose`), `Magnetic Force BC`, `Relative
-//! Permeability`, `User Defined Velocity`, `Mesh Velocity`, `Magnetic Flux
-//! Density` fields, the `Electric Current` and `E Field` outputs (`Curl`,
-//! `ComputeNodalField`) and `Averaged Lorentz Force`.
+//! Refused: other coordinate systems (`MaxwellGeneralCompose`), `Magnetic
+//! Force BC`, `Relative Permeability`, `User Defined Velocity`, `Mesh
+//! Velocity`, `Magnetic Flux Density` fields, the `Electric Current` output
+//! in axial symmetry (`AxiSCurl`), the `E Field` output
+//! (`ComputeNodalField`) and `Averaged Lorentz Force`.
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
@@ -101,6 +103,22 @@ pub struct Point<'a> {
 
 fn sum(n: usize, f: impl Fn(usize) -> f64) -> f64 {
     (0..n).fold(0.0, |acc, k| acc + f(k))
+}
+
+/// The mass term of one Gauss point of `MaxwellCompose` (Maxwell.F90:
+/// 247-249) and `MaxwellAxiSCompose` (MaxwellAxiS.F90:225-227), `M(i,i) +=
+/// s Basis(q) Basis(p)`, added to `mass` (`3n` square, dof `3p + i`).
+pub fn maxwell_mass_point(s: f64, basis: &[f64], mass: &mut [f64]) {
+    const DIM: usize = 3;
+    let n = basis.len();
+    let nd = DIM * n;
+    for p in 0..n {
+        for q in 0..n {
+            for i in 0..DIM {
+                mass[(DIM * p + i) * nd + DIM * q + i] += s * basis[q] * basis[p];
+            }
+        }
+    }
 }
 
 /// One Gauss point of `MaxwellCompose` (Maxwell.F90:120-270), added to
@@ -214,10 +232,7 @@ pub fn maxwell_axis_point(pt: &Point<'_>, r: f64, inp: &MaxwellInput<'_>, local:
 }
 
 impl Solver for MagneticSolver {
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
-        if transient {
-            return Err(unsupported("transient runs"));
-        }
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         let cs = coords(ctx.simulation_params())?;
         let (dofs, perm) = {
             let v = ctx.primary().ok_or_else(|| fatal("no variable"))?;
@@ -226,10 +241,17 @@ impl Solver for MagneticSolver {
         if dofs != 3 {
             return Err(fatal("the magnetic field needs 3 dofs (Variable DOFs = 3)"));
         }
-        for name in ["electric current", "e field", "magnetic flux density 1", "mesh velocity 1"] {
+        for name in ["e field", "magnetic flux density 1", "mesh velocity 1"] {
             if ctx.component(name).is_some() {
                 return Err(unsupported(format!("a {name} field")));
             }
+        }
+        let current = ctx.variable("electric current").map(|v| v.dofs);
+        if current.is_some() && cs == Coords::CylindricSymmetric {
+            return Err(unsupported("the Electric Current output in axial symmetry (AxiSCurl)"));
+        }
+        if current.is_some_and(|d| d != 3) {
+            return Err(unsupported("an Electric Current without 3 dofs"));
         }
         let model = &ctx.sim.model;
         if model.materials.iter().any(|m| m.get("relative permeability").is_some()) {
@@ -303,16 +325,27 @@ impl Solver for MagneticSolver {
                 let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
                 let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| fatal("no FE backend"))?;
                 let mut lsys = LocalSystem::zeros(3 * n);
+                let mut mass = vec![0.0; 9 * n * n];
                 for qp in fe.quadrature.gauss_points(etype, None) {
                     fe.basis.eval(etype, &xyz, qp.uvw, &mut be).map_err(|m| SolverError::fatal("ElementInfo", m))?;
                     let (basis, dbasis) = (&be.basis[..n], &be.dbasis_dx[..n]);
                     match cs {
-                        Coords::Cartesian => maxwell_point(&Point { s: be.det_j * qp.weight, basis, dbasis }, &inp, &mut lsys),
+                        Coords::Cartesian => {
+                            let s = be.det_j * qp.weight;
+                            maxwell_mass_point(s, basis, &mut mass);
+                            maxwell_point(&Point { s, basis, dbasis }, &inp, &mut lsys)
+                        }
                         Coords::CylindricSymmetric => {
                             let r = (0..n).fold(0.0, |acc, k| acc + basis[k] * xyz[k][0]);
-                            maxwell_axis_point(&Point { s: r * be.det_j * qp.weight, basis, dbasis }, r, &inp, &mut lsys);
+                            let s = r * be.det_j * qp.weight;
+                            maxwell_mass_point(s, basis, &mut mass);
+                            maxwell_axis_point(&Point { s, basis, dbasis }, r, &inp, &mut lsys);
                         }
                     }
+                }
+                if transient {
+                    lsys.mass = Some(mass);
+                    ctx.default_first_order_time(&mut lsys, e, dt)?;
                 }
                 ctx.default_update(&lsys, e)?;
             }
@@ -330,8 +363,70 @@ impl Solver for MagneticSolver {
                 break;
             }
         }
+        if current.is_some() {
+            curl(ctx, perm.as_deref())?;
+        }
         lorentz_force_nodal(ctx, &force_name, perm.as_deref(), cs)
     }
+}
+
+/// `Curl(M1, M2, M3, E1, E2, E3, Perm)` (Differentials.F90:553-707) in
+/// Cartesian coordinates, into the `Electric Current` (MagneticSolve.F90:
+/// 461-474): at each node of each bulk element inside the permutation the
+/// curl of the field from the element's derivatives at that node, averaged
+/// over the elements, at the magnetic field's own index.
+fn curl(ctx: &mut SolverCtx<'_>, perm: Option<&[u32]>) -> Result<(), SolverError> {
+    let field = ctx.primary().expect("checked").values.to_vec();
+    let nb = ctx.mesh.n_bulk();
+    let len = ctx.variable("electric current").expect("checked").values.len() / 3;
+    let mut out = vec![[0.0; 3]; len];
+    let mut visited = vec![0u32; ctx.mesh.n_nodes()];
+    let mut be = BasisEval::default();
+    let slot = |k: u32| perm.map_or(k, |p| p.get(k as usize).copied().unwrap_or(NO_DOF));
+    let fe = ctx.sim.backends.fe.as_ref().ok_or_else(|| fatal("no FE backend"))?;
+    for t in 0..nb {
+        let el = ctx.mesh.element(ElemId(t as u32));
+        let nodes = el.nodes.to_vec();
+        let etype = el.etype;
+        let n = nodes.len();
+        if nodes.iter().any(|&k| slot(k) == NO_DOF) {
+            continue;
+        }
+        let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let def = elmer_fe::element_type(etype.0).map_err(|m| SolverError::fatal("ElementInfo", m.to_string()))?;
+        let a: Vec<[f64; 3]> = nodes
+            .iter()
+            .map(|&k| {
+                let s = slot(k) as usize;
+                [field[3 * s], field[3 * s + 1], field[3 * s + 2]]
+            })
+            .collect();
+        for (p, &node) in nodes.iter().enumerate() {
+            let q = slot(node) as usize;
+            let w = if def.dim == 3 { def.node_w[p] } else { 0.0 };
+            fe.basis.eval(etype, &xyz, [def.node_u[p], def.node_v[p], w], &mut be).map_err(|m| SolverError::fatal("ElementInfo", m))?;
+            let db = &be.dbasis_dx[..n];
+            // dx(c, k) = SUM(dBasisdx(1:n,k) * A_c(Reorder(NodeIndexes))).
+            let dx = |c: usize, k: usize| (0..n).fold(0.0, |acc, j| acc + db[j][k] * a[j][c]);
+            let o = out.get_mut(q).ok_or_else(|| fatal("a magnetic field index beyond the Electric Current"))?;
+            o[0] += dx(2, 1) - dx(1, 2);
+            o[1] += dx(0, 2) - dx(2, 0);
+            o[2] += dx(1, 0) - dx(0, 1);
+            *visited.get_mut(q).ok_or_else(|| fatal("a magnetic field index beyond the mesh nodes"))? += 1;
+        }
+    }
+    for (o, &v) in out.iter_mut().zip(&visited) {
+        if v > 0 {
+            for x in o.iter_mut() {
+                *x /= v as f64;
+            }
+        }
+    }
+    let var = ctx.variable_mut("electric current").expect("checked");
+    for (q, o) in out.iter().enumerate() {
+        var.values[3 * q..3 * q + 3].copy_from_slice(o);
+    }
+    Ok(())
 }
 
 /// `LorentzForceNodal` (MagneticSolve.F90:688-800): the Lorentz force at
