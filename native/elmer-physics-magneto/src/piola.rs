@@ -211,7 +211,7 @@ fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, Solver
 /// V . e`, `L` the scalar `Name` and `V` the components `Name 1..3` at the
 /// edge's nodes, `e` the unit tangent from node `a` to node `b` (the
 /// parent's edge map), negated when `b`'s global id is the smaller.
-fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32) -> Result<f64, SolverError> {
+pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32) -> Result<f64, SolverError> {
     let nodes = [a, b];
     let zero = || vec![0.0; 2];
     let load = ctx.real_at_node_list(list, name, &nodes)?.unwrap_or_else(zero);

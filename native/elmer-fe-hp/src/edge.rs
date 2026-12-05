@@ -3760,6 +3760,49 @@ pub fn edge_element_info_geometry(
     Ok((ev, basis, dbasis))
 }
 
+/// `EdgeElementInfo(..., ApplyPiolaTransform=.TRUE., TangentialTrMapping=
+/// .TRUE.)` of a surface element in 3-D (`dim = 2`, `cdim = 3`,
+/// ElemInfo.F90:8324-8350): the reference basis `b` turned to `b x n`
+/// (`(b_2, -b_1)`), then `B = F (b x n) / DetJ` with `F = [a1 a2]` and
+/// `DetJ` of `ElementMetric`. Returns the transformed basis (`det` is
+/// `DetJ`, `curl` the reference one), the p-reference nodal `Basis` and
+/// the surface tangents `a1`, `a2` (the columns of `F`).
+pub fn edge_element_info_trace(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    degree: u8,
+) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let code = etype.0;
+    if !supported(code) || element_dim(code) != 2 {
+        return Err(format!("edge element type {code} has no tangential trace mapping"));
+    }
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    let mut ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    let mut lf = [[0.0f64; 3]; 2];
+    for (i, col) in lf.iter_mut().enumerate() {
+        for (c, x) in col.iter_mut().enumerate() {
+            *x = sum_xd(&nodes[..n].iter().map(|p| p[c]).collect::<Vec<_>>(), &dl, i, n);
+        }
+    }
+    let (_m, det_j, _lg) = element_metric(2, 3, &nodes[..n], n, &dl).ok_or_else(|| "degenerate element".to_string())?;
+    for e in ev.edge.iter_mut() {
+        let t = [e[1], -e[0]];
+        let mut b = [0.0f64; 3];
+        for (k, bk) in b.iter_mut().enumerate() {
+            *bk = (lf[0][k] * t[0] + lf[1][k] * t[1]) / det_j;
+        }
+        *e = b;
+    }
+    ev.det = det_j;
+    Ok((ev, basis, lf))
+}
+
 // ---------------------------------------------------------------------------
 // ElementInfo (linear nodal part) + GetEdgeBasis
 // ---------------------------------------------------------------------------

@@ -211,6 +211,18 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
     }
 
+    /// The coordinates of `node` that `MeshStabParams` computed `Element %
+    /// hK` and `Element % StabilizationMK` from: the solver mesh's at load
+    /// or at its last adaptive change ([`Simulation`]'s `stab_coords`), the
+    /// current ones when none were kept for a mesh of this size.
+    pub fn stab_coord(&self, node: u32) -> [f64; 3] {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        match self.sim.stab_coords.get(m) {
+            Some(c) if c.len() == self.mesh.n_nodes() => c[node as usize],
+            _ => self.mesh.coord(node),
+        }
+    }
+
     pub fn primary(&self) -> Option<FieldRef<'_>> {
         let id = self.sim.slots[self.slot].variable?;
         Some(self.sim.vars.by_id(id).field_ref())
@@ -1019,6 +1031,13 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        self.update_damp_at(damp, &idx)
+    }
+
+    /// [`default_update_damp`](Self::default_update_damp) at the slots
+    /// given (`DefaultUpdateDamp(B, UElement=Face)` of a mesh face whose
+    /// DOFs the solver gathered from the parent).
+    pub fn update_damp_at(&mut self, damp: &[f64], idx: &[u32]) -> Result<(), SolverError> {
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1047,7 +1066,7 @@ impl<'a> SolverCtx<'a> {
             z
         });
         let mut rhs = vec![0.0; d.nrows];
-        backend.add_local(d, &mut rhs, &idx, &local);
+        backend.add_local(d, &mut rhs, idx, &local);
         Ok(())
     }
 
