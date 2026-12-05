@@ -2192,7 +2192,7 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
         if self.meshes.is_empty() {
-            return self.solver_activate_on(ix, dt, transient, mesh, log, comm);
+            return self.solver_activate_on(ix, dt, transient, mesh, None, log, comm);
         }
         // A solver of its own mesh (`mesh` is the run's first mesh): that
         // mesh's variables, with the other meshes' fields it reads
@@ -2203,7 +2203,7 @@ impl Simulation {
         self.enter_mesh(m);
         let r = self
             .refresh_mesh_copies(mr.get(), mesh, log)
-            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
+            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), (m != 0).then_some(mesh), log, comm))
             .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
@@ -2212,6 +2212,8 @@ impl Simulation {
         r
     }
 
+    /// `first` is the run's first mesh when `mesh` is a solver mesh
+    /// ([`SolverCtx::main_mesh`]).
     #[allow(clippy::too_many_arguments)]
     fn solver_activate_on(
         &mut self,
@@ -2219,6 +2221,7 @@ impl Simulation {
         dt: f64,
         transient: bool,
         mesh: &dyn MeshView,
+        first: Option<&dyn MeshView>,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2282,7 +2285,7 @@ impl Simulation {
         // every list until it is popped.
         let namespace = if auxiliary { None } else { p.string("namespace").map(str::to_string) };
         let overlay = namespace.as_deref().map(|ns| self.push_namespace(ns, log));
-        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, log, comm);
+        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, (mesh, first), log, comm);
         if let Some(o) = overlay {
             self.pop_namespace(o);
         }
@@ -2349,7 +2352,7 @@ impl Simulation {
         dts: f64,
         time_derivative_active: bool,
         auxiliary: bool,
-        mesh: &dyn MeshView,
+        (mesh, first): (&dyn MeshView, Option<&dyn MeshView>),
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2419,7 +2422,7 @@ impl Simulation {
                     )
                 } else {
                     inst.solve(
-                        &mut SolverCtx::new(self, ix, mesh, log, comm),
+                        &mut SolverCtx::new(self, ix, mesh, log, comm).with_first_mesh(first),
                         dts * dt,
                         time_derivative_active,
                     )
