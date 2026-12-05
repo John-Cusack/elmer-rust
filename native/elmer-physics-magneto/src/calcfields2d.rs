@@ -18,7 +18,8 @@
 //! strength, JxB, Maxwell stress, losses, winding voltage, permeability,
 //! nodal forces and heating, flux linkage), coils and circuits, velocities,
 //! tensor conductivities, transient and eigen targets, `Vtu Style`, the
-//! elemental modes, DG averaging, a constant mass matrix and parallel runs.
+//! elemental modes, DG averaging and a constant mass matrix; in parallel
+//! also the nodal fields, halo elements, layer and component results.
 //! The integral results (`res:` energies, powers) are only logged; a
 //! SaveScalars that would save them is refused in `elmer-run`.
 
@@ -401,9 +402,7 @@ fn scalar_at_nodes(ctx: &SolverCtx<'_>, p: &ParamMap, k: &str, e: ElemId, n: usi
 /// `MagnetoDynamicsCalcFields` for the nodal 2D target `t`.
 pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Result<(), SolverError> {
     let sp = ctx.params().clone();
-    if ctx.comm.size() > 1 {
-        return Err(unsupported("parallel runs"));
-    }
+    let parallel = ctx.comm.size() > 1;
     if sp.integer("target variable solver index").is_none() {
         return Err(unsupported("a section without the MagnetoDynamicsCalcFields_Init edits"));
     }
@@ -576,6 +575,24 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let ncol: usize = fields.iter().filter(|f| f.any()).map(|f| f.m).sum();
     let nodal_fields = fields.iter().any(|f| f.nodal.is_some());
     let elemental_fields = fields.iter().any(|f| f.elem.is_some());
+    // In parallel the elemental fields are local to each partition and the
+    // integrals are summed (CalcFields.F90:2700-2706); the nodal fields'
+    // projection (GlobalSol), halo elements, layer and component results
+    // are not ported there.
+    if parallel {
+        if nodal_fields {
+            return Err(unsupported("nodal fields (GlobalSol) in parallel"));
+        }
+        if ctx.sim.halo_elements().is_some() {
+            return Err(unsupported("halo elements in parallel"));
+        }
+        if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
+            return Err(unsupported("'Layer Electric Conductivity' in parallel"));
+        }
+        if nf.any() {
+            return Err(unsupported("nodal forces in parallel"));
+        }
+    }
 
     let id = ctx.solver_id();
     let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("running solver has a slot");
@@ -1049,6 +1066,18 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     } else {
         None
     };
+    if parallel {
+        // `ParallelReduction(x) / NoSlices`.
+        let slices = ctx.simulation_params().integer("number of slices").unwrap_or(1).max(1) as f64;
+        let reduce = |v: f64| {
+            let mut x = [v];
+            ctx.comm.sum_f64(&mut x);
+            x[0] / slices
+        };
+        power = reduce(power);
+        energy[0] = reduce(energy[0]);
+        energy[1] = reduce(energy[1]);
+    }
     ctx.info(CALLER, &format!("Eddy current power: {}", elmer_solver::fortran_fmt::es(power, 15, 6)), 4);
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Eddy current power", power);
     if let Some(sp) = surf_power {

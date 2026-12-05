@@ -354,6 +354,9 @@ pub struct PMesh {
     /// [`MeshView::edge_order`] of a partitioned mesh: `SParEdgeNumbering`'s
     /// global numbers, by which `ElmerSolver_mpi` sorts `Mesh % Edges`.
     pub edge_keys: Option<Vec<u64>>,
+    /// [`MeshView::face_order`]: `SParFaceNumbering`'s global numbers, by
+    /// which `ElmerSolver_mpi` sorts `Mesh % Faces`.
+    pub face_keys: Option<Vec<u64>>,
 }
 
 impl PMesh {
@@ -438,6 +441,7 @@ impl PMesh {
             max_element_dofs: 0,
             max_element_nodes: 0,
             edge_keys: mesh.edge_order().map(<[u64]>::to_vec),
+            face_keys: mesh.face_order().map(<[u64]>::to_vec),
         };
         pm.non_nodal_elements(solvers, max_defs, opts)?;
         Ok(pm)
@@ -819,37 +823,7 @@ impl PMesh {
                 .map(|k| map[k][..face_node_count(code, k)].to_vec())
                 .collect()
         } else {
-            let t: &[&[usize]] = match code / 100 {
-                5 => &[&[1, 2, 3], &[1, 2, 4], &[2, 3, 4], &[3, 1, 4]],
-                6 => &[
-                    &[1, 2, 3, 4],
-                    &[1, 2, 5],
-                    &[2, 3, 5],
-                    &[3, 4, 5],
-                    &[4, 1, 5],
-                ],
-                7 => &[
-                    &[1, 2, 3],
-                    &[4, 5, 6],
-                    &[1, 2, 5, 4],
-                    &[3, 2, 5, 6],
-                    &[3, 1, 4, 6],
-                ],
-                8 => &[
-                    &[1, 2, 3, 4],
-                    &[5, 6, 7, 8],
-                    &[1, 2, 6, 5],
-                    &[2, 3, 7, 6],
-                    &[3, 4, 8, 7],
-                    &[4, 1, 5, 8],
-                ],
-                _ => {
-                    return Err(Error::Unsupported(format!(
-                        "FindMeshFaces: element type {code}"
-                    )))
-                }
-            };
-            t.iter().map(|r| r.to_vec()).collect()
+            linear_face_map(code)?.iter().map(|r| r.to_vec()).collect()
         };
         Ok(rows)
     }
@@ -910,6 +884,32 @@ impl PMesh {
                 }
             }
             self.elements[i].faces = idx;
+        }
+        // A partitioned mesh's face table in global face order
+        // (`SParFaceNumbering`, SParIterComm.F90:1790-1830). Elmer remaps
+        // the `FaceIndexes` of the bulk elements only: a boundary
+        // element's keeps its index into the unsorted table.
+        if let Some(keys) = self.face_keys.as_ref() {
+            if keys.len() != faces.len() {
+                return Err(Error::Unsupported(format!(
+                    "SParFaceNumbering: {} faces numbered, {} in the mesh",
+                    keys.len(),
+                    faces.len()
+                )));
+            }
+            let mut order: Vec<usize> = (0..faces.len()).collect();
+            order.sort_by_key(|&i| keys[i]);
+            let mut new_index = vec![0u32; faces.len()];
+            for (k, &i) in order.iter().enumerate() {
+                new_index[i] = k as u32;
+            }
+            let mut slots: Vec<Option<MeshFace>> = faces.into_iter().map(Some).collect();
+            faces = order.iter().map(|&i| slots[i].take().expect("a permutation")).collect();
+            for el in &mut self.elements[..self.n_bulk] {
+                for f in &mut el.faces {
+                    *f = new_index[*f as usize];
+                }
+            }
         }
         self.faces = faces;
         self.n_faces = self.faces.len();
@@ -1510,6 +1510,80 @@ pub fn first_visit_edges_3d(mesh: &dyn MeshView) -> Result<Vec<[u32; 2]>, Error>
         }
     }
     Ok(edges)
+}
+
+/// `FindMeshFaces3D`'s own face maps (1-based local nodes per face) of
+/// an element without p definitions.
+fn linear_face_map(code: u16) -> Result<&'static [&'static [usize]], Error> {
+    Ok(match code / 100 {
+        3 => &[&[1, 2, 3]],
+        4 => &[&[1, 2, 3, 4]],
+        5 => &[&[1, 2, 3], &[1, 2, 4], &[2, 3, 4], &[3, 1, 4]],
+        6 => &[&[1, 2, 3, 4], &[1, 2, 5], &[2, 3, 5], &[3, 4, 5], &[4, 1, 5]],
+        7 => &[&[1, 2, 3], &[4, 5, 6], &[1, 2, 5, 4], &[3, 2, 5, 6], &[3, 1, 4, 6]],
+        8 => &[
+            &[1, 2, 3, 4],
+            &[5, 6, 7, 8],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 4, 8, 7],
+            &[4, 1, 5, 8],
+        ],
+        _ => return Err(Error::Unsupported(format!("FindMeshFaces: element type {code}"))),
+    })
+}
+
+/// One face of [`first_visit_faces_3d`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitedFace {
+    /// `NodeIndexes`, in the face map order of the first element visiting it.
+    pub nodes: Vec<u32>,
+    /// Whether two bulk elements visit it (`BoundaryInfo % Left` and
+    /// `Right` both set).
+    pub two_parents: bool,
+}
+
+/// The faces of a 3D mesh whose elements have no p definitions, in the
+/// order `FindMeshFaces3D` creates them: first visit over the bulk, then
+/// the boundary elements (types 300 and up), keyed by their three lowest
+/// node numbers. A partitioned run numbers these (`SParFaceNumbering`)
+/// and hands the numbers back as [`MeshView::face_order`].
+pub fn first_visit_faces_3d(mesh: &dyn MeshView) -> Result<Vec<VisitedFace>, Error> {
+    let mut table: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); mesh.n_nodes()];
+    let mut faces: Vec<VisitedFace> = Vec::new();
+    let mut parents: Vec<u8> = Vec::new();
+    let n_bulk = mesh.n_bulk();
+    for i in 0..n_bulk + mesh.n_boundary() {
+        let el = mesh.element(ElemId(i as u32));
+        if el.etype.0 < 300 {
+            continue;
+        }
+        for local in linear_face_map(el.etype.0)? {
+            let nodes: Vec<u32> = local.iter().map(|&l| el.nodes[l - 1]).collect();
+            let mut nf = nodes.clone();
+            nf.sort_unstable();
+            let found = table[nf[0] as usize]
+                .iter()
+                .find(|&&(a, b, _)| a == nf[1] && b == nf[2])
+                .map(|&(_, _, f)| f as usize);
+            let f = match found {
+                Some(f) => f,
+                None => {
+                    table[nf[0] as usize].push((nf[1], nf[2], faces.len() as u32));
+                    faces.push(VisitedFace { nodes, two_parents: false });
+                    parents.push(0);
+                    faces.len() - 1
+                }
+            };
+            if i < n_bulk {
+                parents[f] = parents[f].saturating_add(1);
+            }
+        }
+    }
+    for (f, &p) in faces.iter_mut().zip(&parents) {
+        f.two_parents = p >= 2;
+    }
+    Ok(faces)
 }
 
 #[cfg(test)]

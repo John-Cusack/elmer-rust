@@ -111,6 +111,25 @@ pub trait SolverDofs: Send + Sync {
     fn n_faces(&self) -> usize {
         0
     }
+    /// Where the face dofs sit in the full numbering of [`Self::perm`]:
+    /// `(MaxNDOFs * NumberOfNodes + MaxEdgeDOFs * NumberOfEdges,
+    /// MaxFaceDOFs)`, face `i`'s dof `j` (0-based) at `offset +
+    /// MaxFaceDOFs * i + j`. `(0, 0)` without face dofs.
+    fn face_layout(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    /// `Faces(f) % BDOFs` of the 0-based face `f`.
+    fn face_bdofs(&self, f: usize) -> usize {
+        let _ = f;
+        0
+    }
+    /// With `Solver % GlobalBubbles`: where the bubble dofs sit in the full
+    /// numbering of [`Self::perm`] (after the node, edge and face dofs)
+    /// and `Mesh % MaxBDOFs`, bulk element `i`'s bubble `l` (0-based) at
+    /// `offset + MaxBDOFs * i + l`. `None` otherwise.
+    fn bubble_layout(&self) -> Option<(usize, usize)> {
+        None
+    }
     /// `Find_Face(Mesh, Parent, Element)` of boundary element `e`, parent
     /// `Left` else `Right`: the mesh face's `NodeIndexes` and its 0-based
     /// global `EdgeIndexes`. `None` when the mesh has no faces.
