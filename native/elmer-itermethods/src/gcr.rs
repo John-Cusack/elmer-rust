@@ -3,11 +3,12 @@
 //! Iterations` and the pseudo-complex (real storage of a complex system) mode.
 
 use crate::config::{IterMethodsConfig, PseudoComplex};
-use crate::ops::{axmy, axpy, check_dims, diverged, dot, nrm2, pcond, residual};
+use crate::ops::{axmy, axpy, check_dims, diverged, dot, nrm2, residual};
 use crate::scalar::IterScalar;
 use crate::{finish, History, StopFn};
 use elmer_core::{
-    Communicator, IterativeSolver, LinalgError, LinearOperator, Preconditioner, SolveStats,
+    Communicator, IterativeSolver, LinalgError, LinearOperator, Preconditioner, PreconditionerMut,
+    SharedPrecond, SolveStats,
 };
 
 pub struct Gcr<T: IterScalar> {
@@ -96,6 +97,19 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
         x: &mut [T],
         comm: &dyn Communicator,
     ) -> Result<SolveStats, LinalgError> {
+        self.solve_mut(a, &mut SharedPrecond(m), b, x, comm)
+    }
+
+    /// GCR with a preconditioner that may change state (`C_rpcond` of
+    /// IterSolve's `SlavePrecComplex`); a failing step ends the solve.
+    fn solve_mut(
+        &mut self,
+        a: &dyn LinearOperator<T>,
+        m: &mut dyn PreconditionerMut<T>,
+        b: &[T],
+        x: &mut [T],
+        comm: &dyn Communicator,
+    ) -> Result<SolveStats, LinalgError> {
         check_dims("GCR", a, b, x)?;
         let cfg = &self.cfg;
         let cplx = T::IS_COMPLEX;
@@ -157,7 +171,7 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
                 j
             };
 
-            pcond(m, &r, &mut t1);
+            m.apply_mut(&r, &mut t1)?;
             a.apply(&t1, &mut t2);
 
             // Orthogonalise against the stored search directions.
