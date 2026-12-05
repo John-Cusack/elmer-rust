@@ -276,6 +276,10 @@ fn componentwise_backward_error(comm: &dyn Exchange, m: &DistCsr, x: &[f64], b: 
     for i in 0..n {
         if d[i].abs() < AEPS {
             if res[i].abs() > AEPS {
+                // The Fortran RETURNs here (BackwardError.F90:203-206),
+                // skipping the ParallelReduction on that rank only, which
+                // the other ranks then wait in; the reduction is kept so
+                // every rank takes part, and HUGE is the max either way.
                 err = f64::MAX;
                 break;
             }
