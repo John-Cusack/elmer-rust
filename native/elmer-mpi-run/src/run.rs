@@ -949,9 +949,36 @@ impl Engine for MpiEngine {
     }
 }
 
+/// How one rank's process ends after [`MpiEngine::run_sif`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ending {
+    pub code: ExitCode,
+    /// For stderr: `elmer-mpi-run: rank R: refused: <reason>`, one per reason.
+    pub lines: Vec<String>,
+    /// End the job with `MPI_Abort` instead of `MPI_Finalize`.
+    pub abort: bool,
+}
+
+/// A refusal or a fatal error on one rank ends the whole job, as Fortran's
+/// `Fatal` (Messages.F90) ends the run. An error here need not be
+/// collective: a rank that refuses alone leaves the others in their next
+/// collective, where `MPI_Finalize` would wait for it forever, so any rank
+/// that does not pass aborts the job (`ParallelFinalize`,
+/// ParallelUtils.F90:74-83, is the orderly end of a run that passed).
+/// Every rank reports its own reasons, so the one that refused is named
+/// even when it is not rank 0.
+pub fn ending(outcome: EngineOutcome, rank: usize, size: usize) -> Ending {
+    let (code, reasons) = match outcome {
+        EngineOutcome::Done(c) => (c, Vec::new()),
+        EngineOutcome::Refused(r) => (ExitCode::Refuse, r),
+    };
+    let lines = reasons.iter().map(|r| format!("elmer-mpi-run: rank {rank}: refused: {r}")).collect();
+    Ending { code, lines, abort: size > 1 && code != ExitCode::Pass }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::extra_gids;
+    use super::*;
     use elmer_dist::ThreadComm;
     use std::collections::HashMap;
 
@@ -981,5 +1008,24 @@ mod tests {
                 assert_eq!(*seen.entry(g).or_insert(what), what, "global number {g}");
             }
         }
+    }
+
+    #[test]
+    fn a_refusal_on_one_rank_aborts_the_job() {
+        // Two ranks: rank 1 refuses, rank 0 passes (or would wait in a
+        // collective for rank 1). Rank 1 aborts with its own reason.
+        let e = ending(EngineOutcome::Refused(vec!["unsupported: anti axial projector".into()]), 1, 2);
+        assert_eq!(e.code, ExitCode::Refuse);
+        assert_eq!(e.lines, vec!["elmer-mpi-run: rank 1: refused: unsupported: anti axial projector"]);
+        assert!(e.abort);
+        let e = ending(EngineOutcome::Done(ExitCode::Pass), 0, 2);
+        assert_eq!(e, Ending { code: ExitCode::Pass, lines: vec![], abort: false });
+    }
+
+    #[test]
+    fn a_fatal_error_aborts_but_one_rank_exits() {
+        assert!(ending(EngineOutcome::Done(ExitCode::Fail), 3, 4).abort);
+        let e = ending(EngineOutcome::Refused(vec!["x".into()]), 0, 1);
+        assert_eq!((e.code, e.abort), (ExitCode::Refuse, false));
     }
 }

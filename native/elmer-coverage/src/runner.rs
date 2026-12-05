@@ -138,15 +138,51 @@ fn run_child(cfg: &Config, dir: &Path, sif: &str, recipe: &Recipe, static_only: 
 /// How long a partitioned run may go on after a rank printed a refusal.
 const REFUSED_GRACE: Duration = Duration::from_secs(20);
 
-/// The reasons of `elmer-mpi-run: refused: ...` lines.
-fn refusal_lines(stderr: &str) -> Vec<&str> {
-    stderr.lines().filter_map(|l| l.split_once("refused: ").map(|(_, r)| r.trim())).collect()
+/// One refusal reason of a partitioned run and the ranks that gave it.
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    reason: String,
+    ranks: Vec<usize>,
+}
+
+/// The `elmer-mpi-run: rank R: refused: <reason>` lines of stderr (or
+/// `elmer-mpi-run: refused: <reason>`, without the rank), each reason once,
+/// in the order first seen. Every refusing rank prints its own lines
+/// before it aborts the job, so the reason is there whichever rank refused.
+fn refusal_lines(stderr: &str) -> Vec<Refusal> {
+    let mut out: Vec<Refusal> = Vec::new();
+    for (head, reason) in stderr.lines().filter_map(|l| l.split_once("refused: ")) {
+        let reason = reason.trim();
+        let rank = head.split_once("rank ").and_then(|(_, r)| r.trim_end_matches([':', ' ']).parse().ok());
+        match out.iter_mut().find(|r| r.reason == reason) {
+            Some(r) => r.ranks.extend(rank),
+            None => out.push(Refusal { reason: reason.to_string(), ranks: rank.into_iter().collect() }),
+        }
+    }
+    out
 }
 
 /// [`refusal_lines`] of the stderr file so far.
-fn stderr_refusals(path: &Path) -> Vec<String> {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    refusal_lines(&text).into_iter().map(str::to_string).collect()
+fn stderr_refusals(path: &Path) -> Vec<Refusal> {
+    refusal_lines(&fs::read_to_string(path).unwrap_or_default())
+}
+
+/// The `refused` record of `refusals`, each reason with its ranks, then `note`.
+fn refused(refusals: &[Refusal], note: &str) -> ChildReport {
+    let detail: Vec<String> = refusals
+        .iter()
+        .map(|r| match &r.ranks[..] {
+            [] => r.reason.clone(),
+            [k] => format!("rank {k}: {}", r.reason),
+            ks => format!("ranks {}: {}", ks.iter().map(usize::to_string).collect::<Vec<_>>().join(", "), r.reason),
+        })
+        .collect();
+    ChildReport {
+        verdict: Verdict::Refused,
+        detail: format!("{}{note}", detail.join("; ")),
+        blockers: refusals.iter().map(|r| analyze::from_refusal(&r.reason)).collect(),
+        libs: vec![],
+    }
 }
 
 /// `mpirun -np N elmer-mpi-run sif` in `dir`, waiting up to the timeout.
@@ -212,12 +248,7 @@ fn run_mpi(cfg: &Config, mpi_run: &Path, dir: &Path, sif: &str, np: u32, recipe:
                     let _ = child.wait();
                     let refusals = stderr_refusals(&err_path);
                     if !refusals.is_empty() {
-                        return ChildReport {
-                            verdict: Verdict::Refused,
-                            detail: format!("{} (ranks killed {}s after the refusal)", refusals.join("; "), REFUSED_GRACE.as_secs()),
-                            blockers: refusals.iter().map(|m| analyze::from_refusal(m)).collect(),
-                            libs: vec![],
-                        };
+                        return refused(&refusals, &format!(" (ranks killed {}s after the refusal)", REFUSED_GRACE.as_secs()));
                     }
                     let mut r = fail(format!("timeout after {}s", cfg.timeout.as_secs()));
                     r.blockers.push("crash: timeout".to_string());
@@ -230,22 +261,26 @@ fn run_mpi(cfg: &Config, mpi_run: &Path, dir: &Path, sif: &str, np: u32, recipe:
     };
     let stdout = fs::read_to_string(&out_path).unwrap_or_default();
     let stderr = fs::read_to_string(&err_path).unwrap_or_default();
-    let refusals = refusal_lines(&stderr);
     let passed = fs::read_to_string(&passed).ok().map(|s| s.trim().to_string());
+    mpi_verdict(status.code(), passed.as_deref(), &stdout, &stderr)
+}
+
+/// The verdict of a finished partitioned run from mpirun's exit code, rank
+/// 0's `TEST.PASSED_N` and the job's stdout and stderr. A refusal on any
+/// rank ends the job through `MPI_Abort`, whose code is that of the first
+/// rank to abort, so a run that failed with refusal lines is refused.
+fn mpi_verdict(code: Option<i32>, passed: Option<&str>, stdout: &str, stderr: &str) -> ChildReport {
+    let refusals = refusal_lines(stderr);
     let mut r = ChildReport { verdict: Verdict::Error, detail: String::new(), blockers: vec![], libs: vec![] };
-    match (status.code(), passed.as_deref()) {
-        (Some(78), _) if !refusals.is_empty() => {
-            r.blockers = refusals.iter().map(|m| analyze::from_refusal(m)).collect();
-            r.verdict = Verdict::Refused;
-            r.detail = refusals.join("; ");
-        }
+    match (code, passed) {
+        (code, _) if code != Some(0) && !refusals.is_empty() => return refused(&refusals, ""),
         (Some(0), Some("1")) => r.verdict = Verdict::Match,
         (Some(0), Some(_)) => {
             r.verdict = Verdict::Mismatch;
-            r.detail = failure_lines(&stdout);
+            r.detail = failure_lines(stdout);
         }
         (Some(0), None) => r.verdict = Verdict::NoOracle,
-        (code, _) => match fatal_message(&stdout) {
+        (code, _) => match fatal_message(stdout) {
             Some(m) => match analyze::capability_gap(&m) {
                 Some(gap) => {
                     r.blockers.push(gap);
@@ -417,8 +452,31 @@ mod tests {
     #[test]
     fn refusal_lines_take_the_reasons() {
         let err = "noise\nelmer-mpi-run: refused: anti axial projector (x)\n[rank 3] spin\nelmer-mpi-run: refused: b\n";
-        assert_eq!(refusal_lines(err), vec!["anti axial projector (x)", "b"]);
+        let reasons: Vec<String> = refusal_lines(err).into_iter().map(|r| r.reason).collect();
+        assert_eq!(reasons, vec!["anti axial projector (x)", "b"]);
         assert!(refusal_lines("mpirun exit 1\n").is_empty());
+    }
+
+    /// A refusal on some ranks only: each refusing rank prints its reason
+    /// and aborts the job, and mpirun exits with the first abort's code.
+    #[test]
+    fn a_refusal_on_some_ranks_is_refused() {
+        let err = "elmer-mpi-run: rank 3: refused: unsupported: anti axial projector (x)\n\
+                   MPI_ABORT was invoked on rank 3 in communicator MPI_COMM_WORLD\n\
+                   elmer-mpi-run: rank 1: refused: unsupported: anti axial projector (x)\n";
+        let r = mpi_verdict(Some(78), None, "", err);
+        assert!(matches!(r.verdict, Verdict::Refused));
+        assert_eq!(r.detail, "ranks 3, 1: unsupported: anti axial projector (x)");
+        assert_eq!(r.blockers.len(), 1);
+        // Another rank's fatal error aborted first, with its own code.
+        let r = mpi_verdict(Some(1), None, "ERROR:: MAIN: x\n", "elmer-mpi-run: rank 2: refused: unsupported: y\n");
+        assert!(matches!(r.verdict, Verdict::Refused));
+        assert_eq!(r.detail, "rank 2: unsupported: y");
+        // No refusal: the fatal error.
+        let r = mpi_verdict(Some(1), None, "ERROR:: MAIN: x\n", "");
+        assert!(matches!(r.verdict, Verdict::Error));
+        assert_eq!(r.detail, "fatal: MAIN: x");
+        assert!(matches!(mpi_verdict(Some(0), Some("1"), "", "").verdict, Verdict::Match));
     }
 
     #[test]
