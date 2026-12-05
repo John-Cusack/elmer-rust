@@ -48,6 +48,7 @@ fn input<'a>(
         potential: None,
         lorentz: None,
         thermal: false,
+        p2p1: false,
         etype: et,
         xyz,
         dim: 2,
@@ -247,5 +248,51 @@ fn spalart_allmaras_viscosity_is_the_turbulent_constant() {
     flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &plain, &mut want).unwrap();
     for (a, b) in out.stiff.iter().zip(&want.stiff) {
         assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} vs {b}");
+    }
+}
+
+/// P2/P1 on a 408 element: the pressure lives on the four corners only. The
+/// mid-edge pressures are decoupled with a unit diagonal and a zero load,
+/// there is no pressure-pressure (stabilization) block, a constant pressure
+/// gives the momentum equations no net force, and a constant velocity
+/// satisfies the continuity rows.
+#[test]
+fn p2p1_pressure_on_the_corners() {
+    let c4 = quad();
+    let mid = |a: [f64; 3], b: [f64; 3]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0];
+    let mut xyz = c4.clone();
+    for k in 0..4 {
+        xyz.push(mid(c4[k], c4[(k + 1) % 4]));
+    }
+    let velocity = vec![[0.3, -0.2, 0.0]; 8];
+    let load = vec![[0.5, -1.0, 0.0, 0.0]; 8];
+    let mu = vec![0.7; 8];
+    let mut out = LocalSystem::zeros(0);
+    let mut inp = input(408, &xyz, &velocity, &load, &mu, false, false, 1.0 / 3.0);
+    inp.p2p1 = true;
+    flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &inp, &mut out).unwrap();
+    let nd = 24;
+    let at = |p: usize, i: usize| p * 3 + i;
+    for p in 4..8 {
+        let r = at(p, 2);
+        for k in 0..nd {
+            let want = if k == r { 1.0 } else { 0.0 };
+            assert_eq!(out.stiff[r * nd + k], want);
+            assert_eq!(out.stiff[k * nd + r], want);
+        }
+        assert_eq!(out.force[r], 0.0);
+    }
+    for p in 0..4 {
+        for q in 0..4 {
+            assert_eq!(out.stiff[at(p, 2) * nd + at(q, 2)], 0.0);
+        }
+    }
+    for i in 0..2 {
+        let net: f64 = (0..8).flat_map(|p| (0..4).map(move |q| (p, q))).map(|(p, q)| out.stiff[at(p, i) * nd + at(q, 2)]).sum();
+        assert!(net.abs() < 1e-13, "momentum {i}: {net}");
+    }
+    for p in 0..4 {
+        let div: f64 = (0..8).map(|q| out.stiff[at(p, 2) * nd + at(q, 0)] * 0.3 - out.stiff[at(p, 2) * nd + at(q, 1)] * 0.2).sum();
+        assert!(div.abs() < 1e-13, "continuity {p}: {div}");
     }
 }

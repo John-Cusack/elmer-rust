@@ -53,6 +53,7 @@ pub mod curved_bndry_pfem;
 pub mod edge_element_test;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
+pub mod four_heaters;
 pub mod hooks;
 pub mod hrot;
 pub mod ismip_c;

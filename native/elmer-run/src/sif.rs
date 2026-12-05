@@ -95,9 +95,8 @@ pub fn to_model(m: &elmer_sif::Model) -> Result<Model, String> {
     if !m.boundaries.is_empty() {
         return Err("Boundary <n> sections".into());
     }
-    if m.control.is_some() {
-        return Err("Control section".into());
-    }
+    // The `Run Control` section is the front end's ([`SifFrontend`]); the
+    // solver framework never reads it.
     Ok(Model {
         header: ParamMap::new(),
         simulation: single(&m.simulation),
@@ -153,6 +152,21 @@ fn load_with_transforms(
     Ok(mesh)
 }
 
+/// ElmerSolver.F90:360-382: the `Run Control` section is read before the
+/// model (`LoadInputFile(..., ControlOnly=.TRUE.)`) and its first parameters
+/// set (`ControlParameters(..., 1, ...)`), so that the model's `$rpar(i)`
+/// find them. Only a file that names the section is read this way.
+fn run_control(path: &str) -> Result<Option<crate::run_control::RunControl>, String> {
+    let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if !String::from_utf8_lossy(&text).to_lowercase().contains("run control") {
+        return Ok(None);
+    }
+    let Some(section) = elmer_sif::parse_control_section(path).map_err(|e| e.to_string())? else { return Ok(None) };
+    let mut rc = crate::run_control::RunControl::new(elmer_sif::section_to_param_map(&section)).map_err(|e| e.to_string())?;
+    rc.parameters(1, &elmer_core::NullLogger).map_err(|e| e.to_string())?;
+    Ok(Some(rc))
+}
+
 /// The directory a case runs in. ElmerSolver reads its `Mesh DB`, includes
 /// and outputs from its working directory wherever the `.sif` is
 /// (`ElmerSolver sif/case.sif` in the circuits and wire tests), so a
@@ -170,6 +184,7 @@ pub fn case_dir_of(sif: &Path) -> PathBuf {
 impl Frontend for SifFrontend {
     fn load(&self, sif: &Path) -> Result<LoadedCase, String> {
         let path = sif.to_str().ok_or("non-UTF-8 case path")?;
+        let mut control = run_control(path)?;
         let mut parsed = elmer_sif::parse_file(path).map_err(|e| e.to_string())?;
         // Each further `RUN` block is a reload of the same simulation; the
         // empty block after a trailing `RUN` is none. Judged before
@@ -187,7 +202,28 @@ impl Frontend for SifFrontend {
             if block.header.present {
                 return Err("a Header section in a later RUN block".into());
             }
+            if block.control.is_some() {
+                return Err("a Run Control section in a later RUN block".into());
+            }
             reloads.push(to_model(block)?);
+        }
+        if let Some(rc) = control.as_mut() {
+            if !reloads.is_empty() {
+                return Err("Run Control with more than one RUN block".into());
+            }
+            // The section as the model reads it (`CurrentModel % Control`),
+            // and how `ReloadInputFile` reads the file again.
+            rc.params = first.control.as_ref().map(elmer_sif::section_to_param_map).unwrap_or_default();
+            let owned = path.to_string();
+            let reparse: crate::run_control::Reparse = Box::new(move || {
+                let mut parsed = elmer_sif::parse_file(&owned).map_err(|e| e.to_string())?;
+                elmer_sif::complete(&mut parsed.sif, &owned)?;
+                let first = parsed.sif.runs.first().ok_or("empty .sif")?;
+                let mut m = to_model(first)?;
+                m.add_default_sections();
+                Ok(m)
+            });
+            rc.set_reparse(reparse, model.clone());
         }
         let case_dir = case_dir_of(sif);
         let (db, name) = first.header.mesh_db.clone().ok_or("no Mesh DB in Header")?;
@@ -230,7 +266,7 @@ impl Frontend for SifFrontend {
             let dir = case_dir.join(&db).join(name);
             solver_meshes.push((name.to_string(), (self.mesh)(&dir, &model.simulation)?));
         }
-        Ok(LoadedCase { model, reloads, mesh, case_dir, mesh_dir, solver_meshes })
+        Ok(LoadedCase { model, reloads, mesh, case_dir, mesh_dir, solver_meshes, control })
     }
 }
 

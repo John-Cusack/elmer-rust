@@ -518,6 +518,10 @@ pub struct Simulation {
     /// the restart (InitCond, Restart, then the boundary values), so a
     /// restarted field takes its boundary condition values at the boundary.
     pub restart_follows: bool,
+    /// The `Run Control` loop (ElmerSolver.F90:640-735) compares to the
+    /// reference norms once, after its last run: [`run`](Self::run) then
+    /// leaves `CompareToReferenceSolution` to the caller.
+    pub defer_reference: bool,
     /// The circuit models of the circuit solvers (`CurrentModel %
     /// CircuitModels`, [`crate::circuits`]).
     pub circuits: crate::circuits::Circuits,
@@ -696,6 +700,7 @@ impl Simulation {
             adaptive: Default::default(),
             meshes: Default::default(),
             restart_follows: false,
+            defer_reference: false,
             circuits: Default::default(),
             zirka: Default::default(),
             saved_timesteps: 1,
@@ -3186,7 +3191,9 @@ impl Simulation {
         if !last_saved {
             self.save_step(dt, transient, mesh, log, comm)?;
         }
-        crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        if !self.defer_reference {
+            crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        }
         Ok(report)
     }
 

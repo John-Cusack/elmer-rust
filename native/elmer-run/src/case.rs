@@ -14,6 +14,7 @@ use elmer_solver::{
 
 use crate::compose::{coordinate_system, fe_backend, install_fe, solver_registry_for};
 use crate::matc::SifMatc;
+use crate::run_control::RunControl;
 use elmer_expr::MatcEngine;
 use elmer_pdofs::PDofsBackend;
 use crate::motion::MovableMesh;
@@ -731,6 +732,68 @@ impl Solver for Reinit {
     }
 }
 
+/// The `Run Control` loop of ElmerSolver (ElmerSolver.F90:640-735): run
+/// `iSweep` of `Run Control Iterations` sets the parameters, reads the file
+/// again (the keywords whose values changed, through `Simulation::reload`,
+/// which also starts the time and iteration counters over as
+/// `InitializeIntervals` does) and runs the simulation; the reference norms
+/// are compared once, after the loop.
+fn run_control_loop(
+    rc: &mut RunControl,
+    sim: &mut Simulation,
+    mesh: &dyn MeshView,
+    registry: &SolverRegistry,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<elmer_solver::RunReport, SolverError> {
+    log.info("MAIN", "Run Control section active!", 4);
+    if sim.model.simulation.get("control procedure").is_some() {
+        return Err(SolverError::Unsupported("Simulation: Control Procedure".into()));
+    }
+    if sim.model.solvers.iter().any(|p| p.logical("run control constraint modes") == Some(true)) {
+        return Err(SolverError::Unsupported("Run Control Constraint Modes".into()));
+    }
+    let iterations = rc.iterations();
+    sim.defer_reference = true;
+    let mut report = None;
+    let mut sweep: i32 = 0;
+    loop {
+        sweep += 1;
+        log.info("MAIN", "========================================================", 5);
+        log.info("MAIN", &format!("Control Loop {sweep}"), 4);
+        log.info("MAIN", "========================================================", 5);
+        // `run`: the sweep (ElmerSolver.F90:1770-1772).
+        sim.vars.set_scalar("run", f64::from(sweep));
+        if sweep > 1 {
+            if rc.parameters(sweep, log)? {
+                break;
+            }
+            // ReloadInputFile(RewindFile=.TRUE.) and InitializeIntervals.
+            let block = rc.reload()?;
+            if !crate::run_control::is_unchanged(&block) {
+                check_reloads(&sim.model, std::slice::from_ref(&block), registry)?;
+            }
+            sim.reload(&block, mesh, registry, log, comm)?;
+            if !crate::run_control::is_unchanged(&block) {
+                rebuild_changed(sim, &block, registry)?;
+                if let Some(assembly) = sim.backends.assembly.as_mut() {
+                    assembly.reload_boundary_conditions(&sim.model.boundary_conditions);
+                }
+            }
+        }
+        rc.set_coeffs(&sim.model, log)?;
+        report = Some(sim.run(mesh, log, comm)?);
+        let mut cost = |p: &ParamMap, key: &str| sim.creal(p, key, mesh);
+        rc.post(sweep, &mut cost, log)?;
+        if sweep == iterations {
+            break;
+        }
+    }
+    sim.defer_reference = false;
+    elmer_solver::reference::compare_to_reference(sim, mesh, log, comm)?;
+    report.ok_or_else(|| SolverError::fatal("MAIN", "the Run Control loop ran no simulation"))
+}
+
 /// Inputs no provider applies yet: mesh-load transforms
 /// beyond `Coordinate Scaling`, `Mesh Levels` and extrusion, and element
 /// definitions other than the Lagrange (`n:1`) basis `elmer-fe` evaluates.
@@ -1439,7 +1502,7 @@ fn periodic_in_use(sim: &Simulation) -> bool {
 }
 
 pub fn run_case_with(case: Case<'_>, log: &dyn Logger, env: &RunEnv<'_>) -> Result<Outcome, SolverError> {
-    run_case_meshes(case, Vec::new(), log, env)
+    run_case_meshes(case, Vec::new(), None, log, env)
 }
 
 /// [`run_case`] with the meshes the case's solvers name (`Solver i :: Mesh`),
@@ -1453,12 +1516,28 @@ pub fn run_case_with_meshes(
     if comm.size() > 1 {
         return Err(SolverError::Unsupported("more than one MPI rank".into()));
     }
-    run_case_meshes(case, solver_meshes, log, &RunEnv { job: comm, globals: Vec::new() })
+    run_case_with_control(case, solver_meshes, None, log, comm)
+}
+
+/// [`run_case_with_meshes`] under the `Run Control` loop of `control`
+/// ([`crate::run_control`]), when the input has the section.
+pub fn run_case_with_control(
+    case: Case<'_>,
+    solver_meshes: Vec<(String, Box<dyn MeshView>)>,
+    control: Option<RunControl>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<Outcome, SolverError> {
+    if comm.size() > 1 {
+        return Err(SolverError::Unsupported("more than one MPI rank".into()));
+    }
+    run_case_meshes(case, solver_meshes, control, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
 fn run_case_meshes(
     case: Case<'_>,
     solver_meshes: Vec<(String, Box<dyn MeshView>)>,
+    mut control: Option<RunControl>,
     log: &dyn Logger,
     env: &RunEnv<'_>,
 ) -> Result<Outcome, SolverError> {
@@ -1771,7 +1850,15 @@ fn run_case_meshes(
     // variable: the slot's solver behind the mortar constraints.
     let special = |p: &ParamMap| crate::openfoam::is_section(p) || crate::gmsh_reader::is_section(p) || crate::saveprojection::is_section(p);
     crate::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &special)?;
-    let mut report = sim.run(mesh, log, comm)?;
+    let mut report = match control.as_mut() {
+        Some(rc) => {
+            if !reloads.is_empty() {
+                return Err(SolverError::Unsupported("Run Control with more than one RUN block".into()));
+            }
+            run_control_loop(rc, &mut sim, mesh, &registry, log, comm)?
+        }
+        None => sim.run(mesh, log, comm)?,
+    };
     for block in &reloads {
         sim.reload(block, mesh, &registry, log, comm)?;
         rebuild_changed(&mut sim, block, &registry)?;
