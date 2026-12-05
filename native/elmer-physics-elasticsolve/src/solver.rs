@@ -15,7 +15,7 @@ use elmer_physics_elastic::{diagonal_c, CoordSystem, ElasticLaw, IpProps, Spring
 use elmer_solver::sim::VarSpec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
-use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, ParentInput};
+use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FlowInput, ParentInput};
 use crate::bulk::{elastic_bulk_local, elastic_bulk_local_p, BulkInput};
 use crate::law::Voigt6;
 use crate::neohooke::{neo_hookean_local, NeoHookeInput};
@@ -1124,6 +1124,13 @@ impl Solver for ElasticSolver {
         if elmer_physics_elastic::motion::allocations_done("ElasticSolver") && displace {
             displace_mesh(ctx, -1.0, cdim)?;
         }
+        // `PrevSOL = Displacement` (:1084): the displacement the solver
+        // starts from, which moves the flow nodes of an `FSI BC`.
+        let prev_sol: Vec<f64> = if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.logical("fsi bc") == Some(true)) {
+            ctx.primary().map(|f| f.values.to_vec()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Staged construction (ElasticSolve.F90:1302-1327): `UpdatePresent`
         // per body, and `UpdateActive`, which the assembly decides.
@@ -1620,9 +1627,7 @@ impl Solver for ElasticSolver {
                 let el = ctx.mesh.element(e);
                 let n = el.nodes.len();
                 let bc = ctx.bc_params(e).expect("boundary_elements filters on BC").clone();
-                if let Some(true) = bc.logical("fsi bc") {
-                    return Err(unsupported("FSI boundary condition"));
-                }
+                let fsi = bc.logical("fsi bc") == Some(true);
                 for (prefix, what) in [
                     ("stress load", "boundary 'Stress Load'"),
                     ("force 1 im", "imaginary boundary load"),
@@ -1690,7 +1695,7 @@ impl Solver for ElasticSolver {
                     }
                     got = true;
                 }
-                if !got {
+                if !got && !fsi {
                     continue;
                 }
 
@@ -1758,6 +1763,14 @@ impl Solver for ElasticSolver {
                             .ok_or_else(|| fatal(format!("boundary element {} node {bn} is not in its parent", e.0)))
                     })
                     .collect::<Result<_, _>>()?;
+                let flow = if fsi {
+                    if pb.is_some() {
+                        return Err(unsupported("FSI BC on p boundary elements"));
+                    }
+                    fsi_flow(ctx, &bc, e, &field, &prev_sol)?
+                } else {
+                    None
+                };
                 let fe = self.fe();
                 let center = parent_center(&*fe.basis, &pxyz, pel.etype)?;
                 let bxyz: Vec<[f64; 3]> = bnodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
@@ -1782,6 +1795,15 @@ impl Solver for ElasticSolver {
                     parent: ParentInput { etype: pel.etype, xyz: &pxyz, disp: &pdisp, node_uvw: &node_local, center },
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
+                    flow: flow.as_ref().map(|f| FlowInput {
+                        etype: f.etype,
+                        xyz: &f.xyz,
+                        node_uvw: &f.node_uvw,
+                        velocity: &f.velocity,
+                        pressure: &f.pressure,
+                        viscosity: &f.viscosity,
+                        compressible: f.compressible,
+                    }),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match &pb {
@@ -2011,6 +2033,96 @@ fn update_reference(ctx: &mut SolverCtx<'_>, active: &[bool]) -> Result<(), Solv
     }
     r.values_changed = true;
     Ok(())
+}
+
+/// The flow side of an `FSI BC` boundary element, owned ([`FlowInput`]).
+struct FsiFlow {
+    etype: ElementType,
+    xyz: Vec<[f64; 3]>,
+    node_uvw: Vec<[f64; 3]>,
+    velocity: Vec<[f64; 3]>,
+    pressure: Vec<f64>,
+    viscosity: Vec<f64>,
+    compressible: bool,
+}
+
+/// ElasticSolve.F90:2566-2627 (`GotFSIBC`): the flow element next to
+/// boundary element `e` (the left parent unless some of its nodes have no
+/// `Flow Solution`, else the right one), its nodes moved by `PrevSOL`, its
+/// velocity, pressure and `Viscosity` (times the BC's `FSI Drag
+/// Multiplier`). `None` without a flow element.
+fn fsi_flow(
+    ctx: &SolverCtx<'_>,
+    bc: &ParamMap,
+    e: ElemId,
+    stress: &FieldRef<'_>,
+    prev_sol: &[f64],
+) -> Result<Option<FsiFlow>, SolverError> {
+    let flow = ctx.variable("flow solution").ok_or_else(|| unsupported("FSI BC without a Flow Solution"))?;
+    let fslot = |node: u32| match flow.perm {
+        None => Some(node as usize),
+        Some(p) => p.get(node as usize).filter(|&&s| s != elmer_core::NO_DOF).map(|&s| s as usize),
+    };
+    let el = ctx.mesh.element(e);
+    let fe = match el.parents {
+        [None, r] => r,
+        [Some(l), r] => {
+            if ctx.mesh.element(l).nodes.iter().any(|&nn| fslot(nn).is_none()) {
+                r
+            } else {
+                Some(l)
+            }
+        }
+    };
+    let Some(fe) = fe else { return Ok(None) };
+    let fel = ctx.mesh.element(fe);
+    let fnodes = fel.nodes.to_vec();
+    let fdofs = flow.dofs;
+    let mut xyz = Vec::with_capacity(fnodes.len());
+    let mut velocity = Vec::with_capacity(fnodes.len());
+    let mut pressure = Vec::with_capacity(fnodes.len());
+    for &nn in &fnodes {
+        let mut c = ctx.mesh.coord(nn);
+        let sslot = match stress.perm {
+            None => Some(nn as usize),
+            Some(p) => p.get(nn as usize).filter(|&&s| s != elmer_core::NO_DOF).map(|&s| s as usize),
+        };
+        if let Some(k) = sslot.filter(|_| !prev_sol.is_empty()) {
+            for (d, cd) in c.iter_mut().enumerate().take(stress.dofs.min(3)) {
+                *cd += prev_sol[stress.dofs * k + d];
+            }
+        }
+        xyz.push(c);
+        let k = fslot(nn).ok_or_else(|| unsupported("FSI BC on a flow element with nodes outside the Flow Solution"))?;
+        let mut v = [0.0; 3];
+        for (j, vj) in v.iter_mut().enumerate().take((fdofs - 1).min(3)) {
+            *vj = flow.values[fdofs * k + j];
+        }
+        velocity.push(v);
+        pressure.push(flow.values[fdofs * k + fdofs - 1]);
+    }
+    let material = ctx
+        .body_params(fe)
+        .and_then(|b| b.material)
+        .ok_or_else(|| fatal(format!("flow element {} has no material", fe.0)))?;
+    let mut viscosity = props::scalar_nodes(ctx, material, "viscosity", fe)?.unwrap_or_else(|| vec![0.0; fnodes.len()]);
+    let compressible = material.get("compressibility model").is_some();
+    if let Some(drag) = props::const_real(ctx, bc, "fsi drag multiplier")? {
+        viscosity.iter_mut().for_each(|v| *v *= drag);
+    }
+    let table = node_uvw(fel.etype).ok_or_else(|| unsupported(&format!("flow element type {}", fel.etype.0)))?;
+    let node_uvw = el
+        .nodes
+        .iter()
+        .map(|bn| {
+            fnodes
+                .iter()
+                .position(|fnn| fnn == bn)
+                .and_then(|j| table.get(j).copied())
+                .ok_or_else(|| fatal(format!("boundary element {} node {bn} is not in its flow element", e.0)))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(FsiFlow { etype: fel.etype, xyz, node_uvw, velocity, pressure, viscosity, compressible }))
 }
 
 /// `DisplaceMesh(Mesh, Displacement, sgn, StressPerm, STDOFs, UpdateDirs=dim)`
