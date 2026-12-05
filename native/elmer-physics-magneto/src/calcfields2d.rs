@@ -984,7 +984,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 d
             } else if has_function {
                 let mt = material.as_ref().expect("a material with the function");
-                crate::reluct::function_at(ctx, mt, e, basis, j + 1, &b[0], CALLER)?
+                crate::reluct::function_at_calcfields(ctx, mt, e, basis, j + 1, &b[0], CALLER)?
             } else if let Some(tn) = &tensor {
                 crate::reluct::interp_tensor(basis, tn)
             } else {
