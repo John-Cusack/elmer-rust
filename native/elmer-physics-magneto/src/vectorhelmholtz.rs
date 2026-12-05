@@ -27,11 +27,20 @@
 //! `GlobalSol`) and onto each element (`LocalSol`), and sums the `Energy
 //! Functional` and the integral of the divergence of the Poynting vector.
 //!
+//! The `eigenmode` port of `ElectricPortModel` (VectorHelmholtzUtils):
+//! `B = i Beta` from the BC's `Port Beta` that `EMPortSolver` set, and
+//! the load `2 B` times the port mode `Eigenfunction Index` of that solver
+//! (`Eigensolver Index`), none for a `Port Passive` one; triangular port
+//! faces. Zero `<var> re|im {e}` values fix the DOFs of first-order prism
+//! faces (`DefaultDirichletBCs`, `BCMode = 2`).
+//!
 //! Serial only (a complex system is refused in parallel). Refused: other
 //! element types and bases, the gauge and scalar-potential options,
-//! eigen analysis, ports and S matrices, AMS preconditioners, thin sheets,
-//! good conductors, TEM potentials, dipole loads, `{e}` Dirichlet values,
-//! nonlinear iterations and the electric potential.
+//! eigen analysis, the other port types and S matrices, AMS
+//! preconditioners, thin sheets, good conductors, TEM potentials, dipole
+//! loads, nonzero or tetrahedral or second-order `{e}` Dirichlet values,
+//! `{e}` values with the preconditioning matrix, nonlinear iterations and
+//! the electric potential.
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_fe_hp::edge::edge_element_info_nodal_v;
@@ -460,7 +469,6 @@ const REFUSED_SOLVER: &[&str] = &[
 ];
 
 const REFUSED_BC: &[&str] = &[
-    "port ",
     "constraint mode",
     "s matrix port",
     "good conductor bc",
@@ -499,17 +507,172 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
                 return Err(unsupported(format!("boundary condition '{}'", k.trim())));
             }
         }
-        // `<var> re {e}` and the like: DefaultDirichletBCs of the edge
-        // DOFs, also on `A % PrecValues`.
+        // DefinePortParameters / ElectricPortModel: only the `eigenmode`
+        // port (Port Type Index 3); the keys EMPortSolver sets are read
+        // by it alone.
+        let port_type = bc.string("port type").map(|t| t.trim().to_ascii_lowercase());
+        if port_type.as_deref().is_some_and(|t| t != "eigenmode") || (port_type.is_none() && bc.get("port impedance").is_some()) {
+            return Err(unsupported(format!("port type '{}'", port_type.as_deref().unwrap_or("rectangular"))));
+        }
+        for key in bc.0.keys().filter(|k| k.starts_with("port ")) {
+            let known = ["port type", "port index", "port passive", "port beta", "port beta im", "port beta parent"].contains(&key.as_str())
+                || key.strip_prefix("port label ").is_some_and(|n| n.trim().parse::<u32>().is_ok());
+            if !known {
+                return Err(unsupported(format!("boundary condition '{key}'")));
+            }
+        }
+        // `<var> re|im {e}` is ported (zero, see [`edge_dirichlet`]).
+        // NOTE: `Variable` reads `-nooutput e[...]` once Init0 sets
+        // `Variable Output = False`, so this check of the nodal values
+        // then finds no key (as before this port).
         if let Some(var) = sp.string("variable").map(|v| v.split('[').next().unwrap_or(v).trim().to_ascii_lowercase()) {
             for c in ["re", "im"] {
-                if has_prefix(bc, &format!("{var} {c}")) {
-                    return Err(unsupported(format!("Dirichlet conditions on '{var} {c}'")));
+                let comp = format!("{var} {c}");
+                let edge = format!("{comp} {{e}}");
+                if bc.0.keys().any(|k| k.starts_with(&comp) && !k.starts_with(&edge)) {
+                    return Err(unsupported(format!("Dirichlet conditions on '{comp}'")));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// `ElectricPortModel` (VectorHelmholtzUtils.F90:243-438) of an
+/// `eigenmode` port face: `B = i Beta` with the real `Port Beta`, and the
+/// face's edge values of eigenmode `Eigenfunction Index` of the port
+/// solver (`Re_Eigenf`, `Im_Eigenf` beyond the nodal DOFs), `None` with
+/// `Port Passive`.
+struct EigenPort {
+    beta: f64,
+    eigenf: Option<Vec<C>>,
+}
+
+/// `ElectricPortModel(3, ...)` of an eigenmode port at one point: `B = i
+/// Beta` and `L = 2 B SUM(CMPLX(Re_Eigenf(p) W(p,:), Im_Eigenf(p) W(p,:)))`,
+/// zero when passive.
+fn port_load(port: &EigenPort, w: &[[f64; 3]]) -> (C, [C; 3]) {
+    let zero = C::new(0.0, 0.0);
+    let b = C::new(0.0, 1.0) * C::new(port.beta, 0.0);
+    let Some(f) = &port.eigenf else { return (b, [zero; 3]) };
+    let mut l = [zero; 3];
+    for (p, v) in f.iter().enumerate() {
+        for c in 0..3 {
+            l[c] += C::new(v.re * w[p][c], v.im * w[p][c]);
+        }
+    }
+    let two_b = C::new(2.0 * b.re, 2.0 * b.im);
+    (b, l.map(|x| two_b * x))
+}
+
+/// `Eigensolver Index` (VectorHelmholtzSolver_Init): the first solver
+/// whose `Procedure` names `EMPortSolver`.
+fn eigensolver_index(ctx: &SolverCtx<'_>) -> Result<Option<usize>, SolverError> {
+    let model = &ctx.sim.model;
+    let any = model.boundary_conditions.iter().any(|bc| bc.string("port type").is_some_and(|t| t.trim().eq_ignore_ascii_case("eigenmode")));
+    if !any {
+        return Ok(None);
+    }
+    let soln = model.solvers.iter().position(|p| elmer_solver::solver::procedure_of(p).is_some_and(|(_, e)| e.contains("EMPortSolver")));
+    match soln {
+        Some(i) => Ok(Some(i + 1)),
+        None => Err(SolverError::fatal("VectorHelmholtzSolver_Init", "Eigenfunction BC given without solving a port model")),
+    }
+}
+
+/// `ElectricPortModel(2, ...)` on the face of boundary element `b`, whose
+/// face nodes are `fnodes`: `None` when its BC is no port.
+/// `mGetElementDOFs(DofInds, Face, USolver = EigenSolver)` is matched by
+/// the edges' nodes against the port solver's own boundary element `b`.
+fn eigen_port(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId, fnodes: &[u32], soln: Option<usize>) -> Result<Option<EigenPort>, SolverError> {
+    if !bc.string("port type").is_some_and(|t| t.trim().eq_ignore_ascii_case("eigenmode")) {
+        return Ok(None);
+    }
+    let soln = soln.ok_or_else(|| SolverError::fatal(CALLER, "no eigensolver"))?;
+    if fnodes.len() != 3 {
+        return Err(unsupported("an eigenmode port on quadrilateral faces"));
+    }
+    let beta = match bc.get("port beta") {
+        None => 0.0,
+        Some(Value::Real { data, .. }) if data.len() == 1 => data[0],
+        Some(_) => return Err(unsupported("a non-constant 'Port Beta'")),
+    };
+    let ind = bc.integer("eigenfunction index").unwrap_or(0).max(1) as usize;
+    let dofs = ctx.solver_dofs_of(soln).ok_or_else(|| SolverError::fatal(CALLER, "the eigensolver has no edge DOFs"))?;
+    let var = ctx
+        .sim
+        .slots
+        .iter()
+        .find(|s| s.id == soln)
+        .and_then(|s| s.variable)
+        .ok_or_else(|| SolverError::fatal(CALLER, "the eigensolver has no variable"))?;
+    let ev = ctx.sim.vars.by_id(var).eigen_vectors.get(ind - 1).ok_or_else(|| SolverError::fatal(CALLER, format!("no eigenvector {ind}")))?;
+    let edges = dofs.element_edges(b).ok_or_else(|| SolverError::fatal(CALLER, "the port element has no edges"))?;
+    let mut slots = Vec::new();
+    dofs.element_slots(b, &mut slots);
+    let n = ctx.mesh.element(b).nodes.len();
+    if slots.len() != n + edges.len() {
+        return Err(unsupported("an eigenmode port whose solver has other than one nodal and one edge DOF"));
+    }
+    let mut eigenf = Vec::with_capacity(3);
+    for &[a, c] in edge_map(3) {
+        let mut want = [fnodes[a], fnodes[c]];
+        want.sort_unstable();
+        let l = edges
+            .iter()
+            .position(|(_, e)| {
+                let mut e = *e;
+                e.sort_unstable();
+                e == want
+            })
+            .ok_or_else(|| SolverError::fatal(CALLER, "a port face edge outside the port solver's element"))?;
+        let s = slots[n + l];
+        if s == NO_DOF {
+            return Err(SolverError::fatal(CALLER, "a port face edge outside the port solver"));
+        }
+        eigenf.push(ev[s as usize]);
+    }
+    let passive = bc.logical("port passive") == Some(true);
+    Ok(Some(EigenPort { beta, eigenf: (!passive).then_some(eigenf) }))
+}
+
+/// `DefaultDirichletBCs` of `<var> re|im {e}` on prism faces: the face
+/// is active (its parent is), so `BCMode = 2` fixes its edges' and its own
+/// DOFs; only zero values, for which `VectorElementEdgeDOFs` and
+/// `SolveLocalFaceDOFs` give zero.
+fn edge_dirichlet(ctx: &SolverCtx<'_>, var: &str, basis: Basis, active: &std::collections::HashSet<u32>) -> Result<Vec<(u32, f64)>, SolverError> {
+    let mut fixed = std::collections::BTreeMap::new();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    for (c, comp) in ["re", "im"].iter().enumerate() {
+        let prefix = format!("{var} {comp} {{e}}");
+        for &b in &boundary {
+            let Some(bc) = ctx.bc_params(b) else { continue };
+            if !has_prefix(bc, &prefix) {
+                continue;
+            }
+            for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                if crate::material::const_real(bc, k).map_err(SolverError::from)? != Some(0.0) {
+                    return Err(unsupported(format!("a nonzero '{k}'")));
+                }
+            }
+            if basis.degree != 1 {
+                return Err(unsupported(format!("'{prefix}' of the second-order basis")));
+            }
+            if !matches!(ctx.mesh.element(b).etype.0 / 100, 3 | 4) {
+                return Err(unsupported(format!("'{prefix}' on element type {}", ctx.mesh.element(b).etype.0)));
+            }
+            let Some((parent, _, slots)) = prism_face(ctx, b, basis)? else {
+                return Err(unsupported(format!("'{prefix}' outside the prisms")));
+            };
+            if !active.contains(&parent.0) {
+                return Err(unsupported(format!("'{prefix}' on a face of an inactive element")));
+            }
+            for s in slots.into_iter().filter(|&s| s != NO_DOF) {
+                fixed.insert(2 * s + c as u32, 0.0);
+            }
+        }
+    }
+    Ok(fixed.into_iter().collect())
 }
 
 struct VectorHelmholtz;
@@ -570,6 +733,7 @@ impl Solver for VectorHelmholtz {
         }
         ctx.default_finish_bulk_assembly()?;
         let active_set: std::collections::HashSet<u32> = active.iter().map(|e| e.0).collect();
+        let soln = eigensolver_index(ctx)?;
         let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
         for b in boundary {
             let Some(bc) = ctx.bc_params(b).cloned() else { continue };
@@ -588,10 +752,16 @@ impl Solver for VectorHelmholtz {
             if !active_set.contains(&parent.0) {
                 continue;
             }
-            local_matrix_bc(ctx, &bc, b, parent, &fnodes, slots, &o)?;
+            let port = eigen_port(ctx, &bc, b, &fnodes, soln)?;
+            local_matrix_bc(ctx, &bc, b, parent, &fnodes, slots, port.as_ref(), &o)?;
         }
         ctx.default_finish_boundary_assembly()?;
-        ctx.default_dirichlet()?;
+        let var = ctx.variable_name().unwrap_or("e").to_ascii_lowercase();
+        let fixed = edge_dirichlet(ctx, &var, o.basis, &active_set)?;
+        if !fixed.is_empty() && o.prec.is_some() {
+            return Err(unsupported("'{e}' conditions with the preconditioning matrix (DefaultDirichletBCs on A % PrecValues)"));
+        }
+        ctx.default_dirichlet_after(&fixed)?;
         ctx.default_solve()?;
         Ok(())
     }
@@ -769,6 +939,7 @@ fn local_matrix_bc(
     parent: ElemId,
     fnodes: &[u32],
     face_slots: Option<Vec<u32>>,
+    port: Option<&EigenPort>,
     o: &Opts,
 ) -> Result<(), SolverError> {
     let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
@@ -794,6 +965,9 @@ fn local_matrix_bc(
         None => (C::new(1.0, 0.0), C::new(1.0, 0.0)),
     };
     let absorb = bc.logical("absorbing bc") == Some(true);
+    if absorb && port.is_some() {
+        return Err(SolverError::fatal(CALLER, "Boundary condition not uniquely defined!"));
+    }
     let muinv = mur * o.mu0inv;
     let im = C::new(0.0, 1.0);
     let zero = C::new(0.0, 0.0);
@@ -812,6 +986,8 @@ fn local_matrix_bc(
         let weight = pt.det * rule.s[t];
         let (bcoef, l) = if absorb {
             (im * o.rob0 * (epsr / mur).sqrt(), [zero; 3])
+        } else if let Some(port) = port {
+            port_load(port, &pt.w)
         } else {
             let bcoef = complex_at(ctx, Some(bc), "electric robin coefficient", b, fnodes, &pt.basis)?.unwrap_or(zero);
             let mag = complex3_at(ctx, Some(bc), "magnetic boundary load", b, fnodes, &pt.basis)?;
@@ -1152,5 +1328,24 @@ impl Solver for CalcFields {
             elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Angular Frequency", omega);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `B = i Beta`; `L = 2 B SUM(f(p) W(p))`, and zero for a passive port.
+    #[test]
+    fn the_eigenmode_port_load_is_twice_b_times_the_mode() {
+        let w = [[1.0, 0.0, 2.0], [0.0, 3.0, 0.0]];
+        let f = vec![C::new(1.0, 2.0), C::new(-1.0, 0.5)];
+        let (b, l) = port_load(&EigenPort { beta: 3.0, eigenf: Some(f) }, &w);
+        assert_eq!(b, C::new(0.0, 3.0));
+        // SUM(f W) = (1+2i, -3+1.5i, 2+4i); times 2B = 6i.
+        assert_eq!(l, [C::new(-12.0, 6.0), C::new(-9.0, -18.0), C::new(-24.0, 12.0)]);
+        let (b, l) = port_load(&EigenPort { beta: 3.0, eigenf: None }, &w);
+        assert_eq!(b, C::new(0.0, 3.0));
+        assert!(l.iter().all(|x| *x == C::new(0.0, 0.0)));
     }
 }
