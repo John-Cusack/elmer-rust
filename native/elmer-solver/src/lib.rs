@@ -25,6 +25,7 @@ pub mod backend;
 mod components;
 mod block_alias;
 mod block_mode;
+mod block_own;
 mod block_driver;
 mod block_system;
 pub mod change;

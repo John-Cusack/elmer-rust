@@ -260,7 +260,11 @@ impl Solver for WhitneyAv {
             Some(d) => Some(elmer_order(&case, id, self.harmonic, d)?),
             None => None,
         };
+        let block_mode = ctx.block_mode();
         if self.harmonic {
+            if block_mode {
+                return Err(SolverError::Unsupported("Linear System Block Mode of the harmonic WhitneyAVSolver".into()));
+            }
             return solve_harmonic(ctx, &case, order.as_deref());
         }
         let mag = material_magnetization(ctx)?;
@@ -275,17 +279,37 @@ impl Solver for WhitneyAv {
             }
         }
         if ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some()) {
+            if block_mode {
+                return Err(SolverError::Unsupported("Linear System Block Mode of the nonlinear WhitneyAVSolver".into()));
+            }
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
         let ev = edge_dirichlet_values(ctx)?;
-        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, edge_values: ev.as_ref(), ..Default::default() };
+        // `Linear System Block Mode`: DefaultSolve's SolveSystem calls
+        // BlockSolveExt on the assembled system.
+        let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
+            Ok(ctx.block_solve_own_system(a, b, x)?)
+        };
+        let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode { Some(&block) } else { None };
+        let inputs = crate::steady::SteadyInputs {
+            material_mag: &mag,
+            current_density: &current,
+            edge_values: ev.as_ref(),
+            system_solve,
+            ..Default::default()
+        };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, "Jfix", jperm, jvalues)?;
         }
-        ctx.nonlinear_change()?;
+        if block_mode {
+            // SolveSystem's block mode does no ComputeChange.
+            ctx.block_solve_own_done();
+        } else {
+            ctx.nonlinear_change()?;
+        }
         Ok(())
     }
 }
@@ -544,6 +568,7 @@ fn solve_nonlinear(
                 prev: Some(&prev),
                 newton_eps: newton.then_some(newton_eps),
                 jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
+                system_solve: None,
             };
             crate::steady::solve_steady_ext(case, id, order, &inputs)?
         };

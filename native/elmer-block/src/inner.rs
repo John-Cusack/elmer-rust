@@ -35,6 +35,20 @@ pub trait InnerSolver: Send {
         b: &[f64],
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError>;
+
+    /// [`solve`](Self::solve) on the block's own matrix and right-hand side,
+    /// which the solve may leave changed as `SolveLinearSystem` leaves them
+    /// (scaled and back-scaled in place). By default the solve of copies.
+    fn solve_in_place(
+        &mut self,
+        block: usize,
+        params: &ParamMap,
+        a: &mut CsrMatrix<f64>,
+        b: &mut [f64],
+        x: &mut [f64],
+    ) -> Result<InnerStats, BlockError> {
+        self.solve(block, params, a, b, x)
+    }
 }
 
 /// The serial `SolveLinearSystem` path for a block: `Linear System Skip
