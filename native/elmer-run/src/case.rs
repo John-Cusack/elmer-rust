@@ -376,6 +376,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_shell::FACET_PROCEDURE) {
             elmer_physics_shell::facet_defaults(params);
         }
+        // `TimoshenkoSolver_Init0` (BeamSolver3D): six-dof `Deflection` on
+        // the condensed `p:1 b:1` element.
+        if is(params, elmer_physics_shell::TIMOSHENKO_PROCEDURE) {
+            elmer_physics_shell::timoshenko_defaults(params, &mut model.simulation);
+        }
         // `MeshSolver_Init`: a transient run's `-dofs dim Mesh Velocity`,
         // unless `Compute Mesh Velocity = False` (or the legacy equation
         // already exported it).
@@ -804,7 +809,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 37] = [
+    const P_DOFS: [(&str, &str); 38] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -817,6 +822,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("benchmarkshell", "shellsolver"),
         // ShellSolver's Cartesian formulation on p elements.
         ("shellsolver", "shellsolver"),
+        // BeamSolver3D's condensed `p:1 b:1` line element.
+        ("beamsolver3d", "timoshenkosolver"),
         ("elasticsolve", "elasticsolver"),
         ("filmflowsolver", "filmflowsolver"),
         ("flowsolve", "flowsolver"),

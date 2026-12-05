@@ -3651,6 +3651,16 @@ pub(crate) fn solve_linear(
                 })
                 .map(|_| true)
                 .map_err(SolverError::from),
+            // The normwise backward errors reduce their maxima over the
+            // partitions (ParallelReduction in BackwardError.F90); the stop
+            // functions here see only the local system.
+            Ok(LinearSolverChoice::Iterative { .. })
+                if comm.size() > 1
+                    && p.logical("linear system componentwise backward error") != Some(true)
+                    && p.logical("linear system normwise backward error") == Some(true) =>
+            {
+                Err(SolverError::Unsupported("Linear System Normwise Backward Error in parallel".into()))
+            }
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
                     _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),

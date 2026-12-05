@@ -35,6 +35,7 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_physics_particle::register_output(&mut reg);
     elmer_physics_shell::register_smitc(&mut reg);
     elmer_physics_shell::register_facet(&mut reg);
+    elmer_physics_shell::register_timoshenko(&mut reg);
     elmer_savedata::register(&mut reg);
     crate::elec_force::register(&mut reg);
     crate::fluidic_force::register(&mut reg);
