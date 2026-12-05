@@ -585,7 +585,9 @@ impl Radiosity {
                     return Ok(());
                 }
                 let mut mark = vec![false; ctx.mesh.n_nodes()];
-                let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
+                // The mesh's boundary elements: in a partitioned run with the
+                // imported radiating surfaces (RadiationParallelMeshDistribute).
+                let bnd: Vec<ElemId> = ctx.boundary_elements().chain(ctx.foreign_boundary_elements()).collect();
                 for e in bnd {
                     let Some(bc) = ctx.bc_params(e) else {
                         continue;
