@@ -664,7 +664,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             let case = crate::Case::from_view(ctx.mesh, &ctx.sim.model);
             let with_v = vdofs == 2 || crate::steady::scalar_potential(&case, &psp);
             let lay = crate::layout::AvLayout::build(&case, t.index, with_v)?;
-            if ctx.sim.vars.by_id(pvar).values.len() != vdofs * lay.n() {
+            // The framework layout's slots (conformed under `Apply
+            // Conforming BCs`), else the AvLayout's.
+            let n_slots = ctx
+                .sim
+                .slots
+                .iter()
+                .position(|s| s.variable == Some(pvar))
+                .and_then(|ix| ctx.sim.slot_dofs(ix))
+                .map_or(lay.n(), |d| d.perm().n_slots);
+            if ctx.sim.vars.by_id(pvar).values.len() != vdofs * n_slots {
                 return Err(SolverError::fatal(CALLER, "the potential has not been solved on the edge layout yet"));
             }
             Some(EdgeTarget::Whitney(Box::new(case), lay))
@@ -1527,6 +1536,13 @@ fn element_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>, n: usi
     }
 }
 
+/// Whether the potential `pvar` has `PeriodicFlipActive` (its solver's
+/// `Apply Conforming BCs` with a flipped dof): the readers below that do
+/// not apply the flips refuse it.
+fn flip_active(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId) -> bool {
+    ctx.sim.slots.iter().position(|s| s.variable == Some(pvar)).is_some_and(|ix| ctx.sim.slot_flip_active(ix))
+}
+
 /// The 2D nodal kernel: `GaussPoints(Element)`, `B = curl(A e_z)`, the
 /// harmonic `E_z = (Omega A_im, -Omega A_re)`; a real steady target has
 /// `E = -dA/dt = 0`.
@@ -1544,11 +1560,14 @@ fn nodal_points(
     status: &mut MetricStatus,
 ) -> Result<Vec<Ip>, SolverError> {
     let n = nodes.len();
-    // GetVectorLocalSolution(SOL, Pname, uSolver=pSolver).
+    // GetVectorLocalSolution(SOL, Pname, uSolver=pSolver), a flipped
+    // node's value negated while `PeriodicFlipActive` (DefUtils.F90:909).
+    let map = if flip_active(ctx, pvar) { ctx.sim.backends.conforming.clone() } else { None };
+    let sign = |nd: u32| if map.as_ref().is_some_and(|m| m.flipped(nd)) { -1.0 } else { 1.0 };
     let sol: Vec<Vec<f64>> = {
         let pv = ctx.sim.vars.by_id(pvar);
         (0..vdofs)
-            .map(|k| nodes.iter().map(|&nd| pv.slot(nd).map_or(0.0, |s| pv.values[vdofs * s + k])).collect())
+            .map(|k| nodes.iter().map(|&nd| pv.slot(nd).map_or(0.0, |s| sign(nd) * pv.values[vdofs * s + k])).collect())
             .collect()
     };
     let def = elmer_fe::element_type(etype.0).map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
@@ -1656,10 +1675,12 @@ fn edge_points(
     // of `Element = n:1 e:1`, nodes then edges, as elmer-run sets it), else
     // its own AvLayout.
     let target = ctx.sim.slots.iter().position(|s| s.variable == Some(pvar)).and_then(|ix| ctx.sim.slot_dofs(ix));
+    let mut flips = Vec::new();
     let slots: Vec<u32> = match &target {
         Some(d) => {
             let mut v = Vec::new();
             d.element_slots(e, &mut v);
+            d.element_flips(e, &mut flips);
             v
         }
         None => lay.dofs_of(&el.nodes, &eids),
@@ -1670,11 +1691,14 @@ fn edge_points(
     if dt.is_some() && vdofs != 1 {
         return Err(unsupported("a transient complex target"));
     }
+    // GetVectorLocalSolution with `PeriodicFlipActive`: a flipped dof's
+    // value is its partner's negated (DefUtils.F90:909-921).
+    let sign = |i: usize| if flips.get(i).copied().unwrap_or(false) { -1.0 } else { 1.0 };
     // PSOL = (SOL - SOL(Tstep=-1)) / dt of the edge DOFs.
     let psol_e = match dt {
         Some(_) => {
-            let sol: Vec<f64> = slots[np..].iter().map(|&k| pv.values[k as usize]).collect();
-            time_derivative(pv, &slots[np..], &sol, dt)?
+            let sol: Vec<f64> = slots[np..].iter().enumerate().map(|(j, &k)| sign(np + j) * pv.values[k as usize]).collect();
+            time_derivative(pv, &slots[np..], &sol, dt, flips.get(np..).unwrap_or(&[]))?
         }
         None => None,
     };
@@ -1682,10 +1706,10 @@ fn edge_points(
     let mut sole = vec![vec![0.0; eids.len()]; vdofs];
     for k in 0..vdofs {
         for i in 0..np {
-            solv[k][i] = pv.values[vdofs * slots[i] as usize + k];
+            solv[k][i] = sign(i) * pv.values[vdofs * slots[i] as usize + k];
         }
         for j in 0..eids.len() {
-            sole[k][j] = pv.values[vdofs * slots[np + j] as usize + k];
+            sole[k][j] = sign(np + j) * pv.values[vdofs * slots[np + j] as usize + k];
         }
     }
     let (xyz, gindex) = crate::layout::geometry(case, &el.nodes);
@@ -1825,9 +1849,12 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
     if slots.contains(&elmer_core::NO_DOF) {
         return Err(SolverError::fatal(CALLER, "a CalcFields element outside the potential's elements"));
     }
+    let mut flips = Vec::new();
+    d.element_flips(e, &mut flips);
     let pv = ctx.sim.vars.by_id(pvar);
-    let sol: Vec<f64> = slots.iter().map(|&s| pv.values[s as usize]).collect();
-    let psol = time_derivative(pv, &slots, &sol, dt)?;
+    let sign = |i: usize| if flips.get(i).copied().unwrap_or(false) { -1.0 } else { 1.0 };
+    let sol: Vec<f64> = slots.iter().enumerate().map(|(i, &s)| sign(i) * pv.values[s as usize]).collect();
+    let psol = time_derivative(pv, &slots, &sol, dt, &flips)?;
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
     let mv = |x: &[f64], m: &[[f64; 3]]| {
@@ -1876,13 +1903,16 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
 
 /// `GetLocalSolution(PSOL, Tstep=-1)` and `PSOL = (SOL - PSOL) / dt` of a
 /// transient target at its DOFs `slots` (`None` when steady).
-fn time_derivative(pv: &elmer_solver::Variable, slots: &[u32], sol: &[f64], dt: Option<f64>) -> Result<Option<Vec<f64>>, SolverError> {
+/// `flips`: the local dofs whose previous value is negated as the
+/// current one (`PeriodicFlipActive`); empty for none.
+fn time_derivative(pv: &elmer_solver::Variable, slots: &[u32], sol: &[f64], dt: Option<f64>, flips: &[bool]) -> Result<Option<Vec<f64>>, SolverError> {
     let Some(dt) = dt else { return Ok(None) };
     let prev = pv
         .prev_values
         .first()
         .ok_or_else(|| SolverError::fatal(CALLER, "the potential has no previous time level"))?;
-    Ok(Some(slots.iter().zip(sol).map(|(&k, x)| (x - prev[k as usize]) / dt).collect()))
+    let sign = |i: usize| if flips.get(i).copied().unwrap_or(false) { -1.0 } else { 1.0 };
+    Ok(Some(slots.iter().zip(sol).enumerate().map(|(i, (&k, x))| (x - sign(i) * prev[k as usize]) / dt).collect()))
 }
 
 /// `Magnetic Flux Average` (CalcFields.F90:2879-2956, `calcAverageFlux`
@@ -1895,6 +1925,9 @@ fn time_derivative(pv: &elmer_solver::Variable, slots: &[u32], sol: &[f64], dt: 
 /// Whitney target, serial. `false` when the area is below `EPSILON` (the
 /// warning, then CalcFields returns).
 fn flux_average(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, vdofs: usize, edge: &Option<EdgeTarget>) -> Result<bool, SolverError> {
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("'Magnetic Flux Average' with antiperiodic conforming dofs"));
+    }
     if matches!(edge, Some(EdgeTarget::Piola(_))) {
         ctx.warn(CALLER, "Magnetic Flux Average: The feature is not yet available for Piola transformed basis functions");
         return Ok(true);
@@ -2105,6 +2138,9 @@ fn face_of_parent(ptype: u16, pnodes: &[u32], nodes: &[u32]) -> Result<Vec<u32>,
 /// so `nd = np = 2`, the `dA/dt` part is empty and `E = -grad V`, transient
 /// or not.
 fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Option<EdgeTarget>, vdofs: usize) -> Result<(), SolverError> {
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("thin lines with antiperiodic conforming dofs"));
+    }
     if !matches!(edge, Some(EdgeTarget::Piola(1))) || vdofs != 1 {
         return Err(unsupported("thin lines of a target other than the real first-order Piola one"));
     }
@@ -2194,6 +2230,9 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
 /// when it has a `Flux Integral BC`, `Zs = (1+i)/(sigma delta)` and the
 /// skin depth `delta = SQRT(2/(sigma omega 4 pi 1e-7 mu_r))`.
 fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &ParamMap, omega: f64, harm_power: f64, axi: bool) -> Result<f64, SolverError> {
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("layer conductivity with antiperiodic conforming dofs"));
+    }
     use elmer_itermethods::IterScalar;
     use num_complex::Complex64;
     let model = &ctx.sim.model;

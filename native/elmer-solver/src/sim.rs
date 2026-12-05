@@ -770,6 +770,12 @@ impl Simulation {
         self.slots[ix].dofs.clone()
     }
 
+    /// `Solver % PeriodicFlipActive` of slot `ix` (`Apply Conforming BCs`
+    /// with a flipped dof in the field).
+    pub fn slot_flip_active(&self, ix: usize) -> bool {
+        self.slots[ix].conforming_flip
+    }
+
     pub fn set_node_owned(&mut self, owned: Arc<[bool]>) {
         self.node_owned = Some(owned);
     }
@@ -1617,6 +1623,32 @@ impl Simulation {
         Ok(())
     }
 
+    /// The conforming map for a solver numbered by the layout `d`: the
+    /// node map with the edge entries added (`ConformingEdgePerm`) the
+    /// first time a layout needs them. `None` without a map.
+    fn conforming_for_layout(
+        &mut self,
+        mesh: &dyn MeshView,
+        d: &dyn crate::SolverDofs,
+        id: usize,
+    ) -> Result<Option<Arc<crate::conforming::ConformingMap>>, SolverError> {
+        let Some(map) = self.backends.conforming.clone() else { return Ok(None) };
+        if map.edges_done {
+            return Ok(Some(map));
+        }
+        // `isActivePModel`: PeriodicPermutation maps no edges of a p model,
+        // which is not ported.
+        if (0..mesh.n_bulk()).any(|e| d.is_p_element(ElemId(e as u32))) {
+            return Err(SolverError::Unsupported(format!("Solver {id}: Apply Conforming BCs with p element dofs")));
+        }
+        let ext = self.backends.conforming_edges.clone().ok_or_else(|| {
+            SolverError::Unsupported(format!("Solver {id}: Apply Conforming BCs with edge dofs (no ConformingEdgePerm backend)"))
+        })?;
+        let full = Arc::new(ext.extend(&self.model, mesh, d, &map, &elmer_core::NullLogger)?);
+        self.backends.conforming = Some(full.clone());
+        Ok(Some(full))
+    }
+
     fn add_solver_variable(
         &mut self,
         slot: &mut SolverSlot,
@@ -1659,13 +1691,19 @@ impl Simulation {
             None => None,
         };
         let conforming = slot.params.logical("apply conforming bcs") == Some(true);
-        let perm = match (&layout, &self.backends.assembly) {
-            (Some(_), _) if conforming => {
-                return Err(SolverError::Unsupported(format!(
-                    "Solver {}: Apply Conforming BCs with p element dofs",
-                    slot.id
-                )))
+        // A layout with `Apply Conforming BCs`: its Perm conformed over the
+        // dof indexes, the edge entries of the map built first.
+        let mut layout = layout;
+        let mut layout_conformed = false;
+        if let (Some(d), true) = (&layout, conforming) {
+            if let Some(map) = self.conforming_for_layout(mesh, d.as_ref(), slot.id)? {
+                let (w, flip) = crate::conforming::ConformingDofs::new(d.clone(), map);
+                slot.conforming_flip = flip;
+                layout = Some(Arc::new(w));
+                layout_conformed = true;
             }
+        }
+        let perm = match (&layout, &self.backends.assembly) {
             (Some(d), asm) => {
                 let perm = d.perm();
                 if let (Some(a), Some(v)) = (asm, slot.params.string("variable")) {
@@ -1702,6 +1740,7 @@ impl Simulation {
             // the front end did not build (the partitioned runner) would run
             // without them.
             match &self.backends.conforming {
+                Some(_) if layout_conformed => {}
                 Some(map) => {
                     slot.conforming_flip = crate::conforming::apply_conforming(&mut perm, map);
                 }
