@@ -2743,6 +2743,26 @@ impl<'a> SolverCtx<'a> {
             p
         };
         slot.linear_solves += 1;
+        // IterSolve.F90:1108: `No Precondition Recompute` solves with the
+        // preconditioner the matrix's previous solve built; a solve without
+        // it builds a new one, kept for such later solves.
+        let kept_precond =
+            slot.params.get("no precondition recompute").is_some().then(|| std::mem::take(&mut slot.kept_precond));
+        // Only a factorized (ILU) preconditioner is kept; the diagonal one
+        // reads the matrix at each application.
+        let factorized = p.string("linear system preconditioning").is_some_and(|m| normalize_key(m).starts_with("ilu"));
+        let recompute = p.logical("no precondition recompute") != Some(true) || !factorized;
+        // ... so for it the keywords change nothing.
+        let p_unkept;
+        let p = if kept_precond.is_some() && !factorized && p.logical("no precondition recompute") == Some(true) {
+            let mut q = p.clone();
+            q.0.remove("no precondition recompute");
+            q.0.remove("linear system refactorize");
+            p_unkept = q;
+            &p_unkept
+        } else {
+            p
+        };
         for k in [
             "nonlinear system acceleration scaled",
             "nonlinear system compute change in scaled system",
@@ -2998,6 +3018,9 @@ impl<'a> SolverCtx<'a> {
             sim.slots[slot_ix].anderson = anderson;
             sim.update_2nd_order(slot_ix, n)?;
             sim.publish_live();
+            if let Some(k) = kept_precond {
+                sim.slots[slot_ix].kept_precond = k;
+            }
             sim.run_slave_solvers(slot_ix, "Nonlinear Post Solvers", mesh, log, comm)?;
             return Ok(0.0);
         }
@@ -3110,6 +3133,9 @@ impl<'a> SolverCtx<'a> {
             log.info("SolveWithLinearRestriction", "All done", 10);
         } else {
             let x = &mut var.values[..n];
+            if let Some(k) = kept_precond.as_ref().filter(|_| recompute) {
+                *k.borrow_mut() = None;
+            }
             let env = BlockEnv {
                 dofs: var.dofs,
                 ndeg: var.dofs,
@@ -3117,7 +3143,7 @@ impl<'a> SolverCtx<'a> {
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
                 alias: if eliminate { None } else { block_plan.as_ref().and_then(|b| b.alias()) },
-                precond: None,
+                precond: kept_precond.as_ref(),
                 prec_values: prec_values.as_deref(),
                 limits: lim.as_ref().map(|(c, u)| (&c[..], *u)),
             };
@@ -3157,6 +3183,9 @@ impl<'a> SolverCtx<'a> {
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
                 sim.calculate_loads(slot_ix, n, false, mesh, log)?;
             }
+        }
+        if let Some(k) = kept_precond {
+            sim.slots[slot_ix].kept_precond = k;
         }
         if let Some(b) = block_plan {
             sim.finish_block_solve(b);

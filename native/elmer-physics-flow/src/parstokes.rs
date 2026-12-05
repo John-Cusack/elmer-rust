@@ -16,13 +16,18 @@
 //! solution carried between rounds and `BackRotateNTSystem` after each,
 //! and the P2-P1 mid-edge pressures interpolated at the end.
 //!
-//! The Fortran turns on `No Precondition Recompute` for the preconditioner
-//! solves from the second GCR round; their matrices do not change between
-//! rounds, so each solve here recomputes the same ILU instead (equal up to
-//! the rounding of their scaling round trip).
+//! From the second GCR round the preconditioner solves keep the
+//! preconditioner of the first (`No Precondition Recompute`, `Linear System
+//! Refactorize = False` for the solve, reset after it).
 //!
-//! Refused: `Viscosity Model` (power law, anisotropy), `Convective`,
-//! `Block Diagonal A`, `Calculate Loads`, transient runs, p elements.
+//! `Viscosity Model = power law` is FlowSolve's `EffectiveViscosity`
+//! ([`crate::bulk::power_law`]) at the previous velocity iterate, after a
+//! first round at the constant viscosity (`Constant-Viscosity Start`), with
+//! the Newton linearization of the viscosity from the third round once
+//! `Nonlinear System Newton After Tolerance` / `Iterations` is reached.
+//!
+//! Refused: other viscosity models (anisotropy), `Convective`, `Block
+//! Diagonal A`, `Calculate Loads`, transient runs, p elements.
 
 use elmer_core::{BasisEval, ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError};
@@ -43,6 +48,26 @@ fn add_new(ctx: &mut SolverCtx<'_>, key: &str, v: Value) {
     }
 }
 
+/// ParStokes.F90:990-995, 1079-1084: from GCR round 2 the preconditioner
+/// solve reuses the first round's preconditioner. In round 1 the keyword is
+/// false, as the Fortran leaves it (or absent, which reads the same).
+fn set_recompute(ctx: &mut SolverCtx<'_>, ix: usize, round: usize) {
+    let p = &mut ctx.sim.slots[ix].params;
+    if round > 1 {
+        p.insert("No Precondition Recompute", Value::Logical(true));
+        p.insert("Linear System Refactorize", Value::Logical(false));
+    } else if p.get("no precondition recompute").is_none() {
+        p.insert("No Precondition Recompute", Value::Logical(false));
+    }
+}
+
+/// ParStokes.F90:1004-1007, 1104-1107: after the solve.
+fn reset_recompute(ctx: &mut SolverCtx<'_>, ix: usize) {
+    let p = &mut ctx.sim.slots[ix].params;
+    p.insert("No Precondition Recompute", Value::Logical(false));
+    p.insert("Linear System Refactorize", Value::Logical(true));
+}
+
 /// `VelocityPrecond` / `PressurePrecond`: solver sections whose matrices
 /// ParStokes assembles and solves; their own solve does nothing.
 pub struct Precond {
@@ -55,6 +80,20 @@ pub fn velocity_precond_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, S
 
 pub fn pressure_precond_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
     Ok(Box::new(Precond { pressure: true }))
+}
+
+/// Whether `params` is a `VelocityPrecond` / `PressurePrecond` section.
+pub fn is_precond_section(params: &ParamMap) -> bool {
+    elmer_solver::solver::procedure_of(params).is_some_and(|(lib, entry)| {
+        ["velocityprecond", "pressureprecond"].iter().any(|n| lib.eq_ignore_ascii_case(n) && entry.eq_ignore_ascii_case(n))
+    })
+}
+
+/// `VelocityPrecond_Init0` / `PressurePrecond_Init0` (VelocityPrecond.F90:
+/// 61, PressurePrecond.F90): `Exec Solver = before simulation`, set when
+/// the model is read, before `AddExecWhenFlag` reads it.
+pub fn precond_init_section(params: &mut ParamMap) {
+    params.insert("Exec Solver", Value::Str("before simulation".into()));
 }
 
 impl Solver for Precond {
@@ -118,8 +157,18 @@ fn linear_code(family: u16) -> Result<u16, SolverError> {
     })
 }
 
+/// The power-law viscosity of an element (ParStokes.F90:1478-1490):
+/// `SkipPowerLaw` keeps the interpolated `Viscosity`; `velocity` is the
+/// previous iterate at the element nodes (`Vx`, `Vy`, `Vz`).
+struct PowerLawInput<'a> {
+    law: crate::bulk::PowerLaw<'a>,
+    velocity: &'a [[f64; 3]],
+    skip: bool,
+    newton: bool,
+}
+
 /// `LocalMatrix(STIFF, VeloBlock, Mass, FORCE, LOAD, rho, mu, Vx, Vy, Vz,
-/// Element, n, nd, dim, ...)` without convection, a viscosity model or a
+/// Element, n, nd, dim, ...)` without convection, anisotropy or a
 /// block-diagonal velocity block.
 #[allow(clippy::too_many_arguments)]
 fn local_matrix(
@@ -130,6 +179,7 @@ fn local_matrix(
     mu: &[f64],
     dim: usize,
     p2p1: bool,
+    power: Option<&PowerLawInput<'_>>,
 ) -> Result<Local, SolverError> {
     let el = ctx.mesh.element(e);
     let (etype, n) = (el.etype, el.nodes.len());
@@ -145,6 +195,10 @@ fn local_matrix(
         (None, n)
     };
     let mut out = Local { stiff: vec![0.0; m * m], force: vec![0.0; m], mass: vec![0.0; nd * nd] };
+    // `JacM` and `ViscNewtonLin`: the latter as the last integration point
+    // left it decides whether the Jacobian is added (ParStokes.F90:1650).
+    let mut jac = vec![0.0; if power.is_some_and(|p| p.newton) { m * m } else { 0 }];
+    let mut visc_newton = false;
     let mut be = BasisEval::default();
     let mut lb = BasisEval::default();
     for qp in fe.quadrature.gauss_points(etype, None) {
@@ -157,7 +211,37 @@ fn local_matrix(
         let s = qp.weight * be.det_j;
         let visc = (0..n).fold(0.0, |acc, k| acc + b[k] * mu[k]);
         let rho_ip = (0..n).fold(0.0, |acc, k| acc + b[k] * rho[k]);
-        let mu_ip = visc;
+        let mut mu_ip = visc;
+        if let Some(pw) = power.filter(|p| !p.skip) {
+            // Grad(i,j) = SUM(V_i(1:n) * dBasisdx(1:n,j)).
+            let mut grad = [[0.0; 3]; 3];
+            for (i, row) in grad.iter_mut().enumerate().take(dim) {
+                for (j, gij) in row.iter_mut().enumerate().take(dim) {
+                    *gij = (0..n).fold(0.0, |acc, k| acc + pw.velocity[k][i] * g[k][j]);
+                }
+            }
+            let muder0 = crate::bulk::power_law(&pw.law, b, &grad, &mut mu_ip);
+            visc_newton = pw.newton && muder0 != 0.0;
+            if visc_newton {
+                let strain: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (grad[i][j] + grad[j][i]) / 2.0));
+                let at = |p: usize, i: usize, q: usize, j: usize| (c * p + i) * m + c * q + j;
+                for p in 0..nd {
+                    for q in 0..nd {
+                        for i in 0..dim {
+                            let muder = 4.0 * muder0 * (0..dim).fold(0.0, |acc, k| acc + strain[i][k] * g[q][k]);
+                            for j in 0..dim {
+                                let (mut a1, mut a2) = (0.0, 0.0);
+                                for k in 0..dim {
+                                    a1 += grad[j][k] * g[p][k];
+                                    a2 += grad[k][j] * g[p][k];
+                                }
+                                jac[at(p, j, q, i)] += s * muder * (a1 + a2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // LoadAtIP = MATMUL(Basis(1:n), LOAD(1:n,1:dim+1)).
         let load_ip: [f64; 4] = std::array::from_fn(|j| if j < 3 { (0..n).fold(0.0, |acc, k| acc + b[k] * load[k][j]) } else { 0.0 });
         let at = |p: usize, i: usize, q: usize, j: usize| (c * p + i) * m + c * q + j;
@@ -202,6 +286,24 @@ fn local_matrix(
             for q in 0..nlin {
                 out.mass[p * nd + q] -= s * 1.0 / mu_ip * b[p] * b[q];
             }
+        }
+    }
+    if visc_newton {
+        // STIFF += JacM, FORCE += MATMUL(JacM, SOL) with SOL the velocity.
+        let pw = power.expect("Newton only with a power law");
+        let mut sol = vec![0.0; m];
+        for k in 0..n {
+            for i in 0..dim {
+                sol[c * k + i] = pw.velocity[k][i];
+            }
+        }
+        for r in 0..m {
+            let mut f = 0.0;
+            for col in 0..m {
+                out.stiff[r * m + col] += jac[r * m + col];
+                f += jac[r * m + col] * sol[col];
+            }
+            out.force[r] += f;
         }
     }
     for p in nlin..nd {
@@ -262,8 +364,14 @@ fn boundary_local(ctx: &SolverCtx<'_>, e: ElemId, bc: &ParamMap, dim: usize, nt:
         for (i, fi) in f.iter_mut().enumerate().take(dim) {
             *fi += (0..n).fold(0.0, |acc, k| acc + load[k][i] * b[k]);
         }
-        let normal = elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [qp.uvw[0], qp.uvw[1]])?;
         let alpha = (0..n).fold(0.0, |acc, k| acc + ext[k] * b[k]);
+        // `NormalVector` enters only through a normal load, n-t components
+        // or slip; without them it is not evaluated here.
+        let normal = if alpha != 0.0 || nt || any_slip {
+            elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [qp.uvw[0], qp.uvw[1]])?
+        } else {
+            [0.0; 3]
+        };
         if nt {
             f[0] += alpha;
         } else {
@@ -456,9 +564,17 @@ impl Solver for ParStokes {
                 return Err(unsupported(what));
             }
         }
-        if ctx.sim.model.materials.iter().any(|m| m.get("viscosity model").is_some()) {
-            return Err(unsupported("Viscosity Model"));
+        for m in &ctx.sim.model.materials {
+            if let Some(v) = m.get("viscosity model") {
+                if m.string("viscosity model").map(elmer_core::normalize_key).as_deref() != Some("power law") {
+                    return Err(unsupported(&format!("Viscosity Model {v:?} (only power law)")));
+                }
+            }
         }
+        // ParStokes.F90:341: the first round at the constant viscosity.
+        let constant_start = p.logical("constant-viscosity start").unwrap_or(true);
+        let newton_tol = p.real("nonlinear system newton after tolerance");
+        let max_picard = p.integer("nonlinear system newton after iterations");
         let scaling = p.logical("linear system scaling").unwrap_or(false);
         let equil = p.logical("linear system row equilibration").unwrap_or(false);
         if block && scaling && !equil {
@@ -508,6 +624,15 @@ impl Solver for ParStokes {
         let mut non_lin_error = 2.0;
 
         for iter in 1..=nonlinear_iter {
+            // ParStokes.F90:471-495.
+            // Newton below the threshold, else after the Picard count.
+            let newton = iter > 2
+                && (newton_tol.is_some_and(|t| non_lin_error < t)
+                    || max_picard.is_some_and(|k| iter as i64 > i64::from(k)));
+            if newton {
+                ctx.info("ParSolver", "The Newton linearization is used...", 4);
+            }
+            let skip_power_law = iter == 1 && constant_start;
             ctx.default_initialize()?;
             for ix in [vix, pix].into_iter().flatten() {
                 SolverCtx::new(&mut *ctx.sim, ix, mesh, log, comm).default_initialize()?;
@@ -538,7 +663,36 @@ impl Solver for ParStokes {
                     }
                 };
                 let (rho, mu) = (get("density")?, get("viscosity")?);
-                let loc = local_matrix(ctx, e, &load, &rho, &mu, dim, p2p1)?;
+                let power_law = mat.as_ref().is_some_and(|m| m.get("viscosity model").is_some());
+                let (mut exponent, mut critical, mut nominal, mut velocity) = (Vec::new(), None, None, Vec::new());
+                if power_law {
+                    let m = mat.as_ref().expect("checked");
+                    exponent = get("viscosity exponent")?;
+                    critical = ctx.real_at_nodes(m, "critical shear rate", e)?;
+                    nominal = ctx.real_at_nodes(m, "nominal shear rate", e)?;
+                    // GetScalarLocalSolution of the velocity components.
+                    let v = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
+                    velocity = nodes
+                        .iter()
+                        .map(|&k| {
+                            let slot = v.perm.map_or(k, |pm| pm[k as usize]);
+                            std::array::from_fn(|i| {
+                                if slot == NO_DOF || i >= dim {
+                                    0.0
+                                } else {
+                                    v.values[c * slot as usize + i]
+                                }
+                            })
+                        })
+                        .collect();
+                }
+                let pw = power_law.then(|| PowerLawInput {
+                    law: crate::bulk::PowerLaw { exponent: &exponent, critical: critical.as_deref(), nominal: nominal.as_deref() },
+                    velocity: &velocity,
+                    skip: skip_power_law,
+                    newton,
+                });
+                let loc = local_matrix(ctx, e, &load, &rho, &mu, dim, p2p1, pw.as_ref())?;
                 let mut main = LocalSystem::zeros(c * n);
                 main.stiff.copy_from_slice(&loc.stiff);
                 main.force.copy_from_slice(&loc.force);
@@ -660,7 +814,9 @@ impl Solver for ParStokes {
                     }
                 }
                 ctx.info("Pressure Preconditioning", "Performing linear solve", 4);
+                set_recompute(ctx, pix, round);
                 SolverCtx::new(&mut *ctx.sim, pix, mesh, log, comm).default_solve()?;
+                reset_recompute(ctx, pix);
                 let pvals: Vec<f64> = {
                     let id = ctx.sim.slots[pix].variable.ok_or_else(|| SolverError::fatal(CALLER, "no pressure variable"))?;
                     ctx.sim.vars.by_id(id).values.to_vec()
@@ -681,7 +837,9 @@ impl Solver for ParStokes {
                     }
                 }
                 ctx.info("Velocity Preconditioning", "Performing linear solve", 4);
+                set_recompute(ctx, vix, round);
                 SolverCtx::new(&mut *ctx.sim, vix, mesh, log, comm).default_solve()?;
+                reset_recompute(ctx, vix);
                 let vvals: Vec<f64> = {
                     let id = ctx.sim.slots[vix].variable.ok_or_else(|| SolverError::fatal(CALLER, "no velocity variable"))?;
                     ctx.sim.vars.by_id(id).values.to_vec()
@@ -726,6 +884,11 @@ fn p2p1_pressures(ctx: &mut SolverCtx<'_>, elems: &[ElemId], dim: usize) -> Resu
         let (edges, mids): (&[[usize; 2]], &[usize]) = match fam {
             3 => (&[[0, 1], [1, 2], [2, 0]], &[3, 4, 5]),
             4 => (&[[0, 1], [1, 2], [2, 3], [3, 0]], &[4, 5, 6, 7]),
+            // GetEdgeMap(8) and MidEdgeNodes 9-12, 17-20, 13-16.
+            8 => (
+                &[[0, 1], [1, 2], [3, 2], [0, 3], [4, 5], [5, 6], [7, 6], [4, 7], [0, 4], [1, 5], [2, 6], [3, 7]],
+                &[8, 9, 10, 11, 16, 17, 18, 19, 12, 13, 14, 15],
+            ),
             f => return Err(unsupported(&format!("P2-P1 pressure interpolation on family {f}"))),
         };
         if nodes.len() < mids.last().map_or(0, |m| m + 1) {
@@ -746,6 +909,24 @@ fn p2p1_pressures(ctx: &mut SolverCtx<'_>, elems: &[ElemId], dim: usize) -> Resu
             }
             let m = idx(8);
             v.values[m] = 0.25 * res;
+        }
+        // ParStokes.F90:1243-1266: the face centres and the centre of a 827.
+        if fam == 8 && nodes.len() == 27 {
+            const FACES: [[usize; 4]; 6] = [[0, 1, 5, 4], [1, 2, 6, 5], [3, 2, 6, 7], [0, 3, 7, 4], [0, 1, 2, 3], [4, 5, 6, 7]];
+            for (j, f) in FACES.iter().enumerate() {
+                let mut res = 0.0;
+                for &q in f {
+                    res += v.values[idx(q)];
+                }
+                let m = idx(20 + j);
+                v.values[m] = 0.25 * res;
+            }
+            let mut res = 0.0;
+            for q in 0..8 {
+                res += v.values[idx(q)];
+            }
+            let m = idx(26);
+            v.values[m] = 0.125 * res;
         }
     }
     Ok(())

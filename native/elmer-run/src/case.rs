@@ -1378,6 +1378,9 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_isosurface::is_section(p)) {
         elmer_physics_isosurface::init_section(p);
     }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_flow::parstokes::is_precond_section(p)) {
+        elmer_physics_flow::parstokes::precond_init_section(p);
+    }
     let transient_sim = model
         .simulation
         .string("simulation type")
