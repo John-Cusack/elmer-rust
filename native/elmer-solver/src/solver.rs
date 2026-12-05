@@ -3077,7 +3077,7 @@ impl<'a> SolverCtx<'a> {
             // its first n entries) and the loads.
             sim.calculate_loads(slot_ix, n, true, mesh, log)?;
             if let Some(nt) = nt_sys.as_ref() {
-                back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+                back_rotate_with_loads(sim, slot_ix, id, nt, n, mesh.dim());
             }
             if !skip_constraints {
                 sim.compute_change(slot_ix, false, Some(nc), true, mesh, log, comm)?;
@@ -3156,7 +3156,7 @@ impl<'a> SolverCtx<'a> {
                 // default true); the change; :1763-1771 the residual.
                 sim.calculate_loads(slot_ix, n, true, mesh, log)?;
                 if let Some(nt) = nt_sys.as_ref() {
-                    back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+                    back_rotate_with_loads(sim, slot_ix, id, nt, n, mesh.dim());
                 }
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
                 sim.calculate_loads(slot_ix, n, false, mesh, log)?;
@@ -3278,11 +3278,12 @@ impl<'a> SolverCtx<'a> {
     pub fn back_rotate_nt(&mut self) {
         let slot = &self.sim.slots[self.slot];
         let (Some(nt), Some(id)) = (slot.nt.clone(), slot.variable) else { return };
+        let conforming = conforming_of(self.sim, self.slot);
         let dim = self.mesh.dim();
         let v = self.sim.vars.by_id_mut(id);
         if let Some(perm) = v.perm.clone() {
             let dofs = v.dofs;
-            nt.back_rotate(&mut v.values, &perm, dofs, dim);
+            nt.back_rotate(&mut v.values, &perm, dofs, dim, conforming.as_deref());
         }
     }
 
@@ -3875,17 +3876,27 @@ impl elmer_expr::FieldLookup for PointLookup<'_> {
 
 /// SolveCore.F90:1744-1748: the solution's first `n` entries and the
 /// `<var> Loads` back from n-t to Cartesian components.
-fn back_rotate_with_loads(sim: &mut Simulation, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+fn back_rotate_with_loads(sim: &mut Simulation, slot: usize, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+    let conforming = conforming_of(sim, slot);
     let var = sim.vars.by_id_mut(id);
     let (dofs, perm) = (var.dofs, var.perm.clone());
     let Some(perm) = perm.as_deref() else { return };
-    nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
+    nt.back_rotate(&mut var.values[..n], perm, dofs, dim, conforming.as_deref());
     let lname = format!("{} loads", var.name);
     if let Some(lv) = sim.vars.get_mut(&lname) {
         if let Some(lp) = lv.perm.clone() {
-            nt.back_rotate(&mut lv.values, &lp, dofs, dim);
+            nt.back_rotate(&mut lv.values, &lp, dofs, dim, conforming.as_deref());
         }
     }
+}
+
+/// `Mesh % PeriodicPerm` when the solver of `slot` has `Apply Conforming
+/// BCs` (BackRotateNTSystem's skip of the mapped nodes).
+fn conforming_of(sim: &Simulation, slot: usize) -> Option<Arc<crate::conforming::ConformingMap>> {
+    if sim.slots[slot].params.logical("apply conforming bcs") != Some(true) {
+        return None;
+    }
+    sim.backends.conforming.clone()
 }
 
 #[cfg(test)]
