@@ -21,18 +21,16 @@ const CALLER: &str = "PeriodicPermutation";
 
 /// Projector families `PeriodicPermutation` handles through interface
 /// meshes that are not ported.
-const REFUSED: [&str; 11] = [
+/// (`Level Projector` is not read by `PeriodicPermutation`.)
+const REFUSED: [&str; 8] = [
     "rotational projector",
     "anti rotational projector",
     "cylindrical projector",
-    "radial projector",
-    "anti radial projector",
     "axial projector",
     "anti axial projector",
     "sliding projector",
     "anti sliding projector",
     "flat projector",
-    "level projector",
 ];
 
 fn flag(p: &dyn Params, k: &str) -> bool {
@@ -128,19 +126,27 @@ fn periodic_permutation(
 
     if let Some(k) = REFUSED.iter().find(|k| flag(bc, k)) {
         return Err(MortarError::Unsupported(format!(
-            "Conforming BC with {k} (only the plane and the overlaid generic interface are ported)"
+            "Conforming BC with {k} (only the radial, the plane and the overlaid generic interface are ported)"
         )));
     }
+    let anti_radial = flag(bc, "anti radial projector");
+    let radial = anti_radial || flag(bc, "radial projector");
     let anti_plane = flag(bc, "anti plane projector");
     let plane = anti_plane || flag(bc, "plane projector");
-    let anti = bc.logical("antisymmetric bc").unwrap_or(anti_plane);
+    // `AntiPeriodic` defaults to the anti projectors (MortarUtils.F90:8713).
+    let anti = bc.logical("antisymmetric bc").unwrap_or(anti_radial || anti_plane);
 
-    // `PlaneInterfaceMeshes` would turn both interface meshes into the same
-    // orthonormal frame (tangents and plane normal). The nearest-node match
-    // below is invariant under that, so it is not applied. Otherwise the
-    // overlay defaults to on (not a sliding projector).
+    // `RadialInterfaceMeshes`: both meshes to `(r, z, 0)`, so the nodes
+    // pair across the angle (MortarUtils.F90:8749). `PlaneInterfaceMeshes`
+    // would turn both interface meshes into the same orthonormal frame
+    // (tangents and plane normal); the nearest-node match below is
+    // invariant under that, so it is not applied. The overlay defaults to
+    // on only without a projector family (not a sliding projector).
+    if radial {
+        crate::level::radial_interface_meshes(&mut b1, &mut b2, env.log);
+    }
     let enforce = bc.logical("mortar bc enforce overlay");
-    if enforce.unwrap_or(!plane) {
+    if enforce.unwrap_or(!(plane || radial)) {
         overlay_interface_meshes(&b1, &mut b2, bc, env.log)?;
     }
     if !flag(bc, "projector skip nodes") {
