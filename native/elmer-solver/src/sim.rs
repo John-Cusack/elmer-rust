@@ -228,6 +228,12 @@ pub struct SolverSlot {
     pub(crate) mg_meshes: Option<Vec<Box<dyn MeshView>>>,
     /// The constraint modes `DefaultDirichletBCs` set up.
     pub(crate) cmodes: Option<crate::constraint_modes::Modes>,
+    /// `Solver % Lumped` of `StoreLumpedFluxes`: the lumped matrix rows of
+    /// the modes an external loop solved so far.
+    pub(crate) lumped: Option<crate::constraint_modes::Lumped>,
+    /// `BoundaryWaveFlux` (LumpingUtils.F90:1802) of the solver's edge
+    /// basis, for the `Constraint Modes EM Wave` fluxes.
+    pub(crate) wave_flux: Option<crate::constraint_modes::WaveFluxFn>,
     /// The CutFEM state of a `CutFEM` solver (`CutFEMUtils` module data).
     pub(crate) cutfem: Option<Box<crate::cutfem::CutFemRun>>,
     /// `Var % Upper/LowerLimitActive` of `Apply Limiter`.
@@ -299,6 +305,8 @@ impl SolverSlot {
             lin_converged: true,
             mg_meshes: None,
             cmodes: None,
+            lumped: None,
+            wave_flux: None,
             cutfem: None,
             limiter: None,
             local_store: None,
@@ -516,6 +524,13 @@ pub struct Simulation {
     /// the restart (InitCond, Restart, then the boundary values), so a
     /// restarted field takes its boundary condition values at the boundary.
     pub restart_follows: bool,
+    /// The `Run Control` loop (ElmerSolver.F90:640-735) compares to the
+    /// reference norms once, after its last run: [`run`](Self::run) then
+    /// leaves `CompareToReferenceSolution` to the caller.
+    pub defer_reference: bool,
+    /// `CurrentModel % Control`: the `Run Control` section while its loop
+    /// runs (empty otherwise).
+    pub control: ParamMap,
     /// The circuit models of the circuit solvers (`CurrentModel %
     /// CircuitModels`, [`crate::circuits`]).
     pub circuits: crate::circuits::Circuits,
@@ -693,6 +708,8 @@ impl Simulation {
             adaptive: Default::default(),
             meshes: Default::default(),
             restart_follows: false,
+            defer_reference: false,
+            control: ParamMap::new(),
             circuits: Default::default(),
             zirka: Default::default(),
             saved_timesteps: 1,
@@ -3132,7 +3149,9 @@ impl Simulation {
         if !last_saved {
             self.save_step(dt, transient, mesh, log, comm)?;
         }
-        crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        if !self.defer_reference {
+            crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        }
         Ok(report)
     }
 

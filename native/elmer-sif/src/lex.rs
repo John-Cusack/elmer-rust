@@ -297,6 +297,10 @@ impl Lexer {
                 raw = expand_matc(&raw)
                     .map_err(|e| SifError::new(lineno, format!("MATC: {e}")))?;
             }
+        } else if raw.trim_start().starts_with('$') {
+            // Unevaluated reading (`parse_control_section`): a MATC
+            // statement line defines nothing the reader keeps.
+            raw.clear();
         }
         let _ = file;
         Ok(raw)
