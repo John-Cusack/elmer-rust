@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{normalize_key, Communicator, DependentKind, Logger, MeshView, ParamMap, Params, SerialComm, Value};
+use elmer_core::{normalize_key, Communicator, DependentKind, Logger, MeshView, ParamMap, Params, Value};
 use elmer_fe::{CoordinateKind, CoordinateSystem};
 use elmer_solver::{
     coupled::solver_for_mode, finalize_reference, solver::procedure_of, Model, RunReport, Simulation, Solver, SolverCtx,
@@ -1198,6 +1198,35 @@ pub struct RunEnv<'a> {
     pub globals: Vec<(String, f64)>,
 }
 
+/// `IsosurfaceSolver_init` of every IsosurfaceSolver section (its global
+/// variable), in a serial or a partitioned run.
+pub fn isosurface_init_sections(model: &mut Model) {
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_isosurface::is_section(p)) {
+        elmer_physics_isosurface::init_section(p);
+    }
+}
+
+/// The communicator of one rank of a `Single Mesh` job: serial, as Elmer's
+/// `Mesh % SingleMesh` makes the run, with the job itself behind
+/// [`Communicator::single_mesh_job`] for what Elmer still does over
+/// `ParEnv` (time-parallel cyclic systems).
+struct SingleMeshComm<'a>(&'a dyn Communicator);
+
+impl Communicator for SingleMeshComm<'_> {
+    fn rank(&self) -> usize {
+        0
+    }
+    fn size(&self) -> usize {
+        1
+    }
+    fn sum_f64(&self, _buf: &mut [f64]) {}
+    fn max_f64(&self, _buf: &mut [f64]) {}
+    fn barrier(&self) {}
+    fn single_mesh_job(&self) -> Option<&dyn Communicator> {
+        Some(self.0)
+    }
+}
+
 /// `ExecSimulation`'s run-time globals: `Partition` (ElmerSolver.F90:1774;
 /// only in a parallel job here, so serial cases keep their variable set)
 /// and, when `Parallel Slices` is given, one slice per rank: `slice`,
@@ -1208,8 +1237,17 @@ fn job_globals(simulation: &mut ParamMap, rank: usize, size: usize) -> Result<Ve
     if size > 1 {
         out.push(("partition".to_string(), rank as f64));
     }
+    // ElmerSolver.F90:1784-1786, 2887-2893: `time sector` whenever the
+    // keyword is given, one time sector per rank of a time-parallel job.
     if simulation.get("parallel timestepping").is_some() {
-        return Err(SolverError::Unsupported("Simulation: Parallel Timestepping".into()));
+        let ptime = simulation.logical("parallel timestepping") == Some(true) && size > 1;
+        if ptime && simulation.logical("single mesh") != Some(true) {
+            return Err(SolverError::fatal("ExecSimulation", "Parallel time and slices only available with \"Single Mesh\""));
+        }
+        if ptime && simulation.logical("parallel slices") == Some(true) {
+            return Err(SolverError::Unsupported("Parallel Timestepping with Parallel Slices".into()));
+        }
+        out.push(("time sector".to_string(), if ptime { rank as f64 } else { 0.0 }));
     }
     if simulation.get("parallel slices").is_none() {
         return Ok(out);
@@ -1266,7 +1304,8 @@ fn run_case_meshes(
     env: &RunEnv<'_>,
 ) -> Result<Outcome, SolverError> {
     let (rank, size) = (env.job.rank(), env.job.size());
-    let comm: &dyn Communicator = if size == 1 { env.job } else { &SerialComm };
+    let single = SingleMeshComm(env.job);
+    let comm: &dyn Communicator = if size == 1 { env.job } else { &single };
     let Case { mut model, reloads, mesh, case_dir, mesh_dir } = case;
     let globals = job_globals(&mut model.simulation, rank, size)?;
     let fixture_case = fixture_case(&case_dir);
@@ -1368,9 +1407,7 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_advdiff::model_pde_cutfem::is_section(p)) {
         elmer_physics_advdiff::model_pde_cutfem::init_section(p);
     }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_isosurface::is_section(p)) {
-        elmer_physics_isosurface::init_section(p);
-    }
+    isosurface_init_sections(&mut model);
     let transient_sim = model
         .simulation
         .string("simulation type")
@@ -1632,6 +1669,16 @@ mod job_globals_tests {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         let g = job_globals(&mut p, 0, 1).unwrap();
         assert_eq!(g, vec![("slice".into(), 0.0), ("slice ratio".into(), 0.0), ("slice weight".into(), 1.0)]);
+    }
+
+    #[test]
+    fn one_time_sector_per_rank_of_a_single_mesh_job() {
+        let mut p = sim(&[("Parallel Timestepping", Value::Logical(true)), ("Single Mesh", Value::Logical(true))]);
+        let g = job_globals(&mut p, 1, 2).unwrap();
+        assert_eq!(g, vec![("partition".into(), 1.0), ("time sector".into(), 1.0)]);
+        let mut p = sim(&[("Parallel Timestepping", Value::Logical(true))]);
+        assert_eq!(job_globals(&mut p, 0, 1).unwrap(), vec![("time sector".into(), 0.0)]);
+        assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
     }
 
     #[test]

@@ -59,6 +59,7 @@ mod loads;
 mod lumped;
 mod mesh_pieces;
 mod plane;
+mod cyclic;
 mod matvec;
 mod monolithic;
 mod multigrid;

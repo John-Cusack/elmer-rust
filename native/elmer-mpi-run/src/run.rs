@@ -666,6 +666,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let moving = elmer_run::MovableMesh::new(&mesh);
     let _motion = moving.install();
     elmer_run::elmer_fixtures::registry::init_sections(&fixture_case, &mut model);
+    elmer_run::case::isosurface_init_sections(&mut model);
     // The lumped-matrix flags' `_init` expansion (constraint modes, `Optimize
     // Bandwidth = False`) before the permutations exist.
     elmer_run::lumped_matrix_inits(&mut model);

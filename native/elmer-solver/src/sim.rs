@@ -499,6 +499,8 @@ pub struct Simulation {
     /// here the coordinates they were last computed at
     /// ([`Simulation::displace_stab`], [`Simulation::stab_coords`]).
     stab_frozen: std::collections::HashMap<u32, Vec<[f64; 3]>>,
+    /// `StoreCyclicSolution`'s saved `Sols`, by solver id.
+    pub(crate) cyclic: std::collections::HashMap<usize, crate::cyclic::CyclicSol>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
     pub(crate) p_ndeg_parts: Option<(usize, usize)>,
@@ -670,6 +672,7 @@ impl Simulation {
             dg_indexes: None,
             p_coords: None,
             stab_frozen: Default::default(),
+            cyclic: Default::default(),
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
@@ -1955,20 +1958,21 @@ impl Simulation {
     /// `InitializeTimestep` history commit for a first-order solver
     /// (SolverBasics.F90:2758-2770, 2786-2797): shift
     /// `PrevValues(:,Order..2)` down by one, then `PrevValues(:,1) = Values`,
-    /// with `Order = min(DoneTime, Solver % Order)`.
-    pub fn initialize_timestep(&mut self, ix: usize) -> Result<(), SolverError> {
+    /// with `Order = min(DoneTime, Solver % Order)`. `true` when the
+    /// history was committed, `false` at the routine's early returns.
+    pub fn initialize_timestep(&mut self, ix: usize) -> Result<bool, SolverError> {
         let slot = &mut self.slots[ix];
         slot.done_time += 1;
-        let Some(id) = slot.variable else { return Ok(()) };
+        let Some(id) = slot.variable else { return Ok(false) };
         if slot.time_order == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if slot
             .params
             .string("timestepping method")
             .is_some_and(|m| normalize_key(m) == "none")
         {
-            return Ok(());
+            return Ok(false);
         }
         if self.model.simulation.logical("timestep extrapolation") == Some(true) {
             return Err(SolverError::Unsupported("Timestep Extrapolation".into()));
@@ -1977,7 +1981,7 @@ impl Simulation {
         let second = slot.time_order == 2;
         let v = self.vars.by_id_mut(id);
         if v.prev_values.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if second {
             // SolverBasics.F90:2788-2792: x, v, a of the step from the values
@@ -1989,14 +1993,14 @@ impl Simulation {
             hi[1].copy_from_slice(&lo[1]);
             let (lo, hi) = pv.split_at_mut(6);
             hi[0].copy_from_slice(&lo[5]);
-            return Ok(());
+            return Ok(true);
         }
         for i in (1..order).rev() {
             let (lo, hi) = v.prev_values.split_at_mut(i);
             hi[0].copy_from_slice(&lo[i - 1]);
         }
         v.prev_values[0].copy_from_slice(&v.values);
-        Ok(())
+        Ok(true)
     }
 
     /// `Update2ndOrder` (SolveCore.F90:3317) after a solve of a second-order
@@ -2501,8 +2505,10 @@ impl Simulation {
             cmin = self.model.simulation.integer("steady state min iterations").unwrap_or(0);
             cmax = self.model.simulation.integer("steady state max iterations").unwrap_or(1).max(1);
             for ix in 0..self.slots.len() {
-                if self.slots[ix].has_procedure() {
-                    self.initialize_timestep(ix)?;
+                // SolverBasics.F90:2846-2851: `Store Cyclic System` after
+                // the history commit.
+                if self.slots[ix].has_procedure() && self.initialize_timestep(ix)? {
+                    self.store_cyclic(ix, log, comm)?;
                 }
             }
         }
@@ -2553,7 +2559,9 @@ impl Simulation {
                 let pc = s.exec_when == ExecWhen::PredCorr;
                 if s.has_procedure() && (s.exec_when == ExecWhen::AfterTimestep || pc) && !skip_first(s) {
                     if pc {
-                        self.initialize_timestep(ix)?;
+                        if self.initialize_timestep(ix)? {
+                            self.store_cyclic(ix, log, comm)?;
+                        }
                         self.slots[ix].params.insert("Predictor Phase", Value::Logical(false));
                     }
                     self.solver_activate(ix, dt, transient, mesh, log, comm)?;
@@ -2780,11 +2788,21 @@ impl Simulation {
         let transient = self.is_transient();
         let scanning = self.is_scanning();
         let timed = transient || scanning;
-        if simp.get("parallel timestepping").is_some_and(|v| *v != Value::Logical(false)) {
-            return Err(SolverError::Unsupported("Simulation keyword parallel timestepping".into()));
+        // ElmerSolver.F90:2782-2793: `Parallel Timestepping` over the ranks
+        // of a `Single Mesh` job (its `ParEnv`); a partitioned mesh cannot
+        // have it.
+        let job = comm.single_mesh_job();
+        let ptime_asked = simp.logical("parallel timestepping") == Some(true);
+        if ptime_asked && job.is_none() && comm.size() > 1 {
+            return Err(SolverError::fatal("ExecSimulation", "Parallel time and slices only available with \"Single Mesh\""));
         }
+        let ptime = ptime_asked && job.is_some_and(|j| j.size() > 1);
+        let (n_times, i_time) = match job {
+            Some(j) if ptime => (j.size() as i32, j.rank() as i32),
+            _ => (1, 0),
+        };
         let periodic = is_periodic(&simp);
-        let n_periodic = simp.integer("periodic timesteps").unwrap_or(0);
+        let mut n_periodic = simp.integer("periodic timesteps").unwrap_or(0);
         let real_array = |k: &str| match simp.get(k) {
             Some(Value::Real { data, .. }) => Some(data.clone()),
             _ => None,
@@ -2872,6 +2890,34 @@ impl Simulation {
             crate::mesh_pieces::calculate_mesh_pieces(mesh, desired, comm.size() > 1, &mut self.vars, log)?;
         }
 
+        // ElmerSolver.F90:2824-2860: one time sector of the period per rank,
+        // the intervals and `Periodic Timesteps` shared out among them.
+        let intervals: Vec<i32> = if ptime {
+            self.model.simulation.insert("Number Of Times", Value::Integer(vec![n_times]));
+            self.model.simulation.insert("Number Of Slices", Value::Integer(vec![1]));
+            log.info("ExecSimulation", "Setting one time sector for each partition!", 4);
+            if intervals.iter().any(|n| n % n_times != 0) {
+                return Err(SolverError::fatal(
+                    "ExecSimulation",
+                    format!("\"Timestep Intervals\" should be divisible by nTimes: {n_times}"),
+                ));
+            }
+            log.info("ExecSimulation", "Divided timestep intervals equally for each partition!", 4);
+            if n_periodic <= 0 {
+                return Err(SolverError::fatal("ExecSimulation", "Parallel timestepping requires \"Periodic Timesteps\""));
+            }
+            if n_periodic % n_times != 0 {
+                return Err(SolverError::fatal(
+                    "ExecSimulation",
+                    "For parallel timestepping \"Periodic Timesteps\" must be divisible by #np",
+                ));
+            }
+            n_periodic /= n_times;
+            intervals.iter().map(|n| n / n_times).collect()
+        } else {
+            intervals
+        };
+
         let mut report = RunReport::default();
         let mut cum = 0;
         let mut dt = 1.0;
@@ -2917,9 +2963,22 @@ impl Simulation {
                     t += dt;
                 }
                 self.vars.set_scalar("time", t);
-                // ElmerSolver.F90:3045-3062.
+                // ElmerSolver.F90:3045-3062: a time-parallel rank starts at
+                // its own sector and jumps over the others' at each new
+                // period.
                 if n_periodic > 0 {
-                    time_period = n_periodic as f64 * dt;
+                    if ptime {
+                        time_period = (n_times * n_periodic) as f64 * dt;
+                        if cum == 1 {
+                            t += (i_time * n_periodic) as f64 * dt;
+                        } else if cum % n_periodic == 1 {
+                            log.info("ExecSimulation", "Making jump in time-parallel scheme!", 4);
+                            t += (n_periodic * (n_times - 1)) as f64 * dt;
+                        }
+                        self.vars.set_scalar("time", t);
+                    } else {
+                        time_period = n_periodic as f64 * dt;
+                    }
                 }
                 if periodic {
                     self.vars.set_scalar("periodic cycle", t / time_period);

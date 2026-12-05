@@ -3191,11 +3191,27 @@ impl<'a> SolverCtx<'a> {
             .map_or(0.0, |id| self.sim.vars.by_id(id).conv.norm))
     }
 
-    /// `DefaultConverged`: the last nonlinear `ComputeChange` converged.
-    pub fn default_converged(&self) -> bool {
-        self.sim.slots[self.slot]
-            .variable
-            .is_some_and(|id| self.sim.vars.by_id(id).conv.nonlin_converged > 0)
+    /// `DefaultConverged` (DefUtils.F90:4666): the last nonlinear
+    /// `ComputeChange` converged. With `Parallel Timestepping` the ranks of
+    /// the job agree on the least converged status (`ParallelReduction`
+    /// min and max over `ParEnv`, a `Single Mesh` job's here). Collective
+    /// then.
+    pub fn default_converged(&mut self) -> bool {
+        let Some(id) = self.sim.slots[self.slot].variable else { return false };
+        if self.sim.model.simulation.logical("parallel timestepping") == Some(true) {
+            let i = self.sim.vars.by_id(id).conv.nonlin_converged;
+            self.log.info("DefaultConverged", &format!("Convergence status: {i}"), 12);
+            if let Some(job) = self.comm.single_mesh_job() {
+                let mut b = [f64::from(i), -f64::from(i)];
+                job.max_f64(&mut b);
+                let (imax, imin) = (b[0] as i32, -b[1] as i32);
+                if imin != imax {
+                    self.log.info("DefaultConverged", "Parallel timestepping converging at different rates!", 6);
+                    self.sim.vars.by_id_mut(id).conv.nonlin_converged = imin;
+                }
+            }
+        }
+        self.sim.vars.by_id(id).conv.nonlin_converged > 0
     }
 
     /// `A % BulkValues` and `A % BulkRHS`: the last bulk snapshot of this

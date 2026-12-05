@@ -16,7 +16,7 @@ pub mod mesh;
 pub mod params;
 pub mod scalar;
 
-pub use comm::{Communicator, SerialComm};
+pub use comm::{all_gather_f64, Communicator, SerialComm};
 pub use csr::CsrMatrix;
 pub use fe::{BasisEval, ElementBasis, QuadPoint, Quadrature};
 pub use field::{FieldKind, FieldRef, FieldSource, NO_DOF};
