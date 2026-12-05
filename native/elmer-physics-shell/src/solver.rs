@@ -391,58 +391,7 @@ fn beam_matrix(
             return Err(unsupported("Beam Axis Offset"));
         }
     }
-    let need = |key: &str, what: &str| -> Result<Vec<f64>, SolverError> {
-        ctx.real_at_nodes(mat, key, e)?
-            .ok_or_else(|| SolverError::fatal("BeamStiffnessMatrix", format!("{what} needed")))
-    };
-    let youngs = need("youngs modulus", "Youngs Modulus")?;
-    let shear = need("shear modulus", "Shear Modulus")?;
-    let form_factor = ctx
-        .real_at_nodes(mat, "shear correction factor", e)?
-        .unwrap_or_else(|| vec![1.0; 2]);
-    let area = need("cross section area", "Cross Section Area")?;
-    let torsion = need("torsional constant", "Torsional Constant")?;
-    let (moment2, moment3) = match ctx.real_at_nodes(mat, "second moment of area", e)? {
-        Some(m) => (m.clone(), m),
-        None => (
-            need("second moment of area 2", "Second Moment of Area 2")?,
-            need("second moment of area 3", "Second Moment of Area 3")?,
-        ),
-    };
-    let bf = bp.and_then(|b| b.body_force);
-    let mut load: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; 2]);
-    if let Some(bf) = bf {
-        for (i, l) in load.iter_mut().enumerate() {
-            if let Some(v) = ctx.real_at_nodes(bf, &format!("body force {}", i + 1), e)? {
-                *l = v;
-            }
-        }
-    }
-    let array3 = |key: &str| -> Option<V3> {
-        match mat.get(key)? {
-            Value::Real { data, .. } => {
-                let mut d = [0.0f64; 3];
-                for (i, x) in data.iter().take(3).enumerate() {
-                    d[i] = *x;
-                }
-                Some(d)
-            }
-            _ => None,
-        }
-    };
-    let inp = crate::beam::BeamInput {
-        youngs,
-        shear,
-        form_factor,
-        area,
-        torsion,
-        moment2,
-        moment3,
-        load,
-        director: array3("director"),
-        principal2: array3("principal direction 2"),
-        moment_free_axis: mat.integer("moment-free axis").unwrap_or(3).clamp(1, 3) as usize,
-    };
+    let inp = crate::beam::beam_input(ctx, e, mat, bp.and_then(|b| b.body_force), false)?;
     let xyz = [ctx.mesh.coord(el.nodes[0]), ctx.mesh.coord(el.nodes[1])];
     let fe = ctx
         .sim
@@ -457,7 +406,7 @@ fn beam_matrix(
         .map(|q| (q.uvw[0], q.weight))
         .collect();
     let etype = el.etype;
-    let basis = |u: f64, l: f64| -> Result<([f64; 2], [f64; 2], f64), ShellError> {
+    let basis = |u: f64, l: f64| -> Result<([f64; 3], [f64; 3], f64), ShellError> {
         let mut ev = elmer_core::BasisEval::default();
         fe.basis
             .eval(
@@ -467,15 +416,23 @@ fn beam_matrix(
                 &mut ev,
             )
             .map_err(ShellError::Fatal)?;
-        Ok((
+        let (b2, db2) = (
             [ev.basis[0], ev.basis[1]],
             [ev.dbasis_dx[0][0], ev.dbasis_dx[1][0]],
+        );
+        // The bubble: Basis(3) = B1 B2, its derivative by the product rule.
+        Ok((
+            [b2[0], b2[1], b2[0] * b2[1]],
+            [db2[0], db2[1], db2[0] * b2[1] + b2[0] * db2[1]],
             ev.det_j,
         ))
     };
-    Ok(crate::beam::beam_stiffness(
-        xyz, &inp, &points, &basis, ld, prev,
-    )?)
+    let opts = crate::beam::BeamOpts {
+        combine_with_shell: true,
+        large_deflection: ld,
+    };
+    let out = crate::beam::beam_stiffness(xyz, &inp, &points, &basis, &opts, prev)?;
+    Ok((out.stiff, out.force, out.rhs))
 }
 
 /// `SetSolidCouplingBCs`: on the `Structure Interface` boundaries, the
@@ -1156,7 +1113,6 @@ impl Solver for ShellSolver {
             "rotate dofs",
             "bubbles",
             "principal axes output",
-            "eigen analysis",
             "harmonic mode",
             "harmonic analysis",
             "stability analysis",
@@ -1257,6 +1213,21 @@ impl Solver for ShellSolver {
             .filter(|&e| matches!(ctx.mesh.element(e).etype.0 / 100, 3 | 4))
             .collect();
         let pv = pversion(&p);
+        // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
+        // (transient and harmonic systems are refused at init). Only the
+        // lines-of-curvature shell element assembles its mass here.
+        let mass_assembly = flag(&p, "eigen analysis");
+        if mass_assembly {
+            if pv {
+                return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
+            }
+            if !beams.is_empty() {
+                return Err(unsupported("eigen analysis with beam sections (BeamStiffnessMatrix mass)"));
+            }
+            if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get("mass").is_some()) {
+                return Err(unsupported("eigen analysis with a boundary Mass (ShellBoundaryMatrix mass)"));
+            }
+        }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
         // ReadSurfaceDirector: the field `Director` of the mesh when there is
@@ -1352,6 +1323,16 @@ impl Solver for ShellSolver {
                 };
                 let pressure = at_nodes(ctx, bp.and_then(|b| b.body_force), "normal pressure", e)?
                     .unwrap_or_else(|| vec![0.0; nodes.len()]);
+                // ShellSolver.F90:3642-3645: `Density` and `Rayleigh
+                // Damping Alpha` of the material.
+                let mass_data = if mass_assembly {
+                    let rho = need("density")?;
+                    let damping = at_nodes(ctx, material, "rayleigh damping alpha", e)?
+                        .unwrap_or_else(|| vec![0.0; nodes.len()]);
+                    Some((rho, damping))
+                } else {
+                    None
+                };
                 let g = &geometry[&e.0];
                 let out = shell_local_matrix(
                     &g.frame,
@@ -1362,9 +1343,15 @@ impl Solver for ShellSolver {
                         pressure: &pressure,
                         local_sol: &sol,
                         points: &points,
+                        mass: mass_data.as_ref().map(|(r, d)| (&r[..], &d[..])),
                     },
                     &opts,
                 )?;
+                // ShellSolver.F90:4677-4679: DefaultUpdateMass, DefaultUpdateDamp.
+                if let Some((m, d)) = &out.mass {
+                    ctx.default_update_mass(m, e)?;
+                    ctx.default_update_damp(d, e)?;
+                }
                 let n = out.force.len();
                 let ls = LocalSystem {
                     n,
@@ -1479,6 +1466,10 @@ impl Solver for ShellSolver {
                 .map(|&(k, v)| (k, v - cur[k as usize]))
                 .collect();
             ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
+            if mass_assembly {
+                // DefaultDirichletBCs on `Matrix % MassValues`.
+                ctx.dirichlet_mass(&fixed)?;
+            }
             if ld {
                 if iter == 1 {
                     let mx = bulk_rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));

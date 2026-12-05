@@ -316,6 +316,32 @@ impl SolverSlot {
     }
 }
 
+/// Refuses an initial condition of `spec` that reads `spec` itself other
+/// than `<key> = Equals <key>` (see `reapply_initial_conditions`).
+fn check_self_dependent_ic(ics: &[ParamMap], spec: &VarSpec) -> Result<(), SolverError> {
+    let keys: Vec<&str> = if spec.dofs == 1 { vec![spec.name.as_str()] } else { spec.components.iter().map(String::as_str).collect() };
+    let own = |n: &str| n == spec.name || spec.components.iter().any(|c| c == n);
+    for ic in ics {
+        for &key in &keys {
+            let Some(Value::Dependent(d)) = ic.get(key) else { continue };
+            let deps: Vec<String> = d.variables.iter().flat_map(|v| v.split(',')).map(normalize_key).collect();
+            if !deps.iter().any(|n| own(n)) {
+                continue;
+            }
+            let identity = deps.len() == 1
+                && deps[0] == key
+                && matches!(&d.kind, elmer_core::DependentKind::Table { x, y, .. } if x[..] == [1.0] && y[..] == [1.0]);
+            if !identity {
+                return Err(SolverError::Unsupported(format!(
+                    "Restart Before Initial Conditions: the initial condition of {key} reads {} itself",
+                    spec.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A parsed `Variable` keyword.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VarSpec {
@@ -416,6 +442,8 @@ pub struct Simulation {
     pub pred_corr: (f64, f64, f64),
     /// The model view handed to user functions, once asked for.
     pub(crate) live: Option<Arc<LiveModel>>,
+    /// Where that view reads the node coordinates ([`Simulation::set_live_coords`]).
+    live_coords: Option<crate::live::CoordSource>,
     /// `SharedWarned` of `CalculateLoads`: warn about shared boundary dofs once.
     pub(crate) flux_shared_warned: bool,
     /// `SetNormalizedKeywords` has run (`Mesh % EntityWeightsComputed`).
@@ -606,6 +634,7 @@ impl Simulation {
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
+            live_coords: None,
             flux_shared_warned: false,
             keywords_normalized: false,
             nl_control: Default::default(),
@@ -797,12 +826,24 @@ impl Simulation {
     /// `Time` or other fields (Elmer passes them `Model`). Created on the
     /// first call and kept current from then on; see [`LiveModel`].
     pub fn live_model(&mut self, mesh: &dyn MeshView) -> Arc<LiveModel> {
-        let live = self
-            .live
-            .get_or_insert_with(|| Arc::new(LiveModel::new(mesh, &self.vars)));
+        let coords = self.live_coords.clone();
+        let live = self.live.get_or_insert_with(|| {
+            let l = LiveModel::new(mesh, &self.vars);
+            l.set_coord_source(coords);
+            Arc::new(l)
+        });
         live.publish(&self.vars);
         live.publish_simulation(&self.model.simulation);
         Arc::clone(live)
+    }
+
+    /// The live model view reads the node coordinates through `source`
+    /// (the mesh's moving coordinates) rather than those at its creation.
+    pub fn set_live_coords(&mut self, source: Option<crate::live::CoordSource>) {
+        if let Some(l) = &self.live {
+            l.set_coord_source(source.clone());
+        }
+        self.live_coords = source;
     }
 
     /// Copies the current field values (and the Simulation section's
@@ -1068,8 +1109,11 @@ impl Simulation {
     /// `-elem` fields live on the active elements, `-ip` ones on their
     /// Gauss points (`exported`), both optionally masked and initialised.
     /// `-dg` fields live on the DG indexes of the active elements
-    /// (`CreateDGPerm`), optionally masked. Masks of nodal fields, initial
-    /// conditions of DG fields and time derivatives are refused.
+    /// (`CreateDGPerm`), optionally masked. A field without a type flag
+    /// follows the primary variable's permutation, with a mask only on the
+    /// nodes of the masked elements (`CreateMaskedPerm`). Masks of `-nodal`
+    /// fields, initial conditions of DG fields and time derivatives are
+    /// refused.
     fn add_exported_variables(&mut self, slot: &SolverSlot, mesh: &dyn MeshView, apply_ics: bool) -> Result<(), SolverError> {
         for l in 1.. {
             let key = format!("exported variable {l}");
@@ -1087,9 +1131,26 @@ impl Simulation {
                 continue;
             }
             let mask = crate::exported::mask_of(&slot.params, &key);
+            // Without a type flag the field follows the primary variable
+            // (`InheritVarType`), masked by CreateMaskedPerm; `-nodal` with a
+            // mask is MakePermUsingMask, not ported.
+            let nodal_flag = text.split_whitespace().any(|t| t.eq_ignore_ascii_case("-nodal"));
+            if mask.is_some() && spec.kind == FieldKind::Nodal && !nodal_flag {
+                let perm = crate::exported::masked_perm(self, mesh, slot, &slot.params, &key)?;
+                let n = perm.iter().filter(|&&s| s != NO_DOF).count();
+                let mut values = vec![0.0; n * spec.dofs];
+                if apply_ics {
+                    self.apply_initial_conditions(slot, &spec, mesh, &perm, &mut values)?;
+                }
+                let mut v = Variable::new(&spec.name, FieldKind::Nodal, spec.dofs, Some(perm.into()), values);
+                v.output = spec.output;
+                self.vars.add_with_components(v, &spec.components)?;
+                self.add_exported_velocity(&slot.params, &spec.name)?;
+                continue;
+            }
             if mask.is_some() && !matches!(spec.kind, FieldKind::Elemental | FieldKind::Ip | FieldKind::Dg) {
                 return Err(SolverError::Unsupported(format!(
-                    "Exported Variable {l} mask on a {:?} field (MakePermUsingMask / CreateMaskedPerm)",
+                    "Exported Variable {l} mask on a {:?} field (MakePermUsingMask)",
                     spec.kind
                 )));
             }
@@ -1767,7 +1828,14 @@ impl Simulation {
                 )))
             }
         };
-        let mut values = std::mem::take(&mut self.vars.by_id_mut(id).values);
+        // InitCond (ElmerSolver.F90) writes `Var % Values` in place while
+        // ListGetReal reads its dependencies, so an initial condition that
+        // reads this variable sees its current (restarted) values. The
+        // values are read from a copy here: exact for `<key> = Equals
+        // <key>`, which leaves them as they are; any other dependency on
+        // the variable itself is refused.
+        check_self_dependent_ic(&self.model.initial_conditions, spec)?;
+        let mut values = self.vars.by_id(id).values.clone();
         let r = self.apply_initial_conditions(&self.slots[ix], spec, mesh, &perm, &mut values);
         self.vars.by_id_mut(id).values = values;
         r
@@ -2108,7 +2176,8 @@ impl Simulation {
         self.enter_mesh(m);
         let r = self
             .refresh_mesh_copies_for(mr.get(), mesh, log, Some(ix))
-            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm));
+            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
+            .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
         }
@@ -3480,6 +3549,30 @@ mod tests {
         assert_eq!(modulo(-0.25, 1.0), 0.75);
         assert_eq!(modulo(0.25, -1.0), -0.75);
         assert_eq!(modulo(3.0, 1.0), 0.0);
+    }
+
+    /// `Pressure = Equals "Pressure"` after a restart keeps the values; a
+    /// dependency on the variable of any other form is refused.
+    #[test]
+    fn self_dependent_restart_initial_conditions() {
+        use elmer_core::{Dependent, DependentKind};
+        let spec = parse_variable_spec("Flow Solution[Velocity:2 Pressure:1]", None).unwrap();
+        let dep = |var: &str, y: f64| {
+            Value::Dependent(Dependent {
+                variables: vec![var.into()],
+                kind: DependentKind::Table { x: vec![1.0], y: vec![y], cubic: false, monotone: false },
+                rows: 1,
+                cols: 1,
+            })
+        };
+        let mut ic = ParamMap::new();
+        ic.insert("Pressure", dep("Pressure", 1.0));
+        ic.insert("Velocity 1", dep("Coordinate 1", 1.0));
+        assert!(check_self_dependent_ic(std::slice::from_ref(&ic), &spec).is_ok());
+        ic.insert("Velocity 2", dep("Velocity 1", 1.0));
+        assert!(matches!(check_self_dependent_ic(std::slice::from_ref(&ic), &spec), Err(SolverError::Unsupported(_))));
+        ic.insert("Velocity 2", dep("Velocity 2", -1.0));
+        assert!(matches!(check_self_dependent_ic(&[ic], &spec), Err(SolverError::Unsupported(_))));
     }
 
     #[test]

@@ -223,8 +223,8 @@ impl Frontend for SifFrontend {
         // directory, read once (LoadModel's solver meshes).
         let mut solver_meshes: Vec<(String, Box<dyn MeshView>)> = Vec::new();
         for s in &model.solvers {
-            let Some(name) = elmer_core::Params::string(s, "mesh").map(str::trim) else { continue };
-            if name.split_whitespace().count() != 1 || solver_meshes.iter().any(|(n, _)| n == name) {
+            let Some(name) = elmer_core::Params::string(s, "mesh").and_then(elmer_solver::multimesh::solver_mesh_name) else { continue };
+            if solver_meshes.iter().any(|(n, _)| n == name) {
                 continue;
             }
             // The first mesh's name: the solver shares it

@@ -130,3 +130,70 @@ impl Simulation {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{ElementRef, ElementType};
+
+    /// Two line elements 0-1 and 1-2 on movable nodes.
+    struct Line(Vec<[f64; 3]>);
+    const ELEMS: [[u32; 2]; 2] = [[0, 1], [1, 2]];
+    impl MeshView for Line {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_nodes(&self) -> usize {
+            self.0.len()
+        }
+        fn coord(&self, n: u32) -> [f64; 3] {
+            self.0[n as usize]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            0
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            ElementRef { etype: ElementType(202), nodes: &ELEMS[e.0 as usize], tag: 1, parents: [None, None] }
+        }
+    }
+
+    fn at(s: &MeshStab, e: u32) -> Option<(Vec<[f64; 3]>, bool)> {
+        match s.source(ElemId(e))? {
+            StabSource::Unset => None,
+            StabSource::Computed { coords, long_edge, .. } => Some((coords.to_vec(), long_edge)),
+        }
+    }
+
+    #[test]
+    fn displace_mesh_recomputes_only_elements_all_of_whose_nodes_move() {
+        let x0 = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let mut mesh = Line(x0.clone());
+        let mut s = MeshStab { stabilize: true, elems: vec![Some((x0.clone().into(), true)); 2] };
+        // A move without DisplaceMesh's recomputation keeps the load values.
+        mesh.0[1][0] = 1.5;
+        assert_eq!(at(&s, 0), Some((x0.clone(), true)));
+        // DisplaceMesh(+1) over nodes 1 and 2: element 0 has node 0 outside
+        // the Perm and keeps them; element 1 is recomputed, without
+        // UseLongEdge.
+        let perm = [NO_DOF, 0, 1];
+        s.displaced(&mesh, Some(&perm));
+        assert_eq!(at(&s, 0), Some((x0.clone(), true)));
+        assert_eq!(at(&s, 1), Some((mesh.0.clone(), false)));
+        // With every node: both.
+        s.displaced(&mesh, None);
+        assert_eq!(at(&s, 0), Some((mesh.0.clone(), false)));
+    }
+
+    #[test]
+    fn skip_mesh_stabilization_leaves_elements_unset_until_displace_mesh() {
+        let mesh = Line(vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let mut s = MeshStab { stabilize: false, elems: vec![None; 2] };
+        assert!(matches!(s.source(ElemId(0)), Some(StabSource::Unset)));
+        assert!(s.source(ElemId(2)).is_none());
+        s.displaced(&mesh, None);
+        assert_eq!(at(&s, 1), Some((mesh.0.clone(), false)));
+    }
+}

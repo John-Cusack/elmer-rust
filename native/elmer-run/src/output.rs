@@ -192,7 +192,7 @@ pub fn prepare_vtu_output(
             Some(d) => case_dir.join(d),
             // An output on a solver mesh writes into that mesh's directory.
             None => match params.string("mesh") {
-                Some(m) => mesh_dir.parent().unwrap_or(case_dir).join(m.trim()),
+                Some(m) => mesh_dir.parent().unwrap_or(case_dir).join(elmer_solver::multimesh::solver_mesh_name(m).unwrap_or(m.trim())),
                 None => mesh_dir.to_path_buf(),
             },
         };

@@ -1,10 +1,13 @@
-//! `BeamStiffnessMatrix` (SolidMechanicsUtils.F90) as ShellSolver calls it
-//! for its two-node beam sections: Timoshenko beam with a condensed bubble
-//! (`nd = 3`, `nb = 1`), combined with the shell's rotation DOFs
-//! (`CombineWithShell`), the moment-free axis and the rotation to global
-//! components.
+//! `BeamStiffnessMatrix` (SolidMechanicsUtils.F90) of the two-node
+//! Timoshenko beam with a condensed bubble (`nd = 3`, `nb = 1`): for
+//! ShellSolver's beam sections (`CombineWithShell`: the shell's rotation
+//! DOFs and the moment-free axis) and for BeamSolver3D's
+//! `TimoshenkoSolver` (with the mass matrix of an eigen analysis), then the
+//! rotation to global components.
 
+use elmer_core::{ElemId, ParamMap, Params, Value};
 use elmer_fe::invert_matrix;
+use elmer_solver::{SolverCtx, SolverError};
 
 use crate::geom::{cross, dot, norm, V3};
 use crate::ShellError;
@@ -29,6 +32,96 @@ pub(crate) struct BeamInput {
     pub principal2: Option<V3>,
     /// `Moment-free Axis` (default 3).
     pub moment_free_axis: usize,
+    /// `Density` at the nodes when the mass matrix is assembled
+    /// (`MassAssembly`).
+    pub density: Option<Vec<f64>>,
+}
+
+/// The optional arguments of `BeamStiffnessMatrix`.
+pub(crate) struct BeamOpts {
+    /// `CombineWithShell = .TRUE.` (with `ApplyRotation = .TRUE.`).
+    pub combine_with_shell: bool,
+    /// `LargeDeflection`, with `LocalSol` the previous iterate.
+    pub large_deflection: bool,
+}
+
+/// The element system of `BeamStiffnessMatrix` (`12 x 12`, row-major).
+pub(crate) struct BeamLocal {
+    pub stiff: Vec<f64>,
+    pub force: Vec<f64>,
+    /// `RHSForce`: the load before the large-deflection residual.
+    pub rhs: Vec<f64>,
+    /// The mass matrix of `MassAssembly` (the leading block, uncondensed).
+    pub mass: Option<Vec<f64>>,
+}
+
+/// The material and body force data `BeamStiffnessMatrix` reads at the
+/// element's nodes (SolidMechanicsUtils.F90:134-216): `Density` with
+/// `mass` (`MassAssembly`).
+pub(crate) fn beam_input(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    mat: &ParamMap,
+    bf: Option<&ParamMap>,
+    mass: bool,
+) -> Result<BeamInput, SolverError> {
+    let need = |key: &str, what: &str| -> Result<Vec<f64>, SolverError> {
+        ctx.real_at_nodes(mat, key, e)?
+            .ok_or_else(|| SolverError::fatal("BeamStiffnessMatrix", format!("{what} needed")))
+    };
+    let youngs = need("youngs modulus", "Youngs Modulus")?;
+    let shear = need("shear modulus", "Shear Modulus")?;
+    let form_factor = ctx
+        .real_at_nodes(mat, "shear correction factor", e)?
+        .unwrap_or_else(|| vec![1.0; 2]);
+    let area = need("cross section area", "Cross Section Area")?;
+    let torsion = need("torsional constant", "Torsional Constant")?;
+    let (moment2, moment3) = match ctx.real_at_nodes(mat, "second moment of area", e)? {
+        Some(m) => (m.clone(), m),
+        None => (
+            need("second moment of area 2", "Second Moment of Area 2")?,
+            need("second moment of area 3", "Second Moment of Area 3")?,
+        ),
+    };
+    let density = if mass {
+        Some(need("density", "Density")?)
+    } else {
+        None
+    };
+    let mut load: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; 2]);
+    if let Some(bf) = bf {
+        for (i, l) in load.iter_mut().enumerate() {
+            if let Some(v) = ctx.real_at_nodes(bf, &format!("body force {}", i + 1), e)? {
+                *l = v;
+            }
+        }
+    }
+    let array3 = |key: &str| -> Option<V3> {
+        match mat.get(key)? {
+            Value::Real { data, .. } => {
+                let mut d = [0.0f64; 3];
+                for (i, x) in data.iter().take(3).enumerate() {
+                    d[i] = *x;
+                }
+                Some(d)
+            }
+            _ => None,
+        }
+    };
+    Ok(BeamInput {
+        youngs,
+        shear,
+        form_factor,
+        area,
+        torsion,
+        moment2,
+        moment3,
+        load,
+        director: array3("director"),
+        principal2: array3("principal direction 2"),
+        moment_free_axis: mat.integer("moment-free axis").unwrap_or(3).clamp(1, 3) as usize,
+        density,
+    })
 }
 
 /// `TangentDirections( Normal, Tangent1, Tangent2 )`.
@@ -88,23 +181,24 @@ fn rotate(k: &mut [f64], f: &mut [f64], r: &[f64], n: usize) {
     f[..n].copy_from_slice(&fo);
 }
 
-/// The beam's local system (`12 x 12`, row-major), its force and
-/// `RHSForce`. `basis(u)` gives the 202 basis and its derivative at `u` on
-/// the element `[0, L]`; `points` are the three-point rule; `prev` the
-/// previous solution (large deflection).
+/// The beam's local system. `basis(u, L)` gives the three basis functions
+/// (the two nodal ones and the bubble) and their derivatives at `u` on the
+/// element `[0, L]` (`LocalNodes`) with `DetJ`; `points` are the rule;
+/// `prev` the previous solution (large deflection).
 pub(crate) fn beam_stiffness(
     xyz: [V3; 2],
     inp: &BeamInput,
     points: &[(f64, f64)],
-    basis: &dyn Fn(f64, f64) -> Result<([f64; 2], [f64; 2], f64), ShellError>,
-    large_deflection: bool,
+    basis: &dyn Fn(f64, f64) -> Result<([f64; 3], [f64; 3], f64), ShellError>,
+    opts: &BeamOpts,
     prev: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), ShellError> {
+) -> Result<BeamLocal, ShellError> {
     let n = 2;
     let nd = 3;
     let nt = nd * DOFS;
     let mut stiff = vec![0.0f64; nt * nt];
     let mut force = vec![0.0f64; nt];
+    let mut mass = inp.density.as_ref().map(|_| vec![0.0f64; nt * nt]);
     let mut e1 = [
         xyz[1][0] - xyz[0][0],
         xyz[1][1] - xyz[0][1],
@@ -151,10 +245,7 @@ pub(crate) fn beam_stiffness(
         acc
     };
     for &(u, s) in points {
-        let (b2, db2, det_j) = basis(u, l)?;
-        // The bubble: Basis(3) = B1 B2, its derivative by the product rule.
-        let b = [b2[0], b2[1], b2[0] * b2[1]];
-        let db = [db2[0], db2[1], db2[0] * b2[1] + b2[0] * db2[1]];
+        let (b, db, det_j) = basis(u, l)?;
         let f = [
             sum2(&b, &inp.load[0]),
             sum2(&b, &inp.load[1]),
@@ -169,6 +260,11 @@ pub(crate) fn beam_stiffness(
             e * sum2(&b, &inp.moment2),
             e * sum2(&b, &inp.moment3),
         ];
+        // MOI, Mass_per_Length (the damping enters transient runs only).
+        let rho_moi_mpl = inp.density.as_ref().map(|d| {
+            let rho = sum2(&b, d);
+            (rho, rho / e * (ed[1] + ed[2]), rho * a)
+        });
         let ga = ff * g * a;
         let ea = e * a;
         let w = s * det_j;
@@ -178,6 +274,11 @@ pub(crate) fn beam_stiffness(
                 stiff[idx(p, q, 0, 0)] += ea * db[q] * db[p] * w;
                 stiff[idx(p, q, 1, 1)] += ga * db[q] * db[p] * w;
                 stiff[idx(p, q, 2, 2)] += ga * db[q] * db[p] * w;
+                if let (Some(m), Some((_, _, mpl))) = (mass.as_mut(), rho_moi_mpl) {
+                    for c in 0..3 {
+                        m[idx(p, q, c, c)] += mpl * b[q] * b[p] * w;
+                    }
+                }
                 if q >= n {
                     continue;
                 }
@@ -201,6 +302,11 @@ pub(crate) fn beam_stiffness(
                     stiff[idx(p, q, 4, 4)] + ed[1] * db[q] * db[p] * w + ga * b[p] * b[q] * w;
                 stiff[idx(p, q, 5, 5)] =
                     stiff[idx(p, q, 5, 5)] + ed[2] * db[q] * db[p] * w + ga * b[p] * b[q] * w;
+                if let (Some(m), Some((rho, moi, _))) = (mass.as_mut(), rho_moi_mpl) {
+                    m[idx(p, q, 3, 3)] += moi * b[q] * b[p] * w;
+                    m[idx(p, q, 4, 4)] += rho / e * ed[1] * b[q] * b[p] * w;
+                    m[idx(p, q, 5, 5)] += rho / e * ed[2] * b[q] * b[p] * w;
+                }
             }
         }
     }
@@ -254,26 +360,40 @@ pub(crate) fn beam_stiffness(
         }
     }
 
-    // CombineWithShell: the rotation DOFs of the shell (no offsets).
-    let mut r = vec![0.0f64; m * m];
-    for i in 0..n {
-        let i0 = i * DOFS;
-        r[i0 * m + i0] = 1.0;
-        r[(i0 + 1) * m + i0 + 1] = 1.0;
-        r[(i0 + 2) * m + i0 + 2] = 1.0;
-        r[(i0 + 3) * m + i0 + 4] = 1.0;
-        r[(i0 + 4) * m + i0 + 3] = -1.0;
-        r[(i0 + 5) * m + i0 + 5] = 1.0;
-    }
-    rotate(&mut k, &mut fr, &r, m);
-    for p in 0..n {
-        let i = p * DOFS + 2 + inp.moment_free_axis;
-        for c in 0..m {
-            k[i * m + c] = 0.0;
-            k[c * m + i] = 0.0;
+    // The leading block of the (uncondensed) mass matrix.
+    let mut mass = mass.map(|mm| {
+        let mut out = vec![0.0f64; m * m];
+        for r in 0..m {
+            out[r * m..(r + 1) * m].copy_from_slice(&mm[r * nt..r * nt + m]);
         }
-        k[i * m + i] = 1.0e1 * AEPS;
-        fr[i] = 0.0;
+        out
+    });
+
+    if opts.combine_with_shell {
+        if mass.is_some() {
+            return Err(ShellError::Unsupported("beam sections with a mass matrix".into()));
+        }
+        // CombineWithShell: the rotation DOFs of the shell (no offsets).
+        let mut r = vec![0.0f64; m * m];
+        for i in 0..n {
+            let i0 = i * DOFS;
+            r[i0 * m + i0] = 1.0;
+            r[(i0 + 1) * m + i0 + 1] = 1.0;
+            r[(i0 + 2) * m + i0 + 2] = 1.0;
+            r[(i0 + 3) * m + i0 + 4] = 1.0;
+            r[(i0 + 4) * m + i0 + 3] = -1.0;
+            r[(i0 + 5) * m + i0 + 5] = 1.0;
+        }
+        rotate(&mut k, &mut fr, &r, m);
+        for p in 0..n {
+            let i = p * DOFS + 2 + inp.moment_free_axis;
+            for c in 0..m {
+                k[i * m + c] = 0.0;
+                k[c * m + i] = 0.0;
+            }
+            k[i * m + i] = 1.0e1 * AEPS;
+            fr[i] = 0.0;
+        }
     }
     // The rotation to global components.
     let mut r = vec![0.0f64; m * m];
@@ -289,7 +409,7 @@ pub(crate) fn beam_stiffness(
     }
     rotate(&mut k, &mut fr, &r, m);
     let rhs = fr.clone();
-    if large_deflection {
+    if opts.large_deflection {
         for i in 0..m {
             let mut s = 0.0;
             for j in 0..m {
@@ -298,5 +418,134 @@ pub(crate) fn beam_stiffness(
             fr[i] -= s;
         }
     }
-    Ok((k, fr, rhs))
+    if let Some(mm) = mass.as_mut() {
+        let mut dummy = vec![0.0f64; m];
+        rotate(mm, &mut dummy, &r, m);
+    }
+    Ok(BeamLocal {
+        stiff: k,
+        force: fr,
+        rhs,
+        mass,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(mass: bool) -> BeamInput {
+        let c = |x: f64| vec![x; 2];
+        BeamInput {
+            youngs: c(2.0),
+            shear: c(1.0),
+            form_factor: c(1.0),
+            area: c(3.0),
+            torsion: c(0.5),
+            moment2: c(0.25),
+            moment3: c(0.25),
+            load: [c(0.0), c(0.0), c(0.0)],
+            director: None,
+            principal2: None,
+            moment_free_axis: 3,
+            density: mass.then(|| c(5.0)),
+        }
+    }
+
+    /// The linear basis on `[0, L]` with the product bubble and the
+    /// three-point Gauss rule.
+    fn product_basis(u: f64, l: f64) -> Result<([f64; 3], [f64; 3], f64), ShellError> {
+        let b = [(1.0 - u) / 2.0, (1.0 + u) / 2.0];
+        let db = [-1.0 / l, 1.0 / l];
+        Ok((
+            [b[0], b[1], b[0] * b[1]],
+            [db[0], db[1], db[0] * b[1] + b[0] * db[1]],
+            l / 2.0,
+        ))
+    }
+
+    fn gauss3() -> Vec<(f64, f64)> {
+        let r = (3.0f64 / 5.0).sqrt();
+        vec![(-r, 5.0 / 9.0), (0.0, 8.0 / 9.0), (r, 5.0 / 9.0)]
+    }
+
+    const OPTS: BeamOpts = BeamOpts {
+        combine_with_shell: false,
+        large_deflection: false,
+    };
+
+    /// A beam along x: the axial block is EA/L [1 -1; -1 1] and the system
+    /// is symmetric.
+    #[test]
+    fn axial_stiffness_and_symmetry() {
+        let l = 2.0;
+        let out = beam_stiffness(
+            [[0.0; 3], [l, 0.0, 0.0]],
+            &input(false),
+            &gauss3(),
+            &product_basis,
+            &OPTS,
+            &[],
+        )
+        .unwrap();
+        let k = &out.stiff;
+        let ea_l = 2.0 * 3.0 / l;
+        assert!((k[0] - ea_l).abs() < 1e-14);
+        assert!((k[6] + ea_l).abs() < 1e-14);
+        for i in 0..12 {
+            for j in 0..12 {
+                assert!((k[i * 12 + j] - k[j * 12 + i]).abs() < 1e-12, "{i} {j}");
+            }
+        }
+        assert!(out.mass.is_none());
+    }
+
+    /// The translational mass of each displacement component adds up to
+    /// rho A L and the rotational one to rho (I2 + I3) L.
+    #[test]
+    fn mass_matrix_totals() {
+        let l = 1.5;
+        // A skew axis: the rotation to global components keeps the totals.
+        let dir = [1.0 / 3.0f64.sqrt(); 3];
+        let out = beam_stiffness(
+            [[0.0; 3], [l * dir[0], l * dir[1], l * dir[2]]],
+            &input(true),
+            &gauss3(),
+            &product_basis,
+            &OPTS,
+            &[],
+        )
+        .unwrap();
+        let m = out.mass.unwrap();
+        let block_sum = |c: usize| {
+            let mut s = 0.0;
+            for p in 0..2 {
+                for q in 0..2 {
+                    s += m[(p * 6 + c) * 12 + q * 6 + c];
+                }
+            }
+            s
+        };
+        let total_u: f64 = (0..3).map(block_sum).sum();
+        assert!((total_u - 3.0 * 5.0 * 3.0 * l).abs() < 1e-12, "{total_u}");
+        let total_theta: f64 = (3..6).map(block_sum).sum();
+        // MOI + rho/E (E I2) + rho/E (E I3) = 2 rho (I2 + I3).
+        assert!((total_theta - 2.0 * 5.0 * 0.5 * l).abs() < 1e-12, "{total_theta}");
+    }
+
+    /// Unequal moments of area need the principal directions.
+    #[test]
+    fn default_frame_needs_equal_moments() {
+        let mut inp = input(false);
+        inp.moment3 = vec![1.0; 2];
+        let r = beam_stiffness(
+            [[0.0; 3], [1.0, 0.0, 0.0]],
+            &inp,
+            &gauss3(),
+            &product_basis,
+            &OPTS,
+            &[],
+        );
+        assert!(r.is_err());
+    }
 }

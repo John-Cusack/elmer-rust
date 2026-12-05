@@ -66,6 +66,56 @@ fn mask_on(section: Option<&ParamMap>, mask: &str) -> Result<bool, SolverError> 
     })
 }
 
+/// `CreateMaskedPerm( Solver, Solver % Variable % Perm, MaskName, MaskPerm,
+/// nsize [, SecName] )` (MainUtils.F90:882) for `<key> Mask` of an exported
+/// variable that follows the primary variable: the nodes of the elements
+/// whose section sets the mask (`SecName` when the mask is `section: key`,
+/// else the body force of a bulk element and the boundary condition of a
+/// boundary element), where the primary permutation has a dof, numbered in
+/// node order. In parallel a bulk element of another partition (a halo
+/// element) is skipped.
+pub(crate) fn masked_perm(sim: &Simulation, mesh: &dyn MeshView, slot: &SolverSlot, params: &ParamMap, key: &str) -> Result<Vec<u32>, SolverError> {
+    let full = match (&slot.perm, slot.variable.map(|id| sim.vars.by_id(id).kind)) {
+        (Some(p), Some(FieldKind::Nodal)) => p.clone(),
+        _ => {
+            return Err(SolverError::Unsupported(format!(
+                "{key} mask of a solver without a nodal variable (CreateMaskedPerm of Solver % Variable % Perm)"
+            )))
+        }
+    };
+    let text = params.string(&format!("{key} mask")).map(elmer_core::normalize_key).unwrap_or_default();
+    let (sec, mask) = match text.find(':') {
+        Some(i) if i > 0 => (Some(text[..i].trim()), text[i + 1..].trim()),
+        _ => (None, text.as_str()),
+    };
+    let nb = mesh.n_bulk();
+    let mut on = vec![false; full.len()];
+    for t in 0..nb + mesh.n_boundary() {
+        if t < nb && sim.halo_elements().is_some_and(|h| h[t]) {
+            continue;
+        }
+        let e = ElemId(t as u32);
+        let name = sec.unwrap_or(if t < nb { "body force" } else { "boundary condition" });
+        if mask_on(section_of(sim, mesh, e, name)?, mask)? {
+            for &n in mesh.element(e).nodes {
+                on[n as usize] = full[n as usize] != NO_DOF;
+            }
+        }
+    }
+    let mut m = 0u32;
+    Ok(on
+        .iter()
+        .map(|&o| {
+            if o {
+                m += 1;
+                m - 1
+            } else {
+                NO_DOF
+            }
+        })
+        .collect())
+}
+
 /// `CreateElementsPerm` with a mask: active elements whose section sets the
 /// mask, numbered in element order. As in the Fortran, an element whose
 /// equation is not active (a boundary element, say) keeps the previous
@@ -1171,5 +1221,72 @@ impl Simulation {
         }
         v.dg_averaged = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Model;
+    use crate::variable::Variable;
+    use elmer_core::{ElementRef, ElementType};
+    use std::sync::Arc;
+
+    /// Three nodes on a line: two bulk segments, a boundary point at each end.
+    struct Line {
+        elems: Vec<(u16, Vec<u32>, i32)>,
+    }
+
+    impl MeshView for Line {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_nodes(&self) -> usize {
+            3
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [node as f64, 0.0, 0.0]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            2
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            let (t, n, tag) = &self.elems[e.0 as usize];
+            ElementRef { etype: ElementType(*t), nodes: n, tag: *tag, parents: [None, None] }
+        }
+    }
+
+    /// CreateMaskedPerm: the nodes of the boundary elements whose BC sets
+    /// the mask (no section given), renumbered in node order whatever the
+    /// primary permutation's order; `section: key` reads that section.
+    #[test]
+    fn masked_perm_follows_the_mask_in_node_order() {
+        let mesh = Line { elems: vec![(202, vec![0, 1], 1), (202, vec![1, 2], 1), (101, vec![2], 1), (101, vec![0], 2)] };
+        let mut model = Model::default();
+        let mut bc1 = ParamMap::new();
+        bc1.insert("Target Boundaries", Value::Integer(vec![1]));
+        bc1.insert("MaskA", Value::Logical(true));
+        let mut bc2 = ParamMap::new();
+        bc2.insert("Target Boundaries", Value::Integer(vec![2]));
+        model.boundary_conditions = vec![bc1, bc2];
+        let mut sim = Simulation::new(model);
+        let full: Arc<[u32]> = Arc::from(vec![2u32, 0, 1]);
+        let id = sim.vars.add(Variable::new("t", FieldKind::Nodal, 1, Some(full.clone()), vec![0.0; 3])).unwrap();
+        let mut params = ParamMap::new();
+        params.insert("Exported Variable 1 Mask", Value::Str("MaskA".into()));
+        let mut slot = SolverSlot::new(1, params.clone()).unwrap();
+        slot.perm = Some(full);
+        slot.variable = Some(id);
+        let p = masked_perm(&sim, &mesh, &slot, &params, "exported variable 1").unwrap();
+        assert_eq!(p, vec![NO_DOF, NO_DOF, 0]);
+        // A body force section: no bulk element has one.
+        params.insert("Exported Variable 1 Mask", Value::Str("Body Force: MaskA".into()));
+        let p = masked_perm(&sim, &mesh, &slot, &params, "exported variable 1").unwrap();
+        assert_eq!(p, vec![NO_DOF; 3]);
+        slot.variable = None;
+        assert!(matches!(masked_perm(&sim, &mesh, &slot, &params, "exported variable 1"), Err(SolverError::Unsupported(_))));
     }
 }

@@ -95,36 +95,84 @@ fn itermethods(p: &ParamMap) -> Result<Box<dyn IterativeSolver<f64> + Send>, Sol
     })
 }
 
-/// GCR and IDR(s) with `Linear System Componentwise Backward Error`: HUTI's
-/// user stop criterion `ComponentwiseBackwardError` (BackwardError.F90:170)
-/// on the assembled matrix. Without the keyword, `None` defers to
-/// [`itermethods`].
+/// GCR and IDR(s) with a backward-error stop: HUTI's user stop criterion
+/// (`HUTI_USUPPLIED_STOPC`) chosen by [`backward_error_stop`] on the
+/// assembled (scaled) matrix. Without one, defers to [`itermethods`].
 fn itermethods_for(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
-    if p.logical("linear system componentwise backward error") != Some(true) {
+    let Some(stop) = backward_error_stop(p, a) else {
         return itermethods(p);
-    }
+    };
     let cfg = IterMethodsConfig::from_params(p)?;
-    let a = a.clone();
-    let stop: elmer_itermethods::StopFn<f64> =
-        Box::new(move |x: &[f64], b: &[f64], _r: &[f64]| componentwise_backward_error(&a, x, b));
     Ok(match cfg.method_name.as_str() {
         "gcr" => Box::new(Gcr::<f64>::new(&cfg).with_stop_criterion(stop)),
         _ => Box::new(Idrs::<f64>::new(&cfg).with_stop_criterion(stop)),
     })
 }
 
-/// IterSolve.F90:894 `Linear System Componentwise Backward Error` makes
-/// [`componentwise_backward_error`] the stop criterion; it needs the
-/// assembled matrix, which only [`itermethods_for`] has, and GCR or IDR(s),
-/// which take a user criterion. Anything else is refused rather than run to
-/// the default `||r|| / ||b||`.
-fn refuse_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+/// IterSolve.F90:889-923, the real system's `StopcProc`:
+/// `Linear System Componentwise Backward Error` gives
+/// [`componentwise_backward_error`]; otherwise `Linear System Normwise
+/// Backward Error` gives [`normwise_backward_error`] with `Linear System Row
+/// Equilibration` and [`normwise_backward_error_generalized`] without it.
+/// `None` is `HUTI_TRESID_SCALED_BYB`. The functions see the matrix the
+/// iteration solves (`GlobalMatrix`, after ScaleLinearSystem).
+fn backward_error_stop(p: &ParamMap, a: &CsrMatrix<f64>) -> Option<elmer_itermethods::StopFn<f64>> {
     if p.logical("linear system componentwise backward error") == Some(true) {
-        return Err(SolverError::Unsupported(
-            "Linear System Componentwise Backward Error (BackwardError.F90) for this iterative method".into(),
-        ));
+        let a = a.clone();
+        return Some(Box::new(move |x: &[f64], b: &[f64], _r: &[f64]| componentwise_backward_error(&a, x, b)));
+    }
+    if p.logical("linear system normwise backward error") != Some(true) {
+        return None;
+    }
+    if p.logical("linear system row equilibration") == Some(true) {
+        return Some(Box::new(|x: &[f64], b: &[f64], r: &[f64]| normwise_backward_error(x, b, r)));
+    }
+    let a = a.clone();
+    Some(Box::new(move |x: &[f64], b: &[f64], _r: &[f64]| normwise_backward_error_generalized(&a, x, b)))
+}
+
+/// IterSolve.F90:894-923 makes a backward error the stop criterion; it
+/// needs the assembled matrix, which only [`itermethods_for`] has, and GCR
+/// or IDR(s), which call `stopcfun` (IterativeMethods.F90:1315, 1643;
+/// `RealBiCGStabl` sets `UseStopCFun` but never calls it). Anything else is
+/// refused rather than run to the default `||r|| / ||b||`.
+fn refuse_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+    for (key, name) in [
+        ("linear system componentwise backward error", "Componentwise"),
+        ("linear system normwise backward error", "Normwise"),
+    ] {
+        if p.logical(key) == Some(true) {
+            return Err(SolverError::Unsupported(format!(
+                "Linear System {name} Backward Error (BackwardError.F90) for this iterative method"
+            )));
+        }
     }
     Ok(())
+}
+
+/// `CRS_ABSMatrixVectorMultiply( A, u, v )`: `v = |A| u`, each row unrolled
+/// by four.
+fn crs_abs_matrix_vector_multiply(a: &CsrMatrix<f64>, u: &[f64]) -> Vec<f64> {
+    let mut v = vec![0.0f64; a.nrows];
+    for (i, vi) in v.iter_mut().enumerate() {
+        let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
+        let k = hi - lo;
+        let (mut r1, mut r2, mut r3, mut r4) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut j = lo;
+        while j < lo + 4 * (k / 4) {
+            r1 += u[a.col_idx[j] as usize] * a.values[j].abs();
+            r2 += u[a.col_idx[j + 1] as usize] * a.values[j + 1].abs();
+            r3 += u[a.col_idx[j + 2] as usize] * a.values[j + 2].abs();
+            r4 += u[a.col_idx[j + 3] as usize] * a.values[j + 3].abs();
+            j += 4;
+        }
+        while j < hi {
+            r1 += u[a.col_idx[j] as usize] * a.values[j].abs();
+            j += 1;
+        }
+        *vi = r1 + r2 + r3 + r4;
+    }
+    v
 }
 
 /// `ComponentwiseBackwardError( x, b, r )`: `max_i |Ax - b|_i / (|A||x| + |b|)_i`.
@@ -134,26 +182,11 @@ fn componentwise_backward_error(a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> f64
     let mut res = vec![0.0f64; n];
     crate::matvec::crs_matrix_vector_multiply(a, 1, x, &mut res);
     let ax: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+    let d = crs_abs_matrix_vector_multiply(a, &ax);
     let mut err = 0.0f64;
     for i in 0..n {
         let r = res[i] - b[i];
-        // CRS_ABSMatrixVectorMultiply: unrolled by four.
-        let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
-        let k = hi - lo;
-        let (mut r1, mut r2, mut r3, mut r4) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut j = lo;
-        while j < lo + 4 * (k / 4) {
-            r1 += ax[a.col_idx[j] as usize] * a.values[j].abs();
-            r2 += ax[a.col_idx[j + 1] as usize] * a.values[j + 1].abs();
-            r3 += ax[a.col_idx[j + 2] as usize] * a.values[j + 2].abs();
-            r4 += ax[a.col_idx[j + 3] as usize] * a.values[j + 3].abs();
-            j += 4;
-        }
-        while j < hi {
-            r1 += ax[a.col_idx[j] as usize] * a.values[j].abs();
-            j += 1;
-        }
-        let d = r1 + r2 + r3 + r4 + b[i].abs();
+        let d = d[i] + b[i].abs();
         if d.abs() < AEPS {
             if r.abs() > AEPS {
                 return f64::MAX;
@@ -164,6 +197,48 @@ fn componentwise_backward_error(a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> f64
         }
     }
     err
+}
+
+/// gfortran's `MAXVAL(ABS(v))`: NaNs are skipped unless every entry is one;
+/// an empty array gives `-HUGE`.
+fn maxval_abs(v: &[f64]) -> f64 {
+    let mut m = -f64::MAX;
+    let mut seen = v.is_empty();
+    for a in v.iter().map(|e| e.abs()) {
+        if !a.is_nan() {
+            seen = true;
+            if a > m {
+                m = a;
+            }
+        }
+    }
+    if seen {
+        m
+    } else {
+        f64::NAN
+    }
+}
+
+/// `NormwiseBackwardError( x, b, r )` (BackwardError.F90:68): the supremum
+/// norm `||r|| / (||x|| + ||b||)`, the matrix taken as row-equilibrated to
+/// unit norm; `r` is the method's own residual.
+fn normwise_backward_error(x: &[f64], b: &[f64], r: &[f64]) -> f64 {
+    maxval_abs(r) / (maxval_abs(x) + maxval_abs(b))
+}
+
+/// `NormwiseBackwardErrorGeneralized( x, b, r )` (BackwardError.F90:118):
+/// `||b - Ax|| / (||A|| ||x|| + ||b||)` in the supremum norm, `||A||` the
+/// largest absolute row sum.
+fn normwise_backward_error_generalized(a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> f64 {
+    let n = a.nrows;
+    let ones = vec![1.0f64; n];
+    let anorm = maxval_abs(&crs_abs_matrix_vector_multiply(a, &ones));
+    let mut res = vec![0.0f64; n];
+    crate::matvec::crs_matrix_vector_multiply(a, 1, x, &mut res);
+    for (ri, bi) in res.iter_mut().zip(b) {
+        *ri -= bi;
+    }
+    maxval_abs(&res) / (anorm * maxval_abs(x) + maxval_abs(b))
 }
 
 /// Jacobi, Richardson and SGS outside [`LinearSolverRegistry::select_for`]:
@@ -711,6 +786,7 @@ pub fn solve_complex_iterative(
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
+    complex_backward_error(p)?;
     let m = p
         .string("linear system iterative method")
         .map(normalize_key)
@@ -735,6 +811,30 @@ pub fn solve_complex_iterative(
     // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
     let precond = complex_precond(p, prec_src, log)?;
     Ok(solver.solve(op, &*precond, b, x, comm)?)
+}
+
+/// IterSolve.F90:894-923 for a complex system: the componentwise backward
+/// error and the normwise one without row equilibration are fatal there;
+/// with it the criterion is `NormwiseBackwardError_Z`, which is not ported.
+fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+    if p.logical("linear system componentwise backward error") == Some(true) {
+        return Err(SolverError::fatal(
+            "IterSolver",
+            "Error computation does not support Linear System Complex = True",
+        ));
+    }
+    if p.logical("linear system normwise backward error") == Some(true) {
+        if p.logical("linear system row equilibration") != Some(true) {
+            return Err(SolverError::fatal(
+                "IterSolver",
+                "Error computation needs Linear System Row Equilibration = True",
+            ));
+        }
+        return Err(SolverError::Unsupported(
+            "Linear System Normwise Backward Error for a complex system (NormwiseBackwardError_Z)".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn complex_precond(
@@ -1100,5 +1200,55 @@ mod tests {
         };
         assert_eq!(componentwise_backward_error(&z, &[1.0], &[0.0]), 0.0);
         assert_eq!(componentwise_backward_error(&z, &[1.0], &[1.0]), 1.0);
+    }
+
+    #[test]
+    fn normwise_backward_errors() {
+        // Row sums of |A|: 3 and 4, so ||A|| = 4.
+        let a = CsrMatrix::<f64> {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 3],
+            col_idx: vec![0, 1, 1],
+            values: vec![2.0, -1.0, 4.0],
+            diag: None,
+        };
+        let x = [1.0, -2.0];
+        let b = [1.0, -5.0];
+        // The given residual, not b - Ax: 0.5 / (2 + 5).
+        assert_eq!(normwise_backward_error(&x, &b, &[0.5, -0.25]), 0.5 / 7.0);
+        // Ax = [4, -8]; |Ax - b| = [3, 3]: 3 / (4 * 2 + 5).
+        assert_eq!(normwise_backward_error_generalized(&a, &x, &b), 3.0 / 13.0);
+        // gfortran's MAXVAL skips a NaN unless all are; then the stop is NaN (diverged).
+        assert_eq!(maxval_abs(&[f64::NAN, -3.0]), 3.0);
+        assert!(normwise_backward_error(&x, &b, &[f64::NAN, f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn backward_error_selection() {
+        let a = CsrMatrix::<f64> {
+            nrows: 1,
+            ncols: 1,
+            row_ptr: vec![0, 1],
+            col_idx: vec![0],
+            values: vec![2.0],
+            diag: None,
+        };
+        let mut p = ParamMap::new();
+        assert!(backward_error_stop(&p, &a).is_none());
+        p.insert("Linear System Normwise Backward Error", elmer_core::Value::Logical(true));
+        // Generalized: |2*1 - 1| / (2 * 1 + 1).
+        let f = backward_error_stop(&p, &a).unwrap();
+        assert_eq!(f(&[1.0], &[1.0], &[0.0]), 1.0 / 3.0);
+        p.insert("Linear System Row Equilibration", elmer_core::Value::Logical(true));
+        let f = backward_error_stop(&p, &a).unwrap();
+        assert_eq!(f(&[1.0], &[1.0], &[0.0]), 0.0);
+        p.insert("Linear System Iterative Method", elmer_core::Value::Str("BiCGStabl".into()));
+        assert!(matches!(itermethods(&p), Err(SolverError::Unsupported(_))));
+        assert!(complex_backward_error(&p).is_err());
+        p.insert("Linear System Componentwise Backward Error", elmer_core::Value::Logical(true));
+        // Componentwise first: |2 - 1| / (2 + 1).
+        let f = backward_error_stop(&p, &a).unwrap();
+        assert_eq!(f(&[1.0], &[1.0], &[0.0]), 1.0 / 3.0);
     }
 }

@@ -36,6 +36,9 @@ pub struct PrecSettings<'a> {
     pub passive: Vec<Vec<bool>>,
     /// Per block, the matrix solved instead of `A(i,i)`, if any.
     pub prec: Vec<Option<PrecBlock<'a>>>,
+    /// Per block, factors the right-hand side is multiplied by before the
+    /// inner solve (`Block Scaling`: back to the unscaled system).
+    pub rhs_scale: Vec<Option<Vec<f64>>>,
 }
 
 /// One inner solve of a sweep.
@@ -114,6 +117,14 @@ impl<'a> BlockPreconditioner<'a> {
                 Some(t) => &t[ri.clone()],
                 None => &v[ri.clone()],
             };
+            let scaled_b: Vec<f64>;
+            let b = match &s.rhs_scale[i] {
+                Some(f) => {
+                    scaled_b = b.iter().zip(f).map(|(b, f)| f * b).collect();
+                    &scaled_b[..]
+                }
+                None => b,
+            };
             let stats = match &s.prec[i] {
                 Some(PrecBlock {
                     matrix,
@@ -152,7 +163,7 @@ impl<'a> BlockPreconditioner<'a> {
                 let Some(aki) = sys.block(k, i) else { continue };
                 rtmp.clear();
                 rtmp.resize(aki.nrows, 0.0);
-                elmer_sparse::spmv(aki, &u[ri.clone()], &mut rtmp);
+                sys.matvec(k, i, &u[ri.clone()], &mut rtmp);
                 for (t, r) in vt[sys.range(k)].iter_mut().zip(&rtmp) {
                     *t -= r;
                 }

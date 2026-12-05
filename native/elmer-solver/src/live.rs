@@ -24,17 +24,24 @@
 //! after the timestep size is evaluated and after every solver visit.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use elmer_core::{normalize_key, MeshView, ParamMap, Value};
 use elmer_expr::FieldLookup;
 
 use crate::variable::VariableStore;
 
+/// Where the mesh's current node coordinates are read: `Model % Nodes` is
+/// the mesh's own `Nodes`, which `DisplaceMesh` and the mesh mappers move.
+pub type CoordSource = Arc<dyn Fn(u32) -> Option<[f64; 3]> + Send + Sync>;
+
 /// The published state: node coordinates and the current values of every
 /// variable (histories are not copied).
 pub struct LiveModel {
+    /// The coordinates at creation, read when no [`CoordSource`] is set
+    /// (or it has no such node).
     coords: Vec<[f64; 3]>,
+    source: RwLock<Option<CoordSource>>,
     vars: RwLock<VariableStore>,
     /// Whole-field writes queued by user functions, in call order.
     assigned: Mutex<Vec<(String, f64)>>,
@@ -49,6 +56,7 @@ impl LiveModel {
     pub(crate) fn new(mesh: &dyn MeshView, vars: &VariableStore) -> Self {
         Self {
             coords: (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect(),
+            source: RwLock::new(None),
             vars: RwLock::new(vars.values_snapshot()),
             assigned: Mutex::new(Vec::new()),
             simulation: RwLock::new(BTreeMap::new()),
@@ -116,6 +124,11 @@ impl LiveModel {
         std::mem::take(&mut *self.assigned.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Reads the node coordinates from `source` from now on.
+    pub(crate) fn set_coord_source(&self, source: Option<CoordSource>) {
+        *self.source.write().unwrap_or_else(PoisonError::into_inner) = source;
+    }
+
     pub(crate) fn publish(&self, vars: &VariableStore) {
         *self.vars.write().unwrap_or_else(PoisonError::into_inner) = vars.values_snapshot();
     }
@@ -132,7 +145,8 @@ impl FieldLookup for LiveModel {
     }
 
     fn coord(&self, node: u32) -> [f64; 3] {
-        self.coords[node as usize]
+        let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
+        source.as_ref().and_then(|f| f(node)).unwrap_or_else(|| self.coords[node as usize])
     }
 
     fn time(&self) -> f64 {

@@ -37,13 +37,6 @@ const SIMULATION: &[Rule] = &[];
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
 const SOLVER: &[Rule] = &[
     flag("Adaptive Mesh Refinement", "mesh refinement is not implemented"),
-    // DefaultSolve's BlockSolveExt: the blocks of `Block Solvers`, the other
-    // solvers' matrices (fluid-structure coupling). The non-quick
-    // ShoeboxFsiStatic cases ran their AdvDiffSolver alone to norm 0.
-    flag(
-        "Linear System Block Mode",
-        "a block system of other solvers' matrices (BlockSolveExt) is not implemented",
-    ),
     // Global mass matrix time integration with the previous step's bulk
     // residual (InitializeTimestep, SolverBasics.F90:2796). The non-quick
     // NaturalConvection2 ran without it and missed its norm.
@@ -54,16 +47,31 @@ const SOLVER: &[Rule] = &[
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
-/// names one mesh directory under the `Mesh DB`. Not composed: the
-/// keyword's other forms.
+/// names one mesh directory under the `Mesh DB`, optionally after
+/// `-single` ([`elmer_solver::multimesh::solver_mesh_name`]). Not composed:
+/// the keyword's other forms.
 fn check_solver_mesh(i: usize, s: &ParamMap) -> Result<(), SolverError> {
     if s.get("mesh").is_none() {
         return Ok(());
     }
     let refuse = |what: &str| Err(SolverError::Unsupported(format!("Solver {i}: Mesh: {what}")));
     let Some(name) = s.string("mesh") else { return refuse("not a mesh name") };
-    if name.split_whitespace().count() != 1 {
+    if elmer_solver::multimesh::solver_mesh_name(name).is_none() {
         return refuse("a mesh with options or a directory and a name");
+    }
+    Ok(())
+}
+
+/// DefaultSolve's BlockSolveExt (`Linear System Block Mode`): ported for
+/// the blocks of `Block Solvers`, the other solvers' matrices
+/// (`elmer_solver`'s block mode, which refuses what it does not reach at
+/// run time). Without `Block Solvers` the solver's own matrix would be
+/// split: not implemented.
+fn check_block_mode(i: usize, s: &ParamMap) -> Result<(), SolverError> {
+    if s.logical("linear system block mode") == Some(true) && s.get("block solvers").is_none() {
+        return Err(SolverError::Unsupported(format!(
+            "Solver {i}: Linear System Block Mode: a block split of the solver's own matrix (BlockSolveExt without Block Solvers) is not implemented"
+        )));
     }
     Ok(())
 }
@@ -93,6 +101,7 @@ fn runs(solver: &ParamMap) -> bool {
 pub fn check(model: &Model) -> Result<(), SolverError> {
     scan("Simulation", 1, &model.simulation, SIMULATION)?;
     for (i, s) in model.solvers.iter().enumerate().filter(|(_, s)| runs(s)) {
+        check_block_mode(i + 1, s)?;
         // HeatSolve, ElasticSolve, StressSolve, StatElecSolve, StatCurrentSolve and FlowSolve refine through elmer-adaptive (its own checks refuse
         // the remeshing paths); the other solvers do not yet.
         let heat = elmer_solver::solver::procedure_of(s).is_some_and(|(l, e)| {
@@ -230,10 +239,13 @@ mod tests {
     }
 
     #[test]
-    fn block_mode_of_other_solvers_is_refused() {
+    fn block_mode_without_block_solvers_is_refused() {
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(true))])], ..Model::default() };
         assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("BlockSolveExt")));
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(false))])], ..Model::default() };
+        assert!(check(&model).is_ok());
+        let with_slaves = [("linear system block mode", Value::Logical(true)), ("block solvers", Value::Integer(vec![1, 2]))];
+        let model = Model { solvers: vec![heat(&with_slaves)], ..Model::default() };
         assert!(check(&model).is_ok());
     }
 

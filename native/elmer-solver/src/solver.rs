@@ -2459,6 +2459,18 @@ impl<'a> SolverCtx<'a> {
         Ok(())
     }
 
+    /// The mass half of `DefaultDirichletBCs` for a solver that applied its
+    /// Dirichlet rows with [`apply_dirichlet_values_with_rows`](Self::apply_dirichlet_values_with_rows):
+    /// the mass rows of the `fixed` dofs zeroed (`CRS_ZeroRow` on `Matrix %
+    /// MassValues`). Nothing happens without a mass matrix.
+    pub fn dirichlet_mass(&mut self, fixed: &[(u32, f64)]) -> Result<(), SolverError> {
+        let slot = &mut self.sim.slots[self.slot];
+        if let Some(m) = slot.system.as_mut().and_then(|s| s.mass.as_mut()) {
+            crate::eigen::dirichlet_mass(m, fixed, &slot.params)?;
+        }
+        Ok(())
+    }
+
     pub fn apply_dirichlet_values(&mut self, fixed: &[(u32, f64)]) -> Result<(), SolverError> {
         self.periodic_jump_weights()?;
         let sim = &mut *self.sim;
@@ -2511,7 +2523,7 @@ impl<'a> SolverCtx<'a> {
     /// constraint, complex and nonlinear post-solver paths are refused.
     fn default_solve_trialing(&mut self, mut ns: i64) -> Result<f64, SolverError> {
         let p = self.params();
-        for k in ["apply source control", "monolithic slave", "linear system complex", "harmonic mode", "apply contact bcs"] {
+        for k in ["apply source control", "monolithic slave", "linear system complex", "harmonic mode", "apply contact bcs", "linear system block mode"] {
             if p.logical(k) == Some(true) {
                 return Err(SolverError::Unsupported(format!("Linear System Trialing with {k}")));
             }
@@ -2584,6 +2596,16 @@ impl<'a> SolverCtx<'a> {
         if self.params().logical("linear system solver disabled") == Some(true) {
             self.info("DefaultSolve", "Solver disabled, exiting early!", 10);
             return Ok(self.convergence().map_or(0.0, |c| c.norm));
+        }
+        // SolveSystem's BlockMode (SolveCore.F90:3242): BlockSolveExt in
+        // place of SolveLinearSystem.
+        if crate::block_mode::active(self.params()) {
+            for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
+                if self.params().logical(k) == Some(true) {
+                    return Err(SolverError::Unsupported(format!("{k} with Linear System Block Mode")));
+                }
+            }
+            return crate::block_mode::solve(self);
         }
         // Only SolveSystem's restriction path merges an AddMatrix.
         if self.sim.slots[self.slot].add_matrix.is_some() {
@@ -3594,6 +3616,7 @@ pub(crate) fn solve_linear(
                 }),
                 global_abort: block.simulation.logical("global abort not converged").unwrap_or(true),
                 schur: block.schur,
+                ..Default::default()
             };
             // Through another solver's block matrix (crate::block_alias):
             // BlockKrylovIter starts from that solver's variable and leaves
@@ -3662,6 +3685,16 @@ pub(crate) fn solve_linear(
                 })
                 .map(|_| true)
                 .map_err(SolverError::from),
+            // The normwise backward errors reduce their maxima over the
+            // partitions (ParallelReduction in BackwardError.F90); the stop
+            // functions here see only the local system.
+            Ok(LinearSolverChoice::Iterative { .. })
+                if comm.size() > 1
+                    && p.logical("linear system componentwise backward error") != Some(true)
+                    && p.logical("linear system normwise backward error") == Some(true) =>
+            {
+                Err(SolverError::Unsupported("Linear System Normwise Backward Error in parallel".into()))
+            }
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
                     _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),

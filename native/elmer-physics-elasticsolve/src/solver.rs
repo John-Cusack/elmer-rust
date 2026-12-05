@@ -1884,7 +1884,9 @@ impl Solver for ElasticSolver {
 }
 
 /// `DisplaceMesh(Mesh, Displacement, sgn, StressPerm, STDOFs, UpdateDirs=dim)`
-/// through the runner's node mover (nothing without one).
+/// through the runner's node mover (nothing without one). Backwards
+/// (:687), and forwards with `StabRecomp = .FALSE.` (:2782), it leaves the
+/// stored stabilization parameters as they were ([`elmer_solver::stab`]).
 fn displace_mesh(ctx: &mut SolverCtx<'_>, sgn: f64, dim: usize) -> Result<(), SolverError> {
     let f = ctx.primary().ok_or_else(|| fatal("solver has no displacement variable"))?;
     let Some(perm) = f.perm else { return Ok(()) };

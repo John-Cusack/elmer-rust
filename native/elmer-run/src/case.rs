@@ -196,6 +196,9 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if crate::gmsh_reader::is_section(params) {
             crate::gmsh_reader::init_section(params);
         }
+        if elmer_solver::mesh2mesh::is_section(params) {
+            elmer_solver::mesh2mesh::init_section(params);
+        }
         // `LevelSetIntegrate_init`: its scalar `LevelsetIntegVar`.
         if elmer_physics_advdiff::level_set::is_integrate_section(params) {
             elmer_physics_advdiff::level_set::integrate_defaults(params);
@@ -379,6 +382,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // FacetShellSolve's `ShellSolver_Init0`: six-dof `Deflection`.
         if is(params, elmer_physics_shell::FACET_PROCEDURE) {
             elmer_physics_shell::facet_defaults(params);
+        }
+        // `TimoshenkoSolver_Init0` (BeamSolver3D): six-dof `Deflection` on
+        // the condensed `p:1 b:1` element.
+        if is(params, elmer_physics_shell::TIMOSHENKO_PROCEDURE) {
+            elmer_physics_shell::timoshenko_defaults(params, &mut model.simulation);
         }
         // `MeshSolver_Init`: a transient run's `-dofs dim Mesh Velocity`,
         // unless `Compute Mesh Velocity = False` (or the legacy equation
@@ -808,7 +816,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 38] = [
+    const P_DOFS: [(&str, &str); 39] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -821,6 +829,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("benchmarkshell", "shellsolver"),
         // ShellSolver's Cartesian formulation on p elements.
         ("shellsolver", "shellsolver"),
+        // BeamSolver3D's condensed `p:1 b:1` line element.
+        ("beamsolver3d", "timoshenkosolver"),
         ("elasticsolve", "elasticsolver"),
         ("filmflowsolver", "filmflowsolver"),
         ("flowsolve", "flowsolver"),
@@ -1318,6 +1328,9 @@ fn run_case_meshes(
     };
     let movable = MovableMesh::new(mesh);
     let _motion = movable.install();
+    // User functions read `Model % Nodes`: the moving coordinates.
+    let current_coords = crate::motion::CurrentCoords::default();
+    current_coords.set(movable.coords());
     let mesh: &dyn MeshView = &movable;
     let mut outputs = prepare_vtu_output(&mut model, &case_dir, &mesh_dir, size > 1)?;
     // The Output File directory: `Mesh % Name` under the case (the mesh
@@ -1425,6 +1438,7 @@ fn run_case_meshes(
     for (name, value) in globals.iter().chain(&env.globals) {
         sim.vars.set_scalar(name, *value);
     }
+    sim.set_live_coords(Some(current_coords.source()));
     elmer_fixtures::registry::install_live(&fixture_case, &mut sim, mesh);
     // UMAT_StVenant_2D's `MyUMAT.F90` is UMATLib's `stvenant_kirchhoff`
     // verbatim (only a `USE Messages` line differs).
@@ -1474,9 +1488,11 @@ fn run_case_meshes(
         let log_level = log;
         let _ = log_level;
         // `Displace Mesh` and the mesh mappers move the mesh the run is on.
-        sim.set_mesh_wrapper(Box::new(|m| {
+        let current = current_coords.clone();
+        sim.set_mesh_wrapper(Box::new(move |m| {
             let om = crate::motion::OwnedMovableMesh::new(m);
             om.install();
+            current.set(om.coords());
             Arc::new(om) as Arc<dyn MeshView + Send + Sync>
         }));
         // `LoadMesh2` of an external mesher's output (`Adaptive Remesh`).

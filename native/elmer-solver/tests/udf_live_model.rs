@@ -135,3 +135,19 @@ fn live_model_follows_published_values() {
         assert_eq!(live.value("potential", node), Some(v.values[slot]));
     }
 }
+
+#[test]
+fn live_model_reads_the_moving_coordinates() {
+    use elmer_core::MeshView;
+    let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/1d"), 1);
+    let mut sim = Simulation::new(model());
+    let live = sim.live_model(&mesh);
+    let x0 = live.coord(3);
+    // `Model % Nodes` is the mesh's: once a source is set, its coordinates;
+    // a node it lacks falls back to those at creation.
+    sim.set_live_coords(Some(Arc::new(|n: u32| (n == 3).then_some([7.0, 0.0, 0.0]))));
+    assert_eq!(live.coord(3), [7.0, 0.0, 0.0]);
+    assert_eq!(live.coord(4), mesh.coord(4));
+    sim.set_live_coords(None);
+    assert_eq!(live.coord(3), x0);
+}
