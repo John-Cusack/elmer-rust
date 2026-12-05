@@ -422,19 +422,6 @@ impl Compiled {
         Ok(())
     }
 
-    /// Number of dependency values passed to the function.
-    /// Values each source passes: a multi-dof field passes all its
-    /// components (`f.dofs`).
-    fn widths(&self, f: &dyn FieldLookup) -> Vec<usize> {
-        self.effective_sources()
-            .iter()
-            .map(|s| match s {
-                Source::Field(name) => f.dofs(name).max(1),
-                s => s.width(),
-            })
-            .collect()
-    }
-
     /// A constant MATC expression is evaluated with `Time` bound (`'st'`).
     fn effective_sources(&self) -> std::borrow::Cow<'_, [Source]> {
         if self.args.is_empty() && matches!(self.body, Body::Matc { .. }) {
@@ -447,40 +434,151 @@ impl Compiled {
     /// Dependency values for every node, argument-major: argument `a` of node
     /// `i` is `result[a * nodes.len() + i]`.
     fn gather(&self, nodes: &[u32], f: &dyn FieldLookup) -> Vec<f64> {
+        gather_sources(&self.effective_sources(), nodes, f)
+    }
+
+    /// The names of the first `count` dependencies, the internal variables
+    /// of a handle with `DummyCount = count` (`ListParseStrToVars`,
+    /// Lists.F90:4899): `None` when there are fewer, or one of them is not
+    /// a plain name.
+    pub fn dummy_names(&self, count: usize) -> Option<Vec<&str>> {
+        let names: Vec<&str> = self
+            .args
+            .iter()
+            .take(count)
+            .map_while(|s| match s {
+                Source::Field(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        (names.len() == count).then_some(names)
+    }
+
+    /// `ListGetElementReal(Handle, Basis, Element, GaussPoint, DummyVals)`
+    /// at one integration point, for a handle whose first `dummies.len()`
+    /// dependencies are internal variables (`ListInitElementKeyword(...,
+    /// DummyCount)`, Lists.F90:7150-7400): those take `dummies`
+    /// (`T(1:IntVarCount) = DummyVals`); the others are taken at the element
+    /// `nodes` and interpolated with the point's `basis` (`SUM(Basis(1:ni) *
+    /// ParValues(j,1:ni))`). The function sees the node `u32::MAX`.
+    /// `out.len()` must be `ncomp()`. A missing nodal dependency gives zeros,
+    /// as in [`Compiled::eval_ips`].
+    pub fn eval_ip_dummies(
+        &self,
+        dummies: &[f64],
+        nodes: &[u32],
+        basis: &[f64],
+        f: &dyn FieldLookup,
+        m: &dyn MatcEngine,
+        out: &mut [f64],
+    ) -> Result<(), ExprError> {
+        let nc = self.ncomp();
+        if out.len() != nc || basis.len() != nodes.len() {
+            return Err(ExprError::Shape(format!(
+                "out holds {} values for {nc} components, basis {} values for {} nodes",
+                out.len(),
+                basis.len(),
+                nodes.len()
+            )));
+        }
+        match &self.body {
+            Body::Invalid(e) => return Err(e.to_error()),
+            Body::Const(v) => {
+                out.copy_from_slice(v);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let k = dummies.len();
+        if self.dummy_names(k).is_none() {
+            return Err(ExprError::Invalid(format!("function has {k} internal variables, use dummy names")));
+        }
         let nn = nodes.len();
-        let sources = self.effective_sources();
-        let widths = self.widths(f);
-        let mut g = vec![0.0_f64; widths.iter().sum::<usize>() * nn];
-        let mut a = 0;
-        for (s, &w) in sources.iter().zip(&widths) {
-            match s {
-                Source::Time => g[a * nn..(a + 1) * nn].fill(f.time()),
-                Source::Literal(v) => g[a * nn..(a + 1) * nn].fill(*v),
-                Source::Coord(k) => {
-                    for (i, &n) in nodes.iter().enumerate() {
-                        g[a * nn + i] = f.coord(n)[*k];
-                    }
+        let rest = &self.args[k..];
+        let gathered = gather_sources(rest, nodes, f);
+        if gathered.contains(&MISSING) {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let narg = gathered.len().checked_div(nn).unwrap_or(0);
+        let mut t = Vec::with_capacity(k + narg);
+        t.extend_from_slice(dummies);
+        for a in 0..narg {
+            t.push(basis.iter().zip(&gathered[a * nn..(a + 1) * nn]).fold(0.0, |s, (w, v)| s + w * v));
+        }
+        let mut xyz = [0.0_f64; 3];
+        if matches!(&self.body, Body::Udf(Udf::Const(_))) {
+            for (b, node) in basis.iter().zip(nodes) {
+                let c = f.coord(*node);
+                for d in 0..3 {
+                    xyz[d] += b * c[d];
                 }
-                Source::CoordAll => {
-                    for (i, &n) in nodes.iter().enumerate() {
-                        let c = f.coord(n);
-                        for k in 0..3 {
-                            g[(a + k) * nn + i] = c[k];
-                        }
-                    }
+            }
+        }
+        self.apply(&t, u32::MAX, xyz, m, out)
+    }
+
+    /// `ListGetFun(List, Name, x)` (Lists.F90): the property at the single
+    /// dependency value `x`, the node number being zero. `out.len()` must be
+    /// `ncomp()`.
+    pub fn eval_fun(&self, x: f64, m: &dyn MatcEngine, out: &mut [f64]) -> Result<(), ExprError> {
+        if out.len() != self.ncomp() {
+            return Err(ExprError::Shape(format!("out holds {} values, {} expected", out.len(), self.ncomp())));
+        }
+        match &self.body {
+            Body::Invalid(e) => Err(e.to_error()),
+            Body::Const(v) => {
+                out.copy_from_slice(v);
+                Ok(())
+            }
+            _ => self.apply(&[x], 0, [0.0; 3], m, out),
+        }
+    }
+}
+
+/// [`Compiled`]'s dependency values of `sources` for every node,
+/// argument-major.
+fn gather_sources(sources: &[Source], nodes: &[u32], f: &dyn FieldLookup) -> Vec<f64> {
+    let nn = nodes.len();
+    let widths: Vec<usize> = sources
+        .iter()
+        .map(|s| match s {
+            Source::Field(name) => f.dofs(name).max(1),
+            s => s.width(),
+        })
+        .collect();
+    let mut g = vec![0.0_f64; widths.iter().sum::<usize>() * nn];
+    let mut a = 0;
+    for (s, &w) in sources.iter().zip(&widths) {
+        match s {
+            Source::Time => g[a * nn..(a + 1) * nn].fill(f.time()),
+            Source::Literal(v) => g[a * nn..(a + 1) * nn].fill(*v),
+            Source::Coord(k) => {
+                for (i, &n) in nodes.iter().enumerate() {
+                    g[a * nn + i] = f.coord(n)[*k];
                 }
-                Source::Field(name) if w == 1 => f.values(name, nodes, &mut g[a * nn..(a + 1) * nn]),
-                Source::Field(name) => {
-                    for k in 0..w {
-                        f.component_values(name, k, nodes, &mut g[(a + k) * nn..(a + k + 1) * nn]);
+            }
+            Source::CoordAll => {
+                for (i, &n) in nodes.iter().enumerate() {
+                    let c = f.coord(n);
+                    for k in 0..3 {
+                        g[(a + k) * nn + i] = c[k];
                     }
                 }
             }
-            a += w;
+            Source::Field(name) if w == 1 => f.values(name, nodes, &mut g[a * nn..(a + 1) * nn]),
+            Source::Field(name) => {
+                for k in 0..w {
+                    f.component_values(name, k, nodes, &mut g[(a + k) * nn..(a + k + 1) * nn]);
+                }
+            }
         }
-        g
+        a += w;
     }
+    g
+}
 
+impl Compiled {
     /// Evaluates the non-constant body for one point with dependency values `t`.
     fn apply(
         &self,

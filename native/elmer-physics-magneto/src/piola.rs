@@ -25,12 +25,20 @@
 //! adds `(-grad Jfix, eta)` of the Piola functions at the same points.
 //! Serial, with one nonlinear iteration.
 //!
+//! The reluctivity is a scalar, a tensor `Reluctivity(3,3)` given at the
+//! nodes, or a `Reluctivity Function` of `B` at each point
+//! ([`crate::reluct`]); with a function `DoSolve` runs in the nonlinear
+//! iteration (WhitneyAVSolver.F90:649-686), Newton's derivative by central
+//! differences. The material `Magnetization` is used where the body force
+//! gives none.
+//!
 //! Bricks only: the 8-node one, and the 27-node one whose geometry and
 //! nodal (scalar potential) basis are its own 27-node functions.
 //!
 //! Refused: the second-kind basis, other element types, the boundary terms of
-//! `LocalMatrixBC` / air gaps / thin lines, coils, velocities, nonlinear
-//! materials and the options [`crate::steady`] refuses.
+//! `LocalMatrixBC` / air gaps / thin lines, coils, velocities, `Fix Input
+//! Current Density` over more than one nonlinear iteration and the options
+//! [`crate::steady`] refuses.
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_fe_hp::edge::{edge_element_info_geometry, edge_element_info_nodal};
@@ -38,7 +46,7 @@ use elmer_fe_hp::face::{BRICK_FACE_MAP, TETRA_FACE_MAP};
 use elmer_solver::{SolverCtx, SolverError};
 
 use crate::case::has_prefix;
-use crate::local::{add_bulk_point, BulkCoeffs, Local};
+use crate::local::{add_bulk_point_ext, BulkCoeffs, Local, PointExtra};
 use crate::material::{conductivity, const_real, const_vector, reluctivity};
 use crate::topology::edge_map;
 
@@ -112,6 +120,7 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
         match sp.get(k) {
             None | Some(Value::Logical(false)) => {}
+            Some(v) if crate::steady::inert(k, v) => {}
             Some(_) => return Err(unsupported(format!("option '{k}'"))),
         }
     }
@@ -160,7 +169,7 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
     }
     for m in &model.materials {
-        for k in ["laminate stack model", "magnetization", "electric permittivity"] {
+        for k in ["laminate stack model", "electric permittivity"] {
             if has_prefix(m, k) {
                 return Err(unsupported(format!("material '{k}'")));
             }
@@ -299,6 +308,35 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
     Ok(())
 }
 
+/// The material `Magnetization` at the nodes of `e` where the body force
+/// gives none (`GetRealVector(Material, Load(4:6,1:n), 'Magnetization')`,
+/// WhitneyAVSolver.F90:890): a constant array, else the components `1..3`
+/// evaluated at the nodes. `None` when the material gives none.
+pub(crate) fn material_magnetization(ctx: &SolverCtx<'_>, material: &ParamMap, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    let n = ctx.mesh.element(e).nodes.len();
+    if material.get("magnetization").is_some() {
+        return Ok(const_vector(material, "magnetization").map_err(magneto)?.map(|m| vec![m; n]));
+    }
+    let mut m = vec![[0.0f64; 3]; n];
+    let mut found = false;
+    for c in 0..3 {
+        if let Some(v) = ctx.real_at_nodes(material, &format!("magnetization {}", c + 1), e)? {
+            found = true;
+            for (row, x) in m.iter_mut().zip(v) {
+                row[c] = x;
+            }
+        }
+    }
+    Ok(found.then_some(m))
+}
+
+/// The nonlinear state of one `DoSolve` for a material with a `Reluctivity
+/// Function`: `Aloc` (`GetScalarLocalSolution`) and Newton's `newton_eps`.
+struct Nonlin<'a> {
+    aloc: &'a [f64],
+    newton_eps: Option<f64>,
+}
+
 /// The bulk element's local system.
 fn local_matrix(
     ctx: &SolverCtx<'_>,
@@ -307,6 +345,7 @@ fn local_matrix(
     degree: u8,
     transient: bool,
     fix: Option<&mut crate::jfix::Jfix>,
+    nl: Option<&Nonlin<'_>>,
 ) -> Result<(Local, usize, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let code = el.etype.0;
@@ -315,21 +354,41 @@ fn local_matrix(
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
     let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
     let material = bp.material.ok_or_else(|| SolverError::fatal(CALLER, format!("body {} has no material", bp.body_id)))?;
-    let nu = reluctivity(material, &ctx.sim.model.constants).map_err(magneto)?;
+    // `HasReluctivityFunction`, else `GetReluctivity(..., HasTensorReluctivity)`
+    // (WhitneyAVSolver.F90:921-939).
+    let has_function = crate::reluct::has_function(material);
+    let tensor = if has_function { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
+    let nu = if has_function || tensor.is_some() { 0.0 } else { reluctivity(material, &ctx.sim.model.constants).map_err(magneto)? };
     let sigma = conductivity(material).map_err(magneto)?;
     let mut load = [0.0; 7];
+    let mut found_mag = false;
     if let Some(bf) = bp.body_force {
         if let Some(j) = const_vector(bf, "current density").map_err(magneto)? {
             load[..3].copy_from_slice(&j);
         }
         if let Some(m) = const_vector(bf, "magnetization").map_err(magneto)? {
             load[3..6].copy_from_slice(&m);
+            found_mag = true;
         }
         if let Some(v) = const_real(bf, "electric potential").map_err(magneto)? {
             load[6] = v;
         }
     }
-    let co = BulkCoeffs { nu: vec![nu; n], sigma: vec![sigma; n], load: vec![load; n] };
+    let mut loads = vec![load; n];
+    if !found_mag {
+        if let Some(m) = material_magnetization(ctx, material, e)? {
+            for (l, mv) in loads.iter_mut().zip(m) {
+                l[3..6].copy_from_slice(&mv);
+            }
+        }
+    }
+    let co = BulkCoeffs { nu: vec![nu; n], sigma: vec![sigma; n], load: loads };
+    let nl = if has_function {
+        Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function without the local solution"))?)
+    } else {
+        None
+    };
+    let mut jac = nl.and_then(|s| s.newton_eps).map(|_| vec![0.0; nd * nd]);
     let rule = rule(code, degree)?;
     let mut loc = Local::new(nd);
     let mut mass = transient.then(|| vec![0.0; nd * nd]);
@@ -345,7 +404,21 @@ fn local_matrix(
             Some(p) if p == 0 || p == n => p,
             _ => return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", ev.dofs))),
         };
-        add_bulk_point(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co);
+        let a_t = match (nl, &tensor) {
+            (Some(state), _) => {
+                let curl = &ev.curl[..ev.dofs];
+                let mut eval = |b: &[f64; 3]| crate::reluct::function_at(ctx, material, e, &basis, t + 1, b, CALLER);
+                let (a_t, newton) = crate::reluct::function_point(&mut eval, &state.aloc[np..], curl, state.newton_eps)?;
+                if let (Some(jac), Some(d)) = (jac.as_mut(), newton) {
+                    crate::local::add_newton_point(jac, nd, np, curl, &d.a_t_der, &d.b_ip, d.babs, ev.det, rule.s[t]);
+                }
+                Some(a_t)
+            }
+            (None, Some(tn)) => Some(crate::reluct::interp_tensor(&basis[..n], tn)),
+            (None, None) => None,
+        };
+        let extra = PointExtra { a_t, jfix_pot: None };
+        add_bulk_point_ext(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co, &extra);
         if let Some((force, vec)) = jforce.as_mut() {
             let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
             for i in 0..n {
@@ -362,6 +435,9 @@ fn local_matrix(
     }
     if let (Some(f), Some((force, vec))) = (fix, jforce) {
         f.add_local(el.nodes, &force, &vec);
+    }
+    if let (Some(jac), Some(state)) = (jac, nl) {
+        crate::local::add_newton(&mut loc, &jac, state.aloc);
     }
     Ok((loc, np, mass))
 }
@@ -583,7 +659,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
         .ok_or_else(|| SolverError::fatal(CALLER, "solver slot not found"))?;
     ctx.sim.slots[ix].params.insert("Norm Permutation", Value::Integer(vec![n_nodes as i32 + 1]));
 
-    ctx.default_initialize()?;
     let nbulk = ctx.mesh.n_bulk();
     let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
     let mut slots = Vec::new();
@@ -599,37 +674,82 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
     } else {
         None
     };
-    for &e in &active {
-        ctx.element_slots(e, &mut slots);
-        if slots.contains(&NO_DOF) {
-            return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
+    // The nonlinear iteration (WhitneyAVSolver.F90:649-686) where a
+    // material has a `Reluctivity Function`; one `DoSolve` otherwise.
+    let nonlinear = ctx.sim.model.materials.iter().any(crate::reluct::has_function);
+    let (max_iter, min_iter) = if nonlinear {
+        (
+            sp.integer("nonlinear system max iterations").unwrap_or(1),
+            sp.integer("nonlinear system min iterations").unwrap_or(1),
+        )
+    } else {
+        (1, 1)
+    };
+    let newton_iter = sp.integer("nonlinear system newton after iterations").unwrap_or(max_iter);
+    let newton_tol = ctx.creal(&sp, "nonlinear system newton after tolerance")?.unwrap_or(0.0);
+    // `newton_eps = 1.0e-3`, a default-kind literal.
+    let newton_eps = ctx.creal(&sp, "newton epsilon")?.unwrap_or(1.0e-3_f32 as f64);
+    if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
+        let pre = sp.string("linear system preconditioning").map(elmer_core::normalize_key);
+        if pre.as_deref() != Some("none") {
+            return Err(unsupported("'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"));
         }
-        let nd = slots.len();
-        let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix.as_mut().map(|(f, _)| f))?;
-        nodal.insert(e.0, np);
-        // DefaultUpdateMass: the global mass matrix (`Use Global Mass
-        // Matrix`), whose time terms DefaultFinishAssembly adds.
-        if let Some(m) = mass {
-            ctx.default_update_mass(&m, e)?;
-        }
-        let ls = LocalSystem { n: nd, stiff: loc.stiff, mass: None, damp: None, force: loc.force };
-        ctx.default_update(&ls, e)?;
     }
-    ctx.default_finish_bulk_assembly()?;
-    // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
-    if let Some((f, case)) = fix.as_mut() {
-        f.solve(case).map_err(magneto)?;
+    for i in 1..=max_iter {
+        let newton = match sp.logical("newton-raphson iteration") {
+            Some(b) => b,
+            None => i > newton_iter || ctx.convergence().map_or(0.0, |c| c.nonlin_change) < newton_tol,
+        };
+        if max_iter > 1 {
+            ctx.info(CALLER, &format!("Nonlinear iteration: {i}"), 8);
+        }
+        ctx.default_initialize()?;
+        // `GetScalarLocalSolution(Aloc)`.
+        let sol: Option<Vec<f64>> = if nonlinear { ctx.primary().map(|v| v.values.to_vec()) } else { None };
         for &e in &active {
             ctx.element_slots(e, &mut slots);
-            let np = nodal.get(&e.0).copied().unwrap_or(0);
-            add_fix_force(ctx, f, e, np, degree, &slots)?;
+            if slots.contains(&NO_DOF) {
+                return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
+            }
+            let nd = slots.len();
+            let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| slots.iter().map(|&k| v[k as usize]).collect());
+            let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
+            let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
+            let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;
+            nodal.insert(e.0, np);
+            // DefaultUpdateMass: the global mass matrix (`Use Global Mass
+            // Matrix`), whose time terms DefaultFinishAssembly adds.
+            if let Some(m) = mass {
+                ctx.default_update_mass(&m, e)?;
+            }
+            let ls = LocalSystem { n: nd, stiff: loc.stiff, mass: None, damp: None, force: loc.force };
+            ctx.default_update(&ls, e)?;
+        }
+        if nonlinear {
+            // What the reluctivity functions wrote into variables.
+            ctx.apply_assignments()?;
+        }
+        ctx.default_finish_bulk_assembly()?;
+        // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
+        if i == 1 {
+            if let Some((f, case)) = fix.as_mut() {
+                f.solve(case).map_err(magneto)?;
+                for &e in &active {
+                    ctx.element_slots(e, &mut slots);
+                    let np = nodal.get(&e.0).copied().unwrap_or(0);
+                    add_fix_force(ctx, f, e, np, degree, &slots)?;
+                }
+            }
+        }
+        ctx.default_finish_boundary_assembly()?;
+        let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
+        ctx.default_dirichlet_after(&fixed)?;
+        constrain_unused(ctx)?;
+        ctx.default_solve()?;
+        if ctx.default_converged() && i >= min_iter {
+            break;
         }
     }
-    ctx.default_finish_boundary_assembly()?;
-    let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
-    ctx.default_dirichlet_after(&fixed)?;
-    constrain_unused(ctx)?;
-    ctx.default_solve()?;
     if let Some((f, _)) = fix {
         crate::solver::store_jfix(ctx, f.perm, f.values)?;
     }

@@ -14,6 +14,12 @@
 //! The solver variable keeps the last component solved, its norm the one
 //! `Show Norm Index` names.
 //!
+//! For a `WhitneyAVSolver` target the reluctivity at each point is the
+//! scalar, the nodal `Reluctivity(3,3)` tensor interpolated, or the
+//! `Reluctivity Function` of the point's `B` (CalcFields.F90:1700-1830), and
+//! `Separate Magnetic Energy` gives the electric and magnetic field
+//! energies and the magnetic coenergy (CalcFields.F90:2746-2756).
+//!
 //! Refused rather than skipped: the other `Calculate *` fields (field
 //! strength, JxB, Maxwell stress, losses, winding voltage, permeability,
 //! nodal forces and heating, flux linkage), coils and circuits, velocities,
@@ -117,7 +123,10 @@ pub fn init_section(model: &mut Model, i: usize, dim: usize) {
     let target_eigen = logical(&model.solvers[t.index - 1], "eigen analysis") == Some(true);
     // `_Init`: the integral results start at zero in the Simulation section.
     elmer_solver::results::add_result(&mut model.simulation, "res: Eddy current power", 0.0);
-    if logical(&model.solvers[i], "separate magnetic energy") != Some(true) {
+    if logical(&model.solvers[i], "separate magnetic energy") == Some(true) {
+        elmer_solver::results::add_result(&mut model.simulation, "res: Electric Field Energy", 0.0);
+        elmer_solver::results::add_result(&mut model.simulation, "res: Magnetic Field Energy", 0.0);
+    } else {
         elmer_solver::results::add_result(&mut model.simulation, "res: ElectroMagnetic Field Energy", 0.0);
     }
     let sp = &mut model.solvers[i];
@@ -417,7 +426,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "precomputed electric potential",
         "loss estimation",
         "calculate flux linkage",
-        "separate magnetic energy",
         "show angular frequency",
     ] {
         if logical(&sp, k) == Some(true) {
@@ -452,7 +460,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     }
     let axi = match ctx.simulation_params().string("coordinate system").map(elmer_core::normalize_key) {
         None => false,
-        Some(s) if s == "cartesian" || s == "cartesian 2d" => false,
+        Some(s) if s == "cartesian" || s == "cartesian 2d" || s == "cartesian 3d" => false,
         Some(s) if s == "axi symmetric" || s == "cylindric symmetric" => true,
         Some(s) => return Err(unsupported(format!("Coordinate System = {s}"))),
     };
@@ -552,9 +560,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if !real {
             return Err(unsupported("nodal forces of a harmonic target"));
         }
-        if t.hcurl && crate::piola::is_piola(&psp) {
-            return Err(unsupported("nodal forces of a Piola edge-element target"));
-        }
         if axi {
             return Err(unsupported("nodal forces in axial symmetry"));
         }
@@ -653,7 +658,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let elems: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < ctx.mesh.n_bulk()).collect();
     let mut slots = Vec::new();
     let mut power = 0.0;
-    let mut energy = [0.0f64; 2];
+    let mut energy = [0.0f64; 3];
     let mut energy_known = true;
     let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
     let mut omega = 0.0;
@@ -718,8 +723,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
             }
         }
-        // GetReluctivity: a constant scalar (`Nu = diag(R_ip)`).
+        // `HasReluctivityFunction`, else GetReluctivity: a tensor at the
+        // nodes or a constant scalar (`Nu = diag(R_ip)`), CalcFields.F90:
+        // 1331-1349.
+        let has_function = material.as_ref().is_some_and(crate::reluct::has_function);
+        let tensor = match (&material, has_function) {
+            (Some(mt), false) => crate::reluct::nodal_tensor(ctx, mt, e, CALLER)?,
+            _ => None,
+        };
         let nu = match (&material, mfs.any()) {
+            _ if has_function || tensor.is_some() => Some(0.0),
             (Some(mt), true) => Some(crate::material::reluctivity(mt, ctx.constants())?),
             (None, true) => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
             // Only the field energy needs it: without one the energy is
@@ -781,8 +794,31 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             Some(EdgeTarget::Whitney(case, lay)) => edge_points(ctx, pvar, vdofs, case, lay, e, omega, &mut status)?,
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree)?,
         };
-        for ip in &ips {
+        for (j, ip) in ips.iter().enumerate() {
             let (s, basis, b, ev, vp_ip) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp);
+            // Nu(1:3,1:3): the function at B (`DummyVals = B(1,:)`, point
+            // j), the interpolated tensor, or diag(R_ip).
+            let nu_t: [[f64; 3]; 3] = if has_function {
+                let mt = material.as_ref().expect("a material with the function");
+                crate::reluct::function_at(ctx, mt, e, basis, j + 1, &b[0], CALLER)?
+            } else if let Some(tn) = &tensor {
+                crate::reluct::interp_tensor(basis, tn)
+            } else {
+                let r_ip = dot(basis, &nu_nodes);
+                let mut d = [[0.0; 3]; 3];
+                for (k, dk) in d.iter_mut().enumerate() {
+                    dk[k] = r_ip;
+                }
+                d
+            };
+            // MATMUL(REAL(Nu), x)(k).
+            let nub = |x: &[f64; 3], k: usize| {
+                let mut v = 0.0;
+                for (l, xl) in x.iter().enumerate() {
+                    v += nu_t[k][l] * xl;
+                }
+                v
+            };
             let mut cmat_re = [[0.0f64; 3]; 3];
             let mut cmat_im = [[0.0f64; 3]; 3];
             let c_re_ip = dot(&c_re, basis);
@@ -823,14 +859,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                 }
                 energy[0] += s * 0.5 * pr_ip.abs() * e2;
-                let r_ip = dot(basis, &nu_nodes);
-                let nub = |x: &[f64; 3], k: usize| {
-                    let mut v = 0.0;
-                    for (l, xl) in x.iter().enumerate() {
-                        v += if l == k { r_ip } else { 0.0 } * xl;
-                    }
-                    v
-                };
                 let w_dens = if real {
                     let mut t = 0.0;
                     for k in 0..3 {
@@ -848,19 +876,21 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     0.5 * (t1 + t2)
                 };
                 energy[1] += s * w_dens;
+                // HdotB, and Energy(3) = Energy(3) + (HdotB - w_dens) * s.
+                let hb = |x: &[f64; 3]| {
+                    let mut t = 0.0;
+                    for k in 0..3 {
+                        t += nub(x, k) * x[k];
+                    }
+                    t
+                };
+                let hdotb = if real { hb(&b[0]) } else { hb(&b[0]) + hb(&b[1]) };
+                energy[2] += (hdotb - w_dens) * s;
             }
             // NF_ip (CalcFields.F90:1810-1818): the virtual work of the field,
             // -(Nu B)_l (grad N_k . B) + (H.B - w) d N_k / d x_l.
             let mut nf_ip = vec![[0.0f64; 3]; if nf.any() { n } else { 0 }];
             if nf.any() {
-                let r_ip = dot(basis, &nu_nodes);
-                let nub = |x: &[f64; 3], k: usize| {
-                    let mut v = 0.0;
-                    for (l, xl) in x.iter().enumerate() {
-                        v += if l == k { r_ip } else { 0.0 } * xl;
-                    }
-                    v
-                };
                 let b0 = &b[0];
                 let mut hdotb = 0.0;
                 for k in 0..3 {
@@ -909,11 +939,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 if mfs.any() {
                     // MATMUL(REAL(Nu), B) - MATMUL(AIMAG(Nu), B_im) - REAL(MG_ip),
                     // and the imaginary part, with Nu real and MG = 0.
-                    let r_ip = dot(basis, &nu_nodes);
-                    let nmv = |d: f64, x: &[f64; 3], c: usize| {
+                    let nmv = |re: bool, x: &[f64; 3], c: usize| {
                         let mut v = 0.0;
                         for (l, xl) in x[..fdim].iter().enumerate() {
-                            v += if l == c { d } else { 0.0 } * xl;
+                            v += if re { nu_t[c][l] } else { 0.0 } * xl;
                         }
                         v
                     };
@@ -924,16 +953,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     };
                     for c in 0..fdim {
                         let h = if real {
-                            nmv(r_ip, &b[0], c) - mg[c]
+                            nmv(true, &b[0], c) - mg[c]
                         } else {
-                            nmv(r_ip, &b[0], c) - nmv(0.0, &b[1], c) - mg[c]
+                            nmv(true, &b[0], c) - nmv(false, &b[1], c) - mg[c]
                         };
                         force[k + c][p] += s * h * basis[p];
                     }
                     k += fdim;
                     if !real {
                         for c in 0..fdim {
-                            let h = nmv(0.0, &b[0], c) + nmv(r_ip, &b[1], c) - 0.0;
+                            let h = nmv(false, &b[0], c) + nmv(true, &b[1], c) - 0.0;
                             force[k + c][p] += s * h * basis[p];
                         }
                         k += fdim;
@@ -1056,7 +1085,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Surface current power", sp);
     }
     let em_energy = energy[0] + energy[1];
-    if energy_known {
+    if energy_known && logical(&sp, "separate magnetic energy") == Some(true) {
+        let es = |x: f64| elmer_solver::fortran_fmt::es(x, 15, 6);
+        ctx.info(CALLER, &format!("Electric Field Energy: {}", es(energy[0])), 4);
+        ctx.info(CALLER, &format!("Magnetic Field Energy: {}", es(energy[1])), 4);
+        ctx.info(CALLER, &format!("Magnetic Coenergy: {}", es(energy[2])), 4);
+        let sim = &mut ctx.sim.model.simulation;
+        elmer_solver::results::add_result(sim, "res: Electric Field Energy", energy[0]);
+        elmer_solver::results::add_result(sim, "res: Magnetic Field Energy", energy[1]);
+        elmer_solver::results::add_result(sim, "res: Magnetic Coenergy", energy[2]);
+    } else if energy_known {
         ctx.info(
             CALLER,
             &format!("ElectroMagnetic Field Energy: {}", elmer_solver::fortran_fmt::es(em_energy, 15, 6)),
@@ -1282,7 +1320,8 @@ enum EdgeTarget {
 struct Ip {
     s: f64,
     basis: Vec<f64>,
-    /// `dBasisdx(1:n, :)` of the nodal kernel (empty for edge targets).
+    /// `dBasisdx(1:n, :)` of the nodal basis (the p-reference element's of
+    /// a Piola target).
     db: Vec<[f64; 3]>,
     b: [[f64; 3]; 2],
     e: [[f64; 3]; 2],
@@ -1591,18 +1630,35 @@ fn p_brick_27() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     Ok(r)
 }
 
-/// The edge-element kernel of a steady Piola target (bricks):
-/// `GaussPoints(Element, EdgeBasis=.TRUE., PReferenceElement=.TRUE.,
-/// EdgeBasisDegree)` (`EdgeElementGaussPoints`: `GaussPointsPBrick(3,3,3)`),
+/// `EdgeElementGaussPoints` of the first-order Piola tetrahedron: the
+/// 4-point rule on the p-reference element.
+fn p_tetra_4() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+    let mut p = elmer_fe::quadrature::gauss_points_tetra(4).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+    for i in 0..p.len() {
+        let (uq, vq, wq, sq) = (p.u[i], p.v[i], p.w[i], p.s[i]);
+        p.u[i] = -1.0 + 2.0 * uq + vq + wq;
+        p.v[i] = 3.0f64.sqrt() * vq + 1.0 / 3.0f64.sqrt() * wq;
+        p.w[i] = 8.0f64.sqrt() / 3.0f64.sqrt() * wq;
+        p.s[i] = 8.0f64.sqrt() * 2.0 * sq;
+    }
+    Ok(p)
+}
+
+/// The edge-element kernel of a steady Piola target (bricks, first-order
+/// tetrahedra): `GaussPoints(Element, EdgeBasis=.TRUE.,
+/// PReferenceElement=.TRUE., EdgeBasisDegree)` (`EdgeElementGaussPoints`:
+/// `GaussPointsPBrick(3,3,3)`, [`p_tetra_4`]),
 /// `ElementInfo(..., EdgeBasis, RotBasis, USolver=pSolver)` through
 /// [`crate::piola::edge_info`], `B = MATMUL(SOL(np+1:nd), RotWBasis)`,
 /// `E = -grad V` (zero without the nodal V). The target's DOFs are its
 /// framework layout's.
 fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degree: u8) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = ctx.mesh.element(e);
-    if el.etype.0 / 100 != 8 {
-        return Err(unsupported(format!("a Piola edge-element target on element type {}", el.etype.0)));
-    }
+    let rule = match el.etype.0 {
+        c if c / 100 == 8 => p_brick_27()?,
+        504 if degree == 1 => p_tetra_4()?,
+        c => return Err(unsupported(format!("a Piola edge-element target on element type {c}"))),
+    };
     let n = el.nodes.len();
     let target = ctx.sim.slots.iter().position(|s| s.variable == Some(pvar)).and_then(|ix| ctx.sim.slot_dofs(ix));
     let Some(d) = target else {
@@ -1617,7 +1673,6 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
     let sol: Vec<f64> = slots.iter().map(|&s| pv.values[s as usize]).collect();
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
-    let rule = p_brick_27()?;
     let mv = |x: &[f64], m: &[[f64; 3]]| {
         let mut r = [0.0; 3];
         for (c, rc) in r.iter_mut().enumerate() {
@@ -1649,7 +1704,8 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
                 ef[0][c] = -g[c];
             }
         }
-        out.push(Ip { s, basis, db: Vec::new(), b, e: ef, vp });
+        let db = dbasis[..n].to_vec();
+        out.push(Ip { s, basis, db, b, e: ef, vp });
     }
     Ok((out, np))
 }

@@ -252,88 +252,202 @@ impl Solver for WhitneyAv {
             Some(d) => Some(elmer_order(&case, id, self.harmonic, d)?),
             None => None,
         };
-        let mut jfix = None;
-        let (values, node_slot, n_nodal, n_edges, dofs) = if self.harmonic {
+        if self.harmonic {
             let s = crate::harmonic::solve_harmonic_ordered(&case, id, order.as_deref())?;
             let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
-            (v, s.node_slot, s.n_nodal, s.n_edges, 2)
-        } else {
-            let mag = material_magnetization(ctx)?;
-            if ctx.comm.size() > 1 {
-                if let Some(sp) = case.solver(id) {
-                    if crate::steady::jfix(&case, sp) {
-                        return Err(SolverError::Unsupported(
-                            "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
-                        ));
-                    }
+            store_solution(ctx, true, order.as_deref(), v, &s.node_slot, s.n_nodal, s.n_edges, 2)?;
+            ctx.nonlinear_change()?;
+            return Ok(());
+        }
+        let mag = material_magnetization(ctx)?;
+        let current = body_force_current(ctx)?;
+        if ctx.comm.size() > 1 {
+            if let Some(sp) = case.solver(id) {
+                if crate::steady::jfix(&case, sp) {
+                    return Err(SolverError::Unsupported(
+                        "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
+                    ));
                 }
             }
-            let s = crate::steady::solve_steady_with(&case, id, order.as_deref(), &mag)?;
-            jfix = s.jfix;
-            (s.values, s.node_slot, s.n_nodal, s.n_edges, 1)
-        };
-        let n_nodes = node_slot.len();
-        let (values, perm): (Vec<f64>, Option<Arc<[u32]>>) = match &order {
-            Some(order) => {
-                let mut v = vec![0.0; values.len()];
-                for (i, &o) in order.iter().enumerate() {
-                    for k in 0..dofs {
-                        v[dofs * o as usize + k] = values[dofs * i + k];
-                    }
-                }
-                (v, None)
-            }
-            None => (
-                values,
-                Some(
-                    node_slot
-                        .iter()
-                        .copied()
-                        .chain((0..n_edges as u32).map(|e| n_nodal as u32 + e))
-                        .collect(),
-                ),
-            ),
-        };
-        let ix = ctx
-            .sim
-            .slots
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "solver slot not found"))?;
-        let var_id = ctx.sim.slots[ix]
-            .variable
-            .ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "solver has no variable"))?;
-        let var = ctx.sim.vars.by_id_mut(var_id);
-        if var.dofs != dofs {
-            return Err(SolverError::fatal(
-                "WhitneyAVSolver",
-                format!("variable '{}' has {} components, the solver needs {dofs}", var.name, var.dofs),
-            ));
         }
-        if let Some(p) = &perm {
-            var.perm = Some(p.clone());
+        if ctx.sim.model.materials.iter().any(crate::reluct::has_function) {
+            return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
-        var.values = values;
-        var.values_changed = true;
-        if !self.harmonic && n_nodal == 0 {
-            // WhitneyAVSolver_Init0: `Variable Output = False` without the
-            // scalar potential in steady state.
-            var.output = false;
-        }
-        let slot = &mut ctx.sim.slots[ix];
-        if let Some(p) = perm {
-            slot.perm = Some(p);
-        }
-        if !self.harmonic {
-            slot.params.insert("Norm Permutation", Value::Integer(vec![n_nodes as i32 + 1]));
-        }
-        if let Some((jperm, jvalues)) = jfix {
+        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, ..Default::default() };
+        let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
+        store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, s.n_nodal, s.n_edges, 1)?;
+        if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, jperm, jvalues)?;
         }
-        debug_assert!(node_slot.iter().all(|&s| s == NO_DOF || (s as usize) < n_nodal));
         ctx.nonlinear_change()?;
         Ok(())
     }
+}
+
+/// The solved values into the solver's variable: Elmer's slot order with
+/// the framework layout (`order`), else the `AvLayout` order with its own
+/// perm; then `Norm Permutation` (steady) and `Variable Output = False`
+/// without the scalar potential.
+#[allow(clippy::too_many_arguments)]
+fn store_solution(
+    ctx: &mut SolverCtx<'_>,
+    harmonic: bool,
+    order: Option<&[u32]>,
+    values: Vec<f64>,
+    node_slot: &[u32],
+    n_nodal: usize,
+    n_edges: usize,
+    dofs: usize,
+) -> Result<(), SolverError> {
+    let id = ctx.solver_id();
+    let n_nodes = node_slot.len();
+    let (values, perm): (Vec<f64>, Option<Arc<[u32]>>) = match order {
+        Some(order) => {
+            let mut v = vec![0.0; values.len()];
+            for (i, &o) in order.iter().enumerate() {
+                for k in 0..dofs {
+                    v[dofs * o as usize + k] = values[dofs * i + k];
+                }
+            }
+            (v, None)
+        }
+        None => (
+            values,
+            Some(
+                node_slot
+                    .iter()
+                    .copied()
+                    .chain((0..n_edges as u32).map(|e| n_nodal as u32 + e))
+                    .collect(),
+            ),
+        ),
+    };
+    let ix = ctx
+        .sim
+        .slots
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "solver slot not found"))?;
+    let var_id = ctx.sim.slots[ix]
+        .variable
+        .ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "solver has no variable"))?;
+    let var = ctx.sim.vars.by_id_mut(var_id);
+    if var.dofs != dofs {
+        return Err(SolverError::fatal(
+            "WhitneyAVSolver",
+            format!("variable '{}' has {} components, the solver needs {dofs}", var.name, var.dofs),
+        ));
+    }
+    if let Some(p) = &perm {
+        var.perm = Some(p.clone());
+    }
+    var.values = values;
+    var.values_changed = true;
+    if !harmonic && n_nodal == 0 {
+        // WhitneyAVSolver_Init0: `Variable Output = False` without the
+        // scalar potential in steady state.
+        var.output = false;
+    }
+    let slot = &mut ctx.sim.slots[ix];
+    if let Some(p) = perm {
+        slot.perm = Some(p);
+    }
+    if !harmonic {
+        slot.params.insert("Norm Permutation", Value::Integer(vec![n_nodes as i32 + 1]));
+    }
+    debug_assert!(node_slot.iter().all(|&s| s == NO_DOF || (s as usize) < n_nodal));
+    Ok(())
+}
+
+/// The solver's current values in `AvLayout` order (`GetScalarLocalSolution`
+/// reads them): through `order` from Elmer's slots, else as stored; zeros
+/// before the first solve.
+fn layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>, n: usize) -> Vec<f64> {
+    let Some(v) = ctx.primary() else { return vec![0.0; n] };
+    match order {
+        Some(order) if v.values.len() == n => crate::layout::from_order(v.values, order),
+        None if v.values.len() == n => v.values.to_vec(),
+        _ => vec![0.0; n],
+    }
+}
+
+/// The nonlinear iteration of `WhitneyAVSolver` (WhitneyAVSolver.F90:
+/// 649-686) where a material has a `Reluctivity Function`: `DoSolve` until
+/// the nonlinear change converges (at least `Nonlinear System Min
+/// Iterations`, at most `Nonlinear System Max Iterations`), Newton when
+/// `Newton-Raphson Iteration` says so (else after `Nonlinear System Newton
+/// After Iterations` or below `... Newton After Tolerance`). The fixing
+/// potential is solved at the first iteration only (`JFixSolve`).
+fn solve_nonlinear(
+    ctx: &mut SolverCtx<'_>,
+    case: &Case,
+    order: Option<&[u32]>,
+    mag: &[Option<Vec<[f64; 3]>>],
+    current: &[Option<Vec<[f64; 3]>>],
+) -> Result<(), SolverError> {
+    const CALLER: &str = "WhitneyAVSolver";
+    let id = ctx.solver_id();
+    let sp = ctx.params().clone();
+    let max_iter = sp.integer("nonlinear system max iterations").unwrap_or(1);
+    let min_iter = sp.integer("nonlinear system min iterations").unwrap_or(1);
+    let newton_iter = sp.integer("nonlinear system newton after iterations").unwrap_or(max_iter);
+    let newton_tol = ctx.creal(&sp, "nonlinear system newton after tolerance")?.unwrap_or(0.0);
+    // `newton_eps = 1.0e-3`, a default-kind literal.
+    let newton_eps = ctx.creal(&sp, "newton epsilon")?.unwrap_or(1.0e-3_f32 as f64);
+    if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
+        let pre = sp.string("linear system preconditioning").map(elmer_core::normalize_key);
+        if pre.as_deref() != Some("none") {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: 'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"
+            )));
+        }
+    }
+    let n = {
+        let with_v = crate::steady::static_conductivity(case, &sp);
+        crate::layout::AvLayout::build(case, id, with_v)?.n()
+    };
+    let mut prev = layout_values(ctx, order, n);
+    let mut fixpot: Option<(Vec<u32>, Vec<f64>)> = None;
+    for i in 1..=max_iter {
+        let newton = match sp.logical("newton-raphson iteration") {
+            Some(b) => b,
+            None => i > newton_iter || ctx.convergence().map_or(0.0, |c| c.nonlin_change) < newton_tol,
+        };
+        if max_iter > 1 {
+            ctx.info(CALLER, &format!("Nonlinear iteration: {i}"), 8);
+        }
+        let s = {
+            let view: &SolverCtx<'_> = ctx;
+            let relfun = |e: usize, t: usize, basis: &[f64], b: &[f64; 3]| -> Result<[[f64; 3]; 3], MagnetoError> {
+                let el = ElemId(e as u32);
+                let bp = view.body_params(el).ok_or_else(|| MagnetoError::Input(format!("element {} has no body", e + 1)))?;
+                let m = bp.material.ok_or_else(|| MagnetoError::Input(format!("body {} has no material", bp.body_id)))?;
+                Ok(crate::reluct::function_at(view, m, el, basis, t, b, CALLER)?)
+            };
+            let inputs = crate::steady::SteadyInputs {
+                material_mag: mag,
+                current_density: current,
+                relfun: Some(&relfun),
+                prev: Some(&prev),
+                newton_eps: newton.then_some(newton_eps),
+                jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
+            };
+            crate::steady::solve_steady_ext(case, id, order, &inputs)?
+        };
+        // What the reluctivity functions wrote into variables.
+        ctx.apply_assignments()?;
+        store_solution(ctx, false, order, s.values.clone(), &s.node_slot, s.n_nodal, s.n_edges, 1)?;
+        if let Some((jperm, jvalues)) = s.jfix {
+            store_jfix(ctx, jperm.clone(), jvalues.clone())?;
+            fixpot = Some((jperm, jvalues));
+        }
+        ctx.nonlinear_change()?;
+        prev = s.values;
+        if ctx.default_converged() && i >= min_iter {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// `MagnetoDynamicsCalcFields` through the simulation: the potential is
@@ -381,6 +495,41 @@ fn material_magnetization(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]
         if found {
             *slot = Some(m);
         }
+    }
+    Ok(out)
+}
+
+/// The body force `Current Density 1..3` at the nodes of each bulk element
+/// whose components are not all constants (`GetRealVector(BodyForce,
+/// Load(1:3,1:n), 'Current Density')`, WhitneyAVSolver.F90:869): `None` for
+/// the others, whose constants the driver reads.
+fn body_force_current(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]>>>, SolverError> {
+    let nb = ctx.mesh.n_bulk();
+    let mut out = vec![None; nb];
+    let varying = |bf: &ParamMap| {
+        bf.get("current density").is_none()
+            && (1..=3).any(|c| bf.get(&format!("current density {c}")).is_some_and(|v| !matches!(v, Value::Real { .. })))
+    };
+    if !ctx.sim.model.body_forces.iter().any(varying) {
+        return Ok(out);
+    }
+    for (e, slot) in out.iter_mut().enumerate() {
+        let id = ElemId(e as u32);
+        let Some(bp) = ctx.body_params(id) else { continue };
+        let Some(bf) = bp.body_force else { continue };
+        if !varying(bf) {
+            continue;
+        }
+        let n = ctx.mesh.element(id).nodes.len();
+        let mut j = vec![[0.0f64; 3]; n];
+        for c in 0..3 {
+            if let Some(v) = ctx.real_at_nodes(bf, &format!("current density {}", c + 1), id)? {
+                for (row, x) in j.iter_mut().zip(v) {
+                    row[c] = x;
+                }
+            }
+        }
+        *slot = Some(j);
     }
     Ok(out)
 }
