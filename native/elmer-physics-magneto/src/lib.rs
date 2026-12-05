@@ -35,6 +35,7 @@ pub mod calcfields;
 pub mod calcfields2d;
 pub mod case;
 pub mod circuits;
+pub mod dcrcomplex;
 pub mod direction;
 pub mod emport;
 pub mod emwave;

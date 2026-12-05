@@ -32,8 +32,9 @@
 //! Refused: the monolithic diagonal form, the curl-curl form outside the
 //! preconditioner use, other ports, good-conductor / layer / TEM /
 //! normal-tangential conditions, conductivity, current densities,
-//! `Relative Reluctivity`, `Relative Integration Order`; in the segregated
-//! form also Dirichlet conditions on the field; in the curl-curl form a
+//! `Relative Integration Order`; in the segregated form also `Relative
+//! Reluctivity` and Dirichlet conditions on the field; in the curl-curl
+//! form a non-constant `Relative Reluctivity`, a
 //! boundary term on other than linear triangles and edge bases other than
 //! the lowest-order first-kind Piola one.
 
@@ -485,8 +486,18 @@ fn check_monolithic(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverErro
         return Err(SolverError::fatal(CALLER, "Only implemented for Cartesian problems!"));
     }
     for m in &model.materials {
-        for k in ["electric conductivity", "relative reluctivity"] {
-            if has_prefix(m, k) {
+        if has_prefix(m, "electric conductivity") {
+            return Err(unsupported("material 'electric conductivity'"));
+        }
+        // The boundary term reads it from the parent with the boundary
+        // basis; a constant is the same either way.
+        for k in ["relative reluctivity", "relative reluctivity im"] {
+            if m.get(k).is_some_and(|v| !matches!(v, Value::Real { data, .. } if data.len() == 1)) {
+                return Err(unsupported(format!("a non-constant material '{k}'")));
+            }
+        }
+        for k in m.0.keys().filter(|k| k.starts_with("relative reluctivity")) {
+            if k != "relative reluctivity" && k != "relative reluctivity im" {
                 return Err(unsupported(format!("material '{k}'")));
             }
         }
@@ -691,7 +702,11 @@ impl VhNodal {
                     Some(x) => x * eps0,
                     None => C::new(eps0, 0.0),
                 };
-                curl_curl_point(&mut stiff, nd, basis, db, weight, kappa, omega, eps, C::new(mu0inv, 0.0));
+                let muinv = match crate::emport::complex_coeff(ctx, material.as_ref(), "relative reluctivity", e, basis)? {
+                    Some(x) => x * mu0inv,
+                    None => C::new(mu0inv, 0.0),
+                };
+                curl_curl_point(&mut stiff, nd, basis, db, weight, kappa, omega, eps, muinv);
             }
             let ls = to_real(3 * nd, &stiff, &vec![C::new(0.0, 0.0); 3 * nd]);
             ctx.default_update(&ls, e)?;
@@ -734,6 +749,9 @@ impl VhNodal {
                 return Err(unsupported("boundary elements with other than nodal DOFs"));
             }
             let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            // GetBulkElementAtBoundary: the left parent, else the right.
+            let parent = el.parents[0].or(el.parents[1]);
+            let parent_material = parent.and_then(|p| ctx.body_params(p)).and_then(|b| b.material).cloned();
             let rule = elmer_fe::quadrature::gauss_points(el.etype, None).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
             let mut stiff = vec![C::new(0.0, 0.0); 9 * nd * nd];
             for t in 0..rule.len() {
@@ -753,7 +771,11 @@ impl VhNodal {
                     return Err(unsupported(format!("a curl-curl boundary term on elements of type {code}")));
                 }
                 let normal = normal(&xyz, code)?;
-                curl_curl_bc_point(&mut stiff, nd, basis, normal, weight, C::new(mu0inv, 0.0), b);
+                let muinv = match crate::emport::complex_coeff(ctx, parent_material.as_ref(), "relative reluctivity", e, basis)? {
+                    Some(x) => x * mu0inv,
+                    None => C::new(mu0inv, 0.0),
+                };
+                curl_curl_bc_point(&mut stiff, nd, basis, normal, weight, muinv, b);
             }
             let ls = to_real(3 * nd, &stiff, &vec![C::new(0.0, 0.0); 3 * nd]);
             ctx.default_update(&ls, e)?;
