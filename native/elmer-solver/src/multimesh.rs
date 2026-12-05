@@ -483,7 +483,7 @@ impl Simulation {
                         crate::sim::parse_variable_spec(v, s.params.integer("variable dofs")).is_ok_and(|sp| sp.name == c.name)
                     })
             }),
-            None => self.slots.iter().find(|s| s.mesh_ix == m && s.variable == Some(id)),
+            None => self.slots.iter().find(|s| s.mesh_ix == m && (s.variable == Some(id) || s.prev_mirrors.contains(&id))),
         };
         // A copy of an exported variable: `Var % Solver` of the exporting
         // solver, which VariableGet hands to the copy.
@@ -517,6 +517,7 @@ impl Simulation {
     pub(crate) fn save_meshes(&mut self, first: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
         if let Some(mut writer) = self.save_current.take() {
             self.enter_mesh(0);
+            self.sync_prev_value_variables();
             let saved = writer.save(self, first, log);
             self.save_current = Some(writer);
             saved?;

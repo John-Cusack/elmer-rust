@@ -17,8 +17,9 @@
 //! Variable`, `Flux Variable` and `Target Expression` (a material keyword
 //! evaluated at the nodes), `Flux Coefficient` as scalar, diagonal or full
 //! tensor material values, `Enforce Positive Magnitude`, axisymmetric weighting
-//! and the solver's default linear-system settings. `Discontinuous Galerkin`
-//! (elemental DG variables and face terms) is refused rather than approximated.
+//! and the solver's default linear-system settings. With `Discontinuous
+//! Galerkin` the fields live on the DG indexes ([`dg_init_section`]); its face
+//! terms (`Average Within Materials`) are refused.
 #![forbid(unsafe_code)]
 
 mod divergence;
@@ -29,7 +30,7 @@ mod solver;
 pub use divergence::{divergence_defaults, divergence_factory, DivergenceSolver, DIVERGENCE_PROCEDURE};
 pub use error::FluxError;
 pub use kernel::{flux_bulk_local, FluxCoefficient, FluxConfig, FluxLocal};
-pub use solver::{factory, install_fe, register, FeProvider, FluxSolver};
+pub use solver::{dg_init_section, factory, install_fe, register, FeProvider, FluxSolver};
 
 /// `Procedure = "FluxSolver" "FluxSolver"`.
 pub const PROCEDURE: (&str, &str) = ("FluxSolver", "FluxSolver");

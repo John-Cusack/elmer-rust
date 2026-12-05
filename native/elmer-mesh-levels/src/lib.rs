@@ -37,6 +37,6 @@ pub mod split;
 pub mod topology;
 
 pub use error::MeshLevelsError;
-pub use extrude::{extrude, ExtrudeOptions};
+pub use extrude::{extrude, extrude_with_sources, ExtrudeOptions};
 pub use mesh::{Element, Mesh};
 pub use split::{mesh_levels, split_mesh_equal};

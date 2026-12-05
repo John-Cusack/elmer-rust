@@ -1239,6 +1239,11 @@ impl<'a> SolverCtx<'a> {
         }
         slot.time_order = k;
         let m = if k == 2 { 7 } else { slot.order };
+        if !slot.prev_mirrors.is_empty() && slot.prev_mirrors.len() != m {
+            return Err(SolverError::Unsupported(
+                "Transient Restart of a solver whose init changes the Time Derivative Order".into(),
+            ));
+        }
         if let Some(id) = slot.variable {
             let v = self.sim.vars.by_id_mut(id);
             v.prev_values = vec![vec![0.0; v.values.len()]; m];
@@ -1834,8 +1839,12 @@ impl<'a> SolverCtx<'a> {
                 if let Some(d) = layout {
                     d.boundary_extra_slots(e, &mut extra);
                 }
-                if bc.get(&format!("{key} condition")).is_some() {
-                    return Err(SolverError::Unsupported(format!("Dirichlet mask > {key} Condition <")));
+                let cond_key = format!("{key} condition");
+                let conditional = bc.get(&cond_key).is_some();
+                if conditional && (dg.is_some() || !extra.is_empty()) {
+                    return Err(SolverError::Unsupported(format!(
+                        "Dirichlet mask > {key} Condition < of a DG solver or with p dofs"
+                    )));
                 }
                 match bc.get(key) {
                     Some(Value::Dependent(dep))
@@ -1864,12 +1873,19 @@ impl<'a> SolverCtx<'a> {
                     )));
                 }
                 let Some(vals) = self.real_at_nodes(bc, key, e)? else { continue };
+                // SetElementValues (BoundaryConditionUtils.F90:1736-1760): with
+                // `<name> Condition` a node whose condition is negative keeps
+                // its row.
+                let cond = if conditional { self.real_at_nodes(bc, &cond_key, e)? } else { None };
                 let nodes = self.mesh.element(e).nodes;
                 let check_nt = nt.is_some_and(|nt| {
                     bc.logical(&nt.name) != Some(true)
                         && nodes.iter().any(|&n| nt.reorder.get(n as usize).is_some_and(|&r| r > 0))
                 });
-                for (&n, &x) in nodes.iter().zip(&vals) {
+                for (j, (&n, &x)) in nodes.iter().zip(&vals).enumerate() {
+                    if cond.as_ref().is_some_and(|c| c[j] < 0.0) {
+                        continue;
+                    }
                     let Some(s) = node_slot(e, n) else { continue };
                     let m = nt.map_or(0, |nt| nt.reorder.get(n as usize).copied().unwrap_or(0)) as usize;
                     match nt {

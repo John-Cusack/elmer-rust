@@ -457,7 +457,7 @@ impl Solver for ThermoElectricSolver {
                 let (rho, heat_source, current_source) = (ord(rho), ord(heat_source), ord(current_source));
 
                 let stab = if stabilize {
-                    let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
+                    let (mk, hk) = match ctx.sim.stab_source(e) { Some(s) => elmer_fe::stab_param(s.etype, &s.xyz, s.cdim, long_edge), None => elmer_fe::stab_param(el.etype, &xyz, dim, long_edge) }
                         .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                     Some(Stabilization { mk, hk })
                 } else {

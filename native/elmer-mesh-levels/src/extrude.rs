@@ -209,6 +209,22 @@ fn real(p: &ParamMap, k: &str) -> Result<Option<f64>, MeshLevelsError> {
 /// largest of them. BC indices past the sif's BC count need the dummy BCs
 /// `AppendMissingBCs` adds; that is the caller's model, not the mesh.
 pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshLevelsError> {
+    extrude_with_sources(mesh, opts).map(|(m, _)| m)
+}
+
+/// [`extrude`], and for each new element the input element it is a copy of
+/// (`Elem_out = Elem_in`): the side boundaries of the old boundary elements
+/// (MeshExtrusion.F90:793) and the BC planes of the old bulk elements
+/// (MeshExtrusion.F90:920). Such a copy keeps the `Element % hK` and
+/// `Element % StabilizationMK` that `MeshStabParams` gave the input
+/// element, as nothing computes them again for the extruded mesh. The
+/// extruded bulk elements and the preserved baseline boundaries are built
+/// field by field (no source), as are all elements of
+/// `MeshExtrudeSlices`.
+pub fn extrude_with_sources(
+    mesh: &dyn MeshView,
+    opts: &ExtrudeOptions,
+) -> Result<(Mesh, Vec<Option<ElemId>>), MeshLevelsError> {
     let mut old = Mesh::from_view(mesh);
     let n = old.coords.len();
     let nb = old.n_bulk;
@@ -280,11 +296,13 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
         }
     }
     let n_bulk = elements.len();
+    let mut sources: Vec<Option<ElemId>> = vec![None; n_bulk];
+    let copies = !opts.slices;
 
     let bcoffset = if opts.preserve_baseline { max_bid0 } else { 0 };
     let mut max_bid = 0;
     for i in 0..=in_levels {
-        for el in old.boundary() {
+        for (j, el) in old.boundary().iter().enumerate() {
             if el.tag == 0 && !opts.slices {
                 continue;
             }
@@ -305,6 +323,7 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
                 }
             };
             let parents = el.parents.map(|p| p.map(|p| ElemId((nb * i) as u32 + p.0)));
+            sources.push(copies.then_some(ElemId((nb + j) as u32)));
             elements.push(Element {
                 etype: ElementType(etype),
                 nodes,
@@ -336,6 +355,7 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
                 bcoffset + (k as i32 - 1) * max_body + el.tag
             };
             let nodes = el.nodes.iter().map(|&v| v + (level * n) as u32).collect();
+            sources.push(copies.then_some(ElemId(i as u32)));
             elements.push(Element {
                 etype: el.etype,
                 nodes,
@@ -355,6 +375,7 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
             let parents = el
                 .parents
                 .map(|p| p.map(|p| ElemId(p.0 + baseline0 as u32)));
+            sources.push(None);
             elements.push(Element {
                 etype: el.etype,
                 nodes,
@@ -364,12 +385,15 @@ pub fn extrude(mesh: &dyn MeshView, opts: &ExtrudeOptions) -> Result<Mesh, MeshL
         }
     }
 
-    Ok(Mesh {
-        dim: (old.dim + 1).min(3),
-        coords,
-        elements,
-        n_bulk,
-    })
+    Ok((
+        Mesh {
+            dim: (old.dim + 1).min(3),
+            coords,
+            elements,
+            n_bulk,
+        },
+        sources,
+    ))
 }
 
 /// `CheckPointElementParents`: a 101 boundary element whose left parent does
@@ -389,6 +413,51 @@ fn check_point_element_parents(mesh: &mut Mesh) {
             let parent_nodes = &bulk.get(p.0 as usize).map(|e| &e.nodes[..]).unwrap_or(&[]);
             if !parent_nodes.contains(&v) {
                 el.parents[0] = owner[v as usize].map(ElemId);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line of two 202s with a 101 at each end, extruded into two
+    /// layers: the side boundaries are copies of the 101s and the two BC
+    /// planes copies of the 202s; the extruded bulk has no source.
+    #[test]
+    fn copies_record_their_input_element() {
+        let el = |code: u16, nodes: Vec<u32>, parents: [Option<ElemId>; 2]| Element { etype: ElementType(code), nodes, tag: 1, parents };
+        let line = Mesh {
+            dim: 1,
+            coords: vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            elements: vec![
+                el(202, vec![0, 1], [None, None]),
+                el(202, vec![1, 2], [None, None]),
+                el(101, vec![0], [Some(ElemId(0)), None]),
+                el(101, vec![2], [Some(ElemId(1)), None]),
+            ],
+            n_bulk: 2,
+        };
+        let opts = ExtrudeOptions {
+            w: vec![0.0, 0.5, 1.0],
+            coord: 1,
+            bc_layers: vec![0, 2],
+            preserve_baseline: false,
+            baseline_layer: 1,
+            collect_bcs: false,
+            slices: false,
+        };
+        let (out, src) = extrude_with_sources(&line, &opts).unwrap();
+        assert_eq!(src.len(), out.elements.len());
+        assert!(src[..out.n_bulk].iter().all(Option::is_none));
+        let mut copied: Vec<u32> = src.iter().flatten().map(|e| e.0).collect();
+        copied.sort_unstable();
+        assert_eq!(copied, [0, 0, 1, 1, 2, 2, 3, 3]);
+        for (e, s) in out.elements.iter().zip(&src) {
+            if let Some(s) = s {
+                let from = line.elements[s.0 as usize].etype.0;
+                assert_eq!(e.etype.0, if from == 101 { 202 } else { from });
             }
         }
     }

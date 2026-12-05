@@ -1287,7 +1287,7 @@ impl Solver for IncompressibleNsSolver {
                     }
                 }
 
-                let (_mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
+                let (_mk, hk) = match ctx.sim.stab_source(e) { Some(s) => elmer_fe::stab_param(s.etype, &s.xyz, s.cdim, long_edge), None => elmer_fe::stab_param(el.etype, &xyz, dim, long_edge) }
                     .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                 let inp = IncompressibleBulkInput {
                     etype: el.etype,
