@@ -55,6 +55,7 @@ pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
 pub mod hooks;
 pub mod hrot;
+pub mod ismip_c;
 pub mod l2nd_derivatives;
 pub mod levelset;
 pub mod linalg;

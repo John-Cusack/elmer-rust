@@ -29,6 +29,7 @@
 pub mod boundary;
 pub mod bulk;
 pub mod error;
+pub mod hydrostatic;
 pub mod solver;
 
 pub use boundary::{
@@ -41,6 +42,9 @@ pub use bulk::{
     IncompressibleBulkInput, KeFields, KeParams, PressureStab, ViscosityModel, ViscositySums,
 };
 pub use error::IncompressibleError;
+pub use hydrostatic::{
+    hydrostatic_defaults, install_up_down, register_hydrostatic, HydrostaticNsSolver, UpDownPointers, HYDROSTATIC_ENTRIES,
+};
 pub use solver::{
     factory, install_fe, register, solver_defaults, solver_defaults_with, FeProvider, IncompressibleNsSolver,
 };

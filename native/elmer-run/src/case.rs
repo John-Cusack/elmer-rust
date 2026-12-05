@@ -312,6 +312,16 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if ns {
             elmer_physics_incompressible::solver_defaults_with(params, cdim, transient, serendipity);
         }
+        // `HydrostaticNSSolver_Init0` / `_init` (HydrostaticNS.F90:1546-1626):
+        // the `p:1` element and the horizontal velocity.
+        let hydro = procedure_of(params).is_some_and(|(lib, entry)| {
+            elmer_physics_incompressible::HYDROSTATIC_ENTRIES
+                .iter()
+                .any(|(l, e)| lib.eq_ignore_ascii_case(l) && entry.eq_ignore_ascii_case(e))
+        });
+        if hydro {
+            elmer_physics_incompressible::hydrostatic_defaults(params);
+        }
         // `FilmFlowSolver_Init0` / `_Init`: the MINI element and the `Flow`
         // variable of the `Model Dimension`.
         let film = procedure_of(params).is_some_and(|(lib, entry)| {
@@ -794,7 +804,7 @@ fn check_mesh_and_elements(model: &Model) -> Result<(), SolverError> {
 /// bubbles in the global system and its norm as Elmer does (#228); and
 /// any definition for the solvers that read their DOFs from `elmer-pdofs`
 /// (`ctx.solver_dofs()`) and refuse what they do not port: StressSolve
-/// (#206), StatElecSolve (#208), IncompressibleNS (Taylor-Hood), HeatSolve
+/// (#206), StatElecSolve (#208), IncompressibleNS (Taylor-Hood), HydrostaticNS (`p:1`), HeatSolve
 /// (its residual-free bubble; nothing beyond `p:1`), ModelPDE's
 /// AdvDiffSolver and the test-local `Poisson` / `PoissonML`
 /// `PoissonSolver`, `ModelPDEsplitted`, `SingleElements`, `BenchmarkShell`, `ShellSolver`,
@@ -812,7 +822,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 38] = [
+    const P_DOFS: [(&str, &str); 40] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -833,6 +843,9 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("heatsolve", "heatsolver"),
         ("incompressiblens", "incompressiblenssolver"),
         ("incompressiblensvec", "incompressiblenssolver"),
+        // The `p:1` of `HydrostaticNSSolver_Init0`.
+        ("hydrostaticns", "hydrostaticnssolver"),
+        ("hydrostaticnsvec", "hydrostaticnssolver"),
         ("statelecsolve", "statelecsolver"),
         ("statelecsolvevec", "statelecsolver"),
         ("stresssolve", "stresssolver"),

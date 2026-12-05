@@ -160,6 +160,12 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens1", |_| crate::currents::currdens(500.0, crate::currents::Component::X)),
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens2", |_| crate::currents::currdens(500.0, crate::currents::Component::Y)),
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens3", |_| crate::currents::currdens(500.0, crate::currents::Component::Z)),
+    // `HydrostaticNSVec-ISMIP-HOM-C/ismip_c.F90`: the shallow-ice initial
+    // velocity and pressure and the basal sliding coefficient.
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "uSIAB", |m| Udf::Node(crate::ismip_c::u_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "wSIAB", |m| Udf::Node(crate::ismip_c::w_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "pSIAB", |m| Udf::Node(crate::ismip_c::p_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "Sliding", |m| Udf::Node(crate::ismip_c::sliding_fn(m, stdout_sink()))),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {
