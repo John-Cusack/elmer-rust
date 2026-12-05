@@ -33,6 +33,7 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(CALC_FIELDS.0, CALC_FIELDS.1, calc_fields_factory);
     crate::mgdyn2d::register(registry);
     crate::bsolver::register(registry);
+    crate::fourierloss::register(registry);
     crate::circuits::register(registry);
     crate::direction::register(registry);
     crate::mgdyn2d_steady::register(registry);
@@ -106,17 +107,18 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
         }
         return;
     }
-    // `b_Gauge` alone or with `b_StaticCond` also gives `n:1 e:1`.
-    let e = if harmonic || static_cond || on("use lagrange gauge") { "n:1 e:1" } else { "n:0 e:1" };
+    // `b_Gauge`, `b_StaticCond` or `b_Transient` give `n:1 e:1`
+    // (WhitneyAVSolver.F90:120-140).
+    let e = if harmonic || static_cond || transient || on("use lagrange gauge") { "n:1 e:1" } else { "n:0 e:1" };
     params.insert("Element", Value::Str(e.into()));
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -168,6 +170,8 @@ fn elmer_order(case: &Case, id: usize, harmonic: bool, d: &dyn elmer_solver::Sol
 
 pub struct WhitneyAv {
     harmonic: bool,
+    /// The system kept by `Constant System`.
+    kept: Option<crate::piola::ConstantSystem>,
 }
 
 impl Case {
@@ -228,9 +232,10 @@ impl Case {
 }
 
 impl Solver for WhitneyAv {
-    /// `InitCond`'s `<var> {e}` initial conditions of the Piola basis.
+    /// `InitCond`'s `<var> {e}` initial conditions of the Piola basis and of
+    /// a transient run.
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
-        if !self.harmonic && crate::piola::is_piola(ctx.params()) {
+        if !self.harmonic && (crate::piola::is_piola(ctx.params()) || ctx.sim.is_transient()) {
             crate::piola::edge_initial_conditions(ctx)?;
         }
         Ok(())
@@ -238,10 +243,12 @@ impl Solver for WhitneyAv {
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
         if !self.harmonic && crate::piola::is_piola(ctx.params()) {
-            return crate::piola::solve(ctx, transient);
+            return crate::piola::solve(ctx, transient, &mut self.kept);
         }
-        if transient {
-            return Err(SolverError::Unsupported("transient WhitneyAVSolver without the Piola basis".into()));
+        // The transient non-Piola solver: the framework-assembled DoSolve
+        // of [`crate::piola`] on the lowest-order Whitney basis.
+        if transient && !self.harmonic {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();

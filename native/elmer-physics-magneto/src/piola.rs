@@ -72,9 +72,13 @@ pub fn init_element(static_cond: bool, second_order: bool) -> &'static str {
     }
 }
 
-/// `EdgeBasisDegree`: 2 with `Quadratic Approximation`.
+/// `EdgeBasisDegree`: 2 with `Quadratic Approximation`, else 1; 0 stands
+/// for the lowest-order Whitney basis without the Piola transform, which
+/// the transient `WhitneyAVSolver` runs through this module too.
 fn degree(sp: &ParamMap) -> u8 {
-    if sp.logical("quadratic approximation") == Some(true) {
+    if !is_piola(sp) {
+        0
+    } else if sp.logical("quadratic approximation") == Some(true) {
         2
     } else {
         1
@@ -116,7 +120,7 @@ fn jfix_on(ctx: &SolverCtx<'_>, sp: &ParamMap) -> bool {
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     for k in crate::steady::REFUSED_SOLVER_KEYS.iter().chain(&["use lagrange gauge"]) {
-        if matches!(*k, "use piola transform" | "quadratic approximation") {
+        if matches!(*k, "use piola transform" | "quadratic approximation" | "constant system") {
             continue;
         }
         match sp.get(k) {
@@ -179,6 +183,9 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
     // MortarSolver) take the `Mortar BC` boundaries.
     let mortar = sp.logical("apply mortar bcs") == Some(true);
+    if mortar && degree(sp) == 0 {
+        return Err(unsupported("mortar BCs on the non-Piola basis"));
+    }
     for bc in &model.boundary_conditions {
         for k in crate::steady::REFUSED_BC_PREFIXES.iter().chain(BC_TERMS) {
             if mortar && *k == "mortar bc" {
@@ -221,6 +228,11 @@ fn zero_current_density(bc: &ParamMap) -> bool {
 /// types are refused.
 fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
+    if degree == 0 {
+        // `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the non-Piola basis: the
+        // steady solver's rule.
+        return crate::local::edge_rule(code).map_err(magneto);
+    }
     match code {
         808 | 827 => elmer_fe::quadrature::gauss_points(ElementType(808), Some(27)).map_err(fatal),
         504 if degree == 1 => {
@@ -288,7 +300,7 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
     if !ctx.sim.model.initial_conditions.iter().any(|ic| has_prefix(ic, &key)) {
         return Ok(());
     }
-    if degree(ctx.params()) != 1 {
+    if degree(ctx.params()) == 2 {
         return Err(unsupported("'{e}' initial conditions of the second-order basis"));
     }
     if ctx.solver_dofs().is_none() {
@@ -550,6 +562,14 @@ pub(crate) fn edge_info_cdim(
     cdim: usize,
 ) -> Result<EdgeInfo, SolverError> {
     let fatal = |m: String| SolverError::fatal(CALLER, m);
+    if degree == 0 {
+        // `ElementInfo(..., EdgeBasis, RotBasis)` of the lowest-order
+        // Whitney basis on the standard reference element.
+        let mut status = elmer_fe::metric::MetricStatus::default();
+        let pt = crate::local::eval_point(etype.0, xyz, gindex, uvw, &mut status).map_err(magneto)?;
+        let ev = elmer_fe_hp::edge::EdgeEval { dofs: pt.w.len(), det: pt.det_j, edge: pt.w, curl: pt.curl };
+        return Ok((ev, pt.basis, pt.dbasis));
+    }
     match etype.0 {
         827 => {
             let def = elmer_fe::element_type(827).map_err(|e| fatal(e.to_string()))?;
@@ -572,7 +592,11 @@ fn edge_dirichlet(
     n_parent_nodal: &dyn Fn(ElemId) -> usize,
 ) -> Result<Vec<(u32, f64)>, SolverError> {
     // DOFs per edge and per square face of the first-kind Piola basis.
-    let (edofs, fdofs) = if degree == 2 { (2, 4) } else { (1, 2) };
+    let (edofs, fdofs) = match degree {
+        2 => (2, 4),
+        1 => (1, 2),
+        _ => (1, 0),
+    };
     let prefix = format!("{var} {{e}}");
     let nb = ctx.mesh.n_bulk();
     let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
@@ -594,7 +618,7 @@ fn edge_dirichlet(
                 nonzero = true;
             }
         }
-        if nonzero && degree != 1 {
+        if nonzero && degree == 2 {
             return Err(unsupported("a nonzero edge Dirichlet value of the second-order basis"));
         }
         let el = ctx.mesh.element(b);
@@ -641,7 +665,7 @@ fn edge_dirichlet(
         }
         // The square face's own DOFs (a tetrahedron's faces have none in
         // the first-order basis).
-        if pel.etype.0 / 100 == 8 {
+        if pel.etype.0 / 100 == 8 && degree > 0 {
             if nonzero {
                 return Err(unsupported("a nonzero edge Dirichlet value on bricks (SolveLocalFaceDOFs)"));
             }
@@ -741,7 +765,7 @@ fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<()
             return Err(unsupported(format!("a thin line of element type {}", el.etype.0)));
         }
         if degree != 1 {
-            return Err(unsupported("thin lines of the second-order basis"));
+            return Err(unsupported("thin lines of the second-order or the non-Piola basis"));
         }
         let nodes = [el.nodes[0], el.nodes[1]];
         // ActiveBoundaryElement(Edge): all its DOFs in the system.
@@ -848,8 +872,20 @@ fn constrain_unused(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     Ok(())
 }
 
+/// The system `Constant System` keeps (WhitneyAVSolver.F90:622-625,
+/// 808-820, 1144): `A % BulkValues` and `A % BulkRHS` as
+/// `DefaultFinishBoundaryAssembly(BulkUpdate=.TRUE.)` copies them, the
+/// mass matrix `DefaultInitialize` is not called again to clear, and each
+/// element's nodal DOF count.
+pub struct ConstantSystem {
+    values: Vec<f64>,
+    rhs: Vec<f64>,
+    mass: Option<Vec<f64>>,
+    nodal: std::collections::HashMap<u32, usize>,
+}
+
 /// The Piola `WhitneyAVSolver`, steady or (first order) transient.
-pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
+pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<ConstantSystem>) -> Result<(), SolverError> {
     let sp = ctx.params().clone();
     if sp.logical("second kind basis") == Some(true) {
         return Err(unsupported("the second-kind basis"));
@@ -899,6 +935,25 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
     } else {
         (1, 1)
     };
+    // `SkipAssembly = DoneAssembly .AND. ConstantSystem`.
+    let constant = sp.logical("constant system") == Some(true);
+    if constant {
+        if fix.is_some() {
+            return Err(unsupported("Constant System with Fix Input Current Density"));
+        }
+        // What DefaultInitialize does besides clearing the system, which the
+        // skipped assembly does not call.
+        for k in ["slave solvers", "nonlinear pre solvers", "assembly solvers"] {
+            if sp.get(k).is_some() {
+                return Err(unsupported(format!("Constant System with '{k}'")));
+            }
+        }
+        for k in ["apply explicit control", "apply contact bcs"] {
+            if sp.logical(k) == Some(true) {
+                return Err(unsupported(format!("Constant System with '{k}'")));
+            }
+        }
+    }
     let newton_iter = sp.integer("nonlinear system newton after iterations").unwrap_or(max_iter);
     let newton_tol = ctx.creal(&sp, "nonlinear system newton after tolerance")?.unwrap_or(0.0);
     // `newton_eps = 1.0e-3`, a default-kind literal.
@@ -918,44 +973,65 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
             ctx.info(CALLER, &format!("Nonlinear iteration: {i}"), 8);
         }
         ctx.default_initialize()?;
-        // `GetScalarLocalSolution(Aloc)`.
-        let sol: Option<Vec<f64>> = if nonlinear { ctx.primary().map(|v| v.values.to_vec()) } else { None };
-        for &e in &active {
-            ctx.element_slots(e, &mut slots);
-            if slots.contains(&NO_DOF) {
-                return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
+        if let (true, Some(k)) = (constant, kept.as_ref()) {
+            // `A % Values = A % BulkValues`, `A % RHS = A % BulkRHS`, GOTO 200.
+            let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
+            sys.matrix.values.copy_from_slice(&k.values);
+            sys.rhs.copy_from_slice(&k.rhs);
+            if let (Some(m), Some(kv)) = (sys.mass.as_mut(), k.mass.as_ref()) {
+                m.values.copy_from_slice(kv);
             }
-            let nd = slots.len();
-            let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| slots.iter().map(|&k| v[k as usize]).collect());
-            let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
-            let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
-            let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;
-            nodal.insert(e.0, np);
-            // DefaultUpdateMass: the global mass matrix (`Use Global Mass
-            // Matrix`), whose time terms DefaultFinishAssembly adds.
-            if let Some(m) = mass {
-                ctx.default_update_mass(&m, e)?;
+            nodal.clone_from(&k.nodal);
+            ctx.default_finish_bulk_assembly()?;
+        } else {
+            // `GetScalarLocalSolution(Aloc)`.
+            let sol: Option<Vec<f64>> = if nonlinear { ctx.primary().map(|v| v.values.to_vec()) } else { None };
+            for &e in &active {
+                ctx.element_slots(e, &mut slots);
+                if slots.contains(&NO_DOF) {
+                    return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
+                }
+                let nd = slots.len();
+                let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| slots.iter().map(|&k| v[k as usize]).collect());
+                let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
+                let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
+                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;
+                nodal.insert(e.0, np);
+                // DefaultUpdateMass: the global mass matrix (`Use Global Mass
+                // Matrix`), whose time terms DefaultFinishAssembly adds.
+                if let Some(m) = mass {
+                    ctx.default_update_mass(&m, e)?;
+                }
+                let ls = LocalSystem { n: nd, stiff: loc.stiff, mass: None, damp: None, force: loc.force };
+                ctx.default_update(&ls, e)?;
             }
-            let ls = LocalSystem { n: nd, stiff: loc.stiff, mass: None, damp: None, force: loc.force };
-            ctx.default_update(&ls, e)?;
-        }
-        if nonlinear {
-            // What the reluctivity functions wrote into variables.
-            ctx.apply_assignments()?;
-        }
-        ctx.default_finish_bulk_assembly()?;
-        // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
-        if i == 1 {
-            if let Some((f, case)) = fix.as_mut() {
-                f.solve(case).map_err(magneto)?;
-                for &e in &active {
-                    ctx.element_slots(e, &mut slots);
-                    let np = nodal.get(&e.0).copied().unwrap_or(0);
-                    add_fix_force(ctx, f, e, np, degree, &slots)?;
+            if nonlinear {
+                // What the reluctivity functions wrote into variables.
+                ctx.apply_assignments()?;
+            }
+            ctx.default_finish_bulk_assembly()?;
+            // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
+            if i == 1 {
+                if let Some((f, case)) = fix.as_mut() {
+                    f.solve(case).map_err(magneto)?;
+                    for &e in &active {
+                        ctx.element_slots(e, &mut slots);
+                        let np = nodal.get(&e.0).copied().unwrap_or(0);
+                        add_fix_force(ctx, f, e, np, degree, &slots)?;
+                    }
                 }
             }
+            thin_lines(ctx, degree, transient)?;
+            if constant {
+                let sys = ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
+                *kept = Some(ConstantSystem {
+                    values: sys.matrix.values.clone(),
+                    rhs: sys.rhs.clone(),
+                    mass: sys.mass.as_ref().map(|m| m.values.clone()),
+                    nodal: nodal.clone(),
+                });
+            }
         }
-        thin_lines(ctx, degree, transient)?;
         ctx.default_finish_boundary_assembly()?;
         let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
         ctx.default_dirichlet_after(&fixed)?;

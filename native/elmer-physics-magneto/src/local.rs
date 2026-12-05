@@ -569,10 +569,164 @@ pub(crate) fn add_mass_point(
     }
 }
 
-/// The real parts of the harmonic `LocalMatrix` (WhitneyAVHarmonicSolver.F90:1234)
-/// for real coefficients and without electrodynamics: the stiffness `K`
-/// and damping `D` matrices, combined by the caller into `K + i omega D`
-/// (the `MASS` term is zero). Same layout and coefficients as
+/// `Laminate Stack Model` of a material (WhitneyAVHarmonicSolver.F90:525-551).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaminateModel {
+    /// `low-frequency model`.
+    LowFrequency,
+    /// `wide-frequency-band model`.
+    WideFrequencyBand,
+}
+
+/// A laminate stack: the model, `Laminate Thickness` and `Laminate Stack
+/// Conductivity` (`LamThick`, `LamCond`) at the element nodes, and the
+/// element's `Omega`.
+pub struct Laminate {
+    pub model: LaminateModel,
+    pub thick: Vec<f64>,
+    pub cond: Vec<f64>,
+    pub omega: f64,
+}
+
+/// `a * b` of two complex numbers with GCC's Fortran rules (no NaN
+/// recovery): `(ar br - ai bi, ar bi + ai br)`.
+fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+/// `a / b` with GCC's Fortran rules (`-fcx-fortran-rules`): Smith's range
+/// reduction.
+fn cdiv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    if b.0.abs() < b.1.abs() {
+        let ratio = b.0 / b.1;
+        let div = b.1 + b.0 * ratio;
+        ((a.0 * ratio + a.1) / div, (a.1 * ratio - a.0) / div)
+    } else {
+        let ratio = b.1 / b.0;
+        let div = b.0 + b.1 * ratio;
+        ((a.0 + a.1 * ratio) / div, (a.1 - a.0 * ratio) / div)
+    }
+}
+
+/// glibc `csin` of a finite argument whose imaginary part is below the
+/// overflow threshold: `(sin(x) cosh(y), cos(x) sinh(y))`.
+fn csin(z: (f64, f64)) -> (f64, f64) {
+    (z.0.sin() * z.1.cosh(), z.0.cos() * z.1.sinh())
+}
+
+/// glibc `__x2y2m1` (sysdeps/ieee754/dbl-64/x2y2m1.c): `x^2 + y^2 - 1`
+/// from the exact products (`mul_split`) summed in order of magnitude
+/// (`add_split` and `qsort` by absolute value after each step).
+fn x2y2m1(x: f64, y: f64) -> f64 {
+    let mul_split = |a: f64, b: f64| {
+        let hi = a * b;
+        (hi, a.mul_add(b, -hi))
+    };
+    let (h1, l1) = mul_split(x, x);
+    let (h2, l2) = mul_split(y, y);
+    let mut v = [l1, h1, l2, h2, -1.0];
+    let sort = |s: &mut [f64]| s.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    sort(&mut v);
+    for i in 0..=3 {
+        let (a, b) = (v[i + 1], v[i]);
+        let hi = a + b;
+        v[i] = (a - hi) + b;
+        v[i + 1] = hi;
+        sort(&mut v[i + 1..]);
+    }
+    v[4] + v[3] + v[2] + v[1] + v[0]
+}
+
+/// glibc `clog` (math/s_clog_template.c) of a finite nonzero argument
+/// without its scaled branches (a part above `DBL_MAX/2`, or both below
+/// `DBL_MIN`), which are refused.
+fn clog(z: (f64, f64)) -> Result<(f64, f64), MagnetoError> {
+    let (mut ax, mut ay) = (z.0.abs(), z.1.abs());
+    if ax < ay {
+        std::mem::swap(&mut ax, &mut ay);
+    }
+    if !ax.is_finite() || !ay.is_finite() || ax > f64::MAX / 2.0 || ax < f64::MIN_POSITIVE {
+        return Err(MagnetoError::unsupported("a laminate stack outside the unscaled branches of glibc's clog"));
+    }
+    let re = if ax == 1.0 {
+        (ay * ay).ln_1p() / 2.0
+    } else if ax > 1.0 && ax < 2.0 && ay < 1.0 {
+        let mut d2m1 = (ax - 1.0) * (ax + 1.0);
+        if ay >= f64::EPSILON {
+            d2m1 += ay * ay;
+        }
+        d2m1.ln_1p() / 2.0
+    } else if (0.5..1.0).contains(&ax) && ay < f64::EPSILON / 2.0 {
+        ((ax - 1.0) * (ax + 1.0)).ln_1p() / 2.0
+    } else if (0.5..1.0).contains(&ax) && ax * ax + ay * ay >= 0.5 {
+        x2y2m1(ax, ay).ln_1p() / 2.0
+    } else {
+        ax.hypot(ay).ln()
+    };
+    Ok((re, z.1.atan2(z.0)))
+}
+
+/// `z**2d0`, which gfortran calls `cpow(z, (2, 0))` for: glibc's
+/// `cexp((2, 0) * clog(z))`, with `cexp(w) = exp(wr) (cos(wi), sin(wi))`
+/// below its overflow threshold (above it, refused).
+fn cpow2(z: (f64, f64)) -> Result<(f64, f64), MagnetoError> {
+    let w = cmul((2.0, 0.0), clog(z)?);
+    if w.0.abs() > (f64::MAX_EXP - 1) as f64 * std::f64::consts::LN_2 {
+        return Err(MagnetoError::unsupported("a laminate stack beyond glibc's plain cexp branch"));
+    }
+    let e = w.0.exp();
+    Ok((e * w.1.cos(), e * w.1.sin()))
+}
+
+/// The laminate stack reluctivity at an integration point
+/// (WhitneyAVHarmonicSolver.F90:1427-1440) from the interpolated real `mu`,
+/// in the order of the Fortran expressions; `LamCond` is real (an
+/// imaginary conductivity is refused upstream).
+pub fn laminate_mu(mu: f64, lam: &Laminate, basis: &[f64]) -> Result<(f64, f64), MagnetoError> {
+    // LocalLamThick = SUM(Basis*LamThick), LocalLamCond = SUM(Basis*LamCond).
+    let th = interp(basis, &lam.thick);
+    let lc = (interp(basis, &lam.cond), 0.0);
+    let omega = lam.omega;
+    Ok(match lam.model {
+        LaminateModel::LowFrequency => {
+            // mu = mu + im*Omega*LocalLamCond*LocalLamThick**2/12d0
+            let t = cmul((0.0 * omega, omega), lc);
+            let th2 = th * th;
+            let t = (t.0 * th2 / 12.0, t.1 * th2 / 12.0);
+            (mu + t.0, 0.0 + t.1)
+        }
+        LaminateModel::WideFrequencyBand => {
+            // skind = SQRT(2d0*mu/(omega*LocalLamCond)), the real part of
+            // the complex square root of a positive real quotient.
+            let q = cdiv((2.0 * mu, 0.0), (omega * lc.0, omega * lc.1));
+            if q.1 != 0.0 || q.0 <= 0.0 {
+                return Err(MagnetoError::unsupported("a laminate stack whose skin depth is not real"));
+            }
+            let skind = q.0.sqrt();
+            // mu = LocalLamCond * LocalLamThick * skind * omega* (1d0 + im)/8d0*
+            //      (-im)*SIN(im*(1d0+im)*LocalLamThick/skind)/(-im*SIN(im*(1d0+im)*LocalLamThick/skind/2d0))**2d0
+            let mut a = (lc.0 * th, lc.1 * th);
+            a = (a.0 * skind, a.1 * skind);
+            a = (a.0 * omega, a.1 * omega);
+            a = cmul(a, (1.0, 1.0));
+            a = (a.0 / 8.0, a.1 / 8.0);
+            a = cmul(a, (-0.0, -1.0));
+            let i1 = cmul((0.0, 1.0), (1.0, 1.0));
+            let z1 = ((i1.0 * th) / skind, (i1.1 * th) / skind);
+            a = cmul(a, csin(z1));
+            let z2 = (z1.0 / 2.0, z1.1 / 2.0);
+            let s2 = cmul((0.0, 1.0), csin(z2));
+            let d = cpow2((-s2.0, -s2.1))?;
+            cdiv(a, d)
+        }
+    })
+}
+
+/// The harmonic `LocalMatrix` (WhitneyAVHarmonicSolver.F90:1234) for real
+/// coefficients and without electrodynamics: the stiffness `K` and damping
+/// `D` matrices and the imaginary part of `K` (a laminate stack's complex
+/// reluctivity; zero without one), combined by the caller into `K + i omega
+/// D` (the `MASS` term is zero). Same layout and coefficients as
 /// [`bulk_matrix`]; `D` carries `<C A, eta>` and `<C A, grad v>`.
 pub fn harmonic_bulk_matrix(
     code: u16,
@@ -580,12 +734,14 @@ pub fn harmonic_bulk_matrix(
     gindex: &[i64],
     np: usize,
     co: &BulkCoeffs,
-) -> Result<(Local, Vec<f64>), MagnetoError> {
+    lam: Option<&Laminate>,
+) -> Result<(Local, Vec<f64>, Vec<f64>), MagnetoError> {
     let n = (code % 100) as usize;
     let ne = crate::topology::edge_map(code / 100).len();
     let nd = np + ne;
     let mut loc = Local::new(nd);
     let mut damp = vec![0.0; nd * nd];
+    let mut stiff_im = vec![0.0; nd * nd];
     let rule = edge_rule(code)?;
     let mut status = MetricStatus::default();
     for t in 0..rule.len() {
@@ -603,6 +759,11 @@ pub fn harmonic_bulk_matrix(
             }
         }
         let mu = interp(basis, &co.nu);
+        // The laminate stack's complex reluctivity (`mu`, :1427-1440).
+        let (mu, mu_im) = match lam {
+            Some(lam) => laminate_mu(mu, lam, basis)?,
+            None => (mu, 0.0),
+        };
         let mut l = [0.0; 3];
         let mut m = [0.0; 3];
         for i in 0..3 {
@@ -643,11 +804,14 @@ pub fn harmonic_bulk_matrix(
                 let q = np + j;
                 let cj = &pt.curl[j];
                 loc.add(p, q, dot(&[mu * cj[0], mu * cj[1], mu * cj[2]], &pt.curl[i]) * det_j * s);
+                if lam.is_some() {
+                    stiff_im[p * nd + q] += dot(&[mu_im * cj[0], mu_im * cj[1], mu_im * cj[2]], &pt.curl[i]) * det_j * s;
+                }
                 damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
             }
         }
     }
-    Ok((loc, damp))
+    Ok((loc, damp, stiff_im))
 }
 
 /// Nodal coefficients of `LocalMatrixBC`.
