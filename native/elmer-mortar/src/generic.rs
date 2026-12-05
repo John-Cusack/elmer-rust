@@ -21,8 +21,12 @@
 //! Distance`, full circles, and axial interfaces (`Naxial`, `Axial Projector
 //! Periods`): elements prefiltered by their radius range, the master turned
 //! about the axis by whole periods found from the elements' angles.
-//! Refused (by the caller): other edge bases, p-elements, biorthogonal bases,
-//! `Projector Symmetry X/Y`; here `Axial Projector Periods` on a full circle.
+//! With a biorthogonal basis each triangle also gives the dual rows
+//! (`Projector % Child`): the slave basis times the inverse of the slave
+//! mass matrix on the triangle, row `i` scaled by the integral of basis `i`.
+//! Refused (by the caller): other edge bases, p-elements, the dual
+//! Lagrange coefficients, `Projector Symmetry X/Y`; here `Axial Projector
+//! Periods` on a full circle.
 
 use std::collections::BTreeMap;
 
@@ -133,6 +137,16 @@ pub(crate) struct GenericSetup<'a> {
     pub gauss_points: Option<usize>,
     pub coord_dim: usize,
     pub edges: Option<GenericEdges<'a>>,
+    /// `BiOrthogonalBasis`, with `DualMaster`: the dual rows
+    /// (`Projector % Child`) test with the biorthogonal basis, the master
+    /// columns too when `DualMaster`.
+    pub biorth: Option<Biorth>,
+}
+
+/// The biorthogonal basis keywords of `LevelProjector`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Biorth {
+    pub dual_master: bool,
 }
 
 /// `ConvertToPReference(303, u, v, w)`.
@@ -264,6 +278,7 @@ pub(crate) fn weak_generic(
     node_perm: &[usize],
     inv_perm: &mut [u32],
     list: &mut [BTreeMap<u32, f64>],
+    mut child: Option<&mut [BTreeMap<u32, f64>]>,
     log: &dyn Logger,
 ) -> Result<(), MortarError> {
     const CALLER: &str = "AddProjectorWeakGeneric";
@@ -534,6 +549,40 @@ pub(crate) fn weak_generic(
                                     continue;
                                 }
                                 let tnodes = [[x[0], y[0], 0.0], [x[k + 1], y[k + 1], 0.0], [x[k + 2], y[k + 2], 0.0]];
+                                // The biorthogonal basis on the triangle
+                                // (MortarUtils.F90:5129-5180): the slave
+                                // mass matrix's inverse, row i scaled by
+                                // the integral of basis i.
+                                let mut mass = Vec::new();
+                                if s.biorth.is_some() {
+                                    mass = vec![0.0; n * n];
+                                    let mut coeff = vec![0.0; n];
+                                    for g in 0..ip.s.len() {
+                                        if element_info(tri, &tnodes, [ip.u[g], ip.v[g], ip.w[g]], cd, &mut st, &mut bt).is_err() {
+                                            break;
+                                        }
+                                        let xq = bt.basis[0] * tnodes[0][0] + bt.basis[1] * tnodes[1][0] + bt.basis[2] * tnodes[2][0];
+                                        let yq = bt.basis[0] * tnodes[0][1] + bt.basis[1] * tnodes[1][1] + bt.basis[2] * tnodes[2][1];
+                                        let wtemp = bt.det_j * ip.s[g];
+                                        let uvw = global_to_local(shape, &nodes[..ne], [xq, yq, 0.0], cd);
+                                        if element_info(def, &nodes, uvw, cd, &mut st, &mut bs).is_err() {
+                                            continue;
+                                        }
+                                        for i in 0..n {
+                                            for j in 0..n {
+                                                mass[i + j * n] += wtemp * bs.basis[i] * bs.basis[j];
+                                            }
+                                            coeff[i] += wtemp * bs.basis[i];
+                                        }
+                                    }
+                                    elmer_fe::invert_matrix(&mut mass, n)
+                                        .ok_or_else(|| MortarError::Fatal(format!("{CALLER}: singular biorthogonal mass matrix")))?;
+                                    for i in 0..n {
+                                        for j in 0..n {
+                                            mass[i + j * n] *= coeff[i];
+                                        }
+                                    }
+                                }
                                 for g in 0..ip.s.len() {
                                     if element_info(tri, &tnodes, [ip.u[g], ip.v[g], ip.w[g]], cd, &mut st, &mut bt).is_err() {
                                         break;
@@ -585,6 +634,12 @@ pub(crate) fn weak_generic(
                                             continue;
                                         }
                                     }
+                                    // CoeffBasis: the biorthogonal basis here.
+                                    let dual: Vec<f64> = if s.biorth.is_some() {
+                                        (0..n).map(|i| (0..n).map(|j| mass[i + j * n] * bs.basis[j]).sum()).collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     for jn in 0..n {
                                         let jj = b1.inv_perm[el.nodes[jn] as usize];
                                         let nrow = node_perm[jj as usize];
@@ -603,6 +658,19 @@ pub(crate) fn weak_generic(
                                             nmaster += 1;
                                             *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
                                                 -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * val;
+                                        }
+                                        if let (Some(bo), Some(ch)) = (s.biorth, child.as_deref_mut()) {
+                                            let val_dual = dual[jn] * wtemp;
+                                            let row = &mut ch[nrow - 1];
+                                            for i in 0..n {
+                                                *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) +=
+                                                    s.node_coeff * bs.basis[i] * val_dual;
+                                            }
+                                            let vm = if bo.dual_master { val_dual } else { val };
+                                            for i in 0..n_m {
+                                                *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
+                                                    -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * vm;
+                                            }
                                         }
                                     }
                                     if let Some(ed) = &s.edges {

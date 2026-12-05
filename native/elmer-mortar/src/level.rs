@@ -13,10 +13,15 @@
 //! Ported: the Galerkin (weak) projector for nodal dofs of a 2D mesh, with
 //! `Projector Node Multiplier`, `Projector Max Distance`, `Mortar BC
 //! Scaling` and `Level Projector Eliminate Redundant Nodes`, also on a
-//! rotational interface (repeating, anti-repeating or a full circle). Refused: the
-//! strong (node-to-segment) projector, edge dofs, p-elements, biorthogonal
-//! or dual bases, Nitsche, `Level Projector Condition` and the 3D surface
-//! integrator (`AddProjectorWeakGeneric`).
+//! rotational interface (repeating, anti-repeating or a full circle); the
+//! `Nitsche Projector` of a 2D mesh (`TemporalSegmentNitscheAssembly`, its
+//! rows by mesh node for the solver's AddMatrix); in 3D the surface
+//! integrator ([`crate::generic`]) with the biorthogonal basis
+//! (`Projector % Child`, the constraint's `TValues`). Refused: the strong
+//! (node-to-segment) projector, p-elements, `Create Dual Projector`,
+//! `Biorthogonal Dual Lagrange Coefficients`, the biorthogonal basis in 2D
+//! or with edge dofs, Nitsche in 3D or with the Simulation `signs`, and
+//! `Level Projector Condition`.
 
 use std::collections::BTreeMap;
 
@@ -104,7 +109,7 @@ pub fn flat_interface_meshes(
 }
 
 /// `NormalVector( Element, Nodes, u, v, .FALSE. )` of a line element.
-fn line_normal(code: u16, x: &[[f64; 3]], u: f64) -> Result<[f64; 3], MortarError> {
+pub(crate) fn line_normal(code: u16, x: &[[f64; 3]], u: f64) -> Result<[f64; 3], MortarError> {
     let d: Vec<f64> = match code {
         202 => vec![-0.5, 0.5],
         203 => vec![u - 0.5, u + 0.5, -2.0 * u],
@@ -127,7 +132,7 @@ fn line_normal(code: u16, x: &[[f64; 3]], u: f64) -> Result<[f64; 3], MortarErro
 /// `NormalVector( Element, Nodes, u, v, .FALSE. )` of a linear surface
 /// element: `(x_u x x_v) / sqrt(det A)` with the metric `A` of the
 /// surface.
-fn surface_normal(code: u16, x: &[[f64; 3]], u: f64, v: f64) -> Result<[f64; 3], MortarError> {
+pub(crate) fn surface_normal(code: u16, x: &[[f64; 3]], u: f64, v: f64) -> Result<[f64; 3], MortarError> {
     let (du, dv): (Vec<f64>, Vec<f64>) = match code {
         303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
         404 => (
@@ -546,6 +551,9 @@ pub fn axial_interface_meshes(b1: &InterfaceMesh, b2: &InterfaceMesh, bc: &dyn P
 /// What `LevelProjector` reads besides the meshes.
 pub struct LevelOptions<'a> {
     pub bc: &'a dyn Params,
+    /// The parent mesh (`CurrentModel % Mesh`), for the Nitsche terms on
+    /// the boundary elements' parents.
+    pub mesh: &'a dyn MeshView,
     pub simulation: &'a dyn Params,
     pub solver: Option<&'a dyn Params>,
     /// `Mesh % MeshDim` of the parent mesh.
@@ -590,24 +598,45 @@ pub fn level_projector(
     let real = |k: &str| bc.real(k).or_else(|| o.simulation.real(k));
     let node_coeff = real("projector node multiplier").unwrap_or(1.0);
     let max_distance = real("projector max distance");
-    if flag(bc, "nitsche projector") {
-        return Err(MortarError::Unsupported("Nitsche Projector".into()));
-    }
+    // `Nitsche Projector`: a weak projector of `PROJECTOR_TYPE_NITSCHE`,
+    // the interface terms by mesh node for the solver's AddMatrix.
+    let nitsche = flag(bc, "nitsche projector");
     // WeakProjector / StrongProjector.
-    let weak = match bc.logical("galerkin projector") {
-        Some(g) => g,
-        None => !bc.logical("level projector strong").unwrap_or(true),
+    let weak = if nitsche {
+        true
+    } else {
+        match bc.logical("galerkin projector") {
+            Some(g) => g,
+            None => !bc.logical("level projector strong").unwrap_or(true),
+        }
     };
     let strong_nodes = bc.logical("level projector nodes strong").unwrap_or(!weak);
     if strong_nodes || flag(bc, "level projector conforming nodes strong") {
         return Err(MortarError::Unsupported("the strong (node-to-segment) level projector".into()));
     }
+    // MortarUtils.F90:3463-3497: the biorthogonal basis when asked for,
+    // or, without `Create Dual Projector`, when the solver eliminates its
+    // constraints (the Fortran then adds `Use Biorthogonal Basis` to the
+    // boundary condition, and `Use Transpose Values` to the solver unless
+    // set, which the constraint's `TValues` stand for here).
     let solver_flag = |k: &str| o.solver.is_some_and(|s| flag(s, k));
-    let biorth = flag(bc, "use biorthogonal basis")
-        || (bc.get("create dual projector").is_none() && solver_flag("eliminate linear constraints"));
-    if biorth || flag(bc, "create dual projector") {
-        return Err(MortarError::Unsupported("biorthogonal or dual level projectors".into()));
+    let biorth = if bc.get("create dual projector").is_some() {
+        flag(bc, "use biorthogonal basis")
+    } else {
+        solver_flag("eliminate linear constraints")
+    };
+    if flag(bc, "create dual projector") {
+        return Err(MortarError::Unsupported("Create Dual Projector".into()));
     }
+    let biorth = if biorth {
+        if flag(bc, "biorthogonal dual lagrange coefficients") {
+            return Err(MortarError::Unsupported("Biorthogonal Dual Lagrange Coefficients".into()));
+        }
+        log.info(CALLER, "Using biorthogonal basis for weak projectors, as requested", 8);
+        Some(crate::generic::Biorth { dual_master: bc.logical("biorthogonal dual master").unwrap_or(true) })
+    } else {
+        None
+    };
     if bc.get("level projector condition").is_some() {
         return Err(MortarError::Unsupported("Level Projector Condition".into()));
     }
@@ -742,6 +771,11 @@ pub fn level_projector(
     log.info(CALLER, &format!("Max number of rows in projector: {rows_total}"), 10);
     let mut inv_perm = vec![elmer_core::NO_DOF; rows_total];
     let mut list: Vec<BTreeMap<u32, f64>> = vec![BTreeMap::new(); rows_total];
+    // `Projector % Child`, the dual rows.
+    let mut child: Option<Vec<BTreeMap<u32, f64>>> = biorth.map(|_| vec![BTreeMap::new(); rows_total]);
+    if biorth.is_some() && o.edges.is_some() {
+        return Err(MortarError::Fatal(format!("{CALLER}: Cannot combine edge projectors and biorthogonal basis!")));
+    }
 
     // XTol and YTol from the master's extent, before a rotational
     // interface's XRange becomes the period.
@@ -772,9 +806,23 @@ pub fn level_projector(
         if o.naxial > 0 {
             return Err(MortarError::Fatal("AddProjectorWeak1D: Not implemented yet for axial systems!".into()));
         }
+        if biorth.is_some() {
+            return Err(MortarError::Unsupported("biorthogonal basis in a 2D level projector".into()));
+        }
         let period = Period { arc_coeff, xtol, xrange };
-        weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, log)?;
+        if nitsche {
+            if o.simulation.get("signs").is_some() {
+                return Err(MortarError::Unsupported("the Simulation keyword signs of the Nitsche terms".into()));
+            }
+            let mut rows: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+            weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, Some(&mut rows), log)?;
+            return Ok(nitsche_projector(rows));
+        }
+        weak_1d(b1, b2, o, node_coeff, max_distance, &period, &node_perm, &mut inv_perm, &mut list, None, log)?;
     } else {
+        if nitsche {
+            return Err(MortarError::Unsupported("Nitsche Projector on a 3D mesh".into()));
+        }
         let setup = crate::generic::GenericSetup {
             node_coeff,
             node_scale: o.node_scale,
@@ -802,8 +850,9 @@ pub fn level_projector(
                 face_row0,
                 face_dof0: ed.face_dof0,
             }),
+            biorth,
         };
-        crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, log)?;
+        crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, child.as_deref_mut(), log)?;
     }
 
     let unset = inv_perm.iter().filter(|&&p| p == elmer_core::NO_DOF).count();
@@ -813,13 +862,22 @@ pub fn level_projector(
     let mut rows = vec![0usize];
     let mut cols = Vec::new();
     let mut values = Vec::new();
-    for row in list {
-        for (c, v) in row {
+    for row in &list {
+        for (&c, &v) in row {
             cols.push(c);
             values.push(v);
         }
         rows.push(cols.len());
     }
+    // The dual rows on the same pattern: every entry goes to both.
+    let child = child.map(|ch| {
+        let mut tv = Vec::with_capacity(values.len());
+        for (row, crow) in list.iter().zip(&ch) {
+            debug_assert!(row.keys().eq(crow.keys()));
+            tv.extend(row.keys().map(|c| crow.get(c).copied().unwrap_or(0.0)));
+        }
+        tv
+    });
     log.info(CALLER, "Projector created", 10);
     Ok(Projector {
         rows,
@@ -834,7 +892,292 @@ pub fn level_projector(
         rhs: None,
         diag: None,
         active: None,
+        child,
+        nitsche: false,
     })
+}
+
+/// A common segment of a slave and a master element of the 1D level
+/// projector: the segment's ends and both elements' interface (`x`)
+/// coordinates with their linear shapes.
+pub(crate) struct Segment<'a> {
+    pub cut: &'a [[f64; 3]; 2],
+    pub nodes: &'a [[f64; 3]],
+    pub nodes_m: &'a [[f64; 3]],
+    pub shape: &'a Shape,
+    pub shape_m: &'a Shape,
+}
+
+/// The coefficients of `TemporalSegmentMortarAssembly`: `ArcCoeff`,
+/// `NodeCoeff`, `NodeScale` and the sign `sgn0` of the master's entries.
+pub(crate) struct SegmentCoeffs {
+    pub arc_coeff: f64,
+    pub node_coeff: f64,
+    pub node_scale: f64,
+    pub sgn0: f64,
+}
+
+/// Where `TemporalSegmentMortarAssembly` assembles: the slave node rows
+/// (`NodePerm`), `Projector % InvPerm`, the list rows and `SumArea`.
+pub(crate) struct SegmentAssembly<'a> {
+    pub node_perm: &'a [usize],
+    pub inv_perm: &'a mut [u32],
+    pub list: &'a mut [BTreeMap<u32, f64>],
+    pub sum_area: &'a mut f64,
+}
+
+/// `TemporalSegmentMortarAssembly` (MortarUtils.F90:1386-1580) of nodal
+/// dofs without the biorthogonal basis or a dual projector: the segment
+/// `cut` of slave element `ind` of `b1` and master element `indm` of `b2`,
+/// both in their interface (`x`) coordinates, integrated with the
+/// segment's `GaussPoints2` rule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn temporal_segment_mortar(
+    b1: &InterfaceMesh,
+    ind: usize,
+    b2: &InterfaceMesh,
+    indm: usize,
+    g: &Segment<'_>,
+    c: &SegmentCoeffs,
+    cd: usize,
+    a: &mut SegmentAssembly<'_>,
+) -> Result<(), MortarError> {
+    let seg = element_type(202).map_err(fe)?;
+    let ip = gauss_points(ElementType(202), Some(seg.gauss_points2)).map_err(fe)?;
+    let el = b1.element(ElemId(ind as u32));
+    let elm = b2.element(ElemId(indm as u32));
+    let def = element_type(el.etype.0).map_err(fe)?;
+    let def_m = element_type(elm.etype.0).map_err(fe)?;
+    let (cut, nodes, nodes_m) = (g.cut, g.nodes, g.nodes_m);
+    let n = nodes.len();
+    let mut st = MetricStatus::default();
+    let (mut bt, mut bs, mut bm) = (BasisEval::default(), BasisEval::default(), BasisEval::default());
+    for k in 0..ip.s.len() {
+        element_info(seg, cut, [ip.u[k], ip.v[k], ip.w[k]], cd, &mut st, &mut bt).map_err(fe)?;
+        let xt = bt.basis[0] * cut[0][0] + bt.basis[1] * cut[1][0];
+        let wtemp = c.arc_coeff * bt.det_j * ip.s[k];
+        let uvw = global_to_local(g.shape, nodes, [xt, 0.0, 0.0], cd);
+        element_info(def, nodes, uvw, cd, &mut st, &mut bs).map_err(fe)?;
+        *a.sum_area += wtemp;
+        let uvw_m = global_to_local(g.shape_m, nodes_m, [xt, 0.0, 0.0], cd);
+        element_info(def_m, nodes_m, uvw_m, cd, &mut st, &mut bm).map_err(fe)?;
+        for j in 0..n {
+            let jj = b1.inv_perm[el.nodes[j] as usize];
+            let nrow = a.node_perm[jj as usize];
+            if nrow == 0 {
+                continue;
+            }
+            a.inv_perm[nrow - 1] = jj;
+            let val = c.node_coeff * bs.basis[j] * wtemp;
+            let row = &mut a.list[nrow - 1];
+            for i in 0..n {
+                *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) += bs.basis[i] * val;
+            }
+            for i in 0..elm.nodes.len() {
+                *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) += -c.sgn0 * c.node_scale * bm.basis[i] * val;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One side of a Nitsche segment: the boundary element of the parent mesh
+/// (`TrueElement`), its parent (`BoundaryInfo % Left`, else `Right`) and
+/// what `TemporalSegmentNitscheAssembly` takes of them.
+struct NitscheSide {
+    /// The interface element's nodes as parent mesh nodes (`InvPerm`).
+    nodes: Vec<u32>,
+    true_def: &'static elmer_fe::ElementTypeDef,
+    true_xyz: Vec<[f64; 3]>,
+    parent_def: &'static elmer_fe::ElementTypeDef,
+    parent_xyz: Vec<[f64; 3]>,
+    /// `Ind`: the parent's local index of each boundary node.
+    ind: Vec<usize>,
+    /// `NormalVector( TrueElement, TrueNodes, Check = .TRUE. )`.
+    normal: [f64; 3],
+    /// `ElementDiameter( TrueElement, TrueNodes )`.
+    esize: f64,
+}
+
+impl NitscheSide {
+    fn new(o: &LevelOptions<'_>, m: &InterfaceMesh, e: usize) -> Result<Self, MortarError> {
+        const CALLER: &str = "TemporalSegmentNitscheAssembly";
+        let mesh = o.mesh;
+        let el = m.element(ElemId(e as u32));
+        let nodes: Vec<u32> = el.nodes.iter().map(|&k| m.inv_perm[k as usize]).collect();
+        let te = mesh.element(m.parent(e));
+        if te.etype.0 != 202 || te.nodes != nodes.as_slice() {
+            return Err(MortarError::Unsupported(format!("{CALLER}: boundary elements of type {}", te.etype.0)));
+        }
+        let true_xyz: Vec<[f64; 3]> = te.nodes.iter().map(|&k| mesh.coord(k)).collect();
+        let parent = match te.parents {
+            [Some(p), None] | [None, Some(p)] => p,
+            [Some(_), Some(_)] => {
+                // CheckNormalDirection between two bodies.
+                return Err(MortarError::Unsupported(format!("{CALLER}: a boundary element with two parents")));
+            }
+            [None, None] => return Err(MortarError::Fatal(format!("{CALLER}: a boundary element without a parent"))),
+        };
+        let pe = mesh.element(parent);
+        if pe.etype.0 != 303 && pe.etype.0 != 404 {
+            return Err(MortarError::Unsupported(format!("{CALLER}: parent elements of type {}", pe.etype.0)));
+        }
+        let parent_xyz: Vec<[f64; 3]> = pe.nodes.iter().map(|&k| mesh.coord(k)).collect();
+        let ind = te
+            .nodes
+            .iter()
+            .map(|k| pe.nodes.iter().position(|p| p == k))
+            .collect::<Option<Vec<usize>>>()
+            .ok_or_else(|| MortarError::Fatal("FindParentUVW: Could not find all nodes in parent!".into()))?;
+        // NormalVector of a line in 2D, (-y', x') / |x'|, turned away from
+        // the parent's centre (CheckNormalDirection at the midpoint).
+        // NodalFirstDerivatives of the line: -1/2 and 1/2 (DOT_PRODUCT).
+        let dx = -0.5 * true_xyz[0][0] + 0.5 * true_xyz[1][0];
+        let dy = -0.5 * true_xyz[0][1] + 0.5 * true_xyz[1][1];
+        let det = dx * dx + dy * dy;
+        let mut normal = if det <= 0.0 {
+            [0.0; 3]
+        } else {
+            let det = 1.0 / det.sqrt();
+            [-dy * det, dx * det, 0.0]
+        };
+        let np = pe.nodes.len() as f64;
+        let centre: [f64; 3] = std::array::from_fn(|a| parent_xyz.iter().map(|x| x[a]).sum::<f64>() / np);
+        let mid: [f64; 3] = std::array::from_fn(|a| 0.5 * (true_xyz[0][a] + true_xyz[1][a]));
+        if (0..3).map(|a| (centre[a] - mid[a]) * normal[a]).sum::<f64>() > 0.0 {
+            normal = normal.map(|c| -c);
+        }
+        Ok(NitscheSide {
+            nodes,
+            true_def: element_type(202).map_err(fe)?,
+            esize: elmer_fe::element_diameter(te.etype, &true_xyz, false),
+            true_xyz,
+            parent_def: element_type(pe.etype.0).map_err(fe)?,
+            parent_xyz,
+            ind,
+            normal,
+        })
+    }
+
+    /// `ElementInfo( TrueElement, ... )` at the boundary element's local
+    /// point, `FindParentUVW` and `ElementInfo( Parent, ... )`: the
+    /// boundary basis and the parent's basis derivatives.
+    fn eval(&self, uvw: [f64; 3], cd: usize, st: &mut MetricStatus, b: &mut BasisEval, pb: &mut BasisEval) -> Result<(), MortarError> {
+        element_info(self.true_def, &self.true_xyz, uvw, cd, st, b).map_err(fe)?;
+        let d = self.parent_def;
+        let mut puvw = [0.0; 3];
+        for (i, &j) in self.ind.iter().enumerate() {
+            puvw[0] += b.basis[i] * d.node_u[j];
+            puvw[1] += b.basis[i] * d.node_v[j];
+            puvw[2] += b.basis[i] * d.node_w[j];
+        }
+        element_info(d, &self.parent_xyz, puvw, cd, st, pb).map_err(fe)
+    }
+}
+
+/// `TemporalSegmentNitscheAssembly` (MortarUtils.F90:1588-1834) on one
+/// common segment: rows by parent mesh node, the slave nodes' rows tested
+/// with the slave basis and the master nodes' (the "dual projector") with
+/// the master's, each with the consistency terms of the normal fluxes of
+/// both sides and the penalty `N_i N_j / (h Gamma)`, all scaled by `Nitsche
+/// Conductivity` (default 1; `Nitsche Penalty` Gamma, default 1e-3).
+/// Returns the integrated length.
+#[allow(clippy::too_many_arguments)]
+fn nitsche_segment(
+    o: &LevelOptions<'_>,
+    b1: &InterfaceMesh,
+    ind: usize,
+    b2: &InterfaceMesh,
+    indm: usize,
+    g: &Segment<'_>,
+    arc_coeff: f64,
+    rows: &mut BTreeMap<u32, BTreeMap<u32, f64>>,
+) -> Result<f64, MortarError> {
+    let cd = o.coord_dim;
+    let seg = element_type(202).map_err(fe)?;
+    let ip = gauss_points(ElementType(202), Some(seg.gauss_points2)).map_err(fe)?;
+    let sl = NitscheSide::new(o, b1, ind)?;
+    let ms = NitscheSide::new(o, b2, indm)?;
+    let gamma = o.bc.real("nitsche penalty").unwrap_or(1.0e-3);
+    let cond = o.bc.real("nitsche conductivity").unwrap_or(1.0);
+    let (n, nm) = (sl.nodes.len(), ms.nodes.len());
+    let mut st = MetricStatus::default();
+    let (mut bt, mut b, mut pb, mut bm, mut pbm) =
+        (BasisEval::default(), BasisEval::default(), BasisEval::default(), BasisEval::default(), BasisEval::default());
+    let dn = |pb: &BasisEval, k: usize, nrm: &[f64; 3]| (0..3).map(|a| pb.dbasis_dx[k][a] * nrm[a]).sum::<f64>();
+    let mut sum_area = 0.0;
+    for k in 0..ip.s.len() {
+        element_info(seg, g.cut, [ip.u[k], ip.v[k], ip.w[k]], cd, &mut st, &mut bt).map_err(fe)?;
+        let xt = bt.basis[0] * g.cut[0][0] + bt.basis[1] * g.cut[1][0];
+        let mut weight = arc_coeff * bt.det_j * ip.s[k];
+        sum_area += weight;
+        weight *= cond;
+        let uvw = global_to_local(g.shape, g.nodes, [xt, 0.0, 0.0], cd);
+        sl.eval(uvw, cd, &mut st, &mut b, &mut pb)?;
+        let uvw_m = global_to_local(g.shape_m, g.nodes_m, [xt, 0.0, 0.0], cd);
+        ms.eval(uvw_m, cd, &mut st, &mut bm, &mut pbm)?;
+        let (nrm, nrm_m) = (&sl.normal, &ms.normal);
+        for j in 0..n {
+            let row = rows.entry(sl.nodes[j]).or_default();
+            let dj = dn(&pb, sl.ind[j], nrm);
+            for i in 0..n {
+                let v = dj * b.basis[i] + dn(&pb, sl.ind[i], nrm) * b.basis[j] + b.basis[i] * b.basis[j] / sl.esize / gamma;
+                *row.entry(sl.nodes[i]).or_insert(0.0) += weight * v;
+            }
+            for i in 0..nm {
+                let v = -o.node_scale
+                    * (dj * bm.basis[i] + dn(&pbm, ms.ind[i], nrm_m) * b.basis[j] + bm.basis[i] * b.basis[j] / sl.esize / gamma);
+                *row.entry(ms.nodes[i]).or_insert(0.0) += weight * v;
+            }
+        }
+        for j in 0..nm {
+            let row = rows.entry(ms.nodes[j]).or_default();
+            let dj = dn(&pbm, ms.ind[j], nrm_m);
+            for i in 0..nm {
+                let v = dj * bm.basis[i] + dn(&pbm, ms.ind[i], nrm_m) * bm.basis[j] + bm.basis[i] * bm.basis[j] / ms.esize / gamma;
+                *row.entry(ms.nodes[i]).or_insert(0.0) += weight * v;
+            }
+            for i in 0..n {
+                let v = -o.node_scale
+                    * (dj * b.basis[i] + dn(&pb, sl.ind[i], nrm) * bm.basis[j] + b.basis[i] * bm.basis[j] / ms.esize / gamma);
+                *row.entry(sl.nodes[i]).or_insert(0.0) += weight * v;
+            }
+        }
+    }
+    Ok(sum_area)
+}
+
+/// The Nitsche projector (`PROJECTOR_TYPE_NITSCHE`): row `i` is parent mesh
+/// node `i`, up to the largest row of the list matrix.
+fn nitsche_projector(list: BTreeMap<u32, BTreeMap<u32, f64>>) -> Projector {
+    let nrows = list.keys().next_back().map_or(0, |&r| r as usize + 1);
+    let mut rows = vec![0usize];
+    let (mut cols, mut values) = (Vec::new(), Vec::new());
+    for r in 0..nrows as u32 {
+        if let Some(row) = list.get(&r) {
+            for (&c, &v) in row {
+                cols.push(c);
+                values.push(v);
+            }
+        }
+        rows.push(cols.len());
+    }
+    Projector {
+        rows,
+        cols,
+        values,
+        inv_perm: (0..nrows as u32).collect(),
+        projector_bc: 0,
+        galerkin: true,
+        slave_scale: 1.0,
+        master_scale: 1.0,
+        mortar_perm: false,
+        rhs: None,
+        diag: None,
+        active: None,
+        child: None,
+        nitsche: true,
+    }
 }
 
 /// The `x` coordinates of an element of an interface mesh.
@@ -867,6 +1210,7 @@ fn weak_1d(
     node_perm: &[usize],
     inv_perm: &mut [u32],
     list: &mut [BTreeMap<u32, f64>],
+    mut nitsche: Option<&mut BTreeMap<u32, BTreeMap<u32, f64>>>,
     log: &dyn Logger,
 ) -> Result<(), MortarError> {
     const CALLER: &str = "AddProjectorWeak1D";
@@ -875,7 +1219,7 @@ fn weak_1d(
     let ip = gauss_points(ElementType(202), Some(seg.gauss_points2)).map_err(fe)?;
     let ip_sum: f64 = ip.s.iter().sum();
     let mut st = MetricStatus::default();
-    let (mut bt, mut bs, mut bm) = (BasisEval::default(), BasisEval::default(), BasisEval::default());
+    let mut bs = BasisEval::default();
     let z_of = |m: &InterfaceMesh, e: usize| -> (f64, f64) {
         let z = m.element(ElemId(e as u32)).nodes.iter().map(|&n| m.coords[n as usize][2]);
         (z.clone().fold(f64::INFINITY, f64::min), z.fold(f64::NEG_INFINITY, f64::max))
@@ -889,7 +1233,6 @@ fn weak_1d(
         let shape = Shape::get(el.etype.0)
             .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", el.etype.0)))?;
         let mut nodes = xs(b1, ind);
-        let n = nodes.len();
         let left_circle = o.full_circle && nodes.iter().all(|c| c[0].abs() > 90.0);
         if left_circle {
             for c in nodes.iter_mut().filter(|c| c[0] < 0.0) {
@@ -903,12 +1246,20 @@ fn weak_1d(
         element_info(def, &nodes, [0.0; 3], o.coord_dim, &mut st, &mut bs).map_err(fe)?;
         let ref_area = bs.det_j * period.arc_coeff * ip_sum;
         let mut sum_area = 0.0f64;
-        // List_AddMatrixIndex: the rows of the slave nodes exist.
+        // List_AddMatrixIndex: the rows of the slave nodes exist. The
+        // Nitsche matrix, by mesh node, takes the same (row, node) entry.
         for &k in el.nodes {
             let j = b1.inv_perm[k as usize];
             let nrow = node_perm[j as usize];
             if nrow != 0 {
-                list[nrow - 1].entry(j).or_insert(0.0);
+                match nitsche.as_deref_mut() {
+                    Some(rows) => {
+                        rows.entry((nrow - 1) as u32).or_default().entry(j).or_insert(0.0);
+                    }
+                    None => {
+                        list[nrow - 1].entry(j).or_insert(0.0);
+                    }
+                }
             }
         }
         let mut hits = 0usize;
@@ -963,38 +1314,17 @@ fn weak_1d(
                 if overlap && !(dxcut < 1.0e-12 || dxcut < 1.0e-8 * dx) {
                     let sgn0 = if o.anti_repeating && nrange.rem_euclid(2) != 0 { -1.0 } else { 1.0 };
                     hits += 1;
-                    let def_m = element_type(elm.etype.0).map_err(fe)?;
                     let shape_m = Shape::get(elm.etype.0).ok_or_else(|| {
                         MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0))
                     })?;
-                    // TemporalSegmentMortarAssembly.
-                    for k in 0..ip.s.len() {
-                        element_info(seg, &cut, [ip.u[k], ip.v[k], ip.w[k]], o.coord_dim, &mut st, &mut bt)
-                            .map_err(fe)?;
-                        let xt = bt.basis[0] * cut[0][0] + bt.basis[1] * cut[1][0];
-                        let wtemp = period.arc_coeff * bt.det_j * ip.s[k];
-                        let uvw = global_to_local(shape, &nodes, [xt, 0.0, 0.0], o.coord_dim);
-                        element_info(def, &nodes, uvw, o.coord_dim, &mut st, &mut bs).map_err(fe)?;
-                        sum_area += wtemp;
-                        let uvw_m = global_to_local(shape_m, &nodes_m, [xt, 0.0, 0.0], o.coord_dim);
-                        element_info(def_m, &nodes_m, uvw_m, o.coord_dim, &mut st, &mut bm).map_err(fe)?;
-                        for j in 0..n {
-                            let jj = b1.inv_perm[el.nodes[j] as usize];
-                            let nrow = node_perm[jj as usize];
-                            if nrow == 0 {
-                                continue;
-                            }
-                            inv_perm[nrow - 1] = jj;
-                            let val = node_coeff * bs.basis[j] * wtemp;
-                            let row = &mut list[nrow - 1];
-                            for i in 0..n {
-                                *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) += bs.basis[i] * val;
-                            }
-                            for i in 0..elm.nodes.len() {
-                                *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
-                                    -sgn0 * o.node_scale * bm.basis[i] * val;
-                            }
-                        }
+                    if let Some(rows) = nitsche.as_deref_mut() {
+                        let seg_nodes = Segment { cut: &cut, nodes: &nodes, nodes_m: &nodes_m, shape, shape_m };
+                        sum_area += nitsche_segment(o, b1, ind, b2, indm, &seg_nodes, period.arc_coeff, rows)?;
+                    } else {
+                        let seg_nodes = Segment { cut: &cut, nodes: &nodes, nodes_m: &nodes_m, shape, shape_m };
+                        let c = SegmentCoeffs { arc_coeff: period.arc_coeff, node_coeff, node_scale: o.node_scale, sgn0 };
+                        let mut asm = SegmentAssembly { node_perm, inv_perm, list: &mut *list, sum_area: &mut sum_area };
+                        temporal_segment_mortar(b1, ind, b2, indm, &seg_nodes, &c, o.coord_dim, &mut asm)?;
                     }
                 }
                 // Label 100: once more, a period on.
@@ -1051,6 +1381,21 @@ fn weak_1d(
 mod tests {
     use super::*;
     use elmer_core::{NullLogger, ParamMap};
+
+    /// The Nitsche projector's rows are the mesh nodes up to the largest
+    /// one listed, empty in between, each its own `InvPerm`.
+    #[test]
+    fn nitsche_projector_rows_by_mesh_node() {
+        let mut list: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+        list.entry(3).or_default().extend([(1, 0.5), (3, -0.5)]);
+        list.entry(1).or_default().insert(1, 2.0);
+        let p = nitsche_projector(list);
+        assert!(p.nitsche);
+        assert_eq!(p.rows, vec![0, 0, 1, 1, 3]);
+        assert_eq!(p.cols, vec![1, 1, 3]);
+        assert_eq!(p.values, vec![2.0, 0.5, -0.5]);
+        assert_eq!(p.inv_perm, vec![0, 1, 2, 3]);
+    }
 
     fn arc(deg0: f64, deg1: f64, r: f64) -> InterfaceMesh {
         let pts = (0..=8)
