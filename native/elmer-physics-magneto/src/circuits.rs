@@ -1496,8 +1496,9 @@ fn add_component_equations_and_couplings(
         for &e in comp.elem_idx.clone().iter().rev() {
             add_component_element_contributions(ctx, e, &mut comp, &c.variables, nm, perm, omega, cm)?;
         }
-        if !comp.bc_elem_idx.is_empty() {
-            return Err(unsupported("coil components on boundary elements (Master BCs)"));
+        // The `Master BCs` elements, also backwards (:1723-1727).
+        for &e in comp.bc_elem_idx.clone().iter().rev() {
+            add_component_element_contributions(ctx, e, &mut comp, &c.variables, nm, perm, omega, cm)?;
         }
         c.components[k] = comp;
     }
@@ -1571,7 +1572,8 @@ fn local_solution(ctx: &SolverCtx<'_>, name: &str, e: ElemId) -> Vec<f64> {
 }
 
 /// `AddComponentElementContributions` (CircuitsAndDynamics.F90:1756) of a
-/// bulk element.
+/// bulk element, or of a boundary element of a component's `Master BCs`
+/// (3D massive coils with a `Layer Electric Conductivity` only).
 #[allow(clippy::too_many_arguments)]
 fn add_component_element_contributions(
     ctx: &SolverCtx<'_>,
@@ -1603,12 +1605,22 @@ fn add_component_element_contributions(
         if ps.contains(&0) {
             return Err(unsupported("a coil dof outside the FEM solver (Perm = 0)"));
         }
+        let boundary = (e.0 as usize) >= ctx.mesh.n_bulk();
+        if boundary && coil_type != "massive" {
+            return Err(unsupported(format!("a {coil_type} coil on boundary elements (Master BCs)")));
+        }
         return match coil_type.as_str() {
             "massive" => {
                 if !has_support(ctx, e)? {
                     return Ok(());
                 }
-                let tcoef = cmplx_conductivity_3d(ctx, e, &coil_type)?;
+                // A boundary element has no body (`GetMaterial` finds
+                // none): its conductivity is zero.
+                let tcoef = if boundary {
+                    vec![Complex64::new(0.0, 0.0); ctx.mesh.element(e).nodes.len()]
+                } else {
+                    cmplx_conductivity_3d(ctx, e, &coil_type)?
+                };
                 add_massive_3d(ctx, e, &tcoef, comp, vvar, &ps, omega, cm)
             }
             "foil winding" => {
@@ -1809,7 +1821,10 @@ fn cmplx_conductivity_3d(ctx: &SolverCtx<'_>, e: ElemId, coil_type: &str) -> Res
 /// `GaussPoints(Element)` and the Whitney basis `W_j` of the element's
 /// edges, `Vi (sigma gradv, gradv)`, `(sigma i omega a, gradv)` and
 /// `Vi (sigma gradv, a')` (the last two times the voltage factor where
-/// Elmer has it).
+/// Elmer has it). On a boundary element with a `Layer Electric
+/// Conductivity` (`SkinBc`) the conductivity is the layer's `1/Z_s =
+/// cond delta / (1+i)`, `delta = sqrt(2 / (cond omega mu))`: `Vi/Z (grad
+/// v0, grad v0)`, `(i omega a / Z, grad v')` and `Vi/Z (grad v, a')`.
 #[allow(clippy::too_many_arguments)]
 fn add_massive_3d(
     ctx: &SolverCtx<'_>,
@@ -1828,6 +1843,19 @@ fn add_massive_3d(
     if material.is_some_and(|m| m.get("london lambda").is_some()) {
         return Err(unsupported("London Lambda in a massive coil"));
     }
+    // SkinCond = GetConstReal(BC, 'Layer Electric Conductivity', SkinBc),
+    // SkinMu = GetConstReal(BC, 'Layer Relative Permeability') (0 when
+    // absent).
+    let skin = match ctx.bc_params(e).filter(|_| (e.0 as usize) >= ctx.mesh.n_bulk()) {
+        Some(bc) => match ctx.creal(bc, "layer electric conductivity")? {
+            Some(c) => Some((c, ctx.creal(bc, "layer relative permeability")?.unwrap_or(0.0))),
+            None => None,
+        },
+        None => None,
+    };
+    if (e.0 as usize) >= ctx.mesh.n_bulk() && skin.is_none() {
+        return Err(unsupported("a massive coil on boundary elements without a Layer Electric Conductivity"));
+    }
     let wid = crate::wsolve::w_potential_var(ctx).ok_or_else(|| unsupported("a 3D massive coil without a W Potential or W field"))?;
     let wbase = crate::wsolve::local_field_of(ctx, wid, e)?;
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
@@ -1837,6 +1865,7 @@ fn add_massive_3d(
     let im = Complex64::new(0.0, 1.0);
     let zero = Complex64::new(0.0, 0.0);
     let local_p = zero;
+    let mu_vacuum = 4.0 * std::f64::consts::PI * 1.0e-7;
     for t in 0..rule.len() {
         let pt = crate::local::eval_point(el.etype.0, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], &mut status)?;
         if pt.w.len() + nn != ps.len() {
@@ -1853,6 +1882,34 @@ fn add_massive_3d(
         let local_c = csum(t11, b);
         let sdet = rule.s[t] * pt.det_j;
         let gg = gradv[0] * gradv[0] + gradv[1] * gradv[1] + gradv[2] * gradv[2];
+        if let Some((sc, smu)) = skin {
+            // cond = SUM(Basis*SkinCond), mu = muVacuum*SUM(Basis*SkinMu).
+            let mut cond = 0.0;
+            let mut mus = 0.0;
+            for &bk in b {
+                cond += bk * sc;
+                mus += bk * smu;
+            }
+            let mu = mu_vacuum * mus;
+            let delta = (2.0 / (cond * omega * mu)).sqrt();
+            let inv_zs = cdiv(Complex64::new(cond * delta, 0.0), Complex64::new(1.0, 1.0));
+            // Vi/Z (grad v0, grad v0).
+            let cv = sdet * inv_zs * gg * comp.voltage_factor;
+            cm.add_cmplx(vvar, vvar, cv.re, cv.im)?;
+            comp.conductance += (cv * local_c).norm();
+            for (j, wj) in pt.w.iter().enumerate() {
+                let col = 2 * ps[nn + j] - 1;
+                // (1/Z i omega a, grad v').
+                let wg = wj[0] * gradv[0] + wj[1] * gradv[1] + wj[2] * gradv[2];
+                let cv = sdet * inv_zs * im * omega * wg;
+                cm.add_cmplx(vvar, col, cv.re, cv.im)?;
+                // 1/Z (grad v, a').
+                let gw = gradv[0] * wj[0] + gradv[1] * wj[1] + gradv[2] * wj[2];
+                let cv = sdet * inv_zs * gw * comp.voltage_factor;
+                cm.add_cmplx(col, vvar, cv.re, cv.im)?;
+            }
+            continue;
+        }
         let cv = Complex64::new(sdet * gg * comp.voltage_factor, 0.0);
         let v = cv * local_c + im * omega * cv * local_p;
         cm.add_cmplx(vvar, vvar, v.re, v.im)?;
