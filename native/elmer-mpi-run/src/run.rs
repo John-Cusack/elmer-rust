@@ -721,7 +721,9 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 /// leaves the others waiting, and the binary's `mpirun` then needs a kill.
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
-    let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
+    // ElmerSolver_mpi runs in its working directory wherever the `.sif` is
+    // (`sif/case.sif`): the case directory is the empty path.
+    let loaded = SifFrontend { mesh: no_mesh }.load_in(sif, Path::new("")).map_err(SolverError::Unsupported)?;
     if loaded.model.simulation.logical("single mesh") == Some(true) {
         return run_single_mesh(loaded, &*ex, log);
     }
