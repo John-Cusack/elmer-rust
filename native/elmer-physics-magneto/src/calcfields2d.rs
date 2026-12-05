@@ -20,10 +20,16 @@
 //! `Separate Magnetic Energy` gives the electric and magnetic field
 //! energies and the magnetic coenergy (CalcFields.F90:2746-2756).
 //!
+//! A transient Piola target (first-order time derivative) has `E = -dA/dt
+//! - grad V`, the time derivative from the previous time level's
+//! solution (CalcFields.F90:1151-1156, 1592-1600, 1663-1666), and its thin
+//! lines give `res: thin line power` (CalcFields.F90:2958-3070).
+//!
 //! Refused rather than skipped: the other `Calculate *` fields (field
 //! strength, JxB, Maxwell stress, losses, winding voltage, permeability,
 //! nodal forces and heating, flux linkage), coils and circuits, velocities,
-//! tensor conductivities, transient and eigen targets, `Vtu Style`, the
+//! tensor conductivities, transient targets other than the Piola one, eigen
+//! targets, `Vtu Style`, the
 //! elemental modes, DG averaging, a constant mass matrix and parallel runs.
 //! The integral results (`res:` energies, powers) are only logged; a
 //! SaveScalars that would save them is refused in `elmer-run`.
@@ -458,6 +464,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     if logical(&psp, "eigen analysis") == Some(true) || psp.get("matrix multiplier name").is_some() {
         return Err(unsupported("an eigen or topology-optimisation target"));
     }
+    // Transient: the Piola target only (its WhitneyAVSolver refuses all but
+    // the first-order time derivative, `pSolver % TimeOrder == 1`).
+    if transient && !(t.hcurl && crate::piola::is_piola(&psp)) {
+        return Err(unsupported("a transient run"));
+    }
     let axi = match ctx.simulation_params().string("coordinate system").map(elmer_core::normalize_key) {
         None => false,
         Some(s) if s == "cartesian" || s == "cartesian 2d" || s == "cartesian 3d" => false,
@@ -531,7 +542,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let mfd = field("magnetic flux density", fdim * vdofs);
     let mfs = field("magnetic field strength", fdim * vdofs);
     let vp = field("magnetic vector potential", 3 * vdofs);
-    let ef = if real {
+    // `Electric Field` is exported for a transient or harmonic target
+    // (CalcFields.F90:356, 849).
+    let ef = if real && !transient {
         Field { nodal: None, elem: None, m: 3 }
     } else {
         field("electric field", 3 * vdofs)
@@ -663,6 +676,12 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
     let mut omega = 0.0;
     let mut status = MetricStatus::default();
+    // `dt` of a transient run, for `PSOL = (SOL - SOL(Tstep=-1)) / dt`.
+    let dt = if transient {
+        Some(ctx.scalar("timestep size").ok_or_else(|| SolverError::fatal(CALLER, "a transient run without a timestep size"))?)
+    } else {
+        None
+    };
     for &e in &elems {
         let el = ctx.mesh.element(e);
         let etype = el.etype;
@@ -792,7 +811,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         let (ips, np) = match &edge {
             None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
             Some(EdgeTarget::Whitney(case, lay)) => edge_points(ctx, pvar, vdofs, case, lay, e, omega, &mut status)?,
-            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree)?,
+            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, dt)?,
         };
         for (j, ip) in ips.iter().enumerate() {
             let (s, basis, b, ev, vp_ip) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp);
@@ -1180,6 +1199,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if calc {
             return Err(unsupported("component forces from the elemental 'Nodal Force E' (ReduceElementalVar)"));
         }
+    }
+    if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin line crossection area").is_some()) {
+        thin_line_power(ctx, pvar, &edge, vdofs)?;
     }
     if norm_index > 0 {
         ctx.info(CALLER, &format!("Reverting norm to: {save_norm}"), 4);
@@ -1651,8 +1673,10 @@ fn p_tetra_4() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
 /// `ElementInfo(..., EdgeBasis, RotBasis, USolver=pSolver)` through
 /// [`crate::piola::edge_info`], `B = MATMUL(SOL(np+1:nd), RotWBasis)`,
 /// `E = -grad V` (zero without the nodal V). The target's DOFs are its
-/// framework layout's.
-fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degree: u8) -> Result<(Vec<Ip>, usize), SolverError> {
+/// framework layout's. Transient (`dt`): `E = -MATMUL(PSOL(np+1:nd),
+/// WBasis) - MATMUL(SOL(1:np), dBasisdx)` with `PSOL = (SOL - SOL(Tstep=-1))
+/// / dt` (CalcFields.F90:1151-1156, 1592-1600, 1663-1666).
+fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degree: u8, dt: Option<f64>) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = ctx.mesh.element(e);
     let rule = match el.etype.0 {
         c if c / 100 == 8 => p_brick_27()?,
@@ -1671,6 +1695,7 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
     }
     let pv = ctx.sim.vars.by_id(pvar);
     let sol: Vec<f64> = slots.iter().map(|&s| pv.values[s as usize]).collect();
+    let psol = time_derivative(pv, &slots, &sol, dt)?;
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
     let mv = |x: &[f64], m: &[[f64; 3]]| {
@@ -1698,7 +1723,14 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
         b[0] = mv(&sol[np..], &ev.curl);
         vp[0] = mv(&sol[np..], &ev.edge);
         let mut ef = [[0.0f64; 3]; 2];
-        if np > 0 {
+        if let Some(psol) = &psol {
+            let a = mv(&psol[np..], &ev.edge);
+            let g = mv(&sol[..np], &dbasis[..np]);
+            for c in 0..3 {
+                ef[0][c] = -a[c];
+                ef[0][c] -= g[c];
+            }
+        } else if np > 0 {
             let g = mv(&sol[..np], &dbasis[..np]);
             for c in 0..3 {
                 ef[0][c] = -g[c];
@@ -1708,6 +1740,113 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
         out.push(Ip { s, basis, db, b, e: ef, vp });
     }
     Ok((out, np))
+}
+
+/// `GetLocalSolution(PSOL, Tstep=-1)` and `PSOL = (SOL - PSOL) / dt` of a
+/// transient target at its DOFs `slots` (`None` when steady).
+fn time_derivative(pv: &elmer_solver::Variable, slots: &[u32], sol: &[f64], dt: Option<f64>) -> Result<Option<Vec<f64>>, SolverError> {
+    let Some(dt) = dt else { return Ok(None) };
+    let prev = pv
+        .prev_values
+        .first()
+        .ok_or_else(|| SolverError::fatal(CALLER, "the potential has no previous time level"))?;
+    Ok(Some(slots.iter().zip(sol).map(|(&k, x)| (x - prev[k as usize]) / dt).collect()))
+}
+
+/// The thin lines' Joule power (CalcFields.F90:2958-3070) of a real Piola
+/// target: over each boundary element of a BC with `Thin Line Crossection
+/// Area`, its mesh edge (`GetBoundaryEdgeIndex`, the DOFs of its nodes and
+/// edge: the boundary element's own slots in the target's layout), at
+/// `GaussPoints(Element, EdgeBasis=.TRUE., PReferenceElement=.TRUE.)`
+/// (GaussPoints1D(2)), `Area * C * SUM(E**2) * s`. The total goes to `res:
+/// thin line power`.
+///
+/// `E = -MATMUL(PSOL(np+1:nd), WBasis) - MATMUL(SOL(1:np), dBasisdx)` takes
+/// `nd = GetElementNOFDOFs(Element)` and `np = n*MAXVAL(Solver %
+/// Def_Dofs(2,:,1))` of this solver, not of `pSolver`: its nodal DOFs only,
+/// so `nd = np = 2`, the `dA/dt` part is empty and `E = -grad V`, transient
+/// or not.
+fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Option<EdgeTarget>, vdofs: usize) -> Result<(), SolverError> {
+    if !matches!(edge, Some(EdgeTarget::Piola(1))) || vdofs != 1 {
+        return Err(unsupported("thin lines of a target other than the real first-order Piola one"));
+    }
+    // This solver's `Def_Dofs`: nodal only (`n:1`).
+    if ctx.solver_dofs().is_some() {
+        return Err(unsupported("thin lines with a CalcFields 'Element' definition"));
+    }
+    let target = ctx.sim.slots.iter().position(|s| s.variable == Some(pvar));
+    let fatal = |m: String| SolverError::fatal(CALLER, m);
+    let ip = elmer_fe::quadrature::gauss_points_1d(2).map_err(|e| fatal(e.to_string()))?;
+    let mut total = 0.0;
+    let mut slots = Vec::new();
+    let nb = ctx.mesh.n_bulk();
+    for i in nb..nb + ctx.mesh.n_boundary() {
+        let b = ElemId(i as u32);
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        if bc.get("thin line crossection area").is_none() {
+            continue;
+        }
+        ctx.info(CALLER, "Found a Thin Line Element", 10);
+        // `ThinLineCrossect(n)` is allocated with the last bulk element's
+        // node count and filled from the boundary element's nodes, while
+        // `Basis` follows the mesh edge's: constants only.
+        let constant = |k: &str| -> Result<Option<f64>, SolverError> {
+            match bc.get(k) {
+                None => Ok(None),
+                Some(_) => match crate::material::const_real(bc, k) {
+                    Ok(Some(v)) => Ok(Some(v)),
+                    _ => Err(unsupported(format!("a '{k}' that is not a constant"))),
+                },
+            }
+        };
+        let area = constant("thin line crossection area")?.unwrap_or(0.0);
+        let Some(cond) = constant("thin line conductivity")? else {
+            return Err(SolverError::fatal("CalcFields", "Thin Line Conductivity not found!"));
+        };
+        let el = ctx.mesh.element(b);
+        match el.etype.0 / 100 {
+            2 => {}
+            _ => continue,
+        }
+        if el.etype.0 != 202 {
+            return Err(unsupported(format!("a thin line of element type {}", el.etype.0)));
+        }
+        let nodes = [el.nodes[0], el.nodes[1]];
+        let Some(d) = target.and_then(|ix| ctx.sim.slot_dofs(ix)) else {
+            return Err(fatal("the Piola potential has no DOF layout".into()));
+        };
+        d.element_slots(b, &mut slots);
+        // ActiveBoundaryElement(Edge). `GetVectorLocalSolution(SOL,
+        // uElement=Edge, uSolver=pSolver)`: the nodal V first.
+        if slots.contains(&NO_DOF) {
+            continue;
+        }
+        if slots.len() != 3 {
+            return Err(unsupported("thin lines of a target without the nodal scalar potential"));
+        }
+        let pv = ctx.sim.vars.by_id(pvar);
+        let sol: Vec<f64> = slots.iter().map(|&s| pv.values[s as usize]).collect();
+        let xyz = [ctx.mesh.coord(nodes[0]), ctx.mesh.coord(nodes[1])];
+        let reverse = ctx.node_gid(nodes[1]) < ctx.node_gid(nodes[0]);
+        for j in 0..ip.len() {
+            let ev = elmer_fe_hp::edge::line_edge_element_info(&xyz, ip.u[j], reverse).map_err(fatal)?;
+            let c_ip = ev.basis[0] * cond + ev.basis[1] * cond;
+            let a_ip = ev.basis[0] * area + ev.basis[1] * area;
+            let s = ev.det * ip.s[j];
+            let mut e = [0.0f64; 3];
+            for (c, ec) in e.iter_mut().enumerate() {
+                // The (empty) da/dt part, then the grad V part.
+                *ec = -0.0;
+                *ec -= sol[0] * ev.dbasis[0][c] + sol[1] * ev.dbasis[1][c];
+            }
+            total += a_ip * c_ip * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) * s;
+        }
+    }
+    // WRITE(Message,*): list-directed.
+    let msg = format!(" Total thin line power (the Joule effect): {}", elmer_solver::elmer_saveio::fortran::list_real(total));
+    ctx.info(CALLER, msg.trim_end(), 4);
+    elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: thin line power", total);
+    Ok(())
 }
 
 /// CalcFields.F90:2279-2400 (`LayerBC`, 2D time-harmonic): the Joule power
