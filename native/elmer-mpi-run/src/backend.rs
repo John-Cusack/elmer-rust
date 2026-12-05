@@ -14,7 +14,11 @@ use elmer_core::{
     normalize_key, CsrMatrix, ElemId, IterativeSolver, LinalgError, LinearOperator, LocalSystem, MeshView, ParamMap,
     Params, Preconditioner, SolveStats, SolveStatus, Value,
 };
-use elmer_dist::{dist_solve_kept, rhs_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange};
+use elmer_dist::{
+    dist_solve_kept, rhs_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
+    KeptPrecond,
+};
+use elmer_krylov::Huti;
 use elmer_itermethods::IterMethodsConfig;
 use elmer_sparse::Ilu;
 use elmer_solver::{AssemblyBackend, ElmerAssembly, LinearSolverRegistry, Perm, SolverError};
@@ -358,6 +362,29 @@ impl IterativeSolver<f64> for DistIterative {
         // dofs, as the serial product, `BlockEnv::ndeg`).
         let mut opts = self.opts.clone();
         opts.ndeg = ctx.dofs_of(&self.a);
+        // SolveCore.F90:1644-1647: with nothing shared, IterSolver runs on
+        // each rank's own system.
+        if ctx.nothing_shared(&self.a) {
+            let mut kept = ctx.take_kept(&self.a);
+            let r = unshared_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, self.itermethod.as_ref(), &mut kept, self.reuse);
+            ctx.put_kept(&self.a, kept);
+            let (stats, diag) = r?;
+            self.diag = diag;
+            // IterSolve.F90:1652-1659 on whichever rank did not converge:
+            // its Fatal ends the run on every rank.
+            let failed = self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged);
+            let mut any = [if failed { 1.0 } else { 0.0 }];
+            ctx.ex.max_f64(&mut any);
+            if any[0] != 0.0 {
+                let detail = if failed {
+                    format!("failed convergence tolerances after {} iterations", stats.iterations)
+                } else {
+                    "failed convergence tolerances on another rank".to_string()
+                };
+                return Err(LinalgError::Breakdown { method: "IterSolve", detail });
+            }
+            return Ok(stats);
+        }
         let stats = match &self.itermethod {
             None => {
                 let mut kept = ctx.take_kept(&self.a);
@@ -423,29 +450,7 @@ pub(crate) fn itermethod_solve(
     let mut a = a.clone();
     let mut b = b.to_vec();
     let (d, rhs_scaling) = if opts.scaling {
-        let d = summed_diagonal_scaling(ex, layout, &a);
-        for i in 0..n {
-            for k in a.row_ptr[i]..a.row_ptr[i + 1] {
-                a.values[k] *= d[i] * d[a.col_idx[k] as usize];
-            }
-        }
-        for (bi, di) in b.iter_mut().zip(&d) {
-            *bi *= di;
-        }
-        let summed = layout.sum_to_owned(ex, &b);
-        let mut s = [summed.iter().map(|v| v * v).sum::<f64>()];
-        ex.sum_f64(&mut s);
-        let bnorm = s[0].sqrt();
-        let rhs_scaling = if bnorm < f64::MIN_POSITIVE.sqrt() {
-            1.0
-        } else {
-            b.iter_mut().for_each(|bi| *bi /= bnorm);
-            bnorm
-        };
-        for (xi, di) in x.iter_mut().zip(&d) {
-            *xi /= di * rhs_scaling;
-        }
-        (d, rhs_scaling)
+        scale_system(ex, layout, &mut a, &mut b, x)
     } else {
         (vec![1.0; n], 1.0)
     };
@@ -470,6 +475,142 @@ pub(crate) fn itermethod_solve(
     Ok(stats)
 }
 
+/// `ScaleLinearSystem` (MatrixScaling.F90:84-350) of a rank's piece:
+/// `A <- D A D` with the summed diagonal, `b <- D b / |D b|` with the norm
+/// of the summed owned rhs over all ranks, `x <- x / (D |D b|)`. Returns
+/// `D` per local dof and the rhs scaling. Collective.
+fn scale_system(ex: &dyn Exchange, layout: &DofLayout, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]) -> (Vec<f64>, f64) {
+    let d = summed_diagonal_scaling(ex, layout, a);
+    for i in 0..a.nrows {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            a.values[k] *= d[i] * d[a.col_idx[k] as usize];
+        }
+    }
+    for (bi, di) in b.iter_mut().zip(&d) {
+        *bi *= di;
+    }
+    let summed = layout.sum_to_owned(ex, b);
+    let mut s = [summed.iter().map(|v| v * v).sum::<f64>()];
+    ex.sum_f64(&mut s);
+    let bnorm = s[0].sqrt();
+    let rhs_scaling = if bnorm < f64::MIN_POSITIVE.sqrt() {
+        1.0
+    } else {
+        b.iter_mut().for_each(|bi| *bi /= bnorm);
+        bnorm
+    };
+    for (xi, di) in x.iter_mut().zip(&d) {
+        *xi /= di * rhs_scaling;
+    }
+    (d, rhs_scaling)
+}
+
+/// One rank on its own: `IterSolver`'s communicator when nothing is
+/// shared (the serial branch of SolveCore.F90:1644-1660), its inner
+/// products and norms this rank's alone. It keeps the rank's number, so
+/// that only rank 0 prints residuals, as in the distributed solve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RankAlone(pub usize);
+
+impl elmer_core::Communicator for RankAlone {
+    fn rank(&self) -> usize {
+        self.0
+    }
+    fn size(&self) -> usize {
+        1
+    }
+    fn sum_f64(&self, _buf: &mut [f64]) {}
+    fn max_f64(&self, _buf: &mut [f64]) {}
+    fn barrier(&self) {}
+}
+
+/// `CRS_MatrixVectorProd` of a rank's own matrix (the serial IterSolver's
+/// product, with the matrix's `ndeg`).
+struct LocalMatvec<'a> {
+    a: &'a CsrMatrix<f64>,
+    ndeg: usize,
+}
+
+impl LinearOperator<f64> for LocalMatvec<'_> {
+    fn nrows(&self) -> usize {
+        self.a.nrows
+    }
+    fn ncols(&self) -> usize {
+        self.a.ncols
+    }
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        elmer_solver::crs_matrix_vector_multiply(self.a, self.ndeg, x, y);
+    }
+}
+
+/// `SolveLinearSystem` of a matrix with `NothingShared` (no rank has a
+/// row on the partition interface). The zero-rhs check and
+/// `ScaleLinearSystem` still reduce over the ranks (`Solver % Parallel`,
+/// SolveCore.F90:1507-1511, MatrixScaling.F90:336-344), so each rank's
+/// rhs is normalised by the norm of the whole system; then
+/// SolveCore.F90:1644-1660 calls the serial `IterSolver` instead of
+/// `ParallelIter`: the method, its preconditioner and its norms run on
+/// the rank's own system, each rank to its own convergence. Returns the
+/// rank's statistics and the scaling for the round trip. Collective
+/// before and after the method, not inside it.
+#[allow(clippy::too_many_arguments)]
+fn unshared_solve(
+    ex: &dyn Exchange,
+    layout: &DofLayout,
+    a: &CsrMatrix<f64>,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &DistSolveOptions,
+    cfg: Option<&IterMethodsConfig>,
+    kept: &mut KeptPrecond,
+    reuse: bool,
+) -> Result<(SolveStats, Option<elmer_dist::solve::Scaling>), LinalgError> {
+    let n = layout.n_local();
+    let dims = if b.len() != n || x.len() != n || a.nrows != n {
+        Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)))
+    } else {
+        Ok(())
+    };
+    agreed(ex, dims)?;
+    let mut bb = [b.iter().map(|v| v * v).sum::<f64>()];
+    ex.sum_f64(&mut bb);
+    if bb[0].sqrt() <= f64::MIN_POSITIVE {
+        x.fill(0.0);
+        return Ok((SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged }, None));
+    }
+    let mut a = a.clone();
+    let mut b = b.to_vec();
+    let (d, rhs_scaling) = if opts.scaling {
+        scale_system(ex, layout, &mut a, &mut b, x)
+    } else {
+        (vec![1.0; n], 1.0)
+    };
+    let local = (|| {
+        if !(reuse && kept.is_some()) {
+            let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
+                DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
+                DistPrecond::Diagonal => Box::new(Ilu::diagonal(&a)),
+                DistPrecond::Ilu(k) => Box::new(Ilu::ilu_n(&a, *k)?),
+                DistPrecond::Ilut(tol) => Box::new(Ilu::ilut(&a, *tol)?),
+            };
+            *kept = Some(prec);
+        }
+        let prec = kept.as_deref().expect("set above");
+        let op = LocalMatvec { a: &a, ndeg: opts.ndeg };
+        let comm = RankAlone(ex.rank());
+        match cfg {
+            None => Huti::<f64>::new(opts.huti.clone()).solve(&op, prec, &b, x, &comm),
+            Some(cfg) => cfg.build_real(&a)?.solve(&op, prec, &b, x, &comm),
+        }
+    })();
+    let stats = agreed(ex, local)?;
+    for (xi, di) in x.iter_mut().zip(&d) {
+        // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
+        *xi = *xi * di * rhs_scaling;
+    }
+    Ok((stats, opts.scaling.then_some((d, rhs_scaling))))
+}
+
 /// A rank-local factorisation result that every rank agrees on.
 fn agreed<T>(ex: &dyn Exchange, local: Result<T, LinalgError>) -> Result<T, LinalgError> {
     let mut flag = [if local.is_err() { 1.0 } else { 0.0 }];
@@ -484,6 +625,7 @@ fn agreed<T>(ex: &dyn Exchange, local: Result<T, LinalgError>) -> Result<T, Lina
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elmer_core::Communicator;
 
     #[test]
     fn prepare_slot_moves_scaling() {
@@ -498,5 +640,104 @@ mod tests {
         q.insert("Linear System Scaling", Value::Logical(false));
         prepare_slot(&mut q);
         assert!(!scaling_of(&q));
+    }
+
+    /// Rank `r`'s own system: a banded matrix of `n = 12 + 7 r` rows whose
+    /// coupling grows with the rank, so the ranks need different numbers
+    /// of iterations.
+    fn rank_system(r: usize) -> (CsrMatrix<f64>, Vec<f64>) {
+        let n = 12 + 7 * r;
+        let c = -1.0 - 0.4 * r as f64;
+        let mut t = Vec::new();
+        for i in 0..n {
+            t.push((i, i as u32, 4.0 + 0.1 * i as f64));
+            if i > 0 {
+                t.push((i, i as u32 - 1, c));
+            }
+            if i + 1 < n {
+                t.push((i, i as u32 + 1, c * 0.9));
+            }
+            // Fill that ILU(0) drops, so the methods need some rounds.
+            if i >= 3 {
+                t.push((i, i as u32 - 3, 0.5 * c));
+            }
+            if i + 3 < n {
+                t.push((i, i as u32 + 3, 0.7 * c));
+            }
+        }
+        let b = (0..n).map(|i| 1.0 + ((i * (r + 3)) % 5) as f64).collect();
+        (elmer_sparse::from_triplets(n, n, t), b)
+    }
+
+    fn params(method: &str) -> ParamMap {
+        let mut p = ParamMap::new();
+        p.insert("Linear System Iterative Method", Value::Str(method.into()));
+        p.insert("Linear System Preconditioning", Value::Str("ILU0".into()));
+        p.insert("Linear System Convergence Tolerance", Value::Real { rows: 1, cols: 1, data: vec![1e-12] });
+        p.insert("Linear System Max Iterations", Value::Integer(vec![200]));
+        p.insert("Linear System Residual Output", Value::Integer(vec![0]));
+        p
+    }
+
+    /// With no dof shared, each rank runs the serial IterSolver on its own
+    /// system after ScaleLinearSystem normalised the rhs by the norm over
+    /// all ranks: bit for bit the serial method on that scaled system, each
+    /// rank to its own convergence (SolveCore.F90:1644-1660).
+    #[test]
+    fn unshared_solve_is_the_serial_method_on_each_rank() {
+        // The rhs norm ScaleLinearSystem reduces over both ranks.
+        let scaled: Vec<_> = (0..2)
+            .map(|r| {
+                let (mut a, mut b) = rank_system(r);
+                let d: Vec<f64> = (0..a.nrows).map(|i| 1.0 / a.values[a.diag.as_ref().unwrap()[i]].abs().sqrt()).collect();
+                for i in 0..a.nrows {
+                    for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                        a.values[k] *= d[i] * d[a.col_idx[k] as usize];
+                    }
+                }
+                b.iter_mut().zip(&d).for_each(|(bi, di)| *bi *= di);
+                (a, b, d)
+            })
+            .collect();
+        let bnorm = (scaled[0].1.iter().map(|v| v * v).sum::<f64>() + scaled[1].1.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        for method in ["bicgstab", "bicgstabl"] {
+            let p = params(method);
+            let opts = dist_options(&p).unwrap();
+            let cfg = ITERMETHODS.contains(&method).then(|| IterMethodsConfig::from_params(&p).unwrap());
+            // Serial reference per rank.
+            let want: Vec<(Vec<f64>, usize)> = scaled
+                .iter()
+                .map(|(a, b, d)| {
+                    let b: Vec<f64> = b.iter().map(|v| v / bnorm).collect();
+                    let mut x = vec![0.0; a.nrows];
+                    let m = Ilu::ilu_n(a, 0).unwrap();
+                    let op = LocalMatvec { a, ndeg: 0 };
+                    let stats = match &cfg {
+                        None => Huti::<f64>::new(opts.huti.clone()).solve(&op, &m, &b, &mut x, &elmer_core::SerialComm),
+                        Some(c) => c.build_real(a).unwrap().solve(&op, &m, &b, &mut x, &elmer_core::SerialComm),
+                    }
+                    .unwrap();
+                    let x = x.iter().zip(d).map(|(xi, di)| xi * di * bnorm).collect();
+                    (x, stats.iterations)
+                })
+                .collect();
+            assert_ne!(want[0].1, want[1].1, "{method}: the ranks should need different iteration counts");
+            let got = elmer_dist::ThreadComm::run(2, |c| {
+                let r = c.rank();
+                let (a, b) = rank_system(r);
+                let n = a.nrows;
+                let first = if r == 0 { 0 } else { 12 };
+                let layout = DofLayout::new(c, (first..first + n as u64).collect(), vec![r; n]).unwrap();
+                let mut x = vec![0.0; n];
+                let mut kept = None;
+                let (stats, diag) = unshared_solve(c, &layout, &a, &b, &mut x, &opts, cfg.as_ref(), &mut kept, false).unwrap();
+                assert!(diag.is_some_and(|(_, s)| s == bnorm));
+                (x, stats.iterations)
+            });
+            for r in 0..2 {
+                assert_eq!(got[r].1, want[r].1, "{method}: rank {r} iterations");
+                assert_eq!(got[r].0, want[r].0, "{method}: rank {r} solution");
+            }
+        }
     }
 }

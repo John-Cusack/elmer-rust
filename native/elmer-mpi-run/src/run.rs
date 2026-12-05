@@ -638,7 +638,8 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::case::legacy_solvers(&mut model, coords);
     elmer_run::case::radiation_factor_mesh(&mut model, &loaded.mesh_dir);
     elmer_run::install_fe(coords.dim)?;
-    let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec());
+    let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
+    let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
     let comm: &dyn Communicator = &*ctx.ex;
     let any_p = model.solvers.iter().any(|p| !runs_never(p) && p_solver(p).is_some());
     let mut p_edges = std::collections::HashMap::new();
