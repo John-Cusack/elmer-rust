@@ -145,9 +145,6 @@ impl Jfix {
                 return Err(MagnetoError::unsupported(format!("Fix Input Current Density with '{k}'")));
             }
         }
-        if ns.get("precomputed fixing term").is_some_and(|v| *v != Value::Logical(false)) {
-            return Err(MagnetoError::unsupported("Precomputed Fixing Term"));
-        }
         let mesh = &case.mesh;
         let mut is_active = vec![false; mesh.bulk.len()];
         for &e in active {
@@ -351,6 +348,30 @@ impl Jfix {
                 }
             }
         }
+    }
+
+    /// `JFixRhs = JfixRhs + Var % Values` of `g fix` (`Precomputed Fixing
+    /// Term`, WhitneyAVSolver.F90:1027-1031), whose `perm` (node to slot)
+    /// Elmer takes to be that of `Jfix`: both number the nodes of the same
+    /// elements with `OptimizeBandwidth`. The values are added node by node,
+    /// which is that sum when the two agree; `g fix` on other nodes is
+    /// refused.
+    pub(crate) fn add_precomputed(&mut self, perm: &[u32], values: &[f64]) -> Result<(), MagnetoError> {
+        let nodes = self.surface_perm.len();
+        let beyond = |p: &[u32]| p.get(nodes..).is_some_and(|r| r.iter().any(|&k| k != NO_DOF));
+        if perm.len() < nodes || beyond(perm) || beyond(&self.perm) {
+            return Err(MagnetoError::unsupported("a 'g fix' with another Perm than Jfix"));
+        }
+        for (&k, &f) in self.perm[..nodes].iter().zip(perm) {
+            if (k == NO_DOF) != (f == NO_DOF) {
+                return Err(MagnetoError::unsupported("a 'g fix' on other nodes than Jfix"));
+            }
+            if k != NO_DOF {
+                let v = values.get(f as usize).ok_or_else(|| MagnetoError::Input("g fix shorter than its Perm".into()))?;
+                self.rhs[k as usize] += v;
+            }
+        }
+        Ok(())
     }
 
     /// Phase 2: `JfixBCs`, the Dirichlet conditions and the solve.
