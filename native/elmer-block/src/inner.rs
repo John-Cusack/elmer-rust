@@ -23,9 +23,9 @@ pub struct InnerStats {
 }
 
 /// Solves `A x = b` for one diagonal block. `params` is the solver section
-/// as seen under the block's namespaces; `x` holds the initial guess. The
-/// matrix of a block does not change during one [`crate::block_solve`], so
-/// an implementation may keep factorizations and preconditioners per block.
+/// as seen under the block's namespaces; `x` holds the initial guess. An
+/// implementation may keep factorizations and preconditioners per block
+/// where `Linear System Refactorize` in `params` lets it.
 pub trait InnerSolver: Send {
     fn solve(
         &mut self,
@@ -35,16 +35,33 @@ pub trait InnerSolver: Send {
         b: &[f64],
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError>;
+
+    /// [`solve`](Self::solve) on the block's own matrix, which the solve
+    /// may change in place as `SolveLinearSystem` does ([`crate::LiveBlocks`]).
+    /// The default leaves it as it is.
+    fn solve_live(
+        &mut self,
+        block: usize,
+        params: &ParamMap,
+        a: &mut CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<InnerStats, BlockError> {
+        self.solve(block, params, a, b, x)
+    }
 }
 
 /// The serial `SolveLinearSystem` path for a block: `Linear System Skip
 /// Scaling` / `Linear System Scaling` (default on) around the solve, the zero
 /// right-hand side shortcut, `Linear System Solver = Iterative` with the
 /// IterSolve methods and the `diagonal`, `ilu[n]` and `ilut`
-/// preconditioners, or `Direct` with the DirectSolve methods. Factorizations
-/// and preconditioners are built once per block and reused, which is what
-/// `Linear System Refactorize = False` asks for and gives the same numbers
-/// as refactorizing the unchanged block.
+/// preconditioners, or `Direct` with the DirectSolve methods. A block's
+/// factorization or preconditioner is rebuilt when its matrix differs from
+/// the one it was built from, unless `Linear System Refactorize = False`
+/// keeps it (IterSolve.F90:1114-1118, DirectSolve.F90:441-450): the
+/// `diagonal` preconditioner and the banded solvers always use the current
+/// matrix. Rebuilding from the same values gives the same numbers, so an
+/// unchanged matrix keeps its factorization either way.
 pub struct ElmerInner<'a> {
     log: &'a dyn Logger,
     comm: &'a dyn Communicator,
@@ -56,9 +73,23 @@ pub struct ElmerInner<'a> {
     ndeg: Vec<usize>,
 }
 
-enum Cached {
+/// A block's preconditioner or factorization and the matrix values it was
+/// built from.
+struct Cached {
+    kind: CachedKind,
+    values: Vec<f64>,
+}
+
+enum CachedKind {
     Precond(Box<dyn Preconditioner<f64> + Send>),
     Direct(Box<dyn DirectSolver<f64> + Send>),
+}
+
+/// The block solve's matrix: a matrix the scaling works on a copy of, or
+/// the block's own matrix, scaled and scaled back in place.
+enum BlockMatrix<'m> {
+    Shared(&'m CsrMatrix<f64>),
+    InPlace(&'m mut CsrMatrix<f64>),
 }
 
 impl<'a> ElmerInner<'a> {
@@ -78,6 +109,17 @@ impl<'a> ElmerInner<'a> {
     pub fn with_ndeg(mut self, ndeg: Vec<usize>) -> Self {
         self.ndeg = ndeg;
         self
+    }
+
+    /// The cached preconditioner or factorization of `block` if it may
+    /// serve `a`: built from the same values, or kept by `Linear System
+    /// Refactorize = False` where the method reads it (`keepable`).
+    fn reusable(&self, block: usize, p: &ParamMap, a: &CsrMatrix<f64>, keepable: bool) -> Option<&CachedKind> {
+        let refactorize = p.logical("linear system refactorize").unwrap_or(true);
+        match &self.cache[block] {
+            Some(c) if (keepable && !refactorize) || c.values == a.values => self.cache[block].as_ref().map(|c| &c.kind),
+            _ => None,
+        }
     }
 
     fn solve_scaled(
@@ -102,11 +144,21 @@ impl<'a> ElmerInner<'a> {
                 // IterSolve.F90:1108: `No Precondition Recompute` skips the
                 // factorization; an ILU that was never built then leaves
                 // CRS_LUSolve dividing by the diagonal (CRSMatrix.F90:5372).
+                // Otherwise the ILU is rebuilt unless `Linear System
+                // Refactorize = False` keeps one (:1114-1118); the
+                // `diagonal` preconditioner reads the matrix at each
+                // application (CRS_DiagPrecondition, CRSMatrix.F90:2878).
                 let no_recompute = p.logical("no precondition recompute") == Some(true);
+                let cached = if no_recompute {
+                    self.cache[block].as_ref().map(|c| &c.kind)
+                } else {
+                    self.reusable(block, p, a, is_ilu(p))
+                };
                 let fallback;
-                let m: &dyn Preconditioner<f64> = match &self.cache[block] {
-                    Some(Cached::Precond(m)) => &**m,
-                    Some(Cached::Direct(_)) => {
+                let built;
+                let m: &dyn Preconditioner<f64> = match cached {
+                    Some(CachedKind::Precond(m)) => &**m,
+                    Some(CachedKind::Direct(_)) => {
                         return Err(BlockError::fatal("SolveLinearSystem", "block changed its solver kind"))
                     }
                     None if no_recompute && is_ilu(p) => {
@@ -114,10 +166,12 @@ impl<'a> ElmerInner<'a> {
                         &fallback
                     }
                     None => {
-                        self.cache[block] = Some(Cached::Precond(precond(p, a, self.log)?));
-                        let Some(Cached::Precond(m)) = &self.cache[block] else {
-                            unreachable!()
-                        };
+                        self.cache[block] = Some(Cached {
+                            kind: CachedKind::Precond(precond(p, a, self.log)?),
+                            values: a.values.clone(),
+                        });
+                        built = self.cache[block].as_ref().map(|c| &c.kind);
+                        let Some(CachedKind::Precond(m)) = built else { unreachable!() };
                         &**m
                     }
                 };
@@ -136,12 +190,21 @@ impl<'a> ElmerInner<'a> {
                 })
             }
             "direct" => {
-                if self.cache[block].is_none() {
+                // DirectSolve.F90:441-450: UMFPACK and the other sparse
+                // solvers factorize unless `Linear System Refactorize =
+                // False` keeps a factorization; BandSolver (:188) always
+                // factors the current matrix.
+                let method = normalize_key(p.string("linear system direct method").unwrap_or("banded"));
+                let keepable = !matches!(method.as_str(), "banded" | "symmetric banded");
+                if self.reusable(block, p, a, keepable).is_none() {
                     let mut d = direct(p)?;
                     d.factor(a)?;
-                    self.cache[block] = Some(Cached::Direct(d));
+                    self.cache[block] = Some(Cached {
+                        kind: CachedKind::Direct(d),
+                        values: a.values.clone(),
+                    });
                 }
-                let Some(Cached::Direct(d)) = &self.cache[block] else {
+                let Some(Cached { kind: CachedKind::Direct(d), .. }) = &self.cache[block] else {
                     return Err(BlockError::fatal("SolveLinearSystem", "block changed its solver kind"));
                 };
                 let mut y = b.to_vec();
@@ -159,14 +222,13 @@ impl<'a> ElmerInner<'a> {
             ))),
         }
     }
-}
 
-impl InnerSolver for ElmerInner<'_> {
-    fn solve(
+    /// `SolveLinearSystem` for one block (SolveCore.F90:1186).
+    fn solve_block(
         &mut self,
         block: usize,
         p: &ParamMap,
-        a: &CsrMatrix<f64>,
+        a: BlockMatrix<'_>,
         b: &[f64],
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError> {
@@ -201,10 +263,17 @@ impl InnerSolver for ElmerInner<'_> {
             x.fill(0.0);
         }
         if !scale {
+            let a = match &a {
+                BlockMatrix::Shared(a) => a,
+                BlockMatrix::InPlace(a) => &**a,
+            };
             return self.solve_scaled(block, p, a, b, x);
         }
-        // ScaleLinearSystem / BackScaleLinearSystem (SolveCore.F90:1540, :1714)
-        // on copies: the block matrix and the caller's vectors stay as they were.
+        // ScaleLinearSystem / BackScaleLinearSystem (SolveCore.F90:1540,
+        // :1714): the block's own matrix is scaled and scaled back in place
+        // (MatrixScaling.F90:255, :737), which leaves some entries an ulp
+        // off ([`crate::LiveBlocks`]); any other matrix and the caller's
+        // right-hand side are scaled on copies.
         let method = if p.logical("linear system row equilibration") == Some(true) {
             elmer_sparse::ScalingMethod::RowEquilibration
         } else {
@@ -215,12 +284,43 @@ impl InnerSolver for ElmerInner<'_> {
             apply: true,
             rhs_scaling: bnorm != 0.0,
         };
-        let mut sa = a.clone();
+        let mut copy;
+        let sa: &mut CsrMatrix<f64> = match a {
+            BlockMatrix::Shared(a) => {
+                copy = a.clone();
+                &mut copy
+            }
+            BlockMatrix::InPlace(a) => a,
+        };
         let mut sb = b.to_vec();
-        let scaling = elmer_sparse::scale_system(&mut sa, Some(&mut sb[..]), Some(&mut *x), &opts);
-        let r = self.solve_scaled(block, p, &sa, &sb, x);
-        scaling.unscale(&mut sa, Some(&mut sb[..]), Some(&mut *x));
+        let scaling = elmer_sparse::scale_system(sa, Some(&mut sb[..]), Some(&mut *x), &opts);
+        let r = self.solve_scaled(block, p, sa, &sb, x);
+        scaling.unscale(sa, Some(&mut sb[..]), Some(&mut *x));
         r
+    }
+}
+
+impl InnerSolver for ElmerInner<'_> {
+    fn solve(
+        &mut self,
+        block: usize,
+        p: &ParamMap,
+        a: &CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<InnerStats, BlockError> {
+        self.solve_block(block, p, BlockMatrix::Shared(a), b, x)
+    }
+
+    fn solve_live(
+        &mut self,
+        block: usize,
+        p: &ParamMap,
+        a: &mut CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<InnerStats, BlockError> {
+        self.solve_block(block, p, BlockMatrix::InPlace(a), b, x)
     }
 }
 
