@@ -42,6 +42,7 @@ pub mod adv_react;
 pub mod parstokes;
 pub mod poisson_dg;
 pub mod reynolds;
+pub mod richards;
 pub mod shallow_water;
 pub mod solver;
 pub mod stokes;
