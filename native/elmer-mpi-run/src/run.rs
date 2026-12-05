@@ -139,7 +139,16 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if !PARALLEL_METHODS.contains(&method.as_str()) && !ITERMETHODS.contains(&method.as_str()) {
             return Err(unsupported(format!("Solver {id}: Linear System Iterative Method = {method} in parallel")));
         }
-        dist_options(p)?;
+        // The Circuit preconditioner of a complex system is the complex
+        // solve's ([`crate::complex`]); the real one is refused there.
+        let circuit = p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "circuit");
+        if circuit && p.logical("linear system complex") == Some(true) {
+            let mut q = p.clone();
+            q.insert("Linear System Preconditioning", Value::Str("none".into()));
+            dist_options(&q)?;
+        } else {
+            dist_options(p)?;
+        }
         if ITERMETHODS.contains(&method.as_str()) {
             elmer_itermethods::IterMethodsConfig::from_params(p)?;
         }
@@ -241,6 +250,34 @@ impl elmer_solver::ParCollection for ParCollect {
         }
         if gid[n..].iter().collect::<std::collections::HashSet<_>>().len() != extra.len() {
             return Err(SolverError::fatal(CALLER, "two constraint rows of a dof on one rank"));
+        }
+        ctx.register_rows(gid, owner, coll);
+        ctx.set_dirichlet_rows(coll, dirichlet);
+        Ok(())
+    }
+
+    /// `SetupExtraDOFs`' `Global_dof` rows with the AddMatrix's neighbour
+    /// lists (ParallelUtils.F90:767-784, 829): global number `j + g_beg`
+    /// for the `j`-th row past the base, `g_beg` the greatest global number
+    /// of the base over the ranks; the owner the AddMatrix's `RowOwner`
+    /// (the neighbour list's first entry), every rank holding the row.
+    fn register_global(&self, base: &elmer_core::CsrMatrix<f64>, coll: &elmer_core::CsrMatrix<f64>, row_owner: &[usize]) -> Result<(), SolverError> {
+        let ctx = RankContext::current().ok_or_else(|| unsupported("a collection matrix outside a partitioned run"))?;
+        let ex = &*ctx.ex;
+        let found = ctx.rows_of(base);
+        let n = base.nrows;
+        let local_ok = found.is_some() && coll.nrows == n + row_owner.len() && row_owner.iter().all(|&o| o < ex.size());
+        let mut bad = [if local_ok { 0.0 } else { 1.0 }];
+        ex.max_f64(&mut bad);
+        let Some((mut gid, mut owner, dirichlet)) = found.filter(|_| bad[0] == 0.0) else {
+            return Err(unsupported("global (circuit) rows in a partitioned run whose base system is not registered"));
+        };
+        let mut g = [gid.iter().copied().max().unwrap_or(0) as f64];
+        ex.max_f64(&mut g);
+        let g_beg = g[0] as u64;
+        for (j, &o) in row_owner.iter().enumerate() {
+            gid.push(g_beg + j as u64 + 1);
+            owner.push(o);
         }
         ctx.register_rows(gid, owner, coll);
         ctx.set_dirichlet_rows(coll, dirichlet);
