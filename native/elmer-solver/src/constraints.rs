@@ -465,12 +465,17 @@ pub(crate) fn refuse_options(p: &ParamMap) -> Result<(), SolverError> {
 /// right-hand side `[b; d]`, built in the Fortran's order. With `Enforce
 /// Exact Dirichlet BCs` (default) a Dirichlet dof's column is moved to the
 /// right-hand side, and a row whose representative dof has a Dirichlet
-/// condition becomes `lambda = 0`.
+/// condition becomes `lambda = 0` when that dof is a node's
+/// (SolveCore.F90:5864-5877: `iperm` of the dof's slot at most
+/// `NumberOfNodes`; `nodal` by slot, all nodal when `None`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collection(
     a: &CsrMatrix<f64>,
     b: &[f64],
     c: &ConstraintMatrix,
     fixed: &[(u32, f64)],
+    nodal: Option<&[bool]>,
+    dofs: usize,
     p: &ParamMap,
     log: &dyn Logger,
 ) -> (CsrMatrix<f64>, Vec<f64>) {
@@ -525,7 +530,8 @@ pub(crate) fn collection(
         // offset (a multiple of the matrix size); the dof is it modulo n.
         let rep = c.inv_perm.get(i).copied().unwrap_or(NO_DOF);
         let rep = if rep == NO_DOF || n == 0 { NO_DOF } else { (rep as usize % n) as u32 };
-        if enforce && rep != NO_DOF && dval.get(rep as usize).copied().flatten().is_some() {
+        let rep_nodal = rep != NO_DOF && nodal.is_none_or(|v| v.get(rep as usize / dofs).copied().unwrap_or(true));
+        if enforce && rep_nodal && dval.get(rep as usize).copied().flatten().is_some() {
             rows[k].values_mut().for_each(|v| *v = 0.0);
             rows[k].insert(k as u32, 1.0);
             rhs[k] = 0.0;
@@ -890,14 +896,14 @@ mod tests {
         let log = elmer_core::NullLogger;
         let p = ParamMap::new();
         for inv in [0, 3, 6] {
-            let (m, rhs) = collection(&a, &b, &row(inv), &fixed, &p, &log);
+            let (m, rhs) = collection(&a, &b, &row(inv), &fixed, None, 1, &p, &log);
             let k = 3;
             let entries: Vec<(u32, f64)> = (m.row_ptr[k]..m.row_ptr[k + 1]).map(|j| (m.col_idx[j], m.values[j])).collect();
             assert!(entries.iter().all(|&(c, v)| if c == 3 { v == 1.0 } else { v == 0.0 }), "inv {inv}: {entries:?}");
             assert_eq!(rhs[k], 0.0, "inv {inv}");
         }
         // A free representative keeps the row.
-        let (m, rhs) = collection(&a, &b, &row(4), &fixed, &p, &log);
+        let (m, rhs) = collection(&a, &b, &row(4), &fixed, None, 1, &p, &log);
         let k = 3;
         assert!((m.row_ptr[k]..m.row_ptr[k + 1]).any(|j| m.col_idx[j] == 1 && m.values[j] == -1.0));
         assert_eq!(rhs[k], 0.25 - 0.5);
