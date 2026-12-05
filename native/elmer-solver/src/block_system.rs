@@ -379,6 +379,7 @@ impl Solver for BlockAssembled {
                     outer_scaling: None,
                     global_abort,
                     schur: None,
+                    ..Default::default()
                 };
                 let inner = elmer_block::ElmerInner::new(ctx.log, ctx.comm, global_abort);
                 let report =

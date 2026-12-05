@@ -51,6 +51,9 @@ pub struct ElmerInner<'a> {
     /// `Global Abort Not Converged` (Simulation, default true).
     global_abort: bool,
     cache: Vec<Option<Cached>>,
+    /// Per block, the `A % ndeg` of the matrix it solves (`Block Solvers`:
+    /// the slave solver's own matrix); empty for the general product.
+    ndeg: Vec<usize>,
 }
 
 enum Cached {
@@ -65,7 +68,16 @@ impl<'a> ElmerInner<'a> {
             comm,
             global_abort,
             cache: Vec::new(),
+            ndeg: Vec::new(),
         }
+    }
+
+    /// The `A % ndeg` of each block's matrix, which picks the order of the
+    /// Krylov product's sums (`CRS_MatrixVectorMultiply`,
+    /// [`crate::split::crs_matvec`]).
+    pub fn with_ndeg(mut self, ndeg: Vec<usize>) -> Self {
+        self.ndeg = ndeg;
+        self
     }
 
     fn solve_scaled(
@@ -110,7 +122,13 @@ impl<'a> ElmerInner<'a> {
                     }
                 };
                 let mut solver = iterative(p, Some(a))?;
-                let stats = solver.solve(&CsrOp(a), m, b, x, self.comm)?;
+                let ndeg = self.ndeg.get(block).copied().unwrap_or(1);
+                let stats = if ndeg > 1 {
+                    let op = ElmerOp { a, ndeg: crate::split::product_ndeg(a, ndeg) };
+                    solver.solve(&op, m, b, x, self.comm)?
+                } else {
+                    solver.solve(&CsrOp(a), m, b, x, self.comm)?
+                };
                 check_converged(p, &stats.status, self.global_abort)?;
                 Ok(InnerStats {
                     iterations: stats.iterations,
@@ -343,6 +361,32 @@ fn precond(
 /// The preconditioner names CRS_LUPrecondition serves.
 fn is_ilu(p: &ParamMap) -> bool {
     normalize_key(p.string("linear system preconditioning").unwrap_or("none")).starts_with("ilu")
+}
+
+/// A block's matrix with Elmer's product for its `ndeg`
+/// ([`crate::split::crs_matvec`]).
+struct ElmerOp<'a> {
+    a: &'a CsrMatrix<f64>,
+    /// Checked by `product_ndeg`.
+    ndeg: usize,
+}
+
+impl elmer_core::LinearOperator<f64> for ElmerOp<'_> {
+    fn nrows(&self) -> usize {
+        self.a.nrows
+    }
+
+    fn ncols(&self) -> usize {
+        self.a.ncols
+    }
+
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        crate::split::crs_matvec_checked(self.a, self.ndeg, x, y);
+    }
+
+    fn apply_transpose(&self, x: &[f64], y: &mut [f64]) -> Result<(), LinalgError> {
+        elmer_core::LinearOperator::apply_transpose(&CsrOp(self.a), x, y)
+    }
 }
 
 /// CRS_LUSolve without factors: `b(i) / A(i,i)` where the diagonal is nonzero.

@@ -1130,7 +1130,6 @@ impl Solver for ShellSolver {
             "rotate dofs",
             "bubbles",
             "principal axes output",
-            "eigen analysis",
             "harmonic mode",
             "harmonic analysis",
             "stability analysis",
@@ -1234,6 +1233,21 @@ impl Solver for ShellSolver {
             .filter(|&e| matches!(ctx.mesh.element(e).etype.0 / 100, 3 | 4))
             .collect();
         let pv = pversion(&p);
+        // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
+        // (transient and harmonic systems are refused at init). Only the
+        // lines-of-curvature shell element assembles its mass here.
+        let mass_assembly = flag(&p, "eigen analysis");
+        if mass_assembly {
+            if pv {
+                return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
+            }
+            if !beams.is_empty() {
+                return Err(unsupported("eigen analysis with beam sections (BeamStiffnessMatrix mass)"));
+            }
+            if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get("mass").is_some()) {
+                return Err(unsupported("eigen analysis with a boundary Mass (ShellBoundaryMatrix mass)"));
+            }
+        }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
         let directors = match p.string("mesh director file") {
@@ -1320,6 +1334,16 @@ impl Solver for ShellSolver {
                 };
                 let pressure = at_nodes(ctx, bp.and_then(|b| b.body_force), "normal pressure", e)?
                     .unwrap_or_else(|| vec![0.0; nodes.len()]);
+                // ShellSolver.F90:3642-3645: `Density` and `Rayleigh
+                // Damping Alpha` of the material.
+                let mass_data = if mass_assembly {
+                    let rho = need("density")?;
+                    let damping = at_nodes(ctx, material, "rayleigh damping alpha", e)?
+                        .unwrap_or_else(|| vec![0.0; nodes.len()]);
+                    Some((rho, damping))
+                } else {
+                    None
+                };
                 let g = &geometry[&e.0];
                 let out = shell_local_matrix(
                     &g.frame,
@@ -1330,9 +1354,15 @@ impl Solver for ShellSolver {
                         pressure: &pressure,
                         local_sol: &sol,
                         points: &points,
+                        mass: mass_data.as_ref().map(|(r, d)| (&r[..], &d[..])),
                     },
                     &opts,
                 )?;
+                // ShellSolver.F90:4677-4679: DefaultUpdateMass, DefaultUpdateDamp.
+                if let Some((m, d)) = &out.mass {
+                    ctx.default_update_mass(m, e)?;
+                    ctx.default_update_damp(d, e)?;
+                }
                 let n = out.force.len();
                 let ls = LocalSystem {
                     n,
@@ -1447,6 +1477,10 @@ impl Solver for ShellSolver {
                 .map(|&(k, v)| (k, v - cur[k as usize]))
                 .collect();
             ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
+            if mass_assembly {
+                // DefaultDirichletBCs on `Matrix % MassValues`.
+                ctx.dirichlet_mass(&fixed)?;
+            }
             if ld {
                 if iter == 1 {
                     let mx = bulk_rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));

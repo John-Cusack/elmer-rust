@@ -817,6 +817,9 @@ impl Solver for StressSolver {
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         check_solver_params(ctx.params())?;
+        // ElasticSolve.F90:1591 (StressSolve delegates to it): DefaultStart,
+        // which runs the `Pre Solvers`.
+        ctx.default_start()?;
         let second_order = ctx.params().integer("time derivative order") == Some(2);
         let quasi = flag(Some(ctx.params()), "quasi stationary");
         let cdim = ctx.mesh.dim();

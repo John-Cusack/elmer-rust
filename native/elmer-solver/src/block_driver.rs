@@ -101,6 +101,7 @@ pub(crate) fn block_solver(
                 }),
                 global_abort: sim.model.simulation.logical("global abort not converged").unwrap_or(true),
                 schur: schur.as_ref(),
+                ..Default::default()
             };
             elmer_block::block_solve(p, dofs, &sys.matrix, &sys.rhs[..n], x, &opts, log, comm)
                 .map_err(crate::solver::block_error)

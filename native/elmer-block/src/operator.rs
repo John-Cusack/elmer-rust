@@ -41,7 +41,7 @@ impl LinearOperator<f64> for BlockOperator<'_> {
                 let Some(a) = sys.block(i, j) else { continue };
                 s.clear();
                 s.resize(a.nrows, 0.0);
-                elmer_sparse::spmv(a, &u[sys.range(j)], &mut s);
+                sys.matvec(i, j, &u[sys.range(j)], &mut s);
                 for (vk, sk) in v[ri.clone()].iter_mut().zip(&s) {
                     *vk += sk;
                 }

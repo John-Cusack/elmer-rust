@@ -890,6 +890,132 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     Ok(norm)
 }
 
+/// `SolveLinearSystem` of BlockMonolithicSolve's `CollMat` (BlockSolve.F90:
+/// 4935) with `NOFEigenValues > 0`: the real eigen branch of [`solve`] on a
+/// matrix pair that belongs to no solver slot, serial only. `CollMat`
+/// comes from `AllocateMatrix`, so `Matrix % Symmetric` is false. `p` is
+/// the section as the solve sees it (`outer:`). Returns the pairs, back
+/// scaled and normalized as [`solve`] does.
+pub(crate) fn solve_matrix_pair(
+    sim: &mut crate::sim::Simulation,
+    p: &ParamMap,
+    k: &mut CsrMatrix<f64>,
+    mass: &mut CsrMatrix<f64>,
+    log: &dyn elmer_core::Logger,
+    comm: &dyn elmer_core::Communicator,
+) -> Result<elmer_eigen::EigenResult, SolverError> {
+    if comm.size() > 1 {
+        return Err(unsupported("a parallel monolithic block eigen system"));
+    }
+    let p = crate::linsys::serial_direct_default(p, comm).unwrap_or_else(|| p.clone());
+    for (key, what) in [
+        ("linear system complex", "a complex system"),
+        ("harmonic mode", "Harmonic Mode"),
+        ("stability analysis", "Stability Analysis"),
+        ("lumped mass matrix", "a lumped mass matrix"),
+        ("eigen system complex", "a damped (complex) monolithic eigen system"),
+        ("eigen system damped", "Eigen System Damped"),
+        ("linear system row equilibration", "scaling other than the diagonal one"),
+    ] {
+        if p.logical(key) == Some(true) {
+            return Err(unsupported(what));
+        }
+    }
+    if p.string("linear system scaling method").is_some_and(|m| elmer_core::normalize_key(m) != "diagonal") {
+        return Err(unsupported("scaling other than the diagonal one"));
+    }
+    let kind = p.string("linear system solver").map(elmer_core::normalize_key).unwrap_or_default();
+    if kind != "direct" && kind != "iterative" {
+        return Err(unsupported(format!("Linear System Solver = {kind}")));
+    }
+    let symmetric = false;
+    let mut cfg = EigenConfig::from_params(&p, symmetric).map_err(|e| match e {
+        LinalgError::Unsupported(m) => unsupported(m),
+        e => SolverError::from(e),
+    })?;
+    let normalize = std::mem::replace(&mut cfg.normalize, Normalize::None);
+    log.info("SolveEigenSystem", &format!("Solving real valued eigen system of size: {}", k.nrows), 4);
+    let scale = p.logical("linear system skip scaling") != Some(true) && p.logical("linear system scaling").unwrap_or(true);
+    let scaling = scale.then(|| {
+        let opts = elmer_sparse::ScaleOptions { method: elmer_sparse::ScalingMethod::Diagonal, apply: true, rhs_scaling: false };
+        elmer_sparse::scale_system(k, None, None, &opts)
+    });
+    if let Some(rs) = &scaling {
+        let mut v = std::mem::take(&mut mass.values);
+        rs.scale_values(mass, &mut v);
+        mass.values = v;
+    }
+    let result = {
+        let mut direct = match kind.as_str() {
+            "direct" => match sim.backends.linear.select_for(&p, k, log)? {
+                LinearSolverChoice::Direct(d) => Some(d),
+                LinearSolverChoice::Iterative { .. } => None,
+            },
+            _ => None,
+        };
+        let mut q = p.clone();
+        q.insert("Linear System Scaling", elmer_core::Value::Logical(false));
+        let (linear, simulation) = (&sim.backends.linear, &sim.model.simulation);
+        let kept: PrecondCache = Default::default();
+        let mut factored = false;
+        let mut inner = |a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), SolverError> {
+            match direct.as_mut() {
+                Some(d) => {
+                    if !factored {
+                        d.factor(a)?;
+                        factored = true;
+                    }
+                    let mut y = b.to_vec();
+                    d.solve_in_place(&mut y)?;
+                    x.copy_from_slice(&y);
+                    Ok(())
+                }
+                None => {
+                    let mut a2 = a.clone();
+                    let mut bb = b.to_vec();
+                    let bnorm = bb.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    // CollMat: ndeg from AllocateMatrix.
+                    let env = BlockEnv { dofs: 1, ndeg: 0, simulation, schur: None, multigrid: None, alias: None, precond: Some(&kept), prec_values: None, limits: None };
+                    solve_linear(linear, &env, &q, &mut a2, &mut bb, x, bnorm, false, log, comm).map(|_| ())
+                }
+            }
+        };
+        arpack_eigen_solve(&mut sim.arpack, k, mass, 1, &cfg, symmetric, &mut inner)
+    };
+    let unscale = |k: &mut CsrMatrix<f64>, mass: &mut CsrMatrix<f64>| {
+        if let Some(rs) = &scaling {
+            rs.unscale(k, None, None);
+            let mut v = std::mem::take(&mut mass.values);
+            rs.unscale_values(mass, &mut v);
+            mass.values = v;
+        }
+    };
+    let mut result = match result {
+        Ok(r) => r,
+        Err(e) => {
+            unscale(k, mass);
+            return Err(match e {
+                e @ (SolverError::Fatal { .. } | SolverError::Unsupported(_)) => e,
+                e => SolverError::fatal(CALLER, e.to_string()),
+            });
+        }
+    };
+    if let Some(rs) = &scaling {
+        let d = rs.diag();
+        for v in &mut result.vectors {
+            for (x, s) in v.iter_mut().zip(d) {
+                *x *= *s;
+            }
+        }
+    }
+    unscale(k, mass);
+    elmer_eigen::log_summary(&result, cfg.tol, log);
+    if normalize != Normalize::None {
+        elmer_eigen::scale_eigen_vectors(Mass::Consistent(mass), &mut result.vectors, normalize == Normalize::Unity);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

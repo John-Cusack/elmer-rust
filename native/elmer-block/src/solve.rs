@@ -36,6 +36,16 @@ pub struct BlockOptions<'a> {
     /// (IncompressibleNS sets it with `Block Preconditioner`): the last
     /// block's preconditioning matrix (BlockPrecMatrix, BlockSolve.F90:2523).
     pub schur: Option<&'a CsrMatrix<f64>>,
+    /// `Block Solvers` (BlockInitMatrix, BlockSolve.F90:487-497): per block,
+    /// the section of the solver whose matrix the block is, which its inner
+    /// `SolveLinearSystem` reads (`ASolver % Values`); `None` for a block of
+    /// the solver doing the block solve, whose section also carries
+    /// BlockMatrixPrec's `ListAddLogical` settings. `None` here: every block
+    /// reads the block solve's own section.
+    pub sections: Option<&'a [Option<ParamMap>]>,
+    /// Per block, `A % COMPLEX` of its matrix, which `Block Scaling` reads
+    /// (`CreateBlockMatrixScaling`); `None`: all real.
+    pub complex: Option<&'a [bool]>,
 }
 
 impl Default for BlockOptions<'_> {
@@ -45,6 +55,8 @@ impl Default for BlockOptions<'_> {
             outer_scaling: None,
             global_abort: true,
             schur: None,
+            sections: None,
+            complex: None,
         }
     }
 }
@@ -100,15 +112,12 @@ const UNPORTED_LOGICALS: &[(&str, &str)] = &[
     ("block domain system", "Block Domain System"),
     ("block nested system", "Block Nested System"),
     ("block complex system", "Block Complex System"),
-    ("block monolithic", "Block Monolithic"),
-    ("block scaling", "Block Scaling"),
     ("block mv monolithic", "Block MV Monolithic"),
     ("block amgx m-v", "Block AMGX M-V"),
     ("block prec reuse", "Block Prec Reuse"),
     ("block split complex", "Block Split Complex"),
     ("block split complex hcurl", "Block Split Complex Hcurl"),
     ("create schur matrix approximation", "Create Schur Matrix Approximation"),
-    ("structure-structure coupling", "Structure-Structure Coupling"),
     ("linear system complex", "complex block systems (Linear System Complex)"),
     (
         "linear system residual mode",
@@ -116,24 +125,44 @@ const UNPORTED_LOGICALS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Keys (or key prefixes) that are refused when present at all.
-const UNPORTED_KEYS: &[(&str, &str)] = &[
+/// Keys of the blocks of other solvers (`Block Solvers`) and their
+/// coupling blocks: refused unless the caller assembled those blocks
+/// ([`BlockOptions::sections`]).
+const SLAVE_KEYS: &[(&str, &str)] = &[
     ("block solvers", "Block Solvers (blocks from other solvers)"),
     ("structure solver index", "fluid-structure coupling blocks"),
     ("plate solver index", "fluid-structure coupling blocks"),
     ("shell solver index", "fluid-structure coupling blocks"),
+];
+
+/// Keys (or key prefixes) that are refused when present at all.
+const UNPORTED_KEYS: &[(&str, &str)] = &[
     ("schur operator", "Schur Operator"),
     ("schur multiplier", "Schur Multiplier"),
     ("prec matrix", "tailored preconditioning matrices (Prec Matrix ...)"),
 ];
 
-fn refuse_unported(p: &ParamMap) -> Result<(), BlockError> {
+fn refuse_unported(p: &ParamMap, slaves: bool) -> Result<(), BlockError> {
     for (k, what) in UNPORTED_LOGICALS {
         if p.logical(k) == Some(true) {
             return Err(BlockError::Unsupported(format!("{what} in a block linear system")));
         }
     }
-    for (k, what) in UNPORTED_KEYS {
+    // Block Scaling and the structure couplings come with the blocks of
+    // other solvers only.
+    if !slaves {
+        for (k, what) in [
+            ("block scaling", "Block Scaling"),
+            ("structure-structure coupling", "Structure-Structure Coupling"),
+            ("block monolithic", "Block Monolithic"),
+        ] {
+            if p.logical(k) == Some(true) {
+                return Err(BlockError::Unsupported(format!("{what} in a block linear system")));
+            }
+        }
+    }
+    let keys = UNPORTED_KEYS.iter().chain(if slaves { &[][..] } else { SLAVE_KEYS });
+    for (k, what) in keys {
         if p.0.keys().any(|key| key == k || key.starts_with(&format!("{k} "))) {
             return Err(BlockError::Unsupported(format!("{what} in a block linear system")));
         }
@@ -155,6 +184,12 @@ pub fn block_solve_with<'a>(
     comm: &dyn Communicator,
 ) -> Result<BlockReport, BlockError> {
     log.info("BlockSolveInt", "---------------------------------------", 5);
+    if opts.sections.is_some() {
+        return Err(BlockError::fatal(
+            "BlockSolveInt",
+            "the blocks of other solvers come assembled (block_solve_system)",
+        ));
+    }
     check_supported(params, opts, comm)?;
     if params.get("block preconditioner").is_none() {
         log.info("BlockSolveInt", "Using block preconditioning mode by default", 4);
@@ -210,6 +245,12 @@ pub fn block_solve_system<'a>(
     comm: &dyn Communicator,
 ) -> Result<BlockReport, BlockError> {
     check_supported(params, opts, comm)?;
+    if opts.sections.is_some_and(|s| s.len() != sys.nblocks()) {
+        return Err(BlockError::fatal("BlockInitMatrix", "one solver section per block expected"));
+    }
+    if params.logical("block monolithic") == Some(true) {
+        return Err(BlockError::fatal("BlockSolveInt", "a monolithic block system goes through block_monolithic_system"));
+    }
     if sys.nblocks() < 2 {
         // BlockSolver hands a single block to DefaultSolve under `outer:`.
         return Err(BlockError::Unsupported("a block linear system of one block".into()));
@@ -223,12 +264,102 @@ pub fn block_solve_system<'a>(
     solve_system(params, sys, b, x, opts, inner, log, comm)
 }
 
+/// `Block Monolithic` of the blocks of other solvers: `BlockSolveInt`
+/// (BlockSolve.F90:5314-5346) with `Block Scaling` (`CreateBlockMatrixScaling`,
+/// `DoBlockMatrixScaling`) and the real branch of `BlockMonolithicSolve`
+/// (BlockSolve.F90:4677): the block rows, scaled, laid side by side in one
+/// CRS matrix (`CollMat`, each row's blocks in column-block order) with the
+/// diagonal blocks' right-hand sides. The caller solves it with the
+/// section's `outer:` view (`SolveLinearSystem(CollMat, ...)`); the block
+/// scaling changes the system, not its solution.
+pub fn block_monolithic_system(
+    params: &ParamMap,
+    sys: &BlockSystem,
+    b: &[f64],
+    opts: &BlockOptions,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<(CsrMatrix<f64>, Vec<f64>), BlockError> {
+    check_supported(params, opts, comm)?;
+    if opts.sections.is_none_or(|s| s.len() != sys.nblocks()) {
+        return Err(BlockError::fatal("BlockInitMatrix", "one solver section per block expected"));
+    }
+    if params.logical("block monolithic") != Some(true) {
+        return Err(BlockError::fatal("BlockMonolithicSolve", "Block Monolithic is not set"));
+    }
+    if opts.complex.is_some_and(|c| c.iter().any(|&x| x)) {
+        return Err(BlockError::Unsupported("a complex monolithic block system".into()));
+    }
+    if sys.nblocks() < 2 {
+        return Err(BlockError::Unsupported("a block linear system of one block".into()));
+    }
+    if b.len() < sys.size() {
+        return Err(BlockError::fatal("BlockSolveInt", "right-hand side shorter than the block system"));
+    }
+    let nb = sys.nblocks();
+    let scaled;
+    let (sys, b): (&BlockSystem, Vec<f64>) = if params.logical("block scaling") == Some(true) {
+        let diag = block_matrix_scaling(params, sys, None, log);
+        log.info("DoBlockMatrixScaling", "Performing block matrix row equilibration", 12);
+        scaled = scale_rows(sys, &diag);
+        let bs = (0..nb).flat_map(|k| b[sys.range(k)].iter().zip(&diag[k]).map(|(b, d)| d * b)).collect();
+        (&scaled, bs)
+    } else {
+        (sys, b[..sys.size()].to_vec())
+    };
+    log.info("BlockSolveInt", "Using monolithic strategy for the block", 6);
+    log.info("BlockMonolithicSolve", "Solving block matrix as monolithic!", 6);
+    Ok((monolithic_matrix(sys), b))
+}
+
+/// `CollMat` of BlockMonolithicSolve's real branch (BlockSolve.F90:4843-4880).
+/// Of a system of mass blocks on the stiffness blocks' patterns (zero
+/// where a block has none), its values are `CollMat % MassValues`.
+pub fn monolithic_matrix(sys: &BlockSystem) -> CsrMatrix<f64> {
+    let nb = sys.nblocks();
+    let n = sys.size();
+    let mut c = CsrMatrix { nrows: n, ncols: n, row_ptr: Vec::with_capacity(n + 1), col_idx: Vec::new(), values: Vec::new(), diag: None };
+    c.row_ptr.push(0);
+    for r in 0..nb {
+        for i in 0..sys.range(r).len() {
+            for col in 0..nb {
+                let Some(a) = sys.block(r, col) else { continue };
+                if a.row_ptr.len() < i + 2 {
+                    continue;
+                }
+                let off = sys.range(col).start as u32;
+                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    c.col_idx.push(off + a.col_idx[k]);
+                    c.values.push(a.values[k]);
+                }
+            }
+            c.row_ptr.push(c.values.len());
+        }
+    }
+    c
+}
+
 /// Refusals shared by both entry points.
 fn check_supported(params: &ParamMap, opts: &BlockOptions, comm: &dyn Communicator) -> Result<(), BlockError> {
     if comm.size() > 1 {
         return Err(BlockError::Unsupported("parallel block linear systems".into()));
     }
-    refuse_unported(params)?;
+    refuse_unported(params, opts.sections.is_some())?;
+    if opts.sections.is_some() {
+        if opts.schur.is_some() || opts.outer_scaling.is_some() {
+            return Err(BlockError::Unsupported(
+                "a Schur matrix or an outer scaling with the blocks of other solvers".into(),
+            ));
+        }
+        if params.logical("block scaling precmatrix") == Some(true) {
+            return Err(BlockError::Unsupported("Block Scaling PrecMatrix".into()));
+        }
+        if params.logical("block preconditioner") == Some(false) {
+            return Err(BlockError::Unsupported(
+                "Block Preconditioner = False with the blocks of other solvers".into(),
+            ));
+        }
+    }
     if params.get("block matrix schur variable").is_some() && opts.schur.is_none() {
         return Err(BlockError::fatal(
             "BlockPrecMatrix",
@@ -308,7 +439,11 @@ fn standard<'a>(
 }
 
 /// `BlockKrylovIter`: the outer iteration under `outer:`, on block-ordered
-/// vectors.
+/// vectors. With `Block Scaling` (BlockSolveInt, BlockSolve.F90:5308-5311)
+/// the outer iteration runs in the row-equilibrated block system
+/// (`CreateBlockMatrixScaling`, `DoBlockMatrixScaling`), while each
+/// diagonal block is solved unscaled from its right-hand side scaled back
+/// (BlockMatrixPrec, :3929 and :4105); the solution needs no back-scaling.
 #[allow(clippy::too_many_arguments)]
 fn krylov_iter<'a>(
     params: &ParamMap,
@@ -323,6 +458,25 @@ fn krylov_iter<'a>(
     let nb = sys.nblocks();
     let ndim = sys.size();
     let (bb, xb) = (&bb[..ndim], &mut xb[..ndim]);
+
+    let scaling = if params.logical("block scaling") == Some(true) {
+        Some(block_matrix_scaling(params, sys, opts.complex, log))
+    } else {
+        None
+    };
+    let scaled;
+    let scaled_b: Vec<f64>;
+    let (op_sys, bb) = match &scaling {
+        Some(diag) => {
+            log.info("DoBlockMatrixScaling", "Performing block matrix row equilibration", 12);
+            scaled = scale_rows(sys, diag);
+            scaled_b = (0..nb)
+                .flat_map(|k| bb[sys.range(k)].iter().zip(&diag[k]).map(|(b, d)| d * b))
+                .collect();
+            (&scaled, &scaled_b[..])
+        }
+        None => (sys, bb),
+    };
 
     let rhs_norm = comp_norm(bb);
     log.info("BlockKrylovIter", &format!("Rhs norm at start: {rhs_norm:12.5E}"), 10);
@@ -349,11 +503,23 @@ fn krylov_iter<'a>(
 
     let add = opts.additive_namespaces;
     let outer = resolve(params, &["outer:"], add);
-    let settings = prec_settings(params, &outer, sys, opts, add)?;
+    let mut settings = prec_settings(params, &outer, sys, opts, add)?;
+    if let Some(diag) = &scaling {
+        // DoBlockMatrixScaling(.TRUE.,i,i,b): the diagonal block back to
+        // its unscaled values and the block's rhs times the inverted
+        // scaling (`Diag = 1/Diag`).
+        for i in 0..nb {
+            let a = sys
+                .block(i, i)
+                .ok_or_else(|| BlockError::fatal("BlockKrylovIter", format!("Submatrix {} not associated!", 11 * (i + 1))))?;
+            settings.prec[i] = Some(PrecBlock { matrix: a, unscale: None });
+            settings.rhs_scale[i] = Some(diag[i].iter().map(|d| 1.0 / d).collect());
+        }
+    }
     let mv_dummy = (0..nb).map(|i| dummy(&outer, i)).collect();
 
-    let op = BlockOperator::new(sys, mv_dummy);
-    let prec = BlockPreconditioner::new(sys, settings, inner);
+    let op = BlockOperator::new(op_sys, mv_dummy);
+    let prec = BlockPreconditioner::new(op_sys, settings, inner);
     // The outer IterSolver gets the block operator and preconditioner; the
     // stationary methods read matrix entries and have none to read.
     let mut solver = iterative(&outer, None)?;
@@ -378,6 +544,79 @@ fn krylov_iter<'a>(
     report.solution_norm = xnorm;
     report.outer = Some(stats);
     Ok(report)
+}
+
+/// `CreateBlockMatrixScaling` (BlockSolve.F90:3353): for each block row
+/// `k` the 1-norms of its rows over every block `(k, l)` (only `(k, k)`
+/// with `Block Scaling Diagonal`), inverted where above `EPSILON`, else 1.
+/// A complex block row (`complex[k]`) sums the moduli of the interleaved
+/// pairs into its real rows and scales the imaginary rows alike.
+fn block_matrix_scaling(params: &ParamMap, sys: &BlockSystem, complex: Option<&[bool]>, log: &dyn Logger) -> Vec<Vec<f64>> {
+    let nb = sys.nblocks();
+    let diag_only = params.logical("block scaling diagonal") == Some(true);
+    let mut out = Vec::with_capacity(nb);
+    let mut blocknrm = 0.0f64;
+    // The complex flag of the first block with rows holds for all.
+    let cplx = complex.is_some_and(|c| (0..nb).find(|&k| sys.block(k, k).is_some_and(|a| a.nrows > 0)).is_some_and(|k| c[k]));
+    let m = if cplx { 2 } else { 1 };
+    for k in 0..nb {
+        let mut diag = vec![0.0f64; sys.range(k).len()];
+        for l in 0..nb {
+            if diag_only && k != l {
+                continue;
+            }
+            let Some(a) = sys.block(k, l) else { continue };
+            for i in (0..a.nrows).step_by(m) {
+                let span = a.row_ptr[i]..a.row_ptr[i + 1];
+                let mut tmp = 0.0;
+                if cplx {
+                    for j in span.step_by(2) {
+                        tmp += (a.values[j].powi(2) + a.values[j + 1].powi(2)).sqrt();
+                    }
+                } else {
+                    for j in span {
+                        tmp += a.values[j].abs();
+                    }
+                }
+                diag[i] += tmp;
+            }
+        }
+        let nrm = diag.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        blocknrm = blocknrm.max(nrm);
+        for i in (0..diag.len()).step_by(m) {
+            diag[i] = if diag[i] > f64::EPSILON { 1.0 / diag[i] } else { 1.0 };
+        }
+        if cplx {
+            for i in (1..diag.len()).step_by(2) {
+                diag[i] = diag[i - 1];
+            }
+        }
+        log.info(
+            "CreateBlockMatrixScaling",
+            &format!("Unscaled matrix norm for block {}: {nrm:12.5E}", k + 1),
+            10,
+        );
+        out.push(diag);
+    }
+    log.info("CreateBlockMatrixScaling", &format!("Unscaled matrix norm: {blocknrm:12.5E}"), 7);
+    out
+}
+
+/// `DoBlockMatrixScaling(.FALSE.)` on a copy: every row of block row `k`
+/// times `diag[k]`.
+fn scale_rows(sys: &BlockSystem, diag: &[Vec<f64>]) -> BlockSystem {
+    let mut out = sys.clone();
+    let nb = sys.nblocks();
+    for (ix, b) in out.blocks.iter_mut().enumerate() {
+        let Some(a) = b else { continue };
+        let d = &diag[ix / nb];
+        for i in 0..a.nrows {
+            for v in &mut a.values[a.row_ptr[i]..a.row_ptr[i + 1]] {
+                *v *= d[i];
+            }
+        }
+    }
+    out
 }
 
 /// `Block Order` (1-based) as 0-based block indices, default `0..nb`.
@@ -463,7 +702,12 @@ fn prec_settings<'a>(
             let key = normalize_key(&format!("block gauss-seidel passive {}{}", k + 1, i + 1));
             row[i] = view.logical(&key) == Some(true);
         }
-        inner.push(view);
+        // A block of another solver is solved with that solver's section
+        // (`SolveLinearSystem(A, ..., ASolver)`), under the same namespaces.
+        match opts.sections.and_then(|s| s[i].as_ref()) {
+            Some(own) => inner.push(resolve(own, &["outer:", "block:", &ns], add)),
+            None => inner.push(view),
+        }
     }
     Ok(PrecSettings {
         order,
@@ -472,6 +716,7 @@ fn prec_settings<'a>(
         inner,
         passive,
         prec,
+        rhs_scale: vec![None; nb],
     })
 }
 
@@ -520,4 +765,75 @@ fn prec_blocks<'a>(sys: &BlockSystem, opts: &BlockOptions<'a>) -> Result<Vec<Opt
     };
     prec[last] = Some(PrecBlock { matrix: schur, unscale });
     Ok(prec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{NullLogger, SerialComm};
+
+    fn csr(nrows: usize, ncols: usize, rows: &[&[(u32, f64)]]) -> CsrMatrix<f64> {
+        let mut a = CsrMatrix { nrows, ncols, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+        for r in rows {
+            for &(c, v) in *r {
+                a.col_idx.push(c);
+                a.values.push(v);
+            }
+            a.row_ptr.push(a.values.len());
+        }
+        a
+    }
+
+    /// Blocks 11 = [2 1; 1 4], 22 = [5], 12 = [1; 0], 21 = [0 -2].
+    fn system() -> BlockSystem {
+        let a11 = csr(2, 2, &[&[(0, 2.0), (1, 1.0)], &[(0, 1.0), (1, 4.0)]]);
+        let a12 = csr(2, 1, &[&[(0, 1.0)], &[]]);
+        let a21 = csr(1, 2, &[&[(1, -2.0)]]);
+        let a22 = csr(1, 1, &[&[(0, 5.0)]]);
+        BlockSystem::from_blocks(2, vec![Some(a11), Some(a12), Some(a21), Some(a22)]).unwrap()
+    }
+
+    fn params(keys: &[&str]) -> ParamMap {
+        let mut p = ParamMap::new();
+        for k in keys {
+            p.insert(k, Value::Logical(true));
+        }
+        p
+    }
+
+    /// CreateBlockMatrixScaling: one over the row's 1-norm over its whole
+    /// block row, or over the diagonal block with `Block Scaling Diagonal`.
+    #[test]
+    fn block_scaling_row_norms() {
+        let sys = system();
+        let d = block_matrix_scaling(&params(&[]), &sys, None, &NullLogger);
+        assert_eq!(d, vec![vec![1.0 / 4.0, 1.0 / 5.0], vec![1.0 / 7.0]]);
+        let d = block_matrix_scaling(&params(&["block scaling diagonal"]), &sys, None, &NullLogger);
+        assert_eq!(d, vec![vec![1.0 / 3.0, 1.0 / 5.0], vec![1.0 / 5.0]]);
+        let s = scale_rows(&sys, &d);
+        assert_eq!(s.block(0, 1).unwrap().values, vec![1.0 / 3.0]);
+        assert_eq!(s.block(1, 0).unwrap().values, vec![-2.0 / 5.0]);
+    }
+
+    /// BlockMonolithicSolve's CollMat: each row's blocks side by side in
+    /// column-block order, with the diagonal blocks' right-hand sides.
+    #[test]
+    fn monolithic_collects_block_rows() {
+        let sys = system();
+        let sections = vec![None, Some(ParamMap::new())];
+        let opts = BlockOptions { sections: Some(&sections), ..Default::default() };
+        let p = params(&["block monolithic"]);
+        let (a, b) = block_monolithic_system(&p, &sys, &[1.0, 2.0, 3.0], &opts, &NullLogger, &SerialComm).unwrap();
+        assert_eq!(a.row_ptr, vec![0, 3, 5, 7]);
+        assert_eq!(a.col_idx, vec![0, 1, 2, 0, 1, 1, 2]);
+        assert_eq!(a.values, vec![2.0, 1.0, 1.0, 1.0, 4.0, -2.0, 5.0]);
+        assert_eq!(b, vec![1.0, 2.0, 3.0]);
+        // Without the slave sections (the solver's own matrix split) the
+        // monolithic route stays refused.
+        let opts = BlockOptions::default();
+        assert!(matches!(
+            block_monolithic_system(&p, &sys, &[1.0, 2.0, 3.0], &opts, &NullLogger, &SerialComm),
+            Err(BlockError::Unsupported(_))
+        ));
+    }
 }

@@ -105,6 +105,10 @@ pub struct BlockSystem {
     /// `perm[k]` is the monolithic index of block-ordered index `k`
     /// (`BlockPerm`, BlockSolve.F90:788-829, 0-based).
     pub perm: Vec<usize>,
+    /// The product step of each submatrix, row-major (`A % ndeg` as
+    /// [`crs_matvec`] takes it, 1 for the general loop); empty when every
+    /// submatrix takes the general loop.
+    ndeg: Vec<usize>,
 }
 
 impl BlockSystem {
@@ -159,6 +163,7 @@ impl BlockSystem {
             offsets,
             blocks,
             perm,
+            ndeg: Vec::new(),
         })
     }
 
@@ -208,11 +213,35 @@ impl BlockSystem {
             offsets,
             blocks,
             perm: (0..n).collect(),
+            ndeg: Vec::new(),
         })
     }
 
     pub fn nblocks(&self) -> usize {
         self.nblocks
+    }
+
+    /// Sets the `A % ndeg` of submatrix `(i, j)`, 0-based: a matrix from
+    /// `CRS_CreateMatrix` carries the dofs of its variable, which picks the
+    /// order of `CRS_MatrixVectorMultiply`'s sums ([`crs_matvec`]).
+    pub fn set_ndeg(&mut self, i: usize, j: usize, ndeg: usize) {
+        let nb = self.nblocks;
+        if self.ndeg.is_empty() {
+            self.ndeg = vec![1; nb * nb];
+        }
+        self.ndeg[i * nb + j] = match self.block(i, j) {
+            Some(a) => product_ndeg(a, ndeg),
+            None => 1,
+        };
+    }
+
+    /// `v = A(i,j) u` by `CRS_MatrixVectorMultiply` (CRSMatrix.F90:1648)
+    /// with the submatrix's `ndeg`; `v` is left alone when the submatrix
+    /// is absent.
+    pub fn matvec(&self, i: usize, j: usize, u: &[f64], v: &mut [f64]) {
+        let Some(a) = self.block(i, j) else { return };
+        let ndeg = self.ndeg.get(i * self.nblocks + j).copied().unwrap_or(1);
+        crs_matvec_checked(a, ndeg, u, v);
     }
 
     /// Size of the block-ordered vector (`TotSize`).
@@ -240,6 +269,52 @@ impl BlockSystem {
         for (k, &m) in self.perm.iter().enumerate() {
             mono[m] = blocked[k];
         }
+    }
+}
+
+/// `CRS_MatrixVectorMultiply( A, u, v )` (CRSMatrix.F90:1648, non-MKL)
+/// for a matrix of `A % ndeg = ndeg`, as `elmer-solver`'s
+/// `matvec::ElmerMatvec` picks the loop: a row of whole `ndeg`-blocks
+/// (`ndeg` 2 to 6, 8 and 10) is summed with one accumulator per column of
+/// its step; any other matrix, or one without whole blocks of consecutive
+/// columns, takes the general loop (rows unrolled by four). The sums are
+/// added at the end, so the rounding differs from a plain row sum.
+pub fn crs_matvec(a: &CsrMatrix<f64>, ndeg: usize, u: &[f64], v: &mut [f64]) {
+    crs_matvec_checked(a, product_ndeg(a, ndeg), u, v);
+}
+
+/// [`crs_matvec`] with `ndeg` already checked by [`product_ndeg`].
+pub(crate) fn crs_matvec_checked(a: &CsrMatrix<f64>, ndeg: usize, u: &[f64], v: &mut [f64]) {
+    if ndeg > 1 {
+        elmer_sparse::spmv_blocked(a, ndeg, u, v).expect("whole blocks were checked");
+    } else {
+        elmer_sparse::spmv(a, u, v);
+    }
+}
+
+/// The `ndeg` the product of `a` takes: `ndeg` when its step (5 for 5 and
+/// 10, 4 for 4 and 8, 3 for 3 and 6, 2 for 2) fits every row as whole
+/// blocks of consecutive columns, else 1 (the general loop).
+pub(crate) fn product_ndeg(a: &CsrMatrix<f64>, ndeg: usize) -> usize {
+    let step = match ndeg {
+        5 | 10 => 5,
+        4 | 8 => 4,
+        3 | 6 => 3,
+        2 => 2,
+        _ => return 1,
+    };
+    let whole = (0..a.nrows).all(|i| {
+        let (lo, hi) = (a.row_ptr[i], a.row_ptr[i + 1]);
+        (hi - lo).is_multiple_of(ndeg)
+            && (lo..hi).step_by(step).all(|j| {
+                let c = a.col_idx[j];
+                (1..step).all(|k| a.col_idx[j + k] == c + k as u32)
+            })
+    });
+    if whole {
+        ndeg
+    } else {
+        1
     }
 }
 
@@ -330,6 +405,50 @@ mod tests {
             a.row_ptr.push(a.values.len());
         }
         a
+    }
+
+    /// `set_ndeg` makes a submatrix's product sum as CRS_MatrixVectorMultiply
+    /// does for its `ndeg`; a matrix without whole blocks and the other
+    /// submatrices keep the general loop.
+    #[test]
+    fn submatrix_products_follow_their_ndeg() {
+        // One row of two 3-blocks over consecutive columns: the general loop
+        // sums ((1e16 + 1 + 1) + 1 + 1) - 1e16 = 0, the 3-wide one
+        // (1e16 - 1e16) + (1 + 1) + (1 + 1) = 4.
+        let row = [1e16, 1.0, 1.0, -1e16, 1.0, 1.0];
+        let a = CsrMatrix {
+            nrows: 6,
+            ncols: 6,
+            row_ptr: (0..=6).map(|i| 6 * i).collect(),
+            col_idx: (0..36).map(|k| (k % 6) as u32).collect(),
+            values: (0..36).map(|k| row[k % 6]).collect(),
+            diag: None,
+        };
+        let id = CsrMatrix { nrows: 1, ncols: 1, row_ptr: vec![0, 1], col_idx: vec![0], values: vec![2.0], diag: None };
+        let c = CsrMatrix { nrows: 6, ncols: 1, row_ptr: (0..=6).collect(), col_idx: vec![0; 6], values: vec![1.0; 6], diag: None };
+        let mut s = BlockSystem::from_blocks(2, vec![Some(a.clone()), Some(c), None, Some(id)]).unwrap();
+        let u = [1.0; 6];
+        let mut v = [9.0; 6];
+        s.matvec(0, 0, &u, &mut v);
+        assert_eq!(v, [0.0; 6]);
+        s.set_ndeg(0, 0, 3);
+        s.set_ndeg(1, 1, 3);
+        s.matvec(0, 0, &u, &mut v);
+        assert_eq!(v, [4.0; 6]);
+        let mut w = [0.0; 6];
+        s.matvec(0, 1, &[3.0], &mut w);
+        assert_eq!(w, [3.0; 6]);
+        let mut z = [0.0];
+        s.matvec(1, 1, &[1.5], &mut z);
+        assert_eq!(z, [3.0]);
+        // ndeg 6 steps by 3 as well; a row that is not whole blocks of
+        // consecutive columns falls back to the general loop.
+        crs_matvec(&a, 6, &u, &mut v);
+        assert_eq!(v, [4.0; 6]);
+        let mut b = a.clone();
+        b.col_idx.swap(1, 2);
+        crs_matvec(&b, 3, &u, &mut v);
+        assert_eq!(v, [0.0; 6]);
     }
 
     #[test]

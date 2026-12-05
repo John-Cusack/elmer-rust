@@ -145,7 +145,7 @@ fn plain<'a>(name: &str, values: &'a [f64], kind: FieldKind) -> Entry<'a> {
 /// where Elmer's mesh load and `AddTimeEtc` put them.
 fn entries<'a>(
     sim: &'a Simulation,
-    over: Option<(VarId, &'a [f64])>,
+    over: &[(VarId, &'a [f64])],
     first: &'a [Named],
     last: &'a [Named],
 ) -> Vec<Entry<'a>> {
@@ -155,7 +155,7 @@ fn entries<'a>(
     out
 }
 
-fn variable_entries<'a>(sim: &'a Simulation, over: Option<(VarId, &'a [f64])>) -> Vec<Entry<'a>> {
+fn variable_entries<'a>(sim: &'a Simulation, over: &[(VarId, &'a [f64])]) -> Vec<Entry<'a>> {
     // `Var % Solver`'s equation, on the mesh being saved.
     let equation = |id| sim.equation_of(id).unwrap_or_else(|| "no equation".to_string());
     sim.vars
@@ -182,9 +182,9 @@ fn variable_entries<'a>(sim: &'a Simulation, over: Option<(VarId, &'a [f64])>) -
                 dofs,
                 size: v.values.len() / stride,
                 perm: v.perm.as_ref(),
-                values: match over {
-                    Some((o, vals)) if o == id => vals,
-                    _ => &v.values,
+                values: match over.iter().rev().find(|(o, _)| *o == id) {
+                    Some((_, vals)) => vals,
+                    None => &v.values,
                 },
                 offset,
                 stride,
@@ -292,12 +292,13 @@ impl SaveCurrent for ResultWriter {
     /// an eigen or harmonic analysis saves its modes, mode `j` as step `j`
     /// when the run saves once (`TotalTimesteps == 1`), else the mode of
     /// the current step (`MIN(CurrentStep, modes)`) as step `CurrentStep`, and then
-    /// its variable holds zeros (`Var % Values = 0`); the usual save
-    /// follows unless the last solver is an eigen one (the Fortran's
-    /// `EigAnal` is whatever the last solver left).
+    /// its variable holds zeros (`Var % Values = 0`), also in the saves of
+    /// the eigen solvers after it; the usual save follows unless the last
+    /// solver is an eigen one (the Fortran's `EigAnal` is whatever the last
+    /// solver left).
     fn save(&mut self, sim: &Simulation, mesh: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
         let mut eig_anal = false;
-        let mut zeroed: Option<(VarId, Vec<f64>)> = None;
+        let mut zeroed: Vec<(VarId, Vec<f64>)> = Vec::new();
         for slot in &sim.slots {
             eig_anal = slot.params.logical("eigen analysis") == Some(true)
                 || slot.params.logical("harmonic analysis") == Some(true);
@@ -309,25 +310,34 @@ impl SaveCurrent for ResultWriter {
             if var.eigen_vectors.is_empty() {
                 continue;
             }
+            let over_with = |re: &[f64]| -> Vec<(VarId, Vec<f64>)> {
+                let mut over: Vec<(VarId, Vec<f64>)> = zeroed.clone();
+                over.push((id, re.to_vec()));
+                over
+            };
             if sim.saved_timesteps == 1 {
                 for (j, mode) in var.eigen_vectors.iter().enumerate() {
                     let re: Vec<f64> = mode.iter().map(|z| z.re).collect();
-                    self.save_one(sim, mesh, log, j as i32 + 1, Some((id, &re)))?;
+                    let over = over_with(&re);
+                    let over: Vec<(VarId, &[f64])> = over.iter().map(|(i, z)| (*i, &z[..])).collect();
+                    self.save_one(sim, mesh, log, j as i32 + 1, &over)?;
                 }
             } else {
                 let step = sim.save_current_step;
                 let j = (step.max(1) as usize).min(var.eigen_vectors.len()) - 1;
                 let re: Vec<f64> = var.eigen_vectors[j].iter().map(|z| z.re).collect();
-                self.save_one(sim, mesh, log, step, Some((id, &re)))?;
+                let over = over_with(&re);
+                let over: Vec<(VarId, &[f64])> = over.iter().map(|(i, z)| (*i, &z[..])).collect();
+                self.save_one(sim, mesh, log, step, &over)?;
             }
-            zeroed = Some((id, vec![0.0; var.values.len()]));
+            zeroed.push((id, vec![0.0; var.values.len()]));
         }
         if eig_anal {
             return Ok(());
         }
         let step = sim.vars.scalar("timestep").unwrap_or(0.0).round() as i32;
-        let over = zeroed.as_ref().map(|(id, z)| (*id, &z[..]));
-        self.save_one(sim, mesh, log, step, over)?;
+        let over: Vec<(VarId, &[f64])> = zeroed.iter().map(|(i, z)| (*i, &z[..])).collect();
+        self.save_one(sim, mesh, log, step, &over)?;
         self.save_extra_meshes(sim, step, log)
     }
 }
@@ -377,7 +387,7 @@ impl ResultWriter {
         mesh: &dyn MeshView,
         log: &dyn Logger,
         step: i32,
-        over: Option<(VarId, &[f64])>,
+        over: &[(VarId, &[f64])],
     ) -> Result<(), SolverError> {
         log.info(CALLER, "-----------------------------------------", 5);
         log.info(CALLER, &format!("Saving results to file: {}", self.path.display()), 4);
@@ -582,6 +592,57 @@ mod tests {
         want.extend_from_slice(&((nul + 1 + 22) as i64).to_le_bytes());
         assert_eq!(pos, want);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// SaveCurrent with two eigen solvers: each saves its modes as steps
+    /// `1..`, and once the first has saved them its variable holds zeros in
+    /// the second's saves (`Var % Values = 0`).
+    #[test]
+    fn eigen_modes_of_a_later_solver_see_the_earlier_one_zeroed() {
+        let dir = std::env::temp_dir().join(format!("elmer-run-eigen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut model = Model::default();
+        model.simulation.insert("Output File", Value::Str("case.dat".into()));
+        let mut sim = Simulation::new(model);
+        let perm: Arc<[u32]> = Arc::from(vec![0u32, 1]);
+        for (k, name) in ["a", "b"].into_iter().enumerate() {
+            let mut v = Variable::new(name, FieldKind::Nodal, 1, Some(perm.clone()), vec![7.0, 8.0]);
+            v.eigen_vectors = (0..2)
+                .map(|j| {
+                    let mut m = vec![Default::default(); 2];
+                    for (i, z) in m.iter_mut().enumerate() {
+                        *z = num_re(10.0 * (k + 1) as f64 + 2.0 * j as f64 + i as f64);
+                    }
+                    m
+                })
+                .collect();
+            let mut p = elmer_core::ParamMap::new();
+            p.insert("Eigen Analysis", Value::Logical(true));
+            let mut slot = elmer_solver::SolverSlot::new(k + 1, p).unwrap();
+            slot.variable = Some(sim.vars.add(v).unwrap());
+            sim.slots.push(slot);
+        }
+        sim.vars.set_scalar("timestep", 1.0);
+        let mesh = elmer_mesh_levels::Mesh { dim: 2, coords: vec![[0.0; 3]; 2], elements: Vec::new(), n_bulk: 0 };
+        let mut w = writer(&sim.model, &dir, 0, 1, &NullLogger).unwrap();
+        w.save(&sim, &mesh, &NullLogger).unwrap();
+        let rf = elmer_solver::elmer_saveio::result::read_result(&dir.join("case.dat")).unwrap();
+        assert_eq!(rf.steps.len(), 4);
+        let field = |step: usize, name: &str| rf.restart_field(step, name).unwrap().unwrap().values;
+        assert_eq!(rf.steps.iter().map(|s| s.timestep).collect::<Vec<_>>(), [1, 2, 1, 2]);
+        assert_eq!(field(0, "a"), vec![10.0, 11.0]);
+        assert_eq!(field(1, "a"), vec![12.0, 13.0]);
+        assert_eq!(field(1, "b"), vec![7.0, 8.0]);
+        assert_eq!(field(2, "a"), vec![0.0, 0.0]);
+        assert_eq!(field(2, "b"), vec![20.0, 21.0]);
+        assert_eq!(field(3, "a"), vec![0.0, 0.0]);
+        assert_eq!(field(3, "b"), vec![22.0, 23.0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A real eigenvector entry, whatever complex type the variable keeps.
+    fn num_re<T: From<f64>>(re: f64) -> T {
+        T::from(re)
     }
 
     /// `Binary Output = False`: the text layout of `reload`'s
