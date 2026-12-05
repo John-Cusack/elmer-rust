@@ -2732,8 +2732,10 @@ impl<'a> SolverCtx<'a> {
         // SolveCore.F90:6059-6070 (SkipConstraints): the change of the
         // collection solution is skipped and taken over the first n entries
         // once the solution is picked (:6223-6226).
+        // The `solution` measure must skip them too (:6062-6066).
         let skip_constraints = p.logical("nonlinear system convergence without constraints") == Some(true)
-            || p.logical("nonlinear system consistent norm") == Some(true);
+            || p.logical("nonlinear system consistent norm") == Some(true)
+            || p.string("nonlinear system convergence measure") == Some("solution");
         let var = sim.vars.by_id_mut(id);
         let n = sys.matrix.nrows;
         // SolveSystem's RestrictionMode: SolveWithLinearRestriction solves

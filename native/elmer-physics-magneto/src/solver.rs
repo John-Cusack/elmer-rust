@@ -34,6 +34,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::mgdyn2d::register(registry);
     crate::bsolver::register(registry);
     crate::circuits::register(registry);
+    crate::direction::register(registry);
     crate::mgdyn2d_steady::register(registry);
     crate::statmag::register(registry);
     crate::emwave::register(registry);
@@ -346,9 +347,9 @@ pub struct CalcFields;
 impl Solver for CalcFields {
     /// `MagnetoDynamicsCalcFields` (`calcfields2d`): the target solver as
     /// `_Init0` finds it, nodal 2D or edge-element 3D.
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         let t = crate::calcfields2d::target(&ctx.sim.model.solvers, ctx.params())?;
-        crate::calcfields2d::solve(ctx, t, transient)
+        crate::calcfields2d::solve(ctx, t, dt, transient)
     }
 }
 

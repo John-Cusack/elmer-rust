@@ -16,11 +16,16 @@
 //! [`init_section`] is `Bsolver_init`. Refused: the stranded
 //! homogenization model, foil in-plane proximity, `Loss Estimation`, the
 //! homogenization parameters, average flux density, Lorentz forces, the
-//! extended Bertotti and user core losses, `Constant Bulk Matrix`,
-//! `Average Within Materials`, slices and times, and Dirichlet conditions
-//! on the solver's variable (Elmer applies them to the last load only).
+//! extended Bertotti and user core losses, slices and times, and Dirichlet
+//! conditions on the solver's variable (Elmer applies them to the last load
+//! only). `Constant Bulk Matrix` reassembles the bulk matrix at each call:
+//! it is the same matrix Elmer keeps from the first one. With `Discontinuous
+//! Galerkin` and `Average Within Materials` the jumps across the interior
+//! edges between elements of the same material are penalized
+//! (`AddLocalFaceTerms`, `LocalJumps`).
 
-use elmer_core::{ElemId, LocalSystem, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{BasisEval, ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
+use elmer_fe::metric::MetricStatus;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 use num_complex::Complex64;
 
@@ -107,12 +112,10 @@ pub(crate) fn angular_frequency(ctx: &SolverCtx<'_>) -> Result<f64, SolverError>
 fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     let sp = ctx.params();
     for k in [
-        "constant bulk matrix",
         "loss estimation",
         "calculate homogenization parameters",
         "calculate average magnetic flux density",
         "calculate component lorentz force",
-        "average within materials",
     ] {
         if sp.logical(k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
@@ -506,6 +509,12 @@ impl Solver for BSolver {
                 }
             }
         }
+        // The face terms (MagnetoDynamics2D.F90:3642-3651); no RHS.
+        if ctx.params().logical("discontinuous galerkin") == Some(true)
+            && ctx.params().logical("average within materials") == Some(true)
+        {
+            add_local_face_terms(ctx, axi)?;
+        }
         if joule {
             total_heating *= 2.0 * std::f64::consts::PI;
             ctx.info(CALLER, &format!("Joule Heating (W): {}", elmer_solver::fortran_fmt::es(total_heating, 15, 4)), 4);
@@ -615,9 +624,108 @@ impl Solver for BSolver {
     }
 }
 
+/// `AddLocalFaceTerms` and `LocalJumps` (MagnetoDynamics2D.F90:4011-4115):
+/// on each interior edge whose parents share a material, `(s [u], [v])`
+/// with `[u] = u_1 - u_2`, the weight times `x` in axial symmetry.
+fn add_local_face_terms(ctx: &mut SolverCtx<'_>, axi: bool) -> Result<(), SolverError> {
+    let fatal = |m: String| SolverError::fatal("LocalJumps", m);
+    let (mut ls1, mut ls2) = (Vec::new(), Vec::new());
+    for (p1, p2, face) in elmer_solver::dg_edges(ctx.mesh)? {
+        let Some(p2) = p2 else { continue };
+        // ActiveBoundaryElement(Face): every DG index of both parents.
+        ctx.element_slots(p1, &mut ls1);
+        ctx.element_slots(p2, &mut ls2);
+        if ls1.contains(&NO_DOF) || ls2.contains(&NO_DOF) {
+            continue;
+        }
+        // ASSOCIATED(GetMaterial(P1), GetMaterial(P2)).
+        let m1 = ctx.body_params(p1).and_then(|b| b.material);
+        let m2 = ctx.body_params(p2).and_then(|b| b.material);
+        match (m1, m2) {
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => {}
+            _ => continue,
+        }
+        let n = face.len();
+        let ftype = ElementType(match n {
+            2 => 202,
+            3 => 203,
+            _ => return Err(unsupported("edges of more than 3 nodes")),
+        });
+        let (el1, el2) = (ctx.mesh.element(p1), ctx.mesh.element(p2));
+        let (n1, n2) = (el1.nodes.len(), el2.nodes.len());
+        if ls1.len() != n1 || ls2.len() != n2 {
+            return Err(unsupported("face terms of elements with other than nodal DG dofs"));
+        }
+        let fxyz: Vec<[f64; 3]> = face.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let x1: Vec<[f64; 3]> = el1.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let x2: Vec<[f64; 3]> = el2.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let fdef = elmer_fe::element_type(ftype.0).map_err(|e| fatal(e.to_string()))?;
+        let d1 = elmer_fe::element_type(el1.etype.0).map_err(|e| fatal(e.to_string()))?;
+        let d2 = elmer_fe::element_type(el2.etype.0).map_err(|e| fatal(e.to_string()))?;
+        let rule = elmer_fe::quadrature::gauss_points(ftype, None).map_err(|e| fatal(e.to_string()))?;
+        let m = n1 + n2;
+        let mut stiff = vec![0.0; m * m];
+        let mut status = MetricStatus::default();
+        for t in 0..rule.len() {
+            let mut fb = BasisEval::default();
+            elmer_fe::info::element_info(fdef, &fxyz, [rule.u[t], rule.v[t], rule.w[t]], 2, &mut status, &mut fb)
+                .map_err(|e| fatal(e.to_string()))?;
+            let mut s = rule.s[t] * fb.det_j;
+            if axi {
+                s *= interp(&fb.basis[..n], &fxyz.iter().map(|c| c[0]).collect::<Vec<_>>());
+            }
+            let mut jump = vec![0.0; m];
+            for (k, (def, nodes, xyz)) in [(d1, &el1.nodes, &x1), (d2, &el2.nodes, &x2)].into_iter().enumerate() {
+                let uvw = parent_uvw(&face, nodes, def, &fb.basis[..n])?;
+                let mut pb = BasisEval::default();
+                elmer_fe::info::element_info(def, xyz, uvw, 2, &mut status, &mut pb).map_err(|e| fatal(e.to_string()))?;
+                let (off, cnt, sign) = if k == 0 { (0, n1, 1.0) } else { (n1, n2, -1.0) };
+                for q in 0..cnt {
+                    jump[off + q] = sign * pb.basis[q];
+                }
+            }
+            for p in 0..m {
+                for q in 0..m {
+                    stiff[p * m + q] += s * jump[q] * jump[p];
+                }
+            }
+        }
+        let ls = LocalSystem { n: m, stiff, mass: None, damp: None, force: vec![0.0; m] };
+        let mut slots = ls1.clone();
+        slots.extend_from_slice(&ls2);
+        ctx.update_global_equations(&ls, &slots)?;
+    }
+    Ok(())
+}
+
+/// `GetParentUVW`: the parent's reference coordinates at a point of the
+/// edge `face` whose basis values there are `fb`.
+fn parent_uvw(face: &[u32], parent: &[u32], def: &elmer_fe::ElementTypeDef, fb: &[f64]) -> Result<[f64; 3], SolverError> {
+    let mut uvw = [0.0; 3];
+    for (i, f) in face.iter().enumerate() {
+        let j = parent
+            .iter()
+            .position(|p| p == f)
+            .ok_or_else(|| SolverError::fatal("GetParentUVW", "Could not find all nodes in parent!"))?;
+        uvw[0] += fb[i] * def.node_u[j];
+        uvw[1] += fb[i] * def.node_v[j];
+        uvw[2] += fb[i] * def.node_w[j];
+    }
+    Ok(uvw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GetParentUVW: the edge midpoint of a triangle's second edge.
+    #[test]
+    fn parent_uvw_maps_an_edge_point_into_the_parent() {
+        let def = elmer_fe::element_type(303).unwrap();
+        let uvw = parent_uvw(&[12, 13], &[11, 12, 13], def, &[0.5, 0.5]).unwrap();
+        assert!((uvw[0] - 0.5).abs() < 1e-15 && (uvw[1] - 0.5).abs() < 1e-15);
+        assert!(parent_uvw(&[12, 14], &[11, 12, 13], def, &[0.5, 0.5]).is_err());
+    }
 
     fn section(entries: &[(&str, Value)]) -> ParamMap {
         let mut p = ParamMap::new();

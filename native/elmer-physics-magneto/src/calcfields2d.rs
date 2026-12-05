@@ -399,13 +399,10 @@ fn scalar_at_nodes(ctx: &SolverCtx<'_>, p: &ParamMap, k: &str, e: ElemId, n: usi
 }
 
 /// `MagnetoDynamicsCalcFields` for the nodal 2D target `t`.
-pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), SolverError> {
+pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Result<(), SolverError> {
     let sp = ctx.params().clone();
     if ctx.comm.size() > 1 {
         return Err(unsupported("parallel runs"));
-    }
-    if transient {
-        return Err(unsupported("a transient run"));
     }
     if sp.integer("target variable solver index").is_none() {
         return Err(unsupported("a section without the MagnetoDynamicsCalcFields_Init edits"));
@@ -434,8 +431,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
     if m.body_forces.iter().any(|b| has_prefix(b, "angular velocity") || has_prefix(b, "lorentz velocity")) {
         return Err(unsupported("velocity body forces"));
     }
-    if m.components.iter().any(|c| c.get("coil type").is_some()) {
-        return Err(unsupported("coil components"));
+    // Coils are ported for a transient nodal 2D target only (below).
+    let has_coils = m.components.iter().any(|c| c.get("coil type").is_some());
+    if has_coils && !(transient && !t.hcurl) {
+        return Err(unsupported("coil components outside a transient nodal 2D target"));
     }
     if m.boundary_conditions.iter().any(|b| logical(b, "magnetic flux average") == Some(true)) {
         return Err(unsupported("'Magnetic Flux Average'"));
@@ -479,6 +478,24 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
         return Err(unsupported(format!("a target variable of {vdofs} components")));
     }
     let real = vdofs == 1;
+    // A transient target: a real nodal one of first order in time, PSOL =
+    // (SOL - SOL(tstep=-1)) / dt (CalcFields.F90:1151-1155).
+    if transient {
+        if t.hcurl || !real {
+            return Err(unsupported("a transient run of an edge-element or harmonic target"));
+        }
+        let order = ctx.sim.slots.iter().find(|s| s.id == t.index).map_or(0, |s| s.time_order);
+        if order != 1 {
+            return Err(unsupported(format!("a transient target of time order {order}")));
+        }
+    }
+    // LagrangeVar: the circuit unknowns of the target solver.
+    let lagrange: Option<Vec<f64>> = ctx
+        .sim
+        .vars
+        .id(&crate::circuits::lagrange_multiplier_name(&psp))
+        .map(|v| ctx.sim.vars.by_id(v).values.clone());
+    let model_depth = if has_coils { crate::circuits::circuit_model_depth(ctx)? } else { 1.0 };
     let fdim = if logical(&sp, "2d result fields") == Some(true) { dim } else { 3 };
     let norm_index = sp.integer("show norm index").map_or(0, |i| i.max(0) as usize);
     let harm_power = if logical(&sp, "calculate harmonic peak power") == Some(true) { 1.0 } else { 0.5 };
@@ -516,6 +533,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
     // `Nodal Force`: the assembled load itself, not projected.
     let nf = field("nodal force", fdim);
     let fields = [&mfd, &mfs, &vp, &ef, &cd, &jh, &nf];
+    // GetHystereticMFS adds to FORCE(:,4:6), the field strength only after
+    // a real 3-component flux density.
+    let zirka = mfs.any() && crate::zirka::any_zirka(ctx);
+    if zirka && !(real && !t.hcurl && mfd.any() && fdim == 3) {
+        return Err(unsupported(
+            "a Zirka material's field strength other than after a real 3-component flux density on a nodal target",
+        ));
+    }
     if mfs.any() {
         let m = &ctx.sim.model;
         if m.body_forces.iter().chain(&m.materials).any(|b| b.get("magnetization").is_some() || b.get("magnetization im").is_some())
@@ -684,6 +709,15 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
 
         let mut mass = vec![0.0; eq_n * eq_n];
         let mut force = vec![vec![0.0; eq_n]; ncol.max(1)];
+        // GetHystereticMFS(Element, FORCE(:,4:6)) (CalcFields.F90:1377-1380).
+        if zirka {
+            if let Some(zf) = crate::zirka::hysteretic_mfs(ctx, pvar, e, axi)? {
+                for (p, h) in zf.iter().enumerate() {
+                    force[3][p] += h[0];
+                    force[4][p] += h[1];
+                }
+            }
+        }
         // GetReluctivity: a constant scalar (`Nu = diag(R_ip)`).
         let nu = match (&material, mfs.any()) {
             (Some(mt), true) => Some(crate::material::reluctivity(mt, ctx.constants())?),
@@ -724,8 +758,26 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
             },
             None => vec![eps0; n],
         };
+        // The transient real E (CalcFields.F90:1592-1650): -dA/dt outside
+        // stranded coils and the coil terms of the circuit unknowns.
+        let real_e = if transient {
+            let coil = element_coil(ctx, e, lagrange.as_deref(), n)?;
+            let pv = ctx.sim.vars.by_id(pvar);
+            let prev = pv
+                .prev_values
+                .first()
+                .ok_or_else(|| SolverError::fatal(CALLER, "the target has no previous solution"))?;
+            let psol: Vec<f64> = nodes
+                .iter()
+                .map(|&nd| pv.slot(nd).map_or(0.0, |s| (pv.values[s] - prev[s]) / dt))
+                .collect();
+            let c11 = if matches!(coil_kind(&coil), Some("foil winding")) { vec![0.0; n] } else { c_re.clone() };
+            Some(RealE { psol, coil, c11, depth: model_depth })
+        } else {
+            None
+        };
         let (ips, np) = match &edge {
-            None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, &mut status)?, n),
+            None => (nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), &mut status)?, n),
             Some(EdgeTarget::Whitney(case, lay)) => edge_points(ctx, pvar, vdofs, case, lay, e, omega, &mut status)?,
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree)?,
         };
@@ -738,6 +790,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, transient: bool) -> Result<(), 
             for k in 0..3 {
                 cmat_re[k][k] = c_re_ip;
                 cmat_im[k][k] = c_im_ip;
+            }
+            // GetElectricConductivityTensor: a foil winding's Tcoef(1,1) = 0.
+            if real_e.as_ref().is_some_and(|r| matches!(coil_kind(&r.coil), Some("foil winding"))) {
+                cmat_re[0][0] = 0.0;
+                cmat_im[0][0] = 0.0;
             }
             let bf_ip: [[f64; 2]; 3] = if impose_bf_current {
                 std::array::from_fn(|l| [dot(&bf_cd[l].0, basis), dot(&bf_cd[l].1, basis)])
@@ -1232,6 +1289,96 @@ struct Ip {
     vp: [[f64; 3]; 2],
 }
 
+/// The coil of a bulk element in a transient real target with the circuit
+/// unknowns it needs (CalcFields.F90:1200-1325): a stranded coil's current
+/// and `N_j`, a massive coil's voltage times `Circuit Equation Voltage
+/// Factor`, a foil winding's voltage dofs (value, factor), `Coil Thickness`
+/// and `Alpha`.
+enum CoilE {
+    Stranded { current: f64, n_j: f64 },
+    Massive { v: f64 },
+    Foil { v: Vec<(f64, f64)>, thickness: f64, alpha: Vec<f64> },
+}
+
+fn coil_kind(c: &Option<CoilE>) -> Option<&'static str> {
+    match c {
+        Some(CoilE::Stranded { .. }) => Some("stranded"),
+        Some(CoilE::Massive { .. }) => Some("massive"),
+        Some(CoilE::Foil { .. }) => Some("foil winding"),
+        None => None,
+    }
+}
+
+/// What the transient real `E` of an element needs.
+struct RealE {
+    /// `(SOL - SOL(tstep=-1)) / dt` at the nodes.
+    psol: Vec<f64>,
+    coil: Option<CoilE>,
+    /// The nodal `Tcoef(1,1)`.
+    c11: Vec<f64>,
+    /// `GetCircuitModelDepth()`.
+    depth: f64,
+}
+
+/// `GetComponentParams(Element)` and its coil (CalcFields.F90:1200-1325).
+/// Refused: `Coil Use W Vector` and the stranded homogenization model.
+fn element_coil(ctx: &SolverCtx<'_>, e: ElemId, lagrange: Option<&[f64]>, n: usize) -> Result<Option<CoilE>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let Some(coil) = cp.string("coil type").map(elmer_core::normalize_key) else { return Ok(None) };
+    if logical(cp, "coil use w vector") == Some(true) {
+        return Err(unsupported("'Coil Use W Vector'"));
+    }
+    let vf = ctx.creal(cp, "circuit equation voltage factor")?.unwrap_or(1.0);
+    let int = |key: &str, what: &str| -> Result<usize, SolverError> {
+        cp.integer(key)
+            .map(|i| i as usize)
+            .ok_or_else(|| SolverError::fatal(CALLER, format!("{what} not found!")))
+    };
+    // LagrangeVar % Values(Id), 1-based.
+    let lv = |id: usize| -> Result<f64, SolverError> {
+        let l = lagrange.ok_or_else(|| SolverError::fatal(CALLER, "the Lagrange multiplier of the circuits not found"))?;
+        l.get(id.wrapping_sub(1))
+            .copied()
+            .ok_or_else(|| SolverError::fatal(CALLER, format!("circuit variable {id} outside the Lagrange multiplier")))
+    };
+    match coil.as_str() {
+        "stranded" => {
+            let ivar = int("circuit current variable id", "Circuit Current Variable Id")?;
+            let n_j = ctx
+                .creal(cp, "stranded coil n_j")?
+                .ok_or_else(|| SolverError::fatal(CALLER, "Stranded Coil N_j not found!"))?;
+            if logical(cp, "homogenization model") == Some(true) {
+                return Err(unsupported("the stranded coil Homogenization Model"));
+            }
+            Ok(Some(CoilE::Stranded { current: lv(ivar)?, n_j }))
+        }
+        "massive" => {
+            let vvar = int("circuit voltage variable id", "Circuit Voltage Variable Id")?;
+            Ok(Some(CoilE::Massive { v: lv(vvar)? * vf }))
+        }
+        "foil winding" => {
+            let vvar = int("circuit voltage variable id", "Circuit Voltage Variable Id")?;
+            let thickness = ctx
+                .creal(cp, "coil thickness")?
+                .ok_or_else(|| SolverError::fatal(CALLER, "Foil Winding: Coil Thickness not found!"))?;
+            let dofs = int("circuit voltage variable dofs", "Circuit Voltage Variable dofs")?;
+            // GetLocalSolution(alpha, 'Alpha'): zero without the variable.
+            let alpha = match ctx.sim.vars.id("alpha") {
+                Some(a) => {
+                    let av = ctx.sim.vars.by_id(a);
+                    ctx.mesh.element(e).nodes.iter().map(|&nd| av.slot(nd).map_or(0.0, |s| av.values[s])).collect()
+                }
+                None => vec![0.0; n],
+            };
+            let v = (1..dofs).map(|k| lv(vvar + k).map(|x| (x, vf))).collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(CoilE::Foil { v, thickness, alpha }))
+        }
+        _ => Err(SolverError::fatal(CALLER, "Non existent Coil Type Chosen!")),
+    }
+}
+
 /// The 2D nodal kernel: `GaussPoints(Element)`, `B = curl(A e_z)`, the
 /// harmonic `E_z = (Omega A_im, -Omega A_re)`; a real steady target has
 /// `E = -dA/dt = 0`.
@@ -1245,6 +1392,7 @@ fn nodal_points(
     etype: elmer_core::ElementType,
     axi: bool,
     omega: f64,
+    real_e: Option<&RealE>,
     status: &mut MetricStatus,
 ) -> Result<Vec<Ip>, SolverError> {
     let n = nodes.len();
@@ -1286,6 +1434,37 @@ fn nodal_points(
         if vdofs == 2 {
             e[0][2] = omega * dot(&sol[1], basis);
             e[1][2] = -omega * dot(&sol[0], basis);
+        } else if let Some(re) = real_e {
+            // grads_coeff = -1/GetCircuitModelDepth(), over x in axial symmetry.
+            let mut grads_coeff = -1.0 / re.depth;
+            if axi {
+                grads_coeff /= xcoord;
+            }
+            if !matches!(re.coil, Some(CoilE::Stranded { .. })) {
+                e[0][2] = -dot(&re.psol, basis);
+            }
+            match &re.coil {
+                Some(CoilE::Stranded { current, n_j }) => {
+                    // wvec = (0, 0, 1).
+                    let c11 = dot(&re.c11, basis);
+                    if c11 != 0.0 {
+                        e[0][2] += current * n_j * 1.0 / c11;
+                    }
+                }
+                Some(CoilE::Massive { v }) => {
+                    let local_v = 0.0 + v;
+                    e[0][2] -= local_v * grads_coeff;
+                }
+                Some(CoilE::Foil { v, thickness, alpha }) => {
+                    let local_alpha = thickness * dot(alpha, basis);
+                    let mut local_v = 0.0;
+                    for (k, vk) in v.iter().enumerate() {
+                        local_v += vk.0 * local_alpha.powi(k as i32) * vk.1;
+                    }
+                    e[0][2] -= local_v * grads_coeff;
+                }
+                None => {}
+            }
         } else {
             // -SUM(PSOL * Basis) with PSOL = 0 outside transient runs.
             e[0][2] = -dot(&vec![0.0; n], basis);

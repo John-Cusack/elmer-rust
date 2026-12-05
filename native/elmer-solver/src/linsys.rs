@@ -263,6 +263,11 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
     }
     let name = normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
     if name == "circuit" {
+        let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+        let cdofs = p.integer(CIRCUIT_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+        if extra > 0 && cdofs > 0 {
+            return Ok(Box::new(CircuitPrecReal::new(p, a, extra, cdofs)?));
+        }
         return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
     }
     if name == "diagonal" {
@@ -335,6 +340,135 @@ fn circuit_ilu_level(p: &ParamMap) -> Result<usize, SolverError> {
     }
 }
 
+/// The direct solver of the Circuit preconditioner's block: `Linear System
+/// Direct Method`, umfpack by default (VankaCreate.F90:712-735).
+fn circuit_direct(p: &ParamMap, caller: &str) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
+    let method = normalize_key(p.string("linear system direct method").unwrap_or("umfpack"));
+    match method.as_str() {
+        "umfpack" => Ok(Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new())))),
+        "mumps" => Err(SolverError::Unsupported("the Circuit preconditioner with MUMPS".into())),
+        m => Err(SolverError::fatal(caller, format!("Impossible direct method: {m}"))),
+    }
+}
+
+/// `Linear System Preconditioning = Circuit` on a real collection matrix
+/// with circuit (`AddMatrix`) rows: `CircuitPrec` (VankaCreate.F90:689)
+/// with the real `CircuitPrecCreate` (:1049-1066) and the ILU(n) of the
+/// whole matrix (IterSolve.F90:1213, `CRS_IncompleteLU` without a
+/// `ConstraintMatrix`). Without `Linear System ILU Order` Elmer computes no
+/// ILU (ILUn = -1, IterSolve.F90:1099), and `CRS_LUPrecondition`
+/// (CRSMatrix.F90:5304) of the collection matrix (`GlobalMatrix`) is
+/// `CRS_LUSolve`'s diagonal solve (CRSMatrix.F90:5371-5378): each row
+/// divided by its nonzero diagonal. The circuit block (recreated at each
+/// solve, CircuitPrecCreate's FreeMatrix) is then solved directly, unless
+/// it is all zero.
+struct CircuitPrecReal {
+    first: CircuitFirst,
+    /// The first circuit row: `ndim - ExtraDOFs`.
+    offset: usize,
+    n: usize,
+    lu: Option<std::sync::Mutex<Box<dyn DirectSolver<f64> + Send>>>,
+}
+
+impl CircuitPrecReal {
+    fn new(p: &ParamMap, a: &CsrMatrix<f64>, extra: usize, cdofs: usize) -> Result<Self, SolverError> {
+        let first = match p.integer("linear system ilu order") {
+            Some(_) => CircuitFirst::Ilu(Box::new(Ilu::ilu_n(a, circuit_ilu_level(p)?)?)),
+            None => {
+                if p.logical("edge basis") == Some(true) {
+                    return Err(SolverError::Unsupported("the Circuit preconditioner with Edge Basis".into()));
+                }
+                CircuitFirst::Diagonal(lu_solve_diagonal(a)?)
+            }
+        };
+        if extra > a.nrows || extra != cdofs {
+            return Err(SolverError::Unsupported("the Circuit preconditioner with uneven circuit rows".into()));
+        }
+        let nm = a.nrows - extra;
+        let block = circuit_block_real(a, nm, cdofs);
+        let lu = if block.values.iter().any(|v| v.abs() > 0.0) {
+            let mut lu = circuit_direct(p, "CircuitPrec")?;
+            lu.factor(&block)?;
+            Some(std::sync::Mutex::new(lu))
+        } else {
+            None
+        };
+        Ok(CircuitPrecReal { first, offset: nm, n: cdofs, lu })
+    }
+}
+
+/// The first stage of the real Circuit preconditioner: `CRS_LUSolve` with
+/// or without an ILU.
+enum CircuitFirst {
+    Ilu(Box<Ilu<f64>>),
+    /// `A % Values(A % Diag(i))` per row.
+    Diagonal(Vec<f64>),
+}
+
+/// The diagonal `CRS_LUSolve` divides by when no ILU exists
+/// (CRSMatrix.F90:5371-5378). A row without a stored diagonal (Elmer reads
+/// `Values(0)` there) is refused.
+fn lu_solve_diagonal(a: &CsrMatrix<f64>) -> Result<Vec<f64>, SolverError> {
+    (0..a.nrows)
+        .map(|i| {
+            (a.row_ptr[i]..a.row_ptr[i + 1])
+                .find(|&k| a.col_idx[k] as usize == i)
+                .map(|k| a.values[k])
+                .ok_or_else(|| SolverError::Unsupported(format!("the Circuit preconditioner on row {} without a diagonal", i + 1)))
+        })
+        .collect()
+}
+
+/// `CircuitPrecCreate` (VankaCreate.F90:1049-1066), real and serial: the
+/// circuit rows' entries in the circuit columns, in a list matrix (explicit
+/// zeros stay).
+fn circuit_block_real(a: &CsrMatrix<f64>, nm: usize, n: usize) -> CsrMatrix<f64> {
+    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let r = nm + i;
+        for k in (a.row_ptr[r]..a.row_ptr[r + 1]).rev() {
+            let q = a.col_idx[k] as usize;
+            if q < nm {
+                break;
+            }
+            if q >= nm + n {
+                continue;
+            }
+            *row.entry((q - nm) as u32).or_insert(0.0) += a.values[k];
+        }
+    }
+    let mut out = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    for row in rows {
+        for (c, v) in row {
+            out.col_idx.push(c);
+            out.values.push(v);
+        }
+        out.row_ptr.push(out.col_idx.len());
+    }
+    out
+}
+
+impl Preconditioner<f64> for CircuitPrecReal {
+    fn apply(&self, r: &[f64], z: &mut [f64]) {
+        // CRS_LUPrecondition(u, v).
+        match &self.first {
+            CircuitFirst::Ilu(ilu) => ilu.apply(r, z),
+            CircuitFirst::Diagonal(d) => {
+                for ((zi, &ri), &s1) in z.iter_mut().zip(r).zip(d) {
+                    *zi = if s1 != 0.0 { ri / s1 } else { ri };
+                }
+            }
+        }
+        if let Some(lu) = &self.lu {
+            let mut rv = r[self.offset..self.offset + self.n].to_vec();
+            let lu = lu.lock().unwrap_or_else(|e| e.into_inner());
+            if lu.solve_in_place(&mut rv).is_ok() {
+                z[self.offset..self.offset + self.n].copy_from_slice(&rv);
+            }
+        }
+    }
+}
+
 /// `Linear System Preconditioning = Circuit` on a complex collection
 /// matrix with circuit (`AddMatrix`) rows: `CircuitPrecComplex`
 /// (VankaCreate.F90:758) of `CircuitPrecCreate` (:845) and the complex
@@ -362,11 +496,7 @@ impl CircuitPrecComplex {
         let block = circuit_block(a, nm, cdofs);
         // 'Linear System Direct Method' of the solver, umfpack by default.
         let method = normalize_key(p.string("linear system direct method").unwrap_or("umfpack"));
-        let mut lu: Box<dyn DirectSolver<f64> + Send> = match method.as_str() {
-            "umfpack" => Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new()))),
-            "mumps" => return Err(SolverError::Unsupported("the Circuit preconditioner with MUMPS".into())),
-            m => return Err(SolverError::fatal("CircuitPrecComplex", format!("Impossible direct method: {m}"))),
-        };
+        let mut lu = circuit_direct(p, "CircuitPrecComplex")?;
         log.info("CircuitPrecComplex", &format!("Using direct solver {method} of size {}", extra / 2), 10);
         lu.factor(&block)?;
         Ok(CircuitPrecComplex { ilu, offset: nm / 2, n: cdofs, lu: std::sync::Mutex::new(lu) })
@@ -823,6 +953,51 @@ mod tests {
         assert_eq!(b.row_ptr, vec![0, 4, 8, 8, 8]);
         assert_eq!(b.col_idx, vec![0, 1, 2, 3, 0, 1, 2, 3]);
         assert_eq!(b.values, vec![2.0, 3.0, 4.0, -1.0, -3.0, 2.0, 1.0, 4.0]);
+    }
+
+    /// The real circuit block (CircuitPrecCreate): the circuit rows'
+    /// entries in the circuit columns, explicit zeros kept; FE columns and
+    /// columns past the block dropped.
+    #[test]
+    fn real_circuit_block_keeps_zeros_and_drops_fe_columns() {
+        // Two FE dofs, two circuit dofs.
+        let a = CsrMatrix {
+            nrows: 4,
+            ncols: 4,
+            row_ptr: vec![0, 2, 4, 7, 9],
+            col_idx: vec![0, 2, 1, 3, 0, 2, 3, 1, 3],
+            values: vec![1.0, 5.0, 1.0, 6.0, 7.0, 2.0, 4.0, 8.0, 0.0],
+            diag: None,
+        };
+        let b = circuit_block_real(&a, 2, 2);
+        assert_eq!(b.row_ptr, vec![0, 2, 3]);
+        assert_eq!(b.col_idx, vec![0, 1, 1]);
+        assert_eq!(b.values, vec![2.0, 4.0, 0.0]);
+    }
+
+    /// Without an ILU order the real Circuit preconditioner divides by the
+    /// nonzero diagonals (CRS_LUSolve without ILUValues), keeps rows with a
+    /// zero diagonal, then solves the circuit block.
+    #[test]
+    fn real_circuit_preconditioner_without_ilu_is_diagonal_then_block() {
+        // Two FE dofs (diagonals 2 and 0), two circuit dofs.
+        let a = CsrMatrix {
+            nrows: 4,
+            ncols: 4,
+            row_ptr: vec![0, 1, 2, 4, 6],
+            col_idx: vec![0, 1, 2, 3, 2, 3],
+            values: vec![2.0, 0.0, 2.0, 1.0, 1.0, 1.0],
+            diag: None,
+        };
+        let p = ParamMap::default();
+        let prec = CircuitPrecReal::new(&p, &a, 2, 2).unwrap();
+        let mut z = vec![0.0; 4];
+        prec.apply(&[4.0, 3.0, 3.0, 2.0], &mut z);
+        // [[2,1],[1,1]] x = [3,2] gives x = [1,1].
+        let want = [2.0, 3.0, 1.0, 1.0];
+        assert!(z.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-14), "{z:?}");
+        let missing = CsrMatrix { nrows: 1, ncols: 1, row_ptr: vec![0, 0], col_idx: vec![], values: vec![], diag: None };
+        assert!(lu_solve_diagonal(&missing).is_err());
     }
 
     /// The Circuit preconditioner without circuit rows is ILU(n); it is

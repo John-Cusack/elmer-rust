@@ -1,22 +1,26 @@
-//! The harmonic circuit coupling of Elmer's `CircuitsAndDynamics` module
-//! (CircuitsAndDynamics.F90, CircuitUtils.F90): `CircuitsAndDynamicsHarmonic`
-//! builds the circuit model of its definitions (MATC `C.<p>.*` symbols and
-//! the `Component` sections), creates the circuit matrix structure
-//! (`Circuits_MatrixInit`) and assembles the circuit equations with the
-//! coil couplings into the FEM solver's `AddMatrix`, which the FEM solve
-//! merges into its system; `CircuitsOutput` reports the circuit unknowns
-//! the FEM solve left in its `Lagrange Multiplier` variable.
+//! The circuit coupling of Elmer's `CircuitsAndDynamics` module
+//! (CircuitsAndDynamics.F90, CircuitUtils.F90). `CircuitsAndDynamicsHarmonic`
+//! and, in a transient run, `CircuitsAndDynamics` build the circuit model
+//! of its definitions (MATC `C.<p>.*` symbols and the `Component`
+//! sections), create the circuit matrix structure (`Circuits_MatrixInit`,
+//! complex 2x2 blocks or real entries) and assemble the circuit equations
+//! with the coil couplings into the FEM solver's `AddMatrix`, which the FEM
+//! solve merges into its system; `CircuitsOutput` reports the circuit
+//! unknowns the FEM solve left in its `Lagrange Multiplier` variable.
 //!
 //! The model state is `elmer_solver::circuits` (one per circuit solver);
-//! the coil element terms (`Add_massive`) are here. Ported for 2D
-//! (Cartesian or axially symmetric) nodal `MagnetoDynamics2DHarmonic`
-//! systems: the basic circuit equations, resistors and massive coils.
-//! Refused: stranded and foil winding coils (not yet ported), London
-//! equations, electrodynamics, skin (`Layer Electric Conductivity`)
-//! boundaries, components on boundary elements, eigen analysis, `Export
-//! Circuit Variables`, `EEC Frequency`, `Save Circuit Matrix`, parallel
-//! runs, periodic meshes and rebuilding the model when the FEM system
-//! changes size.
+//! the coil element terms (`Add_massive`, `Add_stranded`,
+//! `Add_foil_winding`) are here. Ported for 2D (Cartesian or axially
+//! symmetric) nodal `MagnetoDynamics2DHarmonic` and first-order
+//! `MagnetoDynamics2D` systems: the basic circuit equations (backward Euler
+//! on the circuit's `A` in a transient run), resistors, massive, stranded
+//! and foil winding coils, and in a transient run the London equations of
+//! a massive coil (`phi_component`). Refused: electrodynamics (time order
+//! 2), rotating machines, skin (`Layer Electric Conductivity`) boundaries,
+//! components on boundary elements, eigen analysis, `Export Circuit
+//! Variables`, `EEC Frequency`, `Save Circuit Matrix`, parallel runs,
+//! periodic meshes and rebuilding the model when the FEM system changes
+//! size.
 
 use std::collections::BTreeSet;
 
@@ -29,10 +33,12 @@ use crate::mgdyn2d::points;
 
 pub const LIBRARY: &str = "CircuitsAndDynamics";
 const HARMONIC: &str = "CircuitsAndDynamicsHarmonic";
+const TRANSIENT: &str = "CircuitsAndDynamics";
 const OUTPUT: &str = "CircuitsOutput";
 
 pub fn register(registry: &mut SolverRegistry) {
     registry.register(LIBRARY, HARMONIC, |_| Ok(Box::new(CircuitsHarmonic)));
+    registry.register(LIBRARY, TRANSIENT, |_| Ok(Box::new(CircuitsTransient::default())));
     registry.register(LIBRARY, OUTPUT, |_| Ok(Box::new(CircuitsOutput)));
 }
 
@@ -44,7 +50,7 @@ fn is_proc(p: &ParamMap, entry: &str) -> bool {
 /// its `_init` (`GetCircuitModel`): `CircuitsAndDynamics` or
 /// `CircuitsAndDynamicsHarmonic`.
 fn claims_model(p: &ParamMap) -> bool {
-    is_proc(p, HARMONIC) || is_proc(p, LIBRARY)
+    is_proc(p, HARMONIC) || is_proc(p, TRANSIENT)
 }
 
 fn unsupported(what: impl Into<String>) -> SolverError {
@@ -152,6 +158,21 @@ pub fn init_sections(solvers: &mut [ParamMap], log: &dyn Logger) -> Result<(), S
             for (k, v) in [
                 ("Variable", Value::Str("-global cmplxckt".into())),
                 ("Variable Output", Value::Logical(false)),
+                ("No Matrix", Value::Logical(true)),
+            ] {
+                if p.get(k).is_none() {
+                    p.insert(k, v);
+                }
+            }
+        } else if is_proc(&solvers[i], TRANSIENT) {
+            // CircuitsAndDynamics_init (CircuitsAndDynamics.F90:46); the
+            // rotating machine variables are refused when the solver runs.
+            bind(solvers, i, "Pre Solvers", "CircuitsAndDynamics_init", log)?;
+            let p = &mut solvers[i];
+            for (k, v) in [
+                ("Variable", Value::Str("-global ckt".into())),
+                ("Variable Output", Value::Logical(false)),
+                ("Time Derivative Order", Value::Integer(vec![1])),
                 ("No Matrix", Value::Logical(true)),
             ] {
                 if p.get(k).is_none() {
@@ -389,7 +410,7 @@ fn set_boundary_areas(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
 /// host, else the first `MagnetoDynamics2DHarmonic` or
 /// `WhitneyAVHarmonicSolver` procedure, else the first solver with
 /// `Export Lagrange Multiplier`. Returns its 0-based index.
-fn find_circuit_asolver(ctx: &SolverCtx<'_>, me: usize, caller: &str) -> Result<usize, SolverError> {
+fn find_circuit_asolver(ctx: &SolverCtx<'_>, me: usize, harmonic: bool, caller: &str) -> Result<usize, SolverError> {
     let solvers = &ctx.sim.model.solvers;
     if let (Some(h), _) = find_circuit_host(solvers, me, caller)? {
         ctx.info(caller, &format!("Circuit equations attached to solver {}", h + 1), 6);
@@ -398,7 +419,15 @@ fn find_circuit_asolver(ctx: &SolverCtx<'_>, me: usize, caller: &str) -> Result<
     for (i, s) in solvers.iter().enumerate() {
         let Some((l, e)) = elmer_solver::solver::procedure_of(s) else { continue };
         let sname = format!("{l} {e}");
-        if sname.contains("MagnetoDynamics2DHarmonic") || sname.contains("WhitneyAVHarmonicSolver") {
+        let hit = if harmonic {
+            sname.contains("MagnetoDynamics2DHarmonic") || sname.contains("WhitneyAVHarmonicSolver")
+        } else if sname.contains("MagnetoDynamics2D") {
+            // The harmonic solver's name contains the transient one's.
+            !sname.contains("MagnetoDynamics2DHarmonic")
+        } else {
+            sname.contains("WhitneyAVSolver")
+        };
+        if hit {
             ctx.info(
                 caller,
                 &format!("Circuit equations attached to solver {} found by its \"Procedure\". Give \"Master Solver\" to be explicit.", i + 1),
@@ -437,6 +466,7 @@ fn component_id_of(name: &str) -> Result<usize, SolverError> {
 
 /// `AddVariableToCircuit` (CircuitUtils.F90:2138).
 fn add_variable_to_circuit(circuit: &mut Circuit, v: usize, tot_n: &mut usize) -> Result<(), SolverError> {
+    let harmonic = circuit.harmonic;
     let cv = &mut circuit.variables[v];
     // Partition 0 for the first circuit, the last for the others: 0 in a
     // serial run.
@@ -447,24 +477,33 @@ fn add_variable_to_circuit(circuit: &mut Circuit, v: usize, tot_n: &mut usize) -
             .get(*tot_n)
             .ok_or_else(|| SolverError::fatal("AddVariableToCircuit", "circuit permutation vector too short"))?;
         cv.value_id = id as usize;
-        cv.im_value_id = cv.value_id + 1;
+        if harmonic {
+            cv.im_value_id = cv.value_id + 1;
+        }
     } else {
         cv.value_id = *tot_n + 1;
-        cv.im_value_id = *tot_n + 2;
+        if harmonic {
+            cv.im_value_id = *tot_n + 2;
+        }
     }
-    *tot_n += 2 * cv.dofs;
+    *tot_n += if harmonic { 2 * cv.dofs } else { cv.dofs };
     Ok(())
 }
 
-/// The circuit solver's build (CircuitsAndDynamicsHarmonic, the
-/// `BuiltNm < 0` block).
-fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
-    const CALLER: &str = HARMONIC;
-    ctx.info(CALLER, "Initializing electric circuits for harmonic simulation", 6);
+/// The circuit solver's build (the `BuiltNm < 0` block of
+/// CircuitsAndDynamicsHarmonic, or of CircuitsAndDynamics in a transient
+/// run).
+fn build(ctx: &mut SolverCtx<'_>, sid: usize, harmonic: bool) -> Result<(), SolverError> {
+    let caller = if harmonic { HARMONIC } else { TRANSIENT };
+    if harmonic {
+        ctx.info(caller, "Initializing electric circuits for harmonic simulation", 6);
+    } else {
+        ctx.info(caller, "Initializing electric circuits for transient simulation", 6);
+    }
     if ctx.comm.size() > 1 {
         return Err(unsupported("parallel circuits"));
     }
-    ctx.info(CALLER, "Assuming serial electric circuits", 12);
+    ctx.info(caller, "Assuming serial electric circuits", 12);
     if ctx.mesh.dim() != 2 {
         return Err(unsupported("circuits on a mesh that is not 2D"));
     }
@@ -476,12 +515,13 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     }
     add_components_to_body_lists(ctx)?;
     let me = sid - 1;
-    let a = find_circuit_asolver(ctx, me, CALLER)?;
+    let a = find_circuit_asolver(ctx, me, harmonic, caller)?;
     let a_params = &ctx.sim.model.solvers[a];
+    let a_entry = if harmonic { "MagnetoDynamics2DHarmonic" } else { "MagnetoDynamics2D" };
     if !elmer_solver::solver::procedure_of(a_params)
-        .is_some_and(|(l, e)| l.eq_ignore_ascii_case("MagnetoDynamics2D") && e.eq_ignore_ascii_case("MagnetoDynamics2DHarmonic"))
+        .is_some_and(|(l, e)| l.eq_ignore_ascii_case("MagnetoDynamics2D") && e.eq_ignore_ascii_case(a_entry))
     {
-        return Err(unsupported("circuits on a solver other than MagnetoDynamics2DHarmonic"));
+        return Err(unsupported(format!("circuits on a solver other than {a_entry}")));
     }
     for k in ["eigen analysis", "electrodynamics model"] {
         if ctx.sim.slots[slot_of(ctx, a + 1)].params.logical(k) == Some(true) {
@@ -496,12 +536,12 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
         }
         if other.asolver_id == Some(a + 1) {
             return Err(SolverError::fatal(
-                CALLER,
+                caller,
                 format!("Solvers {} and {sid} both put circuits on solver {}", other.solver_id, a + 1),
             ));
         }
         return Err(SolverError::fatal(
-            CALLER,
+            caller,
             format!(
                 "Circuit solvers {} and {sid} share the Lagrange multiplier \"{mult_name}\". Give the A solvers distinct \"Lagrange Multiplier Name\".",
                 other.solver_id
@@ -512,7 +552,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     let prefix = match ctx.params().string("circuit namespace").map(|s| s.trim().to_string()) {
         Some(ns) if !ns.is_empty() => {
             let p = if ns.ends_with('.') { ns } else { format!("{ns}.") };
-            ctx.info(CALLER, &format!("Reading circuit definitions from MATC namespace: {p}"), 5);
+            ctx.info(caller, &format!("Reading circuit definitions from MATC namespace: {p}"), 5);
             p
         }
         _ => String::new(),
@@ -526,7 +566,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     let mut model = CircuitModel {
         solver_id: sid,
         asolver_id: Some(a + 1),
-        harmonic: true,
+        harmonic,
         parallel: false,
         mult_name,
         matc_prefix: prefix.clone(),
@@ -540,7 +580,7 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
             names: vec![String::new(); n],
             source: vec![String::new(); n],
             perm: vec![0; n],
-            harmonic: true,
+            harmonic,
             a: vec![0.0; n * n],
             b: vec![0.0; n * n],
             mre: vec![0.0; n * n],
@@ -573,8 +613,10 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
         // ReadCoefficientMatrices.
         c.a = matc_array(&ckt_sym(&prefix, p, "A"), n)?;
         c.b = matc_array(&ckt_sym(&prefix, p, "B"), n)?;
-        c.mre = matc_array(&ckt_sym(&prefix, p, "Mre"), n)?;
-        c.mim = matc_array(&ckt_sym(&prefix, p, "Mim"), n)?;
+        if harmonic {
+            c.mre = matc_array(&ckt_sym(&prefix, p, "Mre"), n)?;
+            c.mim = matc_array(&ckt_sym(&prefix, p, "Mim"), n)?;
+        }
         // ReadPermutationVector.
         for (i, k) in c.perm.iter_mut().enumerate() {
             *k = matc_real(&ckt_sym(&prefix, p, &format!("perm({i})")))?.round() as i64;
@@ -594,6 +636,9 @@ fn build(ctx: &mut SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     check_circuit_sources(ctx, &model)?;
     build_component_element_lists(ctx, &mut model);
     circuits_summary(ctx, &model);
+    if !harmonic {
+        check_transient_components(ctx, &model)?;
+    }
     matrix_init(ctx, &mut model, a)?;
     ctx.sim.circuits.models.insert(sid, model);
     Ok(())
@@ -629,15 +674,25 @@ fn read_circuit_variables(ctx: &SolverCtx<'_>, c: &mut Circuit) -> Result<(), So
             cv.component = Some(k);
             c.components[k].ivar = Some(i);
         } else if name.starts_with("v_component(") {
+            // With London Equations the component's phi_component takes the
+            // place of its v_component, which is then a plain circuit
+            // variable.
             let london = ctx.sim.model.components.get(id - 1).and_then(|p| p.logical("london equations")) == Some(true);
             if london {
-                return Err(unsupported("London Equations components"));
+                cv.dofs = 1;
+                cv.pdofs = 0;
+                cv.body_id = 0;
+            } else {
+                cv.is_vvar = true;
+                cv.component = Some(k);
+                c.components[k].vvar = Some(i);
             }
+        } else {
+            // phi_component(: the node flux drives the a-formulation,
+            // (beta a, phi') + phi (beta grad phi_0, grad phi') = i.
             cv.is_vvar = true;
             cv.component = Some(k);
             c.components[k].vvar = Some(i);
-        } else {
-            return Err(unsupported("phi_component variables (London equations)"));
         }
     }
     Ok(())
@@ -836,7 +891,8 @@ fn check_circuit_sources(ctx: &SolverCtx<'_>, model: &CircuitModel) -> Result<()
             if s.trim().is_empty() {
                 continue;
             }
-            let found = present(&format!("{s} re")) || present(&format!("{s} im"));
+            // Harmonic: either part is enough.
+            let found = if c.harmonic { present(&format!("{s} re")) || present(&format!("{s} im")) } else { present(s) };
             if found {
                 ctx.info(CALLER, &format!("Circuit {} source \"{s}\" found", p + 1), 8);
             } else {
@@ -952,8 +1008,38 @@ fn circuits_summary(ctx: &SolverCtx<'_>, model: &CircuitModel) {
                     &format!("Component {} is associated to bodies or boundaries but matches no element!", comp.component_id),
                 );
             }
+            if comp.component_type != "resistor" && n_bc > 0 && !model.harmonic {
+                ctx.warn(
+                    CALLER,
+                    &format!(
+                        "Component {} has boundary elements, but the transient assembly only visits bulk elements!",
+                        comp.component_id
+                    ),
+                );
+            }
         }
     }
+}
+
+/// `CheckTransientComponents` (CircuitUtils.F90:2845): a component given
+/// only by `Master BCs` is fatal in a transient run.
+fn check_transient_components(ctx: &SolverCtx<'_>, model: &CircuitModel) -> Result<(), SolverError> {
+    const CALLER: &str = "CheckTransientComponents";
+    for c in &model.circuits {
+        for comp in &c.components {
+            let Some(cp) = ctx.sim.model.components.get(comp.component_id - 1) else { continue };
+            if cp.get("body").is_some() || cp.get("master bodies").is_some() || cp.get("master bcs").is_none() {
+                continue;
+            }
+            let id = comp.component_id;
+            ctx.warn(
+                CALLER,
+                &format!("Component {id} is defined through \"Master BCs\", which only the harmonic circuit solver assembles."),
+            );
+            return Err(SolverError::fatal(CALLER, format!("Transient circuits do not support \"Master BCs\" for component {id}!")));
+        }
+    }
+    Ok(())
 }
 
 /// The FEM solver's 1-based equation indices of an element's nodes
@@ -971,15 +1057,18 @@ fn element_ps(ctx: &SolverCtx<'_>, perm: &[u32], e: ElemId) -> Vec<usize> {
 }
 
 /// `nm`, the FEM solver's matrix rows, and its permutation.
-fn asolver_system(ctx: &SolverCtx<'_>, a_ix: usize) -> Result<(usize, std::sync::Arc<[u32]>), SolverError> {
+fn asolver_system(ctx: &SolverCtx<'_>, a_ix: usize, harmonic: bool) -> Result<(usize, std::sync::Arc<[u32]>), SolverError> {
     let slot = &ctx.sim.slots[a_ix];
     if slot.solver_dofs().is_some() {
         return Err(unsupported("circuits on a solver with non-nodal dofs"));
     }
     let perm = slot.perm.clone().ok_or_else(|| SolverError::fatal("Circuits_MatrixInit", "ASolver not found!"))?;
     let dofs = slot.variable.map(|v| ctx.sim.vars.by_id(v).dofs).unwrap_or(0);
-    if dofs != 2 {
+    if harmonic && dofs != 2 {
         return Err(unsupported("circuits on a solver that is not complex two-component"));
+    }
+    if !harmonic && dofs != 1 {
+        return Err(unsupported("transient circuits on a solver that is not one-component"));
     }
     let n = perm.iter().filter(|&&s| s != NO_DOF).count();
     Ok((n * dofs, perm))
@@ -990,19 +1079,28 @@ fn asolver_system(ctx: &SolverCtx<'_>, a_ix: usize) -> Result<(usize, std::sync:
 /// `CreateComponentEquations` with `CreateComponentElements`.
 fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Result<(), SolverError> {
     let a_ix = slot_of(ctx, a + 1);
-    let (nm, perm) = asolver_system(ctx, a_ix)?;
+    let harm = model.harmonic;
+    let (nm, perm) = asolver_system(ctx, a_ix, harm)?;
     let n = nm + model.circuit_tot_n;
     let mut rows: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
-    // CreateMatElement (harmonic): the 2x2 block at 1-based (row, col).
+    // CreateMatElement at 1-based (row, col): the 2x2 block when harmonic.
     let mut create = |r: usize, c: usize| -> Result<(), SolverError> {
-        if r == 0 || c == 0 || r + 1 > n || c + 1 > n {
+        let w = if harm { 1 } else { 0 };
+        if r == 0 || c == 0 || r + w > n || c + w > n {
             return Err(SolverError::fatal("Circuits_MatrixInit", "circuit matrix index out of range"));
         }
-        for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-            rows[r - 1 + dr].insert((c - 1 + dc) as u32);
+        if harm {
+            for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                rows[r - 1 + dr].insert((c - 1 + dc) as u32);
+            }
+        } else {
+            rows[r - 1].insert((c - 1) as u32);
         }
         Ok(())
     };
+    // AddIndex and ReIndex.
+    let add_index = |j: usize| if harm { 2 * j } else { j };
+    let re_index = |j: usize| if harm { 2 * j - 1 } else { j };
     for c in &model.circuits {
         for (i, cv) in c.variables.iter().enumerate() {
             let row = cv.value_id + nm;
@@ -1032,12 +1130,12 @@ fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Resul
                 "foil winding" => {
                     for j in 0..=cvar.pdofs {
                         // V = V0 + V1*alpha + V2*alpha^2 + ...
-                        create(vvar, vvar + 2 * j)?;
+                        create(vvar, vvar + add_index(j))?;
                         if j != 0 {
                             // The pdof rows: I(Vi) - I = 0.
-                            create(vvar + 2 * j, ivar)?;
+                            create(vvar + add_index(j), ivar)?;
                             for jj in 1..=cvar.pdofs {
-                                create(vvar + 2 * j, vvar + 2 * jj)?;
+                                create(vvar + add_index(j), vvar + add_index(jj))?;
                             }
                         }
                     }
@@ -1062,7 +1160,7 @@ fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Resul
                             }
                             done[node as usize] = true;
                             // ReIndex(PS(j)).
-                            let j = 2 * ps[k] - 1;
+                            let j = re_index(ps[k]);
                             if comp.coil_type == "stranded" {
                                 create(vvar, j)?;
                                 create(j, ivar)?;
@@ -1076,17 +1174,17 @@ fn matrix_init(ctx: &SolverCtx<'_>, model: &mut CircuitModel, a: usize) -> Resul
                     "foil winding" => {
                         let tot = cvar.pdofs - 1;
                         for t in 0..=tot {
-                            let test = 2 * (t + 1) + cvar.value_id;
+                            let test = add_index(t + 1) + cvar.value_id;
                             for v in 0..=tot {
-                                create(test + nm, 2 * (v + 1) + cvar.value_id + nm)?;
+                                create(test + nm, add_index(v + 1) + cvar.value_id + nm)?;
                             }
                             for &q in &ps {
-                                create(test + nm, 2 * q - 1)?;
+                                create(test + nm, re_index(q))?;
                             }
                         }
                         for v in 0..=tot {
                             for &q in &ps {
-                                create(2 * q - 1, 2 * (v + 1) + cvar.value_id + nm)?;
+                                create(re_index(q), add_index(v + 1) + cvar.value_id + nm)?;
                             }
                         }
                     }
@@ -1548,7 +1646,7 @@ fn add_foil_winding(
 fn check_stale(ctx: &SolverCtx<'_>, sid: usize) -> Result<(), SolverError> {
     let Some(m) = ctx.sim.circuits.models.get(&sid) else { return Ok(()) };
     let (Some(built), Some(a)) = (m.built_nm, m.asolver_id) else { return Ok(()) };
-    let (nm, _) = asolver_system(ctx, slot_of(ctx, a))?;
+    let (nm, _) = asolver_system(ctx, slot_of(ctx, a), m.harmonic)?;
     if nm != built {
         return Err(unsupported("rebuilding the circuits for a changed FEM system"));
     }
@@ -1573,7 +1671,7 @@ impl Solver for CircuitsHarmonic {
         ctx.sim.circuits.active = Some(sid);
         check_stale(ctx, sid)?;
         if ctx.sim.circuits.models[&sid].built_nm.is_none() {
-            build(ctx, sid)?;
+            build(ctx, sid, true)?;
         }
         let mut model = ctx.sim.circuits.models[&sid].clone();
         let a_ix = slot_of(ctx, model.asolver_id.expect("built"));
@@ -1581,7 +1679,7 @@ impl Solver for CircuitsHarmonic {
             return Err(unsupported("circuits with Eigen Analysis"));
         }
         if let Some(pattern) = model.pattern.clone() {
-            let (nm, perm) = asolver_system(ctx, a_ix)?;
+            let (nm, perm) = asolver_system(ctx, a_ix, true)?;
             let omega = angular_frequency(ctx)?;
             ctx.info(
                 CALLER,
@@ -1600,6 +1698,472 @@ impl Solver for CircuitsHarmonic {
             return Ok(());
         }
         ctx.default_finish()?;
+        ctx.info(CALLER, "Finished assembly of circuit matrix", 12);
+        Ok(())
+    }
+}
+
+/// `GetElectricConductivityTensor(Element, n, 're', .TRUE., CoilType)`
+/// (MagnetoDynamicsUtils.F90:37) of a scalar `Electric Conductivity`:
+/// `(Tcoef(1,1), Tcoef(3,3))` per node, `Tcoef(1,1)` zeroed in a foil
+/// winding. A tensor-valued conductivity is refused.
+fn conductivity_real(ctx: &SolverCtx<'_>, e: ElemId, coil_type: &str) -> Result<Vec<(f64, f64)>, SolverError> {
+    let nn = ctx.mesh.element(e).nodes.len();
+    let material = ctx.body_params(e).and_then(|b| b.material);
+    let key = "electric conductivity";
+    let c = match material {
+        None => vec![0.0; nn],
+        Some(m) => {
+            if matches!(m.get(key), Some(Value::Real { rows, cols, .. }) if rows * cols > 1) {
+                return Err(unsupported(format!("a tensor '{key}' in a coil")));
+            }
+            ctx.real_at_nodes(m, key, e)?.unwrap_or_else(|| vec![0.0; nn])
+        }
+    };
+    Ok(c.into_iter().map(|t| (if coil_type == "foil winding" { 0.0 } else { t }, t)).collect())
+}
+
+/// `AddBasicCircuitEquations` (CircuitsAndDynamics.F90:343), transient:
+/// the sources, `A d/dt(x)` with backward Euler on the previous circuit
+/// values `crt`, and `B x`.
+fn add_basic_circuit_equations_transient(
+    ctx: &SolverCtx<'_>,
+    c: &mut Circuit,
+    nm: usize,
+    crt: &[f64],
+    dt: f64,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    let params = ctx.params();
+    let bf = ctx.sim.model.body_forces.first();
+    for i in 0..c.n {
+        let row = c.variables[i].value_id + nm;
+        let src = c.source[i].trim().to_string();
+        let vphi = if !src.is_empty() {
+            match ctx.creal(params, &src)? {
+                Some(v) => v,
+                None => match bf {
+                    Some(bf) => ctx.creal(bf, &src)?.unwrap_or(0.0),
+                    None => 0.0,
+                },
+            }
+        } else {
+            0.0
+        };
+        c.variables[i].source_re = vphi;
+        cm.rhs[row - 1] = vphi;
+        for j in 0..c.n {
+            let col = c.variables[j].value_id + nm;
+            let a = c.a[i * c.n + j];
+            if a != 0.0 {
+                cm.add(row, col, a / dt)?;
+                cm.rhs[row - 1] += a * crt[col - nm - 1] / dt;
+            }
+            let b = c.b[i * c.n + j];
+            if b != 0.0 {
+                cm.add(row, col, b)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The previous values of the FEM solver's (one-component) variable at an
+/// element's equations: `GetLocalSolution(.., tstep=-k)`, `PrevValues(:,k)`.
+fn asolver_prev(ctx: &SolverCtx<'_>, a_ix: usize, ps: &[usize], k: usize) -> Result<Vec<f64>, SolverError> {
+    let id = ctx.sim.slots[a_ix].variable.ok_or_else(|| SolverError::fatal("GetLocalSolution", "ASolver has no variable"))?;
+    let v = ctx.sim.vars.by_id(id);
+    let col = v
+        .prev_values
+        .get(k - 1)
+        .ok_or_else(|| SolverError::fatal("GetLocalSolution", format!("no time history {k} of the ASolver variable")))?;
+    Ok(ps.iter().map(|&p| col[p - 1]).collect())
+}
+
+/// What the transient coil terms share: the previous potential (BDF2
+/// extrapolated, `tscl` 1.5, from the third step of a second-order run).
+struct TransientState {
+    dt: f64,
+    order: usize,
+    timestep: i64,
+    a_ix: usize,
+}
+
+impl TransientState {
+    fn previous(&self, ctx: &SolverCtx<'_>, ps: &[usize]) -> Result<(f64, Vec<f64>), SolverError> {
+        let p1 = asolver_prev(ctx, self.a_ix, ps, 1)?;
+        if self.order < 2 || self.timestep <= 2 {
+            return Ok((1.0, p1));
+        }
+        let p2 = asolver_prev(ctx, self.a_ix, ps, 2)?;
+        Ok((1.5, p1.iter().zip(&p2).map(|(a, b)| 2.0 * a - 0.5 * b).collect()))
+    }
+}
+
+/// `AddComponentEquationsAndCouplings` (CircuitsAndDynamics.F90:413),
+/// transient.
+fn add_component_equations_transient(
+    ctx: &SolverCtx<'_>,
+    c: &mut Circuit,
+    nm: usize,
+    perm: &[u32],
+    ts: &TransientState,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    const CALLER: &str = "AddComponentEquationsAndCouplings";
+    for k in 0..c.components.len() {
+        let comp = &mut c.components[k];
+        comp.resistance = 0.0;
+        comp.conductance = 0.0;
+        let cvar = &c.variables[comp.vvar.expect("vvar")];
+        let vvar = cvar.value_id + nm;
+        let ivar = c.variables[comp.ivar.expect("ivar")].value_id + nm;
+        let (value_id, pdofs) = (cvar.value_id, cvar.pdofs);
+        let cp = ctx
+            .sim
+            .model
+            .components
+            .get(comp.component_id - 1)
+            .ok_or_else(|| SolverError::fatal(CALLER, "Component parameters not found"))?;
+        if comp.coil_type == "stranded" || comp.component_type == "resistor" {
+            match ctx.creal(cp, "resistance")? {
+                Some(r) => {
+                    comp.resistance = r;
+                    comp.use_coil_resistance = true;
+                }
+                None => comp.use_coil_resistance = false,
+            }
+        }
+        if comp.component_type == "resistor" {
+            ctx.info(CALLER, &format!("Writing resistor equation, component {}", k + 1), 7);
+            cm.add(vvar, ivar, comp.resistance)?;
+            cm.add(vvar, vvar, -1.0)?;
+            continue;
+        }
+        match comp.coil_type.as_str() {
+            "stranded" => {
+                if comp.use_coil_resistance {
+                    ctx.info(CALLER, &format!("Using coil resistance for component {}", k + 1), 7);
+                    cm.add(vvar, ivar, comp.resistance)?;
+                } else {
+                    comp.resistance = 0.0;
+                }
+                cm.add(vvar, vvar, -1.0)?;
+            }
+            "massive" => cm.add(vvar, ivar, -1.0)?,
+            "foil winding" => {
+                // V - Nf (V_0 + V_1/2 Lalpha + V_2/3 Lalpha^2 + ...) = 0 and
+                // the pdof rows.
+                cm.add(vvar, vvar, 1.0)?;
+                for j in 1..=pdofs {
+                    let val = -comp.nofturns / j as f64 * comp.coil_thickness.powi(j as i32 - 1);
+                    cm.add(vvar, j + vvar, val)?;
+                    cm.add(j + vvar, ivar, val)?;
+                }
+            }
+            _ => {}
+        }
+        let mut comp = c.components[k].clone();
+        for &e in comp.elem_idx.clone().iter().rev() {
+            let cp = component_params(ctx, e)?.ok_or_else(|| SolverError::fatal(CALLER, "Component parameters not found"))?;
+            let coil_type = cp
+                .string("coil type")
+                .map(normalize_key)
+                .ok_or_else(|| SolverError::fatal(CALLER, "Coil Type not found"))?;
+            let ps = element_ps(ctx, perm, e);
+            if ps.contains(&0) {
+                return Err(unsupported("a coil node outside the FEM solver (Perm = 0)"));
+            }
+            let tcoef = conductivity_real(ctx, e, &coil_type)?;
+            match coil_type.as_str() {
+                "stranded" => {
+                    if cp.logical("homogenization model") == Some(true) {
+                        return Err(unsupported("the stranded coil Homogenization Model"));
+                    }
+                    add_stranded_transient(ctx, e, &tcoef, &mut comp, vvar, ivar, &ps, ts, cm)?
+                }
+                // HasSupport is true in 2D.
+                "massive" => add_massive_transient(ctx, e, &tcoef, &mut comp, vvar, &ps, ts, cm)?,
+                "foil winding" => add_foil_winding_transient(ctx, e, &tcoef, &mut comp, value_id, pdofs, nm, &ps, ts, cm)?,
+                _ => return Err(SolverError::fatal(CALLER, "Non-existent Coil Type Chosen!")),
+            }
+        }
+        c.components[k] = comp;
+    }
+    Ok(())
+}
+
+/// `Add_stranded` (CircuitsAndDynamics.F90:580), transient 2D: the coil
+/// resistance (unless given), the induced voltage `(N_j d/dt a, w)` and
+/// the source current `-N_j I`, `w = e_z`.
+#[allow(clippy::too_many_arguments)]
+fn add_stranded_transient(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    tcoef: &[(f64, f64)],
+    comp: &mut Component,
+    vvar: usize,
+    ivar: usize,
+    ps: &[usize],
+    ts: &TransientState,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    let axi = csymmetry(ctx)?;
+    let el = ctx.mesh.element(e);
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+    let nn = xyz.len();
+    let (tscl, ppot) = ts.previous(ctx, ps)?;
+    let model_depth = circuit_model_depth(ctx)?;
+    let t11: Vec<f64> = tcoef.iter().map(|t| t.0).collect();
+    let w3 = 1.0;
+    let ww = 0.0 * 0.0 + 0.0 * 0.0 + 1.0 * 1.0;
+    let dt = ts.dt;
+    for pt in points(el.etype, &xyz, axi)? {
+        let b = &pt.basis[..nn];
+        let circ_eq_coeff = model_depth;
+        let local_c = crate::mgdyn2d::interp(b, &t11);
+        if !comp.use_coil_resistance {
+            // I * R, R = (1/sigma js, js).
+            let local_r = comp.n_j * comp.n_j * pt.s * pt.det_j * ww / local_c * circ_eq_coeff / comp.voltage_factor;
+            comp.resistance += local_r;
+            cm.add(vvar, ivar, local_r)?;
+        }
+        for j in 0..nn {
+            if comp.n_j != 0.0 {
+                // (d/dt a, w).
+                let val = comp.n_j * pt.s * pt.det_j * b[j] * circ_eq_coeff / dt * w3;
+                let val = val / comp.voltage_factor;
+                cm.add(vvar, ps[j], tscl * val)?;
+                cm.rhs[vvar - 1] += ppot[j] * val;
+                // I (w, rot a').
+                let val = -(comp.n_j * pt.s * pt.det_j * b[j] * w3);
+                let val = val * comp.symmetry_coeff;
+                cm.add(ps[j], ivar, val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Add_massive` (CircuitsAndDynamics.F90:790), transient 2D with a
+/// first-order FEM solver.
+#[allow(clippy::too_many_arguments)]
+fn add_massive_transient(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    tcoef: &[(f64, f64)],
+    comp: &mut Component,
+    vvar: usize,
+    ps: &[usize],
+    ts: &TransientState,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    let axi = csymmetry(ctx)?;
+    let el = ctx.mesh.element(e);
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+    let nn = xyz.len();
+    // LondonLambda(:) = GetReal(Material, 'London Lambda', LondonEquations).
+    let london = match ctx.body_params(e).and_then(|b| b.material) {
+        Some(m) if m.get("london lambda").is_some() => {
+            Some(ctx.real_at_nodes(m, "london lambda", e)?.unwrap_or_else(|| vec![0.0; nn]))
+        }
+        _ => None,
+    };
+    let (tscl, ppot) = ts.previous(ctx, ps)?;
+    let t11: Vec<f64> = tcoef.iter().map(|t| t.0).collect();
+    let model_depth = circuit_model_depth(ctx)?;
+    let dt = ts.dt;
+    for pt in points(el.etype, &xyz, axi)? {
+        let b = &pt.basis[..nn];
+        let mut grads_coeff = -1.0;
+        if axi {
+            grads_coeff /= pt.x;
+        }
+        let circ_eq_coeff = model_depth;
+        grads_coeff /= circ_eq_coeff;
+        let local_c = crate::mgdyn2d::interp(b, &t11);
+        // Vi (sigma grad v0, grad si).
+        let val = pt.s * pt.det_j * local_c * (grads_coeff * grads_coeff) * circ_eq_coeff;
+        let val = val * comp.voltage_factor;
+        comp.conductance += val.abs();
+        cm.add(vvar, vvar, val)?;
+        let lambda_ip = london.as_ref().map(|l| crate::mgdyn2d::interp(b, l));
+        if let Some(l_ip) = lambda_ip {
+            // Phi (beta grad phi_0, grad phi').
+            let val = pt.s * pt.det_j / l_ip * (grads_coeff * grads_coeff) * circ_eq_coeff;
+            cm.add(vvar, vvar, val * comp.voltage_factor)?;
+        }
+        for j in 0..nn {
+            if let Some(l_ip) = lambda_ip {
+                // Phi (beta grad phi, a').
+                let val = pt.s * pt.det_j / l_ip * b[j] * grads_coeff * circ_eq_coeff;
+                cm.add(vvar, ps[j], val)?;
+                let val = pt.s * pt.det_j / l_ip * b[j] * grads_coeff;
+                cm.add(ps[j], vvar, val * comp.voltage_factor)?;
+            }
+            // (sigma d/dt a, grad si).
+            let val = pt.s * pt.det_j * b[j] * grads_coeff * circ_eq_coeff;
+            cm.add(vvar, ps[j], tscl * val * local_c / dt)?;
+            cm.rhs[vvar - 1] += ppot[j] * val * local_c / dt;
+            // Vi (sigma grad v0, a').
+            let val = pt.s * pt.det_j * local_c * b[j] * grads_coeff;
+            let val = val * comp.voltage_factor;
+            cm.add(ps[j], vvar, val)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Add_foil_winding` (CircuitsAndDynamics.F90:1032), transient 2D.
+#[allow(clippy::too_many_arguments)]
+fn add_foil_winding_transient(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    tcoef: &[(f64, f64)],
+    comp: &mut Component,
+    value_id: usize,
+    pdofs: usize,
+    nm: usize,
+    ps: &[usize],
+    ts: &TransientState,
+    cm: &mut CircuitMatrix,
+) -> Result<(), SolverError> {
+    let axi = csymmetry(ctx)?;
+    let el = ctx.mesh.element(e);
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+    let nn = xyz.len();
+    let alpha = local_solution(ctx, "alpha", e);
+    let (tscl, ppot) = ts.previous(ctx, ps)?;
+    let t33: Vec<f64> = tcoef.iter().map(|t| t.1).collect();
+    let model_depth = circuit_model_depth(ctx)?;
+    let dt = ts.dt;
+    let tot = pdofs - 1;
+    for pt in points(el.etype, &xyz, axi)? {
+        let b = &pt.basis[..nn];
+        let mut grads_coeff = -1.0;
+        if axi {
+            grads_coeff /= pt.x;
+        }
+        let circ_eq_coeff = model_depth;
+        grads_coeff /= circ_eq_coeff;
+        let c11 = crate::mgdyn2d::interp(b, &t33);
+        // I * R, R = (1/sigma js, js).
+        let local_r = comp.n_j * comp.n_j * pt.s * pt.det_j / c11 * circ_eq_coeff / comp.voltage_factor;
+        let local_alpha = crate::mgdyn2d::interp(b, &alpha) * comp.coil_thickness;
+        comp.resistance += local_r;
+        for vt in 0..=tot {
+            let local_vtest = local_alpha.powi(vt as i32);
+            let test = vt + 1 + value_id;
+            for vp in 0..=tot {
+                let local_v = local_alpha.powi(vp as i32);
+                let dof = vp + 1 + value_id;
+                // (sigma V(alpha) grad v0, V'(alpha) grad si).
+                let val = pt.s * pt.det_j * local_v * local_vtest * c11 * (grads_coeff * grads_coeff) * circ_eq_coeff;
+                let val = val * comp.voltage_factor;
+                cm.add(test + nm, dof + nm, val)?;
+            }
+            for j in 0..nn {
+                // (sigma d/dt a, V'(alpha) grad si).
+                let val = pt.s * pt.det_j * local_vtest * c11 * b[j] * grads_coeff * circ_eq_coeff / dt;
+                cm.add(test + nm, ps[j], tscl * val)?;
+                cm.rhs[test + nm - 1] += ppot[j] * val;
+            }
+        }
+        for vp in 0..=tot {
+            let local_v = local_alpha.powi(vp as i32);
+            let dof = vp + 1 + value_id;
+            for j in 0..nn {
+                let val = pt.s * pt.det_j * local_v * c11 * b[j] * grads_coeff;
+                let val = val * comp.voltage_factor;
+                cm.add(ps[j], dof + nm, val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `CircuitsAndDynamics` (CircuitsAndDynamics.F90:107) in a transient run:
+/// builds the circuit model once, takes the circuit values of the last
+/// step from the FEM solver's Lagrange multiplier at each new timestep,
+/// and assembles the circuit equations with the coil couplings into the
+/// FEM solver's `AddMatrix`. Refused: a steady-state run, rotating
+/// machines (`SetDynamicAngle`), a second-order FEM solver and `Export
+/// Circuit Variables`.
+#[derive(Default)]
+pub struct CircuitsTransient {
+    /// `Ckt % Tstep` and `Ckt % Crt`.
+    tstep: Option<i64>,
+    crt: Vec<f64>,
+}
+
+impl Solver for CircuitsTransient {
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        const CALLER: &str = TRANSIENT;
+        if !transient {
+            return Err(unsupported("CircuitsAndDynamics in a steady-state simulation"));
+        }
+        for k in ["save circuit matrix", "export circuit variables"] {
+            if ctx.params().logical(k) == Some(true) {
+                return Err(unsupported(format!("'{k}'")));
+            }
+        }
+        if ctx.simulation_params().get("rotor angle").is_none() {
+            let rot = match ctx.params().logical("rotating machine") {
+                Some(r) => r,
+                None => ctx.sim.model.boundary_conditions.iter().any(|bc| {
+                    bc.logical("rotational projector") == Some(true) || bc.logical("anti rotational projector") == Some(true)
+                }),
+            };
+            if rot {
+                return Err(unsupported("a rotating machine (Rotor Angle, SetDynamicAngle)"));
+            }
+        }
+        let sid = ctx.solver_id();
+        ctx.sim.circuits.get_or_create(sid);
+        ctx.sim.circuits.active = Some(sid);
+        check_stale(ctx, sid)?;
+        if ctx.sim.circuits.models[&sid].built_nm.is_none() {
+            build(ctx, sid, false)?;
+        }
+        let mut model = ctx.sim.circuits.models[&sid].clone();
+        let a_ix = slot_of(ctx, model.asolver_id.expect("built"));
+        if ctx.sim.slots[a_ix].time_order == 2 {
+            return Err(unsupported("circuits on a second-order (Electrodynamics) FEM solver"));
+        }
+        let step = ctx.scalar("timestep").map_or(0, |t| t.round() as i64);
+        if self.tstep != Some(step) {
+            self.tstep = Some(step);
+            // The circuit values of the previous timestep.
+            let tot_n = model.circuit_tot_n;
+            self.crt = vec![0.0; tot_n];
+            if let Some(id) = ctx.sim.vars.id(&model.mult_name) {
+                let v = &ctx.sim.vars.by_id(id).values;
+                if v.len() < tot_n {
+                    return Err(SolverError::fatal(CALLER, "Lagrange multiplier is too small for circuits!"));
+                }
+                self.crt.copy_from_slice(&v[..tot_n]);
+                // Solver % Variable => LagrangeVar (CircuitsAndDynamics.F90:271-276):
+                // this solver's norm and convergence are then those of the
+                // Lagrange multiplier. Its PrevValues(:,1), set here in
+                // Elmer, is what `crt` keeps.
+                let own = slot_of(ctx, sid);
+                if ctx.sim.slots[own].variable != Some(id) {
+                    ctx.info(CALLER, "Associating circuit variable to Lagrange values!", 8);
+                    ctx.sim.slots[own].variable = Some(id);
+                }
+            }
+        }
+        let Some(pattern) = model.pattern.clone() else { return Ok(()) };
+        let (nm, perm) = asolver_system(ctx, a_ix, false)?;
+        let own = slot_of(ctx, sid);
+        let ts = TransientState { dt, order: ctx.sim.slots[own].order, timestep: step, a_ix };
+        let mut cm = CircuitMatrix::zeroed(&pattern);
+        for c in &mut model.circuits {
+            add_basic_circuit_equations_transient(ctx, c, nm, &self.crt, dt, &mut cm)?;
+            add_component_equations_transient(ctx, c, nm, &perm, &ts, &mut cm)?;
+        }
+        ctx.sim.slots[a_ix].add_matrix = Some(cm.into_add_matrix());
+        ctx.sim.circuits.models.insert(sid, model);
         ctx.info(CALLER, "Finished assembly of circuit matrix", 12);
         Ok(())
     }
@@ -1669,11 +2233,18 @@ impl Solver for CircuitsOutput {
             ctx.info(CALLER, &format!("Writing Circuit Variables for Circuit {}", p + 1), 8);
             ctx.info(CALLER, &format!("There are {} Circuit Variables", c.n), 8);
             for (i, cv) in c.variables.iter().enumerate() {
-                out(format!("{} re", c.names[i]), crt[cv.value_id - 1], 10, &mut results);
-                out(format!("{} im", c.names[i]), crt[cv.im_value_id - 1], 10, &mut results);
-                for jj in 1..=cv.pdofs {
-                    out(format!("{} re dof {jj}", c.names[i]), crt[cv.value_id + 2 * jj - 1], 10, &mut results);
-                    out(format!("{} im dof {jj}", c.names[i]), crt[cv.value_id + 2 * jj], 10, &mut results);
+                if c.harmonic {
+                    out(format!("{} re", c.names[i]), crt[cv.value_id - 1], 10, &mut results);
+                    out(format!("{} im", c.names[i]), crt[cv.im_value_id - 1], 10, &mut results);
+                    for jj in 1..=cv.pdofs {
+                        out(format!("{} re dof {jj}", c.names[i]), crt[cv.value_id + 2 * jj - 1], 10, &mut results);
+                        out(format!("{} im dof {jj}", c.names[i]), crt[cv.value_id + 2 * jj], 10, &mut results);
+                    }
+                } else {
+                    out(c.names[i].clone(), crt[cv.value_id - 1], 10, &mut results);
+                    for jj in 1..=cv.pdofs {
+                        out(format!("{} dof {jj}", c.names[i]), crt[cv.value_id + jj - 1], 10, &mut results);
+                    }
                 }
             }
             ctx.info(CALLER, &format!("Writing Component Variables for Circuit {}", p + 1), 8);
@@ -1684,7 +2255,8 @@ impl Solver for CircuitsOutput {
                 let id = comp.component_id;
                 out(format!("r_component({id})"), comp.resistance, 8, &mut results);
                 let iv = &c.variables[comp.ivar.expect("ivar")];
-                let current = Complex64::new(crt[iv.value_id - 1], crt[iv.im_value_id - 1]);
+                let im = if c.harmonic { crt[iv.im_value_id - 1] } else { 0.0 };
+                let current = Complex64::new(crt[iv.value_id - 1], im);
                 let a = current.norm();
                 let p_dc = a * a * comp.resistance;
                 out(format!("p_dc_component({id})"), p_dc, 8, &mut results);
