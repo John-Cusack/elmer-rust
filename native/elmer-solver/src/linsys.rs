@@ -821,7 +821,7 @@ fn complex_method(p: &ParamMap, log: &dyn elmer_core::Logger) -> Result<Box<dyn 
 
 /// [`solve_complex_iterative`] with a preconditioner built by the caller
 /// (the p-multigrid one, which needs the DOF degrees).
-pub(crate) fn solve_complex_iterative_with(
+pub fn solve_complex_iterative_with(
     p: &ParamMap,
     op: &dyn elmer_core::LinearOperator<Complex64>,
     precond: &dyn Preconditioner<Complex64>,

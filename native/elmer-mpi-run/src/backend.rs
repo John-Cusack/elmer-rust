@@ -103,6 +103,13 @@ impl AssemblyBackend for ParAssembly {
         ElmerAssembly.build_perm_for(mesh, active, params)
     }
 
+    /// InitialPermutation over a permutation of `Ndeg` entries (the other
+    /// solvers' edge and face dofs on the mesh), as the serial run numbers
+    /// a nodal solver beside an edge element one.
+    fn build_perm_ndeg(&self, mesh: &dyn MeshView, active: &[ElemId], params: &ParamMap, ndeg: usize) -> Result<Perm, SolverError> {
+        ElmerAssembly.build_perm_ndeg(mesh, active, params, ndeg)
+    }
+
     fn build_perm_coupled(
         &self,
         mesh: &dyn MeshView,

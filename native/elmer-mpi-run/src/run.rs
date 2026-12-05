@@ -139,7 +139,18 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if !PARALLEL_METHODS.contains(&method.as_str()) && !ITERMETHODS.contains(&method.as_str()) {
             return Err(unsupported(format!("Solver {id}: Linear System Iterative Method = {method} in parallel")));
         }
-        dist_options(p)?;
+        // A complex system's p-multigrid preconditioner is the complex
+        // solve's own ([`crate::complex::complex_solve`]), which checks it.
+        let complex_pmg = p.logical("linear system complex") == Some(true)
+            && p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "multigrid")
+            && p.string("mg method").map_or(p.logical("mg pelement") == Some(true), |s| normalize_key(s) == "p");
+        if complex_pmg {
+            let mut q = p.clone();
+            q.insert("Linear System Preconditioning", elmer_core::Value::Str("none".into()));
+            dist_options(&q)?;
+        } else {
+            dist_options(p)?;
+        }
         if ITERMETHODS.contains(&method.as_str()) {
             elmer_itermethods::IterMethodsConfig::from_params(p)?;
         }
@@ -613,9 +624,53 @@ fn register_edge_matrices(
         }
         let owned: std::sync::Arc<[bool]> = owner.iter().map(|&o| o == rank).collect();
         ctx.register_rows(gid, owner, &a);
+        ctx.set_ginterface(&a, edge_ginterface(mesh, &perm, dofs as usize, a.nrows, (offset, edofs, edges), (f_offset, fdofs, faces), |f| d.face_bdofs(f)));
         sim.slots[ix].owned_rows = Some(owned);
     }
     Ok(())
+}
+
+/// `GInterface` of the rows of an edge element matrix
+/// (MatrixParallelInfoDefault, ParallelUtils.F90:561, 604, 639, 673): a
+/// node's row is interface when the node is on more than one partition, an
+/// edge's when the edge is (`EdgeInterface`: [`crate::edges::edge_numbers_3d`]
+/// lists the partitions of an interface edge, only this one otherwise), a
+/// face's by `FaceInterface`, a bubble's never.
+fn edge_ginterface(
+    mesh: &ParMesh,
+    perm: &[u32],
+    dofs: usize,
+    nrows: usize,
+    (offset, edofs, edges): (usize, usize, &[(u64, Vec<usize>)]),
+    (f_offset, fdofs, faces): (usize, usize, &crate::faces::FaceNumbering),
+    face_bdofs: impl Fn(usize) -> usize,
+) -> Vec<bool> {
+    let mut g = vec![false; nrows];
+    let mut set = |s: u32, v: bool| {
+        if s != NO_DOF {
+            for k in 0..dofs {
+                if let Some(x) = g.get_mut(s as usize * dofs + k) {
+                    *x = v;
+                }
+            }
+        }
+    };
+    for (node, h) in mesh.node_parts().iter().enumerate() {
+        set(perm.get(node).copied().unwrap_or(NO_DOF), h.len() > 1);
+    }
+    for (i, (_, holders)) in edges.iter().enumerate() {
+        for j in 0..edofs {
+            set(perm.get(offset + edofs * i + j).copied().unwrap_or(NO_DOF), holders.len() > 1);
+        }
+    }
+    if fdofs > 0 {
+        for (i, &iface) in faces.interface.iter().enumerate() {
+            for j in 0..face_bdofs(i) {
+                set(perm.get(f_offset + fdofs * i + j).copied().unwrap_or(NO_DOF), iface);
+            }
+        }
+    }
+    g
 }
 
 /// The edges of a 2D element type as 0-based node pairs (`GetEdgeMap`).

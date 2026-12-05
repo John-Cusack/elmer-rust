@@ -33,7 +33,7 @@ mod child;
 mod nt;
 pub use nt::{boundary_normal, tangent_directions};
 mod amg;
-mod pmg;
+pub mod pmg;
 mod constraint_modes;
 pub mod circuits;
 mod constraints;
