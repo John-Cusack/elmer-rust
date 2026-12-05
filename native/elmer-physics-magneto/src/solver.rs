@@ -242,6 +242,15 @@ impl Solver for WhitneyAv {
         if transient {
             return Err(SolverError::Unsupported("transient WhitneyAVSolver without the Piola basis".into()));
         }
+        // The steady and harmonic solves below assemble and solve their own
+        // system with a serial linear solver: in a partitioned run each rank
+        // would solve its partition alone, with nothing across the interface
+        // (Elmer goes through DefaultSolve, a distributed solve).
+        if ctx.comm.size() > 1 {
+            return Err(SolverError::Unsupported(
+                "WhitneyAVSolver without the Piola basis in parallel (its own assembly is solved serially)".into(),
+            ));
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the
