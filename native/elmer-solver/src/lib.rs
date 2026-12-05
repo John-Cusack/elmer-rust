@@ -69,6 +69,7 @@ mod normalize;
 pub mod reference;
 pub mod remesh;
 pub mod multimesh;
+pub mod mesh2mesh;
 pub mod restart;
 pub mod results;
 pub mod sim;

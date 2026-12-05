@@ -47,15 +47,16 @@ const SOLVER: &[Rule] = &[
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
-/// names one mesh directory under the `Mesh DB`. Not composed: the
-/// keyword's other forms.
+/// names one mesh directory under the `Mesh DB`, optionally after
+/// `-single` ([`elmer_solver::multimesh::solver_mesh_name`]). Not composed:
+/// the keyword's other forms.
 fn check_solver_mesh(i: usize, s: &ParamMap) -> Result<(), SolverError> {
     if s.get("mesh").is_none() {
         return Ok(());
     }
     let refuse = |what: &str| Err(SolverError::Unsupported(format!("Solver {i}: Mesh: {what}")));
     let Some(name) = s.string("mesh") else { return refuse("not a mesh name") };
-    if name.split_whitespace().count() != 1 {
+    if elmer_solver::multimesh::solver_mesh_name(name).is_none() {
         return refuse("a mesh with options or a directory and a name");
     }
     Ok(())
