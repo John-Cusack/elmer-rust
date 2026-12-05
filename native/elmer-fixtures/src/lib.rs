@@ -64,6 +64,7 @@ pub mod poisson_assembly;
 pub mod poisson_ml;
 pub mod poisson_solver;
 pub mod registry;
+pub mod reluctivity;
 pub mod single_edge_elements;
 pub mod single_elements;
 pub mod sphere_bottom;
@@ -95,6 +96,14 @@ pub trait ModelView: FieldLookup + Send + Sync {
     /// the fixture to apply ([`elmer_solver::SolverCtx::apply_assignments`]).
     fn assign(&self, var: &str, value: f64);
 
+    /// `j = Var % Perm(element + 1) + k; Var % Values(j) = value` (`element`
+    /// 0-based): queued for the solver that evaluated the fixture to apply
+    /// ([`elmer_solver::SolverCtx::apply_assignments`]). A view that
+    /// cannot write stops the run.
+    fn assign_at(&self, var: &str, element: u32, k: usize, _value: f64) {
+        panic!("VariableGet: cannot write value {k} of element {} of '{var}' here", element + 1);
+    }
+
     /// `ListGetConstReal(Model % Simulation, key, Found)` of a constant
     /// real (a `res:` result another solver left): `None` when absent.
     fn simulation_real(&self, _key: &str) -> Option<f64> {
@@ -114,6 +123,10 @@ impl ModelView for LiveModel {
 
     fn assign(&self, var: &str, value: f64) {
         LiveModel::assign(self, var, value);
+    }
+
+    fn assign_at(&self, var: &str, element: u32, k: usize, value: f64) {
+        LiveModel::assign_at(self, var, element, k, value);
     }
 
     fn simulation_real(&self, key: &str) -> Option<f64> {

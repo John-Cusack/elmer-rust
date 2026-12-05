@@ -647,6 +647,49 @@ impl<'a> SolverCtx<'a> {
         crate::exported::element_real_at_ip(v, section, key, self.sim, &fields, nodes, &basis[..nodes.len()]).map(Some)
     }
 
+    /// `ListGetElementReal(Handle, Basis, Element, GaussPoint = t, Rdim,
+    /// Rtensor, DummyVals)` of a handle made by `ListInitElementKeyword(...,
+    /// EvaluateAtIp=.TRUE., DummyCount = dummies.len())` (Lists.F90:6986):
+    /// the keyword at integration point `t` (1-based) of element `e`, whose
+    /// first `dummies.len()` dependencies are the internal variables
+    /// `dummies`, the others interpolated with the point's `basis`. A
+    /// procedure is called with `n = -t` ([`elmer_expr::current_gauss_point`]).
+    /// `(rows, cols, values)` row-major; `None` when the section lacks the
+    /// keyword. A dummy name that is a variable is fatal, as in
+    /// `ListParseStrToVars`.
+    #[allow(clippy::type_complexity)]
+    pub fn element_array_at_ip_dummies(
+        &self,
+        section: &ParamMap,
+        key: &str,
+        e: ElemId,
+        basis: &[f64],
+        t: usize,
+        dummies: &[f64],
+    ) -> Result<Option<(usize, usize, Vec<f64>)>, SolverError> {
+        let Some(v) = section.get(key) else { return Ok(None) };
+        let b = &self.sim.backends;
+        let c = crate::expr::compile_value(v, &b.udfs);
+        let k = dummies.len();
+        // (Without `k` plain names the evaluation below reports it.)
+        if let Some(n) = c.dummy_names(k).and_then(|names| names.into_iter().find(|n| self.sim.vars.id(n).is_some())) {
+            return Err(SolverError::fatal(
+                "ListParseStrToVars",
+                format!("Function has {k} internal variables, use dummy names not: {n}"),
+            ));
+        }
+        let nodes = self.mesh.element(e).nodes;
+        self.set_current_element(e);
+        let fields = self.fields();
+        let sf = crate::expr::SectionFields { inner: &fields, section, matc: b.matc.as_deref(), udfs: &b.udfs, depth: 0 };
+        let mut out = vec![0.0; c.ncomp()];
+        elmer_expr::set_current_gauss_point(Some(t));
+        let r = c.eval_ip_dummies(dummies, nodes, &basis[..nodes.len()], &sf, b.matc.as_deref().unwrap_or(&crate::expr::NoMatc), &mut out);
+        elmer_expr::set_current_gauss_point(None);
+        r?;
+        Ok(Some((c.rows(), c.cols(), out)))
+    }
+
     /// `ListGetRealArray(section, key, ..., Indexes)` at the nodes of `e`:
     /// `(rows, cols, values)`, node-major and row-major within a node;
     /// `None` when the section lacks the keyword.
@@ -705,7 +748,8 @@ impl<'a> SolverCtx<'a> {
     /// ([`crate::LiveModel::assign`]) since the last call: every value and
     /// every `PrevValues` column of the named variable takes the value, as
     /// the Fortran function's own `P % Values = c; P % PrevValues(:,:) = c`
-    /// did during the keyword fetch. Call it right after the fetch. An
+    /// did during the keyword fetch, then the single values queued with
+    /// [`crate::LiveModel::assign_at`]. Call it right after the fetch. An
     /// unknown variable is a fatal error (`VariableGet` gives a null
     /// pointer).
     pub fn apply_assignments(&mut self) -> Result<(), SolverError> {
@@ -715,6 +759,17 @@ impl<'a> SolverCtx<'a> {
             let v = self.sim.vars.by_id_mut(id);
             v.values.iter_mut().for_each(|x| *x = value);
             v.prev_values.iter_mut().flatten().for_each(|x| *x = value);
+            v.values_changed = true;
+        }
+        // `Var % Values(Var % Perm(el) + k) = value`.
+        for w in live.take_indexed_assignments() {
+            let id = self.sim.vars.id(&w.var).ok_or_else(|| SolverError::fatal("VariableGet", format!("no variable '{}'", w.var)))?;
+            let v = self.sim.vars.by_id_mut(id);
+            let base = v.perm.as_ref().and_then(|p| p.get(w.element as usize).copied()).filter(|&p| p != elmer_core::NO_DOF);
+            let j = base.map(|p| p as usize + w.k).filter(|&j| j >= 1 && j <= v.values.len()).ok_or_else(|| {
+                SolverError::fatal("VariableGet", format!("'{}' has no value {} of element {}", w.var, w.k, w.element + 1))
+            })?;
+            v.values[j - 1] = w.value;
             v.values_changed = true;
         }
         self.sim.publish_live();
