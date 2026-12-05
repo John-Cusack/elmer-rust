@@ -794,7 +794,7 @@ pub fn solve_complex_iterative(
 }
 
 /// IterSolve's complex Krylov method of the section.
-fn complex_method(p: &ParamMap, log: &dyn elmer_core::Logger) -> Result<Box<dyn IterativeSolver<Complex64>>, SolverError> {
+pub(crate) fn complex_method(p: &ParamMap, log: &dyn elmer_core::Logger) -> Result<Box<dyn IterativeSolver<Complex64>>, SolverError> {
     let m = p
         .string("linear system iterative method")
         .map(normalize_key)
@@ -837,7 +837,7 @@ pub(crate) fn solve_complex_iterative_with(
 /// IterSolve.F90:894-923 for a complex system: the componentwise backward
 /// error and the normwise one without row equilibration are fatal there;
 /// with it the criterion is `NormwiseBackwardError_Z`, which is not ported.
-fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+pub(crate) fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     if p.logical("linear system componentwise backward error") == Some(true) {
         return Err(SolverError::fatal(
             "IterSolver",

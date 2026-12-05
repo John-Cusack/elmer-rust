@@ -34,10 +34,15 @@
 //! faces. Zero `<var> re|im {e}` values fix the DOFs of first-order prism
 //! faces (`DefaultDirichletBCs`, `BCMode = 2`).
 //!
+//! `Linear System Preconditioning = auxiliary space solver`: Init0's
+//! `ams res` / `ams update` fields (`-dofs 2`, `Preconditioning Residual`
+//! / `Preconditioning Update`) for the `Prec Solvers` that
+//! `SlavePrecComplex` runs (elmer-solver's `slaveprec`).
+//!
 //! Serial only (a complex system is refused in parallel). Refused: other
 //! element types and bases, the gauge and scalar-potential options,
-//! eigen analysis, the other port types and S matrices, AMS
-//! preconditioners, thin sheets, good conductors, TEM potentials, dipole
+//! eigen analysis, the other port types and S matrices, the AMS
+//! matrices of `AMS Vector|Scalar Solver` slaves, thin sheets, good conductors, TEM potentials, dipole
 //! loads, nonzero or tetrahedral or second-order `{e}` Dirichlet values,
 //! `{e}` values with the preconditioning matrix, nonlinear iterations and
 //! the electric potential.
@@ -139,6 +144,20 @@ pub fn init_section(p: &mut ParamMap) {
     if p.logical("variable output") == Some(false) {
         if let Some(v) = p.string("variable").filter(|v| !v.contains("-nooutput")).map(|v| format!("-nooutput {v}")) {
             p.insert("Variable", Value::Str(v));
+        }
+    }
+    // Init0 (VectorHelmholtz.F90:121-135): the residual and update fields
+    // of the auxiliary space preconditioner, unless named by the user.
+    if p.string("linear system preconditioning").is_some_and(|s| elmer_core::normalize_key(s) == "auxiliary space solver") {
+        for (key, name) in [("preconditioning residual", "ams res"), ("preconditioning update", "ams update")] {
+            if p.get(key).is_none() {
+                let mut k = 1;
+                while p.get(&format!("exported variable {k}")).is_some() {
+                    k += 1;
+                }
+                p.insert(&format!("Exported Variable {k}"), Value::Str(format!("-dofs 2 {name}")));
+                p.insert(key, Value::Str(name.into()));
+            }
         }
     }
     // _Init: `ListCheckPrefix(..., 'Linear System Preconditioning Damp
@@ -486,13 +505,21 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     if !piola {
         return Err(unsupported("the basis without the Piola transform"));
     }
-    for k in ["prec solvers", "dipole coordinates", "circulation bc"] {
+    for k in ["dipole coordinates", "circulation bc"] {
         if sp.get(k).is_some() {
             return Err(unsupported(format!("'{k}'")));
         }
     }
-    if sp.string("linear system preconditioning").is_some_and(|s| elmer_core::normalize_key(s) == "auxiliary space solver") {
-        return Err(unsupported("the auxiliary space solver"));
+    // GetAuxSolverInfo (VectorHelmholtz.F90:396-439): the nodal AMS
+    // matrices assembled on the side for `AMS Vector Solver` / `AMS Scalar
+    // Solver` slaves are not ported; the slaves assemble their own.
+    if let Some(Value::Integer(ids)) = sp.get("prec solvers") {
+        for &j in ids {
+            let section = usize::try_from(j).ok().and_then(|j| j.checked_sub(1)).and_then(|j| ctx.sim.model.solvers.get(j));
+            if section.is_some_and(|q| q.logical("ams vector solver") == Some(true) || q.logical("ams scalar solver") == Some(true)) {
+                return Err(unsupported("the AMS matrices of 'AMS Vector Solver' / 'AMS Scalar Solver'"));
+            }
+        }
     }
     if sp.integer("nonlinear system max iterations").is_some_and(|i| i > 1) {
         return Err(unsupported("more than one nonlinear iteration"));
