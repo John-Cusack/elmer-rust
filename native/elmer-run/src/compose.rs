@@ -44,6 +44,7 @@ pub fn solver_registry() -> SolverRegistry {
     crate::energy_release::register(&mut reg);
     elmer_pdofs::mixed_poisson::register(&mut reg);
     crate::find_optimum::register(&mut reg);
+    crate::nonphysical_mesh::register(&mut reg);
     reg
 }
 

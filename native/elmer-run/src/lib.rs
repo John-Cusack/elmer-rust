@@ -37,6 +37,7 @@ pub mod case;
 pub mod compose;
 pub mod engine;
 mod find_optimum;
+mod nonphysical_mesh;
 mod lagrange;
 pub mod matc;
 pub mod mesh_db;

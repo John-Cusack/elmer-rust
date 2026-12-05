@@ -34,7 +34,9 @@ use crate::variable::VariableStore;
 /// The published state: node coordinates and the current values of every
 /// variable (histories are not copied).
 pub struct LiveModel {
-    coords: Vec<[f64; 3]>,
+    /// `Model % Nodes`, refreshed when a solver moved the mesh
+    /// ([`publish_coords`](Self::publish_coords)).
+    coords: RwLock<Vec<[f64; 3]>>,
     vars: RwLock<VariableStore>,
     /// Whole-field writes queued by user functions, in call order.
     assigned: Mutex<Vec<(String, f64)>>,
@@ -48,7 +50,7 @@ pub struct LiveModel {
 impl LiveModel {
     pub(crate) fn new(mesh: &dyn MeshView, vars: &VariableStore) -> Self {
         Self {
-            coords: (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect(),
+            coords: RwLock::new((0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect()),
             vars: RwLock::new(vars.values_snapshot()),
             assigned: Mutex::new(Vec::new()),
             simulation: RwLock::new(BTreeMap::new()),
@@ -116,13 +118,27 @@ impl LiveModel {
         std::mem::take(&mut *self.assigned.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Copies the mesh's current node coordinates, when they changed (a
+    /// solver moved the nodes in place, as `Mesh % Nodes` is shared with
+    /// `Model % Nodes` in Elmer).
+    pub(crate) fn publish_coords(&self, mesh: &dyn MeshView) {
+        let n = mesh.n_nodes();
+        let same = {
+            let c = self.coords.read().unwrap_or_else(PoisonError::into_inner);
+            c.len() == n && (0..n).all(|i| c[i] == mesh.coord(i as u32))
+        };
+        if !same {
+            *self.coords.write().unwrap_or_else(PoisonError::into_inner) = (0..n as u32).map(|i| mesh.coord(i)).collect();
+        }
+    }
+
     pub(crate) fn publish(&self, vars: &VariableStore) {
         *self.vars.write().unwrap_or_else(PoisonError::into_inner) = vars.values_snapshot();
     }
 
     /// `Model % NumberOfNodes`.
     pub fn n_nodes(&self) -> usize {
-        self.coords.len()
+        self.coords.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 }
 
@@ -132,7 +148,16 @@ impl FieldLookup for LiveModel {
     }
 
     fn coord(&self, node: u32) -> [f64; 3] {
-        self.coords[node as usize]
+        self.coords.read().unwrap_or_else(PoisonError::into_inner)[node as usize]
+    }
+
+    /// Component `k` of `var` (a dof of a multi-dof field, or of a global
+    /// vector as `Var % Values(k+1)`).
+    fn component_values(&self, var: &str, k: usize, nodes: &[u32], out: &mut [f64]) {
+        let vars = self.vars.read().unwrap_or_else(PoisonError::into_inner);
+        for (o, &n) in out.iter_mut().zip(nodes) {
+            *o = crate::expr::component(&vars, var, k, n, None).unwrap_or(elmer_expr::MISSING);
+        }
     }
 
     fn time(&self) -> f64 {

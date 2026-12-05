@@ -414,6 +414,12 @@ pub struct Simulation {
     pub prev_sizes: Vec<f64>,
     /// `PredictorCorrectorControl`'s SAVEd `dtOld`, `etaOld`, `zeta`.
     pub pred_corr: (f64, f64, f64),
+    /// The node coordinates `Element % hK` and `StabilizationMK` were last
+    /// computed on (`MeshStabParams` at mesh load, `DisplaceMesh`), once a
+    /// solver moved the nodes without recomputing them (NonphysicalMeshSolve
+    /// assigns `Mesh % Nodes` directly); `None` while they follow the
+    /// current coordinates.
+    pub stab_coords: Option<Vec<[f64; 3]>>,
     /// The model view handed to user functions, once asked for.
     pub(crate) live: Option<Arc<LiveModel>>,
     /// `SharedWarned` of `CalculateLoads`: warn about shared boundary dofs once.
@@ -594,6 +600,7 @@ impl Simulation {
             p_coords: None,
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
+            stab_coords: None,
             live: None,
             flux_shared_warned: false,
             keywords_normalized: false,
@@ -793,6 +800,15 @@ impl Simulation {
 
     /// Copies the current field values (and the Simulation section's
     /// constant reals) into the live model view, if any.
+    /// [`publish_live`](Self::publish_live) with the mesh's current node
+    /// coordinates too.
+    pub(crate) fn publish_live_mesh(&self, mesh: &dyn MeshView) {
+        if let Some(l) = &self.live {
+            l.publish_coords(mesh);
+        }
+        self.publish_live();
+    }
+
     pub(crate) fn publish_live(&self) {
         if let Some(l) = &self.live {
             l.publish(&self.vars);
@@ -1005,7 +1021,11 @@ impl Simulation {
                 && slot.params.get("procedure").is_none()
                 && slot.params.logical("assembly solver") != Some(true));
         if let Some(vs) = slot.params.string("variable").filter(|_| !coupled).map(str::to_string) {
-            let spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            let mut spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            // `Variable Global = True` is `-global` (MainUtils.F90:1527).
+            if slot.params.logical("variable global") == Some(true) {
+                spec.kind = FieldKind::Global;
+            }
             self.publish_live();
             self.add_solver_variable(&mut slot, &spec, mesh, apply_ics)?;
             if let Some(id) = slot.variable {
@@ -1317,6 +1337,8 @@ impl Simulation {
         if self.model.simulation.logical("initialize dirichlet conditions") == Some(false) {
             return Ok(());
         }
+        // User functions see every variable the solvers created.
+        self.publish_live_mesh(mesh);
         let transient = self.is_transient();
         let names = self.vars.names_in_order();
         let nb = mesh.n_bulk() as u32;
@@ -1693,7 +1715,11 @@ impl Simulation {
             let params = self.slots[ix].params.clone();
             let mut specs = Vec::new();
             if let (Some(vs), Some(_)) = (params.string("variable"), self.slots[ix].variable) {
-                specs.push(parse_variable_spec(vs, params.integer("variable dofs"))?);
+                let mut spec = parse_variable_spec(vs, params.integer("variable dofs"))?;
+                if params.logical("variable global") == Some(true) {
+                    spec.kind = FieldKind::Global;
+                }
+                specs.push(spec);
             }
             for l in 1.. {
                 let key = format!("exported variable {l}");

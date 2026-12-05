@@ -162,6 +162,10 @@ impl<'a> SolverCtx<'a> {
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
     ) -> Self {
+        // A solver before this one may have moved the nodes.
+        if let Some(l) = &sim.live {
+            l.publish_coords(mesh);
+        }
         Self { sim, mesh, log, comm, slot }
     }
 
@@ -676,6 +680,18 @@ impl<'a> SolverCtx<'a> {
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
     }
 
+    /// The coordinates of element `e`'s nodes as its stabilization
+    /// parameters (`Element % hK`, `StabilizationMK`) see them: those of
+    /// [`Simulation::stab_coords`] when a solver moved the nodes behind
+    /// `MeshStabParams`' back, else the current ones.
+    pub fn stab_xyz(&self, e: ElemId) -> Vec<[f64; 3]> {
+        let nodes = self.mesh.element(e).nodes;
+        match &self.sim.stab_coords {
+            Some(c) => nodes.iter().map(|&k| c[k as usize]).collect(),
+            None => nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+        }
+    }
+
     /// Makes `e` the `Model % CurrentElement` user functions see
     /// ([`elmer_expr::current_element`]), as `GetActiveElement` /
     /// `GetBoundaryElement` do in the Fortran loops.
@@ -698,7 +714,7 @@ impl<'a> SolverCtx<'a> {
     /// solver that changed values itself before calling a property that reads
     /// them through a user function. The `default_*` steps do it already.
     pub fn sync_model(&self) {
-        self.sim.publish_live();
+        self.sim.publish_live_mesh(self.mesh);
     }
 
     /// Applies the field writes user functions queued on the live model
@@ -717,7 +733,7 @@ impl<'a> SolverCtx<'a> {
             v.prev_values.iter_mut().flatten().for_each(|x| *x = value);
             v.values_changed = true;
         }
-        self.sim.publish_live();
+        self.sim.publish_live_mesh(self.mesh);
         Ok(())
     }
 
@@ -788,7 +804,7 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].started = true;
         let (mesh, log, comm) = (self.mesh, self.log, self.comm);
         self.sim.run_slave_solvers(self.slot, "Pre Solvers", mesh, log, comm)?;
-        self.sim.publish_live();
+        self.sim.publish_live_mesh(self.mesh);
         Ok(())
     }
 
@@ -805,7 +821,7 @@ impl<'a> SolverCtx<'a> {
         crate::constraint_modes::frozen_modes(self)?;
         let (mesh, log, comm) = (self.mesh, self.log, self.comm);
         self.sim.run_slave_solvers(self.slot, "Post Solvers", mesh, log, comm)?;
-        self.sim.publish_live();
+        self.sim.publish_live_mesh(self.mesh);
         if self.params().logical("apply explicit control") == Some(true) {
             crate::control::apply_explicit_control(self)?;
         }
@@ -827,7 +843,7 @@ impl<'a> SolverCtx<'a> {
         let (mesh, log, comm) = (self.mesh, self.log, self.comm);
         self.sim.run_slave_solvers(self.slot, "Slave Solvers", mesh, log, comm)?;
         self.sim.run_slave_solvers(self.slot, "Nonlinear Pre Solvers", mesh, log, comm)?;
-        self.sim.publish_live();
+        self.sim.publish_live_mesh(self.mesh);
         self.sim.slots[self.slot].asm = Default::default();
         // MakeListMatrix's elements: the halo ones too.
         let graph = self.sim.halo_elements().is_some().then(|| self.sim.active_with_halo(&self.sim.slots[self.slot], mesh));

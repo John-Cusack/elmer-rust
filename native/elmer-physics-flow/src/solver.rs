@@ -941,7 +941,7 @@ impl Solver for FlowSolver {
 
                 // MeshStabParams: StabParam with Mesh % Stabilize, else only
                 // ElementDiameter (mK stays zero).
-                let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
+                let (mk, hk) = elmer_fe::stab_param(el.etype, &ctx.stab_xyz(e), dim, long_edge)
                     .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                 let stab = StabParams {
                     hk: hk * h_scale,
