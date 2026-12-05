@@ -322,6 +322,13 @@ impl Solver for AdvDiffSolver {
 
                 if transient {
                     if self.local.n > n {
+                        // Default1stOrderTime would hand the bubble-sized
+                        // mass matrix to DefaultUpdateMass.
+                        if ctx.params().logical("use global mass matrix") == Some(true) {
+                            return Err(SolverError::Unsupported(
+                                "AdvectionDiffusion: Use Global Mass Matrix (or Linear System FCT) with bubbles".into(),
+                            ));
+                        }
                         bubble_first_order_time(ctx, &mut self.local, e, dt)?;
                     } else {
                         ctx.default_first_order_time(&mut self.local, e, dt)?;

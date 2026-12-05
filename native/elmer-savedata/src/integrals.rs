@@ -368,6 +368,21 @@ pub(crate) fn bulk_integral(
             .find(|s| s.perm.as_deref().is_some_and(|p| std::ptr::eq(p, vp)))
             .and_then(|s| s.solver_dofs())
     });
+    // `ElementalVar` (a DG variable): `PermIndexes => Element % DgIndexes`,
+    // the values interpolated over them.
+    let dg = if view.dg {
+        if req.oper == "diffusive energy" {
+            return Err(SolverError::Unsupported("SaveScalars: diffusive energy of a DG variable".into()));
+        }
+        Some(
+            ctx.sim
+                .dg_indexes
+                .as_ref()
+                .ok_or_else(|| SolverError::fatal("SaveScalars", "a DG variable without the mesh's DG indexes"))?,
+        )
+    } else {
+        None
+    };
     let (mut integral1, mut integral2, mut vol) = (0.0, 0.0, 0.0);
     let mut hits = 0usize;
     let nb = ctx.mesh.n_bulk() as u32;
@@ -382,9 +397,14 @@ pub(crate) fn bulk_integral(
         if is_point(el.etype) {
             continue;
         }
-        // `ANY(Var % Perm(NodeIndexes) == 0)`: an elemental variable's Perm is
-        // indexed by element, yet the Fortran checks it at the node indexes too.
-        if view.perm.is_some() && el.nodes.iter().any(|&n| view.slot(n as usize).is_none()) {
+        // `ANY(Var % Perm(PermIndexes) == 0)`: an elemental variable's Perm
+        // is indexed by element, yet the Fortran checks it at the node
+        // indexes too.
+        let perm_indexes: Vec<u32> = match dg {
+            Some(ix) => ix.index.get(t as usize).cloned().unwrap_or_default(),
+            None => el.nodes.to_vec(),
+        };
+        if view.perm.is_some() && perm_indexes.iter().any(|&n| n == elmer_core::NO_DOF || view.slot(n as usize).is_none()) {
             continue;
         }
         // An elemental variable has one value per element.
@@ -440,7 +460,7 @@ pub(crate) fn bulk_integral(
                 match own {
                     Some(s) => view.at(s, k),
                     None => (0..n)
-                        .map(|i| ip.basis[i] * view.slot(el.nodes[i] as usize).map_or(0.0, |s| view.at(s, k)))
+                        .map(|i| ip.basis[i] * view.slot(perm_indexes[i] as usize).map_or(0.0, |s| view.at(s, k)))
                         .sum(),
                 }
             };

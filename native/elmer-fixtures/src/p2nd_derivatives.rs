@@ -23,6 +23,15 @@
 //! equal the golden's bit for bit; the wedge and brick keep H1Basis values
 //! and numerically differentiated second derivatives, ~1e-10 from the bar's
 //! 1e-8.
+//!
+//! The `P2ndDerivatives` case's own copy of the test is an older version
+//! ([`Version::Plain`]): `GetElementNodes` is not zeroed, so a line or a
+//! face keeps its mesh `y`/`z`; the polynomial of a 202, 404 or 808 element
+//! is the tensor-product one (`sq`: every `i, j, k <= qp`); the
+//! `ddxFromNodaldx` check is skipped on the pyramid and the wedge
+//! (`GetElementFamily() /= 6 .AND. /= 7`); `CheckValue` skips an `f1`
+//! below 1e-10 instead of a difference below 1e-12, with the bars 1e-7,
+//! 2.5e-7 and 2e-5 and no checks of the projected second derivatives.
 
 use elmer_core::{BasisEval, ElemId, ParamMap, Params};
 use elmer_pdofs::PDofsBackend;
@@ -30,14 +39,30 @@ use elmer_solver::{DofsBackend, Solver, SolverCtx, SolverDofs, SolverError};
 
 const CALLER: &str = "TestSolver";
 
+/// Which copy of `P2ndDerivativesTest.f90` runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    /// `SD_P2ndDerivatives`.
+    Sd,
+    /// `P2ndDerivatives`.
+    Plain,
+}
+
+/// `SD_P2ndDerivatives/P2ndDerivativesTest.f90`.
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(TestSolver { layout: None }))
+    Ok(Box::new(TestSolver { layout: None, version: Version::Sd }))
+}
+
+/// `P2ndDerivatives/P2ndDerivativesTest.f90`, the older copy.
+pub fn factory_plain(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
+    Ok(Box::new(TestSolver { layout: None, version: Version::Plain }))
 }
 
 /// The solver has no variable (`No Matrix`), so it lays its p dofs out
 /// itself, as `elmer-pdofs` would for its section.
 struct TestSolver {
     layout: Option<Box<dyn SolverDofs>>,
+    version: Version,
 }
 
 /// `Element % Type % NodeU/V/W` while a p solver runs: `SwapRefElemNodes(.TRUE.)`
@@ -68,9 +93,14 @@ fn ref_p_node(code: u16, k: usize) -> Result<[f64; 3], SolverError> {
     Ok(nodes.get(k).copied().unwrap_or([0.0; 3]))
 }
 
-/// `CheckValue(f1, f2, eps, str)`.
-fn check(f1: f64, f2: f64, eps: f64, what: &str) -> Result<(), SolverError> {
-    if (f1 - f2).abs() < 1.0e-12 {
+/// `CheckValue(f1, f2, eps, str)`; the `Plain` copy returns on
+/// `ABS(f1) < 1.d-10` instead of `ABS(f1-f2) < 1.d-12`.
+fn check(version: Version, f1: f64, f2: f64, eps: f64, what: &str) -> Result<(), SolverError> {
+    let skip = match version {
+        Version::Sd => (f1 - f2).abs() < 1.0e-12,
+        Version::Plain => f1.abs() < 1.0e-10,
+    };
+    if skip {
         return Ok(());
     }
     // `REAL :: scal`: single precision.
@@ -115,8 +145,9 @@ fn matvec(a: &[f64], b: impl Fn(usize) -> f64, n: usize) -> Vec<f64> {
 }
 
 /// The complete polynomial `sum x^i y^j z^k, i+j+k <= qp` of an `edim`
-/// element with its gradient and second derivatives.
-fn poly(edim: usize, qp: i32, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+/// element with its gradient and second derivatives; with `sq` every
+/// `i, j, k <= qp` (the tensor-product one).
+fn poly(edim: usize, qp: i32, sq: bool, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
     let mut fx = 0.0;
     let mut d = [0.0f64; 3];
     let mut dd = [[0.0f64; 3]; 3];
@@ -129,7 +160,7 @@ fn poly(edim: usize, qp: i32, x: f64, y: f64, z: f64) -> (f64, [f64; 3], [[f64; 
     for i in 0..=qp {
         for j in 0..=jmax {
             for k in 0..=kmax {
-                if i + j + k > qp {
+                if !sq && i + j + k > qp {
                     continue;
                 }
                 let (fi, fj, fk) = (i as f64, j as f64, k as f64);
@@ -202,13 +233,21 @@ impl Solver for TestSolver {
             d.element_slots(e, &mut slots);
             let nd = slots.len();
             let nodes = d.element_nodes(e);
+            // `sq = i==202 .or. i==404 .or. i==808` of the `Plain` copy.
+            let sq = self.version == Version::Plain && matches!(code, 202 | 404 | 808);
 
-            // Nodes % x(1:n) = NodeU (in the element's node order), the rest zero.
+            // Nodes % x(1:n) = NodeU (in the element's node order), the rest
+            // zero; the `Plain` copy leaves `GetElementNodes`' mesh `y`/`z`
+            // below the element's dimension.
             let mut xyz = vec![[0.0f64; 3]; nd];
             for (i, k) in nodes.iter().enumerate() {
                 let pos = el.nodes.iter().position(|m| m == k).ok_or_else(|| SolverError::fatal(CALLER, "node order"))?;
                 let r = ref_p_node(code, pos)?;
-                xyz[i] = [r[0], if edim > 1 { r[1] } else { 0.0 }, if edim > 2 { r[2] } else { 0.0 }];
+                let keep = match self.version {
+                    Version::Sd => [0.0; 3],
+                    Version::Plain => ctx.mesh.coord(*k),
+                };
+                xyz[i] = [r[0], if edim > 1 { r[1] } else { keep[1] }, if edim > 2 { r[2] } else { keep[2] }];
             }
             let basis = d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?;
             let rule = d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?;
@@ -231,7 +270,7 @@ impl Solver for TestSolver {
                     for i in 0..=qp {
                         for j in 0..=if edim > 1 { qp } else { 0 } {
                             for k in 0..=if edim > 2 { qp } else { 0 } {
-                                if i + j + k > qp {
+                                if !sq && i + j + k > qp {
                                     continue;
                                 }
                                 let t = match edim {
@@ -271,23 +310,37 @@ impl Solver for TestSolver {
                         }
                     }
                     let mx = (0..3).flat_map(|j| (0..3).map(move |k| (j, k))).map(|(j, k)| (from[j][k] - ddb[i][j][k]).abs()).fold(0.0, f64::max);
-                    if mx > 1.0e-8 {
+                    // `IF(GetElementFamily()/=6 .AND. GetElementFamily()/=7)`
+                    // around the check in the `Plain` copy.
+                    let skip = self.version == Version::Plain && matches!(code / 100, 6 | 7);
+                    if !skip && mx > 1.0e-8 {
                         return Err(SolverError::fatal(
                             CALLER,
                             format!("ddx did not match (element {code}, function {} of {nd}, {} points): {:?} vs {:?}", i + 1, rule.len(), from, ddb[i]),
                         ));
                     }
                 }
-                let (fx, diff, ddiff) = poly(edim, qp, x, y, z);
+                let (fx, diff, ddiff) = poly(edim, qp, sq, x, y, z);
                 let sum = |g: &dyn Fn(usize) -> f64| (0..nd).fold(0.0, |a, i| a + g(i) * f[i]);
-                check(fx, sum(&|i| ev.basis[i]), 1.0e-8, "fx")?;
+                let v = self.version;
+                let (efx, ed, edd) = match v {
+                    Version::Sd => (1.0e-8, 4.0e-7, 5.0e-7),
+                    Version::Plain => (1.0e-7, 2.5e-7, 2.0e-5),
+                };
+                check(v, fx, sum(&|i| ev.basis[i]), efx, "fx")?;
                 for (c, name) in ["dx", "dy", "dz"].iter().enumerate() {
-                    check(diff[c], sum(&|i| ev.dbasis_dx[i][c]), 4.0e-7, name)?;
+                    check(v, diff[c], sum(&|i| ev.dbasis_dx[i][c]), ed, name)?;
                 }
-                for (a, b, name, fname) in [(0, 0, "dxx", "dfxx"), (0, 1, "dxy", "dfxy"), (0, 2, "dxz", "dfxz"), (1, 1, "dyy", "dfyy"), (1, 2, "dyz", "dfyz"), (2, 2, "dzz", "dfzz")] {
-                    check(ddiff[a][b], sum(&|i| ddb[i][a][b]), 5.0e-7, name)?;
-                    let from = |i: usize| (0..nd).fold(0.0, |acc, r| acc + dxp[i * nd + r][a] * ev.dbasis_dx[r][b]);
-                    check(ddiff[a][b], sum(&from), 7.5e-7, fname)?;
+                let pairs = [(0, 0, "dxx", "dfxx"), (0, 1, "dxy", "dfxy"), (0, 2, "dxz", "dfxz"), (1, 1, "dyy", "dfyy"), (1, 2, "dyz", "dfyz"), (2, 2, "dzz", "dfzz")];
+                for (a, b, name, _) in pairs {
+                    check(v, ddiff[a][b], sum(&|i| ddb[i][a][b]), edd, name)?;
+                }
+                // The projected second derivatives, in the `Sd` copy only.
+                if v == Version::Sd {
+                    for (a, b, _, fname) in pairs {
+                        let from = |i: usize| (0..nd).fold(0.0, |acc, r| acc + dxp[i * nd + r][a] * ev.dbasis_dx[r][b]);
+                        check(v, ddiff[a][b], sum(&from), 7.5e-7, fname)?;
+                    }
                 }
             }
             line.push_str("PASSED ");

@@ -72,10 +72,6 @@ fn scan(params: &dyn Params, section: &'static str, rules: &[Rule]) -> Result<()
 
 const ADVDIFF_SOLVER: &[Rule] = &[
     flag(
-        "Use Global Mass Matrix",
-        "the global mass matrix path (FCT) is not implemented",
-    ),
-    flag(
         "Discontinuous Galerkin",
         "DG advection-diffusion is not implemented",
     ),

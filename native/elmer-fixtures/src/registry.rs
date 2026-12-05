@@ -202,22 +202,25 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
     }),
 ];
 
-/// Fixtures that read the model's sections through `Model %
-/// CurrentElement` (its body's material): `(case, library, entry,
-/// builder)`, the builder given the simulation and its mesh.
-type ModelBuild = fn(&Simulation, &dyn MeshView) -> Udf;
+/// Fixtures that read the model's sections, through `Model %
+/// CurrentElement` (its body's material) or `Model % Solver`: `(case,
+/// library, entry, builder)`, the builder given the simulation, its mesh and
+/// the live model view.
+type ModelBuild = fn(&Simulation, &dyn MeshView, Arc<dyn ModelView>) -> Udf;
 
 const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // `levelset2/MyStuff.f90` and `LevelsetFallingDrop/DropStuff.F90`: the
     // same `Viscosity`.
     ("levelset2", "MyStuff", "Viscosity", viscosity_fixture),
     ("LevelsetFallingDrop", "DropStuff", "Viscosity", viscosity_fixture),
+    // `Zirka/udfs.F90`: the boundary potential `x * a_mult(time)`.
+    ("Zirka", "udfs", "a", crate::zirka_udfs::a),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
 /// Viscosity` and `Levelset Bandwidth` (`ListGetConstReal`, 0 when
 /// missing) and the material of each element's body.
-fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView) -> Udf {
+fn viscosity_fixture(sim: &Simulation, mesh: &dyn MeshView, _model: Arc<dyn ModelView>) -> Udf {
     let model = &sim.model;
     let materials = model
         .materials
@@ -301,7 +304,7 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
         }
     }
     for (_, lib, entry, build) in MODEL_FIXTURES.iter().filter(|f| f.0 == c) {
-        let udf = build(sim, mesh);
+        let udf = build(sim, mesh, Arc::clone(&model));
         sim.backends.udfs.register_fortran(lib, entry, udf);
         n += 1;
     }
@@ -382,7 +385,7 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // P Elements = False`.
     ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
-    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
+    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory_plain)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
     ("StokesProj", "Pressure", "PressureSolver", Hook::Solver(stokes_proj::pressure_factory)),
     ("StokesProj", "Velocity", "VelocitySolver", Hook::Solver(stokes_proj::velocity_factory)),

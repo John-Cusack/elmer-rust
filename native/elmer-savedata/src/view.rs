@@ -143,10 +143,10 @@ fn resolve_kinds<'a>(
 }
 
 /// [`resolve`] as `BulkIntegrals` reads a field: an elemental variable too,
-/// whose value at a point of an element is the element's own
-/// (`EvaluateVariableAtGivenPoint`).
+/// whose value at a point of an element is the element's own, and a DG one,
+/// over the element's DG indexes (`EvaluateVariableAtGivenPoint`).
 pub(crate) fn resolve_bulk<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<Resolved<'a>>, SolverError> {
-    let elemental = |v: &Variable| v.kind == FieldKind::Elemental;
+    let elemental = |v: &Variable| matches!(v.kind, FieldKind::Elemental | FieldKind::Dg);
     match vars.resolve(name) {
         Some(VarHandle::Primary(id)) if elemental(vars.by_id(id)) => {
             let v = vars.by_id(id);
