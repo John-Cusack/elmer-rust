@@ -33,6 +33,7 @@ mod nt;
 pub use nt::{boundary_normal, tangent_directions};
 mod amg;
 mod constraint_modes;
+pub mod circuits;
 mod constraints;
 mod eigen;
 mod harmonic;

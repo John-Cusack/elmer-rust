@@ -306,6 +306,10 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
 pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
 
+/// `A % ParallelDOFs` of a collection matrix with an `AddMatrix`: the rows
+/// the circuit block of the Circuit preconditioner spans.
+pub(crate) const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";
+
 /// `Linear System Preconditioning = Circuit` (CircuitPrec, VankaCreate.F90:
 /// 689, :758) on a system without circuit rows: `CircuitPrecCreate` leaves
 /// the circuit matrix empty and the preconditioner is the ILU(n) of
@@ -316,6 +320,11 @@ fn circuit_ilu_order(p: &ParamMap) -> Result<usize, SolverError> {
     if p.integer(EXTRA_DOFS_KEY).is_some_and(|e| e > 0) {
         return Err(SolverError::Unsupported("the Circuit preconditioner on a system with extra rows".into()));
     }
+    circuit_ilu_level(p)
+}
+
+/// The ILU order of the Circuit preconditioner (see [`circuit_ilu_order`]).
+fn circuit_ilu_level(p: &ParamMap) -> Result<usize, SolverError> {
     if p.logical("edge basis") == Some(true) {
         return Err(SolverError::Unsupported("the Circuit preconditioner with Edge Basis".into()));
     }
@@ -323,6 +332,100 @@ fn circuit_ilu_order(p: &ParamMap) -> Result<usize, SolverError> {
         Some(k) if (0..=9).contains(&k) => Ok(k as usize),
         Some(k) => Err(SolverError::Unsupported(format!("the Circuit preconditioner with ILU order {k}"))),
         None => Err(SolverError::Unsupported("the Circuit preconditioner without Linear System ILU Order".into())),
+    }
+}
+
+/// `Linear System Preconditioning = Circuit` on a complex collection
+/// matrix with circuit (`AddMatrix`) rows: `CircuitPrecComplex`
+/// (VankaCreate.F90:758) of `CircuitPrecCreate` (:845) and the complex
+/// ILU(n) of the whole matrix (IterSolve.F90:1135, `CRS_ComplexIncompleteLU`
+/// without a `ConstraintMatrix`). Applied, the ILU solve gives every dof,
+/// then the circuit dofs are overwritten by the direct (UMFPACK) solve of
+/// the circuit block on the residual's circuit part. Serial only.
+struct CircuitPrecComplex {
+    ilu: Ilu<Complex64>,
+    /// The first circuit dof, complex: `(ndim - ExtraDOFs) / 2`.
+    offset: usize,
+    /// The circuit block's real order (`CircuitMatrix % NumberOfRows`).
+    n: usize,
+    lu: std::sync::Mutex<Box<dyn DirectSolver<f64> + Send>>,
+}
+
+impl CircuitPrecComplex {
+    fn new(p: &ParamMap, a: &CsrMatrix<Complex64>, extra: usize, cdofs: usize, log: &dyn elmer_core::Logger) -> Result<Self, SolverError> {
+        let ilu = Ilu::ilu_n(a, circuit_ilu_level(p)?)?;
+        let ndim = 2 * a.nrows;
+        if extra > ndim || !extra.is_multiple_of(2) || !cdofs.is_multiple_of(2) || extra != cdofs {
+            return Err(SolverError::Unsupported("the Circuit preconditioner with uneven circuit rows".into()));
+        }
+        let nm = ndim - extra;
+        let block = circuit_block(a, nm, cdofs);
+        // 'Linear System Direct Method' of the solver, umfpack by default.
+        let method = normalize_key(p.string("linear system direct method").unwrap_or("umfpack"));
+        let mut lu: Box<dyn DirectSolver<f64> + Send> = match method.as_str() {
+            "umfpack" => Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new()))),
+            "mumps" => return Err(SolverError::Unsupported("the Circuit preconditioner with MUMPS".into())),
+            m => return Err(SolverError::fatal("CircuitPrecComplex", format!("Impossible direct method: {m}"))),
+        };
+        log.info("CircuitPrecComplex", &format!("Using direct solver {method} of size {}", extra / 2), 10);
+        lu.factor(&block)?;
+        Ok(CircuitPrecComplex { ilu, offset: nm / 2, n: cdofs, lu: std::sync::Mutex::new(lu) })
+    }
+}
+
+/// `CircuitPrecCreate` (VankaCreate.F90:845), complex and serial: the real
+/// form of the circuit rows' entries in the circuit columns, every complex
+/// value `c` with `|c| > AEPS` as the block `[re, im; -im, re]` (the
+/// `TotValues` as Elmer reads them back), in a list matrix, so explicit
+/// zeros stay.
+fn circuit_block(a: &CsrMatrix<Complex64>, nm: usize, n: usize) -> CsrMatrix<f64> {
+    let (off, m) = (nm / 2, n / 2);
+    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
+    for r in off..off + m {
+        let ii = 2 * (r - off);
+        for k in (a.row_ptr[r]..a.row_ptr[r + 1]).rev() {
+            let q = a.col_idx[k] as usize;
+            if q < off {
+                break;
+            }
+            if q >= off + m {
+                continue;
+            }
+            let jj = 2 * (q - off);
+            let c = a.values[k];
+            if c.norm() > elmer_sparse::scalar::AEPS {
+                // TotValues(j) = re and TotValues(j+1) = -im.
+                let (tj, tj1) = (c.re, -c.im);
+                *rows[ii].entry(jj as u32).or_insert(0.0) += tj;
+                *rows[ii].entry(jj as u32 + 1).or_insert(0.0) += -tj1;
+                *rows[ii + 1].entry(jj as u32).or_insert(0.0) += tj1;
+                *rows[ii + 1].entry(jj as u32 + 1).or_insert(0.0) += tj;
+            }
+        }
+    }
+    let mut out = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    for row in rows {
+        for (c, v) in row {
+            out.col_idx.push(c);
+            out.values.push(v);
+        }
+        out.row_ptr.push(out.col_idx.len());
+    }
+    out
+}
+
+impl Preconditioner<Complex64> for CircuitPrecComplex {
+    fn apply(&self, r: &[Complex64], z: &mut [Complex64]) {
+        // CRS_ComplexLUPrecondition(u, v).
+        self.ilu.apply(r, z);
+        let m = self.n / 2;
+        let mut rv: Vec<f64> = r[self.offset..self.offset + m].iter().flat_map(|c| [c.re, c.im]).collect();
+        let lu = self.lu.lock().unwrap_or_else(|e| e.into_inner());
+        if lu.solve_in_place(&mut rv).is_ok() {
+            for (j, zj) in z[self.offset..self.offset + m].iter_mut().enumerate() {
+                *zj = Complex64::new(rv[2 * j], rv[2 * j + 1]);
+            }
+        }
     }
 }
 
@@ -450,6 +553,10 @@ fn solve_complex_op(
             Ok(())
         }
         "iterative" => {
+            // CircuitPrecCreate reads the matrix values, not PrecValues.
+            if prec.is_some() && p.integer(CIRCUIT_DOFS_KEY).is_some_and(|c| c > 0) {
+                return Err(SolverError::Unsupported("the Circuit preconditioner with Linear System Preconditioning values".into()));
+            }
             if elmer_product {
                 solve_complex_iterative(p, &crate::matvec::ElmerComplexMatvec(a), prec.unwrap_or(a), b, x, log, comm).map(|_| ())
             } else {
@@ -519,6 +626,11 @@ fn complex_precond(
         return Ok(Box::new(elmer_core::IdentityPrecond));
     }
     if name == "circuit" {
+        let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+        let cdofs = p.integer(CIRCUIT_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+        if extra > 0 && cdofs > 0 {
+            return Ok(Box::new(CircuitPrecComplex::new(p, a, extra, cdofs, log)?));
+        }
         return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
     }
     if name == "diagonal" {
@@ -692,6 +804,26 @@ pub(crate) fn serial_direct_default(p: &ParamMap, comm: &dyn Communicator) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CircuitPrecCreate's block: only the circuit rows' entries in the
+    /// circuit columns, each complex `c` as `[re, im; -im, re]`.
+    #[test]
+    fn circuit_block_takes_the_circuit_rows_and_columns() {
+        let c = Complex64::new;
+        // Two FE dofs and two circuit dofs, complex.
+        let a = CsrMatrix {
+            nrows: 4,
+            ncols: 4,
+            row_ptr: vec![0, 2, 4, 7, 9],
+            col_idx: vec![0, 2, 1, 3, 0, 2, 3, 1, 3],
+            values: vec![c(1.0, 0.0), c(5.0, 5.0), c(1.0, 0.0), c(6.0, 6.0), c(7.0, 7.0), c(2.0, 3.0), c(4.0, -1.0), c(8.0, 8.0), c(0.0, 0.0)],
+            diag: None,
+        };
+        let b = circuit_block(&a, 4, 4);
+        assert_eq!(b.row_ptr, vec![0, 4, 8, 8, 8]);
+        assert_eq!(b.col_idx, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(b.values, vec![2.0, 3.0, 4.0, -1.0, -3.0, 2.0, 1.0, 4.0]);
+    }
 
     /// The Circuit preconditioner without circuit rows is ILU(n); it is
     /// refused without an ILU order and on a system with extra rows.

@@ -16,10 +16,13 @@
 //! two components by name; `SetMagneticFluxDensityBC` (a `Magnetic Flux
 //! Density` BC fixes `A = y Bx - x By` at its nodes, before the
 //! components' own values); a diagonal reluctivity tensor (`Relative
-//! Permeability(2)`, say) through `GetCMPLXTensor`. Refused: H-B curves,
-//! coils, London equations, velocities, electrodynamics, the infinity BC,
-//! full reluctivity tensors, imaginary material values and transient
-//! restarts.
+//! Permeability(2)`, say) through `GetCMPLXTensor`; `LocalMatrixInfinityBC`
+//! on linear boundary lines; coil bodies (a stranded coil drops the `i
+//! omega sigma` term; the circuit couplings come from
+//! `crate::circuits` as the slot's `AddMatrix`). Refused: H-B curves,
+//! London equations, velocities, electrodynamics, the stranded
+//! homogenization model, foil in-plane proximity, full reluctivity
+//! tensors, imaginary material values and transient restarts.
 
 use std::sync::Arc;
 
@@ -87,12 +90,39 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
             }
         }
     }
-    for bc in &m.boundary_conditions {
-        if bc.logical("infinity bc") == Some(true) {
-            return Err(unsupported("Infinity BC (needs NormalVector)"));
+    Ok(())
+}
+
+/// `LocalMatrix`'s coil branch (MagnetoDynamics2D.F90:2279-2332): whether
+/// the element is in a stranded coil (`GetComponentParams`, a `Coil Type`
+/// of the component its body names). Refused: the stranded homogenization
+/// model and the in-plane proximity of a foil winding.
+fn stranded_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<bool, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(false) };
+    let Some(k) = bp.body.integer("component") else { return Ok(false) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(false) };
+    let Some(coil) = cp.string("coil type") else { return Ok(false) };
+    match elmer_core::normalize_key(coil).as_str() {
+        "stranded" => {
+            if cp.logical("homogenization model") == Some(true) {
+                return Err(unsupported("the stranded coil Homogenization Model"));
+            }
+            Ok(true)
+        }
+        // `London Equations` only gates reading the material's `London
+        // Lambda`, refused in `check_supported`.
+        "massive" => Ok(false),
+        "foil winding" => {
+            if cp.logical("foil in plane proximity") == Some(true) {
+                return Err(unsupported("Foil In Plane Proximity"));
+            }
+            Ok(false)
+        }
+        other => {
+            ctx.info(CALLER, &format!("Coil Type: {other}"), 4);
+            Err(SolverError::fatal(CALLER, "Non existent Coil Type Chosen 3!"))
         }
     }
-    Ok(())
 }
 
 /// `GetAngularFrequency(UElement=Element)`: `Frequency` (times 2 pi) or
@@ -239,6 +269,10 @@ fn interleave(stiff: &[Complex64], force: &[Complex64], nd: usize, out: &mut Loc
 
 pub(crate) struct Point {
     pub(crate) s_detj: f64,
+    /// `IP % s(t)` and `detJ` (times `x` in axial symmetry) apart, for the
+    /// products that take them in another order.
+    pub(crate) s: f64,
+    pub(crate) det_j: f64,
     pub(crate) basis: Vec<f64>,
     pub(crate) dbasis: Vec<[f64; 3]>,
     pub(crate) x: f64,
@@ -264,6 +298,8 @@ pub(crate) fn points(etype: ElementType, xyz: &[[f64; 3]], axi: bool) -> Result<
         }
         out.push(Point {
             s_detj: rule.s[t] * det_j,
+            s: rule.s[t],
+            det_j,
             basis: be.basis,
             dbasis: be.dbasis_dx,
             x,
@@ -282,6 +318,8 @@ struct Bulk {
     m2: Vec<f64>,
     load: Vec<f64>,
     omega: f64,
+    /// A stranded coil element: no `i omega sigma` term.
+    stranded: bool,
 }
 
 /// `LocalMatrix` (MagnetoDynamics2D.F90:2230), linear isotropic case.
@@ -297,10 +335,12 @@ fn bulk_local(etype: ElementType, xyz: &[[f64; 3]], axi: bool, c: &Bulk) -> Resu
         let sigma = interp(b, &c.sigma);
         let m = [interp(b, &c.m1), interp(b, &c.m2)];
         // i omega sigma <A, v>: IP%s*detJ*im*omega*C_ip*Basis(q)*Basis(p).
-        let w = pt.s_detj * im * c.omega * sigma;
-        for p in 0..nd {
-            for q in 0..nd {
-                stiff[p * nd + q] += w * b[q] * b[p];
+        if !c.stranded {
+            let w = pt.s_detj * im * c.omega * sigma;
+            for p in 0..nd {
+                for q in 0..nd {
+                    stiff[p * nd + q] += w * b[q] * b[p];
+                }
             }
         }
         // Bt = curl of the basis (with the 1/r term), Ht = nu Bt.
@@ -389,6 +429,9 @@ impl Solver for MagnetoDynamics2DHarmonic {
         if transient {
             return Err(unsupported("a transient simulation"));
         }
+        ctx.info(CALLER, "------------------------------------------------", 4);
+        ctx.info(CALLER, "Solving equation for magnetic vector potential", 4);
+        ctx.info(CALLER, "------------------------------------------------", 4);
         check_supported(ctx)?;
         let axi = match ctx.simulation_params().string("coordinate system").map(elmer_core::normalize_key) {
             None => false,
@@ -405,6 +448,8 @@ impl Solver for MagnetoDynamics2DHarmonic {
         let maxiter = ctx.params().integer("nonlinear system max iterations").map_or(1, |n| n.max(1));
         let mut local = LocalSystem::zeros(0);
         let mut dofs = Vec::new();
+        // The `Pre Solvers` (the circuit solver bound to this one, say).
+        ctx.default_start()?;
         for _ in 0..maxiter {
             ctx.default_initialize()?;
             let mut omega = 0.0;
@@ -441,6 +486,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
                     m2: at(Some(material), "magnetization 2")?,
                     load: at(body_force, "current density")?,
                     omega,
+                    stranded: stranded_coil(ctx, e)?,
                 };
                 if body_force.is_some_and(|b| b.get("current density im").is_some()) {
                     return Err(unsupported("Current Density im"));
@@ -462,7 +508,45 @@ impl Solver for MagnetoDynamics2DHarmonic {
                 let nd = xyz.len();
                 let mut stiff = vec![Complex64::new(0.0, 0.0); nd * nd];
                 let mut force = vec![Complex64::new(0.0, 0.0); nd];
-                if let Some(cond) = ctx.real_at_nodes(bc, "layer electric conductivity", e)? {
+                if bc.logical("infinity bc") == Some(true) {
+                    // LocalMatrixInfinityBC (:2544).
+                    let nb = ctx.mesh.n_bulk();
+                    let Some(parent) = el.parents.iter().flatten().find(|p| (p.0 as usize) < nb).copied() else { continue };
+                    if etype != ElementType(202) {
+                        return Err(unsupported(format!("Infinity BC on element type {}", etype.0)));
+                    }
+                    let pmat = ctx
+                        .body_params(parent)
+                        .and_then(|b| b.material)
+                        .ok_or_else(|| SolverError::fatal(CALLER, "Infinity BC parent without a material"))?;
+                    // GetReluctivity(Material, R, n, Parent): R(1,1,:) at
+                    // the first n of the parent's nodes, its real part.
+                    let r: Vec<f64> = match harmonic_reluctivity_tensor(ctx, pmat, parent, mu0)? {
+                        Some(t) => t.iter().map(|m| m[0][0]).collect(),
+                        None => harmonic_reluctivity(ctx, pmat, parent, mu0)?,
+                    };
+                    let pxyz: Vec<[f64; 3]> = ctx.mesh.element(parent).nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+                    let normal = crate::mgdyn2d_steady::outward_normal_line(&xyz, &pxyz);
+                    for pt in points(etype, &xyz, axi)? {
+                        let b = &pt.basis[..nd];
+                        let mu = interp(b, &r[..nd]);
+                        let coord: [f64; 3] = std::array::from_fn(|a| interp(b, &xyz.iter().map(|c| c[a]).collect::<Vec<_>>()));
+                        let mut cn = 0.0;
+                        let mut cc = 0.0;
+                        for a in 0..3 {
+                            cn += coord[a] * normal[a];
+                        }
+                        for c in &coord {
+                            cc += c * c;
+                        }
+                        let inf_ip = mu * cn / cc;
+                        for p in 0..nd {
+                            for q in 0..nd {
+                                stiff[p * nd + q] += Complex64::new(pt.s_detj * inf_ip * b[q] * b[p], 0.0);
+                            }
+                        }
+                    }
+                } else if let Some(cond) = ctx.real_at_nodes(bc, "layer electric conductivity", e)? {
                     // LocalMatrixSkinBC (:2675), with the last bulk element's omega.
                     let mu = ctx.real_at_nodes(bc, "layer relative permeability", e)?.unwrap_or_else(|| vec![0.0; nd]);
                     let mu_vacuum = 4.0 * std::f64::consts::PI * 1e-7;
@@ -524,6 +608,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
                 break;
             }
         }
+        ctx.default_finish()?;
         Ok(())
     }
 }
@@ -609,6 +694,11 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         }
     }
     let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
+    if ctx.sim.slots[ix].add_matrix.is_some() {
+        // The same application, recording `A % ConstrainedDOF`, which the
+        // merge of the circuit rows reads.
+        return ctx.apply_dirichlet_values(&fixed);
+    }
     let sim = &mut *ctx.sim;
     let backend = sim
         .backends

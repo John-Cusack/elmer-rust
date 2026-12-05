@@ -270,7 +270,7 @@ impl MagnetoDynamics2DSteady {
 /// `NormalVector(Element, Nodes, u, v, .TRUE.)` of a linear boundary line
 /// (elmer-physics-flow `boundary::outward_normal`): the unit normal of the
 /// segment, turned away from the parent element's node centre.
-fn outward_normal_line(xyz: &[[f64; 3]], parent: &[[f64; 3]]) -> [f64; 3] {
+pub(crate) fn outward_normal_line(xyz: &[[f64; 3]], parent: &[[f64; 3]]) -> [f64; 3] {
     let du: [f64; 3] = std::array::from_fn(|a| (xyz[1][a] - xyz[0][a]) / 2.0);
     let nrm = [-du[1], du[0], 0.0];
     let len = nrm.iter().map(|x| x * x).sum::<f64>().sqrt();

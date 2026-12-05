@@ -2487,7 +2487,7 @@ impl<'a> SolverCtx<'a> {
         }
         crate::constraints::generate(self)?;
         let slot = &self.sim.slots[self.slot];
-        if slot.constraints.is_some() || slot.own_constraints.is_some() {
+        if slot.constraints.is_some() || slot.own_constraints.is_some() || slot.add_matrix.is_some() {
             return Err(SolverError::Unsupported("Linear System Trialing with linear constraints".into()));
         }
         self.sim.slots[self.slot].lin_converged = true;
@@ -2550,6 +2550,19 @@ impl<'a> SolverCtx<'a> {
         if self.params().logical("linear system solver disabled") == Some(true) {
             self.info("DefaultSolve", "Solver disabled, exiting early!", 10);
             return Ok(self.convergence().map_or(0.0, |c| c.norm));
+        }
+        // Only SolveSystem's restriction path merges an AddMatrix.
+        if self.sim.slots[self.slot].add_matrix.is_some() {
+            let p = self.params();
+            if ["apply source control", "apply nonlinear control", "monolithic slave", "harmonic mode"]
+                .iter()
+                .any(|k| p.logical(k) == Some(true))
+                || self.sim.slots[self.slot].cmodes.as_ref().is_some_and(|m| !m.frozen)
+                || crate::eigen::active(self)
+                || crate::harmonic::active(self)
+            {
+                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) outside a plain linear solve".into()));
+            }
         }
         if self.params().logical("apply source control") == Some(true) {
             return crate::control::solve_controlled(self);
@@ -2664,8 +2677,15 @@ impl<'a> SolverCtx<'a> {
         // SolveWithLinearRestriction: `Export Lagrange Multiplier` keeps the
         // multipliers in `Lagrange Multiplier <equation>` (or `Lagrange
         // Multiplier Name`), the initial guess of the next solve.
-        let mult: Option<(crate::VarId, Vec<f64>)> = match slot.constraints.as_ref().or(slot.own_constraints.as_ref()) {
-            Some(c) if slot.params.logical("export lagrange multiplier") == Some(true) => {
+        // SolveCore.F90:5688-5693: the multipliers of the constraint rows,
+        // or the AddMatrix's rows past the system's (the circuit unknowns).
+        let restriction_rows = match (slot.constraints.as_ref().or(slot.own_constraints.as_ref()), slot.add_matrix.as_ref()) {
+            (Some(c), _) => Some(c.matrix.nrows),
+            (None, Some(add)) => Some(add.matrix.nrows.saturating_sub(sys.matrix.nrows)),
+            (None, None) => None,
+        };
+        let mult: Option<(crate::VarId, Vec<f64>)> = match restriction_rows {
+            Some(m) if slot.params.logical("export lagrange multiplier") == Some(true) => {
                 let name = match slot.params.string("lagrange multiplier name") {
                     Some(n) => normalize_key(n),
                     None => normalize_key(&format!(
@@ -2673,7 +2693,6 @@ impl<'a> SolverCtx<'a> {
                         slot.params.string("equation").unwrap_or("")
                     )),
                 };
-                let m = c.matrix.nrows;
                 let mid = match sim.vars.id(&name) {
                     Some(mid) => mid,
                     None => {
@@ -2767,6 +2786,17 @@ impl<'a> SolverCtx<'a> {
         // In a partitioned run the collection system is solved by every
         // rank once any has constraint rows; one without takes none.
         let local = slot.constraints.as_ref().or(slot.own_constraints.as_ref());
+        // `StiffMatrix % AddMatrix` (the circuit rows), alone.
+        let add_rows = slot.add_matrix.as_ref().filter(|a| a.matrix.nrows > 0);
+        let add_nrows = add_rows.map_or(0, |a| a.matrix.nrows);
+        if add_rows.is_some() {
+            if local.is_some() {
+                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) with linear constraints".into()));
+            }
+            if sim.backends.collection.is_some() || comm.size() > 1 {
+                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) in a partitioned run".into()));
+            }
+        }
         let no_rows;
         let local = match (local, &sim.backends.collection) {
             (local, Some(_)) => {
@@ -2782,7 +2812,30 @@ impl<'a> SolverCtx<'a> {
             (local, None) => local,
         };
         let restricted = match local {
-            None => None,
+            None => match add_rows {
+                None => None,
+                Some(add) => {
+                    // SolveWithLinearRestriction with the AddMatrix only
+                    // (SolveCore.F90:5904-5956).
+                    crate::constraints::refuse_options(p)?;
+                    if residual_mode {
+                        return Err(SolverError::Unsupported("Linear System Residual Mode with an AddMatrix (circuit rows)".into()));
+                    }
+                    if var.values.len() != n {
+                        return Err(SolverError::Unsupported("an AddMatrix on a variable longer than its system".into()));
+                    }
+                    if add.matrix.nrows < n {
+                        return Err(SolverError::Unsupported("an AddMatrix smaller than its system".into()));
+                    }
+                    let (a, b) = crate::circuits::collection(&sys.matrix, &sys.rhs, add, &slot.asm.constrained, p, log);
+                    let mut x = var.values.clone();
+                    x.resize(a.nrows, 0.0);
+                    if let Some((_, init)) = &mult {
+                        x[n..n + init.len()].copy_from_slice(init);
+                    }
+                    Some((a, b, x))
+                }
+            },
             Some(c) => {
                 crate::constraints::refuse_options(p)?;
                 // The residual mode's x0 is the n long NonlinValues: its
@@ -2903,6 +2956,12 @@ impl<'a> SolverCtx<'a> {
             let p = if (p.logical("edge basis") == Some(true) || circuit) && a.nrows > n {
                 let mut q = p.clone();
                 q.insert(crate::linsys::EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![(a.nrows - n) as i32]));
+                // `ParallelDOFs` (SolveCore.F90:6010): the rows the AddMatrix
+                // adds, whose block the Circuit preconditioner solves.
+                if add_nrows > 0 {
+                    let pd = add_nrows.saturating_sub(n);
+                    q.insert(crate::linsys::CIRCUIT_DOFS_KEY, elmer_core::Value::Integer(vec![pd as i32]));
+                }
                 pe = q;
                 &pe
             } else {

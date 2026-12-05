@@ -207,6 +207,9 @@ pub struct SolverSlot {
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
     pub(crate) own_constraints: Option<crate::constraints::ConstraintMatrix>,
+    /// `Matrix % AddMatrix`: rows a circuit solver adds to this solver's
+    /// system, merged in by `default_solve` ([`crate::circuits`]).
+    pub add_matrix: Option<crate::circuits::AddMatrix>,
     /// Non-nodal dofs from [`crate::DofsBackend`]; `None` for a nodal solver.
     pub(crate) dofs: Option<Arc<dyn crate::SolverDofs>>,
     /// Boundaries (body forces past them) with a Robin projector so far.
@@ -283,6 +286,7 @@ impl SolverSlot {
             saved_bulk: None,
             constraints: None,
             own_constraints: None,
+            add_matrix: None,
             dofs: None,
             robin_projectors: Default::default(),
             started: false,
@@ -472,6 +476,9 @@ pub struct Simulation {
     /// the restart (InitCond, Restart, then the boundary values), so a
     /// restarted field takes its boundary condition values at the boundary.
     pub restart_follows: bool,
+    /// The circuit models of the circuit solvers (`CurrentModel %
+    /// CircuitModels`, [`crate::circuits`]).
+    pub circuits: crate::circuits::Circuits,
 }
 
 /// `mesh` with its elements' nodes in a p layout's order.
@@ -604,6 +611,7 @@ impl Simulation {
             adaptive: Default::default(),
             meshes: Default::default(),
             restart_follows: false,
+            circuits: Default::default(),
         }
     }
 
