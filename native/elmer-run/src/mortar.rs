@@ -99,6 +99,24 @@ impl MortarSolver {
         let on = |k: &str| sp.logical(k) == Some(true);
         let dofs = ctx.solver_dofs().filter(|d| d.n_edges() > 0);
         let face_of = |e: elmer_core::ElemId| dofs.and_then(|d| d.boundary_face(e));
+        // The global dof index of a boundary face's first face dof:
+        // `MaxNDOFs*NumberOfNodes + MaxEdgeDOFs*NumberOfEdges +
+        // MaxFaceDOFs*(face-1)`, with the one nodal dof per node the edge
+        // rows assume (`NumberOfNodes + edge`).
+        let face_dof0 = |e: elmer_core::ElemId| {
+            let d = dofs?;
+            let (fnodes, _) = d.boundary_face(e)?;
+            let el = ctx.mesh.element(e);
+            let parent = el.parents[0].or(el.parents[1])?;
+            let mut want = fnodes;
+            want.sort_unstable();
+            let face = d.element_faces(parent)?.into_iter().find_map(|(f, mut nodes)| {
+                nodes.sort_unstable();
+                (nodes == want).then_some(f)
+            })?;
+            let (max_edge, max_face) = d.max_edge_face_dofs();
+            Some(ctx.mesh.n_nodes() + max_edge * d.n_edges() + max_face * face as usize)
+        };
         let edges = dofs.map(|d| elmer_mortar::EdgeEnv {
             face_of: &face_of,
             n_edges: d.n_edges(),
@@ -112,6 +130,7 @@ impl MortarSolver {
             } else {
                 &elmer_physics_magneto::piola::whitney_face_edge_basis
             },
+            face_dof0: &face_dof0,
         });
         let env = ProjectorEnv {
             mesh: ctx.mesh,
