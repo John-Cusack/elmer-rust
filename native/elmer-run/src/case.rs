@@ -196,6 +196,12 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if crate::gmsh_reader::is_section(params) {
             crate::gmsh_reader::init_section(params);
         }
+        // `TransientCost_init`: its global cost variable.
+        if procedure_of(params).is_some_and(|(lib, entry)| {
+            lib.eq_ignore_ascii_case(elmer_savedata::TRANSIENT_COST.0) && entry.eq_ignore_ascii_case(elmer_savedata::TRANSIENT_COST.1)
+        }) {
+            elmer_savedata::transient_cost_init(params);
+        }
         // `LevelSetIntegrate_init`: its scalar `LevelsetIntegVar`.
         if elmer_physics_advdiff::level_set::is_integrate_section(params) {
             elmer_physics_advdiff::level_set::integrate_defaults(params);
@@ -341,6 +347,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `SSTKOmega_Init0` / `_Init`: likewise.
         if is(params, elmer_physics_heat::SST_PROCEDURE) {
             elmer_physics_heat::sst_solver_defaults(params, serendipity, transient);
+        }
+        // `KOmega_Init0` / `_Init`: likewise.
+        if is(params, elmer_physics_heat::KO_PROCEDURE) {
+            elmer_physics_heat::ko_solver_defaults(params, serendipity, transient);
         }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
@@ -804,13 +814,14 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 37] = [
+    const P_DOFS: [(&str, &str); 38] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
         ("v2fsolver", "v2f_ldm"),
         ("spalart-allmaras", "spalartallmaras"),
         ("sstkomega", "sstkomega"),
+        ("komega", "komega"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
         ("p2ndderivativestest", "testsolver"),
@@ -1419,6 +1430,7 @@ fn run_case_meshes(
         sim.vars.set_scalar(name, *value);
     }
     elmer_fixtures::registry::install_live(&fixture_case, &mut sim, mesh);
+    elmer_fixtures::registry::install_matc(&fixture_case, &mut sim, mesh, Arc::new(SifMatc));
     // UMAT_StVenant_2D's `MyUMAT.F90` is UMATLib's `stvenant_kirchhoff`
     // verbatim (only a `USE Messages` line differs).
     if fixture_case == "UMAT_StVenant_2D" {

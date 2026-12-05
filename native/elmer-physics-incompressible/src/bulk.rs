@@ -90,7 +90,8 @@ pub struct IncompressibleBulkInput<'a> {
     /// factor.
     pub glen_fields: Option<GlenFields<'a>>,
     /// The nodal fields of a `ke` / `k-epsilon` model
-    /// ([`ViscosityModel::Turbulent`]).
+    /// ([`ViscosityModel::Turbulent`]), or K and omega of a `k-omega` one
+    /// ([`ViscosityModel::KOmega`]).
     pub ke_fields: Option<KeFields<'a>>,
     /// The nodal `Turbulent Viscosity` of a `spalart-allmaras` model
     /// ([`ViscosityModel::SpalartAllmaras`]).
@@ -145,6 +146,10 @@ pub enum ViscosityModel {
     /// max(K / eps, CT sqrt(mu0 / rho / eps))`, `eps` at least 1e-10 and the
     /// fields interpolated from [`KeFields`]; no Newton term.
     Turbulent(KeParams),
+    /// `k-omega` (`TurbulentViscosityVec`, MaterialModels.F90:608-611): `mu0
+    /// + rho K / omega`, omega at least 1e-10, K and omega interpolated from
+    /// [`KeFields`]; no Newton term.
+    KOmega,
     /// `spalart-allmaras` (`TurbulentViscosityVec`): `mu0 + T rho Xi^3 /
     /// (Xi^3 + 7.1^3)`, `Xi = T rho / mu0`, `T` the `Turbulent Viscosity`
     /// interpolated from `sa_fields`; no Newton term.
@@ -243,7 +248,7 @@ impl ViscosityModel {
     /// writes it.
     pub fn derivative(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
-            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => 0.0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::KOmega | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => 0.0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).1,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -283,7 +288,7 @@ impl ViscosityModel {
     pub fn viscosity(&self, mu0: f64, ss: f64) -> f64 {
         match *self {
             // The fields are needed: see `KeParams::at`.
-            ViscosityModel::Turbulent(_) | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => mu0,
+            ViscosityModel::Turbulent(_) | ViscosityModel::KOmega | ViscosityModel::SpalartAllmaras | ViscosityModel::Sst => mu0,
             ViscosityModel::Glen(g) => g.at(ss, 0.0, 1.0).0,
             ViscosityModel::PowerLaw { exponent, critical, nominal } => {
                 let ss = critical.map_or(ss, |c| ss.max(c * c));
@@ -693,6 +698,16 @@ pub fn incompressible_bulk_local_full(
                 let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
                 let v2 = kf.v2.map_or(0.0, at);
                 mu[t] = kp.at(mu[t], rho, at(kf.kinetic_energy), at(kf.dissipation), v2);
+                continue;
+            }
+            if let ViscosityModel::KOmega = model {
+                let Some(kf) = inp.ke_fields else {
+                    return Err(IncompressibleError::Unsupported("a k-omega viscosity without its fields".into()));
+                };
+                // InterpVar: MATMUL(BasisVec(1:ngp,1:n), values).
+                let at = |v: &[f64]| (0..n).fold(0.0, |acc, k| acc + bas[t * nf + k] * v[k]);
+                let e = at(kf.dissipation).max(1.0e-10);
+                mu[t] += rho * at(kf.kinetic_energy) / e;
                 continue;
             }
             if let ViscosityModel::Sst = model {

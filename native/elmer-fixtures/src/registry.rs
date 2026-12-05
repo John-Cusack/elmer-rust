@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use elmer_core::{ElemId, MeshView, ParamMap, Params};
-use elmer_expr::{Udf, UdfRegistry};
+use elmer_expr::{MatcEngine, Udf, UdfRegistry};
 use elmer_solver::solver::procedure_of;
 use elmer_solver::{ElementAssembly, Model, Simulation, SolverFactory, SolverRegistry};
 
@@ -233,6 +233,7 @@ pub fn procedures(case: &str) -> Vec<(&'static str, &'static str)> {
     plain
         .chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .chain(MODEL_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
+        .chain(MATC_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .collect()
 }
 
@@ -291,6 +292,28 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
     }
     n
 }
+
+/// Registers the fixtures of `case` that evaluate keywords with MATC at
+/// run time into the simulation's function registry, with `matc` (the
+/// simulation's own engine is not `Send`). Call it after [`install_live`].
+pub fn install_matc(case: &str, sim: &mut Simulation, mesh: &dyn MeshView, matc: Arc<dyn MatcEngine + Send + Sync>) -> usize {
+    let c = source_case(case);
+    let Some(&(_, lib, entry)) = MATC_FIXTURES.iter().find(|f| f.0 == c) else { return 0 };
+    let model = &sim.model;
+    let nb = mesh.n_bulk();
+    let bc_of = (0..nb + mesh.n_boundary())
+        .map(|t| if t < nb { None } else { model.bc_of_tag(mesh.element(ElemId(t as u32)).tag).map(|b| b - 1) })
+        .collect();
+    let bcs = model.boundary_conditions.clone();
+    let live: Arc<dyn ModelView> = sim.live_model(mesh);
+    let udfs = Arc::clone(&sim.backends.udfs);
+    let f = crate::time_profile::time_profile_fn(live, bcs, bc_of, matc, Arc::clone(&udfs), stdout_sink());
+    sim.backends.udfs.register_fortran(lib, entry, Udf::Node(f));
+    1
+}
+
+/// The fixtures [`install_matc`] registers: `TimeProfileBC/TimeProfile.F90`.
+const MATC_FIXTURES: &[(&str, &str, &str)] = &[("TimeProfileBC", "TimeProfile", "TimeProfile")];
 
 /// A solver procedure or an element assembly routine.
 #[derive(Clone, Copy)]
