@@ -187,6 +187,11 @@ pub struct HarmonicInputs<'a> {
     /// are not a constant zero, by the edge's sorted node pair (as
     /// [`crate::steady::SteadyInputs::edge_values`]).
     pub edge_values: [Option<&'a std::collections::HashMap<(u32, u32), f64>>; 2],
+    /// `Solver % Matrix % COMPLEX` when `DefaultDirichletBCs` runs: `.FALSE.`
+    /// (the `Matrix_t` default) until the first `SolveLinearSystem` sets it
+    /// from `Linear System Complex` (SolveCore.F90:1258-1260). It picks the
+    /// diagonal `EnforceDirichletConditions` scales the Dirichlet rows by.
+    pub complex_matrix: bool,
 }
 
 /// The variable's own name (`Variable = "a[a re:1 a im:1]"` gives `a`),
@@ -559,7 +564,7 @@ pub fn solve_harmonic_ext(
             *f = None;
         }
     }
-    enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp);
+    enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix);
 
     // `Solver % Variable % Values` as the initial guess: the previous
     // nonlinear iterate, else the Dirichlet values.
@@ -602,9 +607,18 @@ pub fn solve_harmonic_ext(
 /// `EnforceDirichletConditions` (BoundaryConditionUtils.F90:3269) on the
 /// complex system: with `Linear System Symmetric`, move the constrained
 /// columns of the other rows to the right-hand side; then each constrained
-/// row becomes `s x = s v`, `s = |a_kk|` under the default diagonal
-/// scaling (Elmer scales by the modulus of the complex diagonal), 1
-/// without it.
+/// row becomes `s x = s v`, `s = 1 / DiagScaling(k)**2` under the default
+/// diagonal scaling, 1 without it.
+///
+/// `DiagScaling` is `ScaleLinearSystem(ApplyScaling=.FALSE.)`'s
+/// (MatrixScaling.F90:118-215). With `complex_matrix` (`A % COMPLEX`) it
+/// is `1/SQRT(ABS(a_kk))` of the complex diagonal. Without it, which is
+/// the first solve's `DefaultDirichletBCs` (see
+/// [`HarmonicInputs::complex_matrix`]), it is the real one of Elmer's
+/// interleaved system: rows `2k-1` and `2k` both hold `Re a_kk` on the
+/// diagonal, so `1/SQRT(ABS(Re a_kk))`; when any such diagonal is at most
+/// `TINY`, those rows take the sum of the row's absolute values instead
+/// (`|Re| + |Im|` of each complex entry, the same for both real rows).
 ///
 /// `re_only` rows have only their real part constrained (the real row
 /// `2k-1` of Elmer's real-block system). The complex system the iterative
@@ -617,6 +631,7 @@ fn enforce_dirichlet(
     fixed: &[Option<Complex64>],
     re_only: &[Option<f64>],
     sp: &ParamMap,
+    complex_matrix: bool,
 ) {
     let n = a.nrows;
     if fixed.iter().all(Option::is_none) && re_only.iter().all(Option::is_none) {
@@ -628,10 +643,28 @@ fn enforce_dirichlet(
         .or_else(|| sp.logical("linear system scaling"))
         .unwrap_or(true)
         && sp.string("linear system scaling method").map(elmer_core::normalize_key).as_deref() != Some("none");
-    let scale: Vec<f64> = if scaled {
+    let scale: Vec<f64> = if !scaled {
+        vec![1.0; n]
+    } else if complex_matrix {
         <Complex64 as elmer_sparse::ElmerScalar>::diagonal_scaling(a)
     } else {
-        vec![1.0; n]
+        // The real branch of ScaleLinearSystemDiagonal (MatrixScaling.F90:
+        // 179-205) on the interleaved system.
+        let tiny = f64::MIN_POSITIVE;
+        let mut d: Vec<f64> = (0..n).map(|k| a.values[diag[k]].re).collect();
+        if d.iter().any(|v| v.abs() <= tiny) {
+            for (k, dk) in d.iter_mut().enumerate() {
+                if dk.abs() <= tiny {
+                    let mut s = 0.0;
+                    for v in &a.values[a.row_ptr[k]..a.row_ptr[k + 1]] {
+                        s += v.re.abs();
+                        s += v.im.abs();
+                    }
+                    *dk = s;
+                }
+            }
+        }
+        d.iter().map(|&v| if v.abs() > tiny { 1.0 / v.abs().sqrt() } else { 1.0 }).collect()
     };
     if sp.logical("linear system symmetric") == Some(true) {
         for r in 0..n {
