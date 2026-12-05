@@ -2,7 +2,10 @@
 //! surface traction, normal traction (pressure) and spring conditions, with the
 //! cofactor terms of `Large Deflection` and `Pseudo-Traction`.
 //!
-//! Not covered: FSI traction, lumping loads, the mixed formulation and the
+//! The `FSI BC` traction of the adjacent flow element (`LocalBoundaryMatrix`,
+//! ElasticSolve.F90:5396-5521) is in [`FsiInput`].
+//!
+//! Not covered: lumping loads, the mixed formulation and the
 //! `Normal-Tangential` rotation (the assembler's job).
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
@@ -27,6 +30,69 @@ pub struct ParentInput<'a> {
     pub center: [f64; 3],
 }
 
+/// The flow element of an `FSI BC` (`FlowElement`, ElasticSolve.F90:2565-2630):
+/// its nodes displaced by the displacement the solver call started from
+/// (`PrevSOL`), the flow solution and the (drag-scaled) viscosity at them.
+#[derive(Clone, Debug)]
+pub struct FsiInput<'a> {
+    pub etype: ElementType,
+    /// `FlowNodes`: the flow element's nodes plus `PrevSOL` where the
+    /// displacement has a dof.
+    pub xyz: &'a [[f64; 3]],
+    /// Velocity at the flow element's nodes (`FlowSol % DOFs - 1` components).
+    pub velocity: &'a [[f64; 3]],
+    pub pressure: &'a [f64],
+    /// `Viscosity` of the flow material times `FSI Drag Multiplier`.
+    pub viscosity: &'a [f64],
+    /// Local coordinates of each boundary node in the flow element, in the
+    /// boundary element's node order (`fx`, `fy`, `fz`).
+    pub node_uvw: &'a [[f64; 3]],
+    /// `CompressibilityDefined`: any `Compressibility Model` given (the
+    /// Fortran test `/= 'incompressible' .OR. /= 'artificial compressible'`
+    /// holds for every value).
+    pub compressible: bool,
+}
+
+/// `FlowStress` at boundary local point `uvw` (ElasticSolve.F90:5466-5488):
+/// `mu (grad u + grad u^T) - p I`, less `2/3 mu tr(grad u)` on the diagonal
+/// when compressible; `bas` is the boundary basis at the point.
+fn flow_stress(
+    basis: &dyn ElementBasis,
+    f: &FsiInput<'_>,
+    bas: &[f64],
+    cdim: usize,
+    fbe: &mut BasisEval,
+) -> Result<T3, ElasticError> {
+    let n = f.node_uvw.len();
+    let fuvw: [f64; 3] = std::array::from_fn(|a| (0..n).map(|k| bas[k] * f.node_uvw[k][a]).sum());
+    basis.eval(f.etype, f.xyz, fuvw, fbe).map_err(ElasticError::Basis)?;
+    let fnn = f.xyz.len();
+    // Grad = MATMUL( Velocity(:,1:fn), FdBasisdx )
+    let mut grad = ZERO;
+    for (a, row) in grad.iter_mut().enumerate() {
+        for (b, g) in row.iter_mut().enumerate() {
+            *g = (0..fnn).map(|k| f.velocity[k][a] * fbe.dbasis_dx[k][b]).sum();
+        }
+    }
+    // EffectiveViscosity's value is overwritten by the plain one (:5476-5478).
+    let mu: f64 = (0..fnn).map(|k| f.viscosity[k] * fbe.basis[k]).sum();
+    let p: f64 = (0..fnn).map(|k| f.pressure[k] * fbe.basis[k]).sum();
+    let mut st = ZERO;
+    for a in 0..3 {
+        for b in 0..3 {
+            st[a][b] = mu * (grad[a][b] + grad[b][a]);
+        }
+    }
+    let tr: f64 = (0..cdim).map(|i| grad[i][i]).sum();
+    for (i, row) in st.iter_mut().enumerate().take(cdim) {
+        row[i] -= p;
+        if f.compressible {
+            row[i] -= mu * (2.0 / 3.0) * tr;
+        }
+    }
+    Ok(st)
+}
+
 #[derive(Clone, Debug)]
 pub struct BoundaryInput<'a> {
     /// Boundary element type (202, 303, 404, ...).
@@ -49,6 +115,8 @@ pub struct BoundaryInput<'a> {
     /// `DOFs` per basis function in the local system: `cdim`, or `cdim + 1`
     /// with the pressure of `Incompressible` (its rows get no load).
     pub stride: usize,
+    /// The flow traction of an `FSI BC`.
+    pub fsi: Option<FsiInput<'a>>,
 }
 
 /// The unit normal of a boundary element at a point, unoriented:
@@ -121,7 +189,16 @@ pub fn elastic_boundary_local_p(
     let flip = (0..3).map(|a| (inp.parent.center[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
     let sign = if flip { -1.0 } else { 1.0 };
 
+    if let Some(f) = &inp.fsi {
+        if ntot != n {
+            return Err(ElasticError::Unsupported("FSI BC on p elements".into()));
+        }
+        if f.node_uvw.len() != n || f.velocity.len() != f.xyz.len() || f.pressure.len() != f.xyz.len() || f.viscosity.len() != f.xyz.len() {
+            return Err(ElasticError::Input("FSI flow element data of the wrong size".into()));
+        }
+    }
     let mut pbe = BasisEval::default();
+    let mut fbe = BasisEval::default();
     for qp in points {
         basis.eval(inp.etype, inp.xyz, qp.uvw, &mut be).map_err(ElasticError::Basis)?;
         let bas = &be.basis;
@@ -165,7 +242,17 @@ pub fn elastic_boundary_local_p(
         let metric = (0..cdim).map(|a| normal[a] * normal[a]).sum::<f64>().sqrt();
 
         let beta: f64 = (0..n).map(|k| inp.normal_traction[k] * bas[k]).sum();
-        let pressure_force: [f64; 3] = std::array::from_fn(|a| beta * normal[a]);
+        let mut pressure_force: [f64; 3] = std::array::from_fn(|a| beta * normal[a]);
+        if let Some(f) = &inp.fsi {
+            // `FluidNormal = NormalVector( ..., Parent=Parent )` points out of
+            // the structural parent, as `ref_normal` does here, so the sign
+            // test `SUM( RefNormal * FluidNormal ) > 0` takes the plus branch:
+            // `Force = Force + MATMUL( FlowStress, Normal )`.
+            let st = flow_stress(basis, f, bas, cdim, &mut fbe)?;
+            for (a, pf) in pressure_force.iter_mut().enumerate() {
+                *pf += (0..3).map(|b| st[a][b] * normal[b]).sum::<f64>();
+            }
+        }
         let traction: [f64; 3] =
             std::array::from_fn(|a| if a < cdim { (0..n).map(|k| inp.traction[k][a] * bas[k]).sum() } else { 0.0 });
         let scale = if inp.pseudo_traction { 1.0 } else { metric };

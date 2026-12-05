@@ -819,23 +819,44 @@ pub(crate) fn solve(
     h.solve(h.levels.len(), x, b, opts, coarse, log)
 }
 
-/// Whether the section asks for the algebraic multigrid preconditioner;
-/// other multigrid preconditioners are refused.
-pub(crate) fn wants_preconditioner(p: &ParamMap) -> Result<bool, SolverError> {
-    let prec = p.string("linear system preconditioning").map(elmer_core::normalize_key);
-    if prec.as_deref() != Some("multigrid") {
-        return Ok(false);
-    }
-    if p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) != "iterative") {
-        return Ok(false);
-    }
-    let method = p.string("mg method").map(elmer_core::normalize_key).unwrap_or_else(|| {
+/// The multigrid preconditioners ported: `AMGSolve` and `PMGSolve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MgPrec {
+    Algebraic,
+    PElement,
+}
+
+/// The `MG Method` of `MultiGridSolve` (Multigrid.F90:96-107): the
+/// keyword, else `MG Algebraic`, `MG Cluster`, `MG PElement`, else
+/// geometric.
+pub(crate) fn mg_method(p: &ParamMap) -> String {
+    p.string("mg method").map(elmer_core::normalize_key).unwrap_or_else(|| {
         if p.logical("mg algebraic") == Some(true) {
             "algebraic".into()
+        } else if p.logical("mg cluster") == Some(true) {
+            "cluster".into()
+        } else if p.logical("mg pelement") == Some(true) {
+            "p".into()
         } else {
             "geometric".into()
         }
-    });
+    })
+}
+
+/// Which multigrid preconditioner the section asks for, if any; the
+/// geometric and cluster ones are refused.
+pub(crate) fn wants_preconditioner(p: &ParamMap) -> Result<Option<MgPrec>, SolverError> {
+    let prec = p.string("linear system preconditioning").map(elmer_core::normalize_key);
+    if prec.as_deref() != Some("multigrid") {
+        return Ok(None);
+    }
+    if p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) != "iterative") {
+        return Ok(None);
+    }
+    let method = mg_method(p);
+    if method == "p" {
+        return Ok(Some(MgPrec::PElement));
+    }
     if method != "algebraic" {
         return Err(SolverError::Unsupported(format!("multigrid preconditioner with MG Method = {method}")));
     }
@@ -844,7 +865,7 @@ pub(crate) fn wants_preconditioner(p: &ParamMap) -> Result<bool, SolverError> {
             return Err(SolverError::Unsupported(format!("algebraic multigrid with {k}")));
         }
     }
-    Ok(true)
+    Ok(Some(MgPrec::Algebraic))
 }
 
 /// `MultigridPrec` (MGPrec.F90:28) over `AMGSolve`: `z = M^-1 r` is the

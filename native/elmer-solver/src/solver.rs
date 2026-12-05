@@ -719,6 +719,17 @@ impl<'a> SolverCtx<'a> {
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
     }
 
+    /// The coordinates of bulk element `e`'s nodes as its stored
+    /// stabilization parameters (`Element % hK`, `StabilizationMK`) see
+    /// them: [`Simulation::stab_coords`] when its nodes moved without the
+    /// parameters being recomputed, else the current ones.
+    pub fn stab_xyz(&self, e: ElemId) -> Vec<[f64; 3]> {
+        match self.sim.stab_coords(e) {
+            Some(c) => c.to_vec(),
+            None => self.mesh.element(e).nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+        }
+    }
+
     /// Makes `e` the `Model % CurrentElement` user functions see
     /// ([`elmer_expr::current_element`]), as `GetActiveElement` /
     /// `GetBoundaryElement` do in the Fortran loops.
@@ -2706,6 +2717,13 @@ impl<'a> SolverCtx<'a> {
         }
         let schur = schur_matrix(sim, slot_ix, &sim.slots[slot_ix].params);
         let mg = crate::multigrid::transfers(sim, slot_ix, mesh)?;
+        let pmg_degrees = match crate::amg::wants_preconditioner(&sim.slots[slot_ix].params)? {
+            Some(crate::amg::MgPrec::PElement) => {
+                let n = sim.slots[slot_ix].variable.map_or(0, |id| sim.vars.by_id(id).values.len());
+                Some(crate::pmg::degrees(sim, slot_ix, mesh, n)?)
+            }
+            _ => None,
+        };
         let eliminate = before_linsolve(&sim.slots[slot_ix].params)?;
         // BlockSolve.F90's shared block matrix ([`crate::block_alias`]).
         let mut block_plan = crate::block_alias::plan(sim, slot_ix, !eliminate, comm.size() > 1);
@@ -3046,6 +3064,7 @@ impl<'a> SolverCtx<'a> {
                 simulation: &sim.model.simulation,
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
+                p_degrees: None,
                 alias: None,
                 precond: None,
                 prec_values: None,
@@ -3131,6 +3150,7 @@ impl<'a> SolverCtx<'a> {
                 simulation: &sim.model.simulation,
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
+                p_degrees: pmg_degrees.as_deref(),
                 alias: if eliminate { None } else { block_plan.as_ref().and_then(|b| b.alias()) },
                 precond: kept_ilu.as_ref(),
                 prec_values: prec_values.as_deref(),
@@ -3365,6 +3385,9 @@ pub(crate) struct BlockEnv<'a> {
     pub schur: Option<&'a elmer_core::CsrMatrix<f64>>,
     /// The interpolation operators of geometric multigrid, level 2 up.
     pub multigrid: Option<&'a [elmer_core::CsrMatrix<f64>]>,
+    /// The basis degree of each matrix row, for the p-multigrid
+    /// preconditioner ([`crate::pmg`]).
+    pub p_degrees: Option<&'a [u32]>,
     /// For a block solve through another solver's block matrix: that
     /// solver's variable values, the start and the destination of the
     /// solution ([`crate::block_alias`]).
@@ -3549,7 +3572,7 @@ pub fn solve_other_matrix(
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
         return Ok(true);
     }
-    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None, limits: None };
+    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
@@ -3708,9 +3731,14 @@ pub(crate) fn solve_linear(
             // algebraic`: the Krylov method with the AMG cycle as its
             // preconditioner (`MultigridPrec`), built here as the registry's
             // factories do not know the dofs.
-            let amg_prec = crate::amg::wants_preconditioner(p)?;
+            let mg_prec = crate::amg::wants_preconditioner(p)?;
+            let amg_prec = mg_prec == Some(crate::amg::MgPrec::Algebraic);
+            let pmg_prec = mg_prec == Some(crate::amg::MgPrec::PElement);
             if amg_prec && comm.size() > 1 {
                 return Err(SolverError::fatal("AMGSolve", "This algebraic multigrid is not parallel"));
+            }
+            if pmg_prec && comm.size() > 1 {
+                return Err(SolverError::Unsupported("parallel p-multigrid".into()));
             }
             // `Linear System Preconditioning = BILU<n>`: ILU(n) of the
             // block diagonal, which needs the dofs too.
@@ -3725,7 +3753,7 @@ pub(crate) fn solve_linear(
                 q.insert("Linear System Preconditioning", elmer_core::Value::Str(format!("ilu{k}")));
                 p_sel = q;
                 &p_sel
-            } else if amg_prec || bilu_prec {
+            } else if amg_prec || pmg_prec || bilu_prec {
                 let mut q = p.clone();
                 q.insert("Linear System Preconditioning", elmer_core::Value::Str("none".into()));
                 p_sel = q;
@@ -3761,6 +3789,21 @@ pub(crate) fn solve_linear(
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
                     _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),
+                    _ if pmg_prec => {
+                        // The lowest level's direct solver (`mglowest:`
+                        // namespace, the section's direct method).
+                        let mut q = p.clone();
+                        q.insert("Linear System Solver", elmer_core::Value::Str("direct".into()));
+                        let q_dm = crate::linsys::serial_direct_default(&q, comm);
+                        let q = q_dm.as_ref().unwrap_or(&q);
+                        let degrees = block
+                            .p_degrees
+                            .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
+                        match linear.select_for(q, matrix, log)? {
+                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, d),
+                            _ => Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
+                        }
+                    }
                     _ if bilu_prec => crate::linsys::bilu(matrix, block.dofs, bilu.unwrap_or(0)),
                     // A kept preconditioner (`BlockEnv::precond`): the first
                     // solve's, for every later one of the matrix.
@@ -3771,7 +3814,7 @@ pub(crate) fn solve_linear(
                 let r = m.and_then(|m| {
                     // `Variable % LinConverged` (IterSolve.F90:1646, 1664).
                     let a = crate::matvec::ElmerMatvec::new(matrix, block.ndeg);
-                    let kept = block.precond.filter(|_| precond.is_some() && !amg_prec && !bilu_prec);
+                    let kept = block.precond.filter(|_| precond.is_some() && !amg_prec && !pmg_prec && !bilu_prec);
                     if let Some(c) = kept {
                         if c.borrow().is_none() {
                             *c.borrow_mut() = Some(m);
@@ -3944,7 +3987,7 @@ mod eliminate_tests {
         p.insert("Linear System Complex", Value::Logical(true));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None, prec_values: None, limits: None };
         let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
         let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
         assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
@@ -3975,7 +4018,7 @@ mod eliminate_tests {
         p.insert("Linear System Direct Method", Value::Str("umfpack".into()));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None , prec_values: None, limits: None };
         let mut x = vec![0.0; n];
         eliminate_dirichlet(&linear, &env, &p, &a, &b, &mut x, false, &NullLogger, &SerialComm).unwrap();
         assert_eq!((x[0], x[n - 1]), (0.5, -0.25));

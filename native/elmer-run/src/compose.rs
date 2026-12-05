@@ -49,6 +49,7 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_pdofs::mixed_poisson::register(&mut reg);
     crate::find_optimum::register(&mut reg);
     elmer_solver::mesh2mesh::register(&mut reg);
+    crate::nonphysical_mesh::register(&mut reg);
     reg
 }
 

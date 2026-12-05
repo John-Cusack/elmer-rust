@@ -55,7 +55,7 @@ mod error;
 mod factor_mesh;
 mod legacy;
 mod legacy_compose;
-mod linear_forms;
+use elmer_fe::linear_forms;
 mod material;
 mod preflight;
 mod radiation;

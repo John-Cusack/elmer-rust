@@ -58,6 +58,7 @@ pub mod hrot;
 pub mod ismip_c;
 pub mod l2nd_derivatives;
 pub mod levelset;
+pub mod linear_forms_assembly;
 pub mod linalg;
 pub mod model_pde_handle;
 pub mod model_pde_splitted;
