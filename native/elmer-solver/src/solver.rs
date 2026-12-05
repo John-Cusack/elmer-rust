@@ -476,6 +476,37 @@ impl<'a> SolverCtx<'a> {
         );
     }
 
+    /// `Mesh % PeriodicFlip(Indexes(1:nd))` of element `e`'s local
+    /// functions while `Solver % PeriodicFlipActive` (`Apply Conforming
+    /// BCs` with an antisymmetric or flipped pair in the field): by the
+    /// layout's dof indexes, else by the element nodes. `None` otherwise.
+    pub fn conforming_flips(&self, e: ElemId) -> Option<Vec<bool>> {
+        let slot = &self.sim.slots[self.slot];
+        if !slot.conforming_flip {
+            return None;
+        }
+        match &slot.dofs {
+            Some(d) => {
+                let mut f = Vec::new();
+                d.element_flips(e, &mut f);
+                Some(f)
+            }
+            None => {
+                let map = self.sim.backends.conforming.as_ref()?;
+                Some(self.mesh.element(e).nodes.iter().map(|&n| map.flipped(n)).collect())
+            }
+        }
+    }
+
+    /// `Mesh % PeriodicFlip` (by dof index) while `Solver %
+    /// PeriodicFlipActive`; `None` otherwise.
+    pub fn periodic_flip(&self) -> Option<Vec<bool>> {
+        if !self.sim.slots[self.slot].conforming_flip {
+            return None;
+        }
+        self.sim.backends.conforming.as_ref().map(|m| m.flip.clone())
+    }
+
     /// The solver's non-nodal dofs (`Element = "p:..."`), when a
     /// [`crate::DofsBackend`] numbered them: kernels take the element basis,
     /// rule, node order and bubble count from it.
@@ -1074,6 +1105,7 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1084,7 +1116,11 @@ impl<'a> SolverCtx<'a> {
         if n * n != damp.len() {
             return Err(SolverError::fatal("DefaultUpdateDamp", "element damping matrix is not square"));
         }
-        let local = LocalSystem { n, stiff: damp.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
+        let mut local = LocalSystem { n, stiff: damp.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
+        // DefaultUpdateDampR flips the antisymmetric conforming couplings.
+        if let Some(f) = &flips {
+            crate::conforming::flip_local_by(&mut local, f);
+        }
         let slot = &mut sim.slots[self.slot];
         // `Matrix % DampValues`: a `Harmonic Mode` solver's (eigen or not),
         // or of a second-order solver with `Use Global Mass Matrix`.
@@ -1115,6 +1151,7 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1130,8 +1167,8 @@ impl<'a> SolverCtx<'a> {
         }
         let mut local = LocalSystem { n, stiff: mass.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
         // DefaultUpdateMass flips the antisymmetric conforming couplings too.
-        if let (Some(map), true) = (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            crate::conforming::flip_local(&mut local, self.mesh.element(e).nodes, map);
+        if let Some(f) = &flips {
+            crate::conforming::flip_local_by(&mut local, f);
         }
         let Some(m) = sim.slots[self.slot].system.as_mut().and_then(|s| s.mass.as_mut()) else {
             return Ok(());
@@ -1345,6 +1382,7 @@ impl<'a> SolverCtx<'a> {
         // in the n-t coordinates of the element's n-t nodes.
         let rotated = self.rotate_nt(local, e, idx.len())?;
         let local = rotated.as_ref().unwrap_or(local);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1353,13 +1391,10 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
         // FlipPeriodicLocalMatrix / FlipPeriodicLocalForce: antisymmetric
         // conforming nodes enter with the opposite sign.
-        let flipped = match (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            (Some(map), true) => {
-                let mut l = local.clone();
-                crate::conforming::flip_local(&mut l, self.mesh.element(e).nodes, map).then_some(l)
-            }
-            _ => None,
-        };
+        let flipped = flips.and_then(|f| {
+            let mut l = local.clone();
+            crate::conforming::flip_local_by(&mut l, &f).then_some(l)
+        });
         let local = flipped.as_ref().unwrap_or(local);
         let sys = sim.slots[self.slot]
             .system
@@ -1382,19 +1417,17 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
             .assembly
             .as_ref()
             .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-        let flipped = match (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            (Some(map), true) => {
-                let mut l = local.clone();
-                crate::conforming::flip_local(&mut l, self.mesh.element(e).nodes, map).then_some(l)
-            }
-            _ => None,
-        };
+        let flipped = flips.and_then(|f| {
+            let mut l = local.clone();
+            crate::conforming::flip_local_by(&mut l, &f).then_some(l)
+        });
         let local = flipped.as_ref().unwrap_or(local);
         let slot = &mut sim.slots[self.slot];
         let sys = slot
