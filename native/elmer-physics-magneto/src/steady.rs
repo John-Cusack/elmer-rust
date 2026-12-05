@@ -64,6 +64,18 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "nonlinear system relaxation factor",
 ];
 
+/// Whether a solver keyword of [`REFUSED_SOLVER_KEYS`] is set to something
+/// refused: a false logical is not. A `Nonlinear System Relaxation Factor`
+/// of 1 is not either: ComputeChange's relaxed solution `(1-1)*x0 + 1*x` is
+/// `x` exactly.
+pub(crate) fn refused_option(sp: &ParamMap, k: &str) -> bool {
+    match sp.get(k) {
+        None | Some(elmer_core::Value::Logical(false)) => false,
+        Some(_) if k == "nonlinear system relaxation factor" => sp.real(k) != Some(1.0),
+        Some(_) => true,
+    }
+}
+
 pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "perfect electric conductor",
     "outflow bc",
@@ -76,9 +88,8 @@ pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
 
 fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
-        match sp.get(k) {
-            None | Some(elmer_core::Value::Logical(false)) => {}
-            Some(_) => return Err(MagnetoError::unsupported(format!("WhitneyAVSolver option '{k}'"))),
+        if refused_option(sp, k) {
+            return Err(MagnetoError::unsupported(format!("WhitneyAVSolver option '{k}'")));
         }
     }
     // `_Init0`'s own `n:1 e:1` / `n:0 e:1` (elmer-run sets it) for the
