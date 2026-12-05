@@ -3494,6 +3494,45 @@ fn element_metric(
 // EdgeElementInfo (Piola version)
 // ---------------------------------------------------------------------------
 
+/// `EdgeElementInfo` of a line element (`ElementCode / 100 == 2`) in the
+/// three-dimensional space, lowest order, `ApplyPiolaTransform = .TRUE.`
+/// (ElemInfo.F90:4361-4373, 4714-4747, 8312-8392): the tangential trace of
+/// the edge basis.
+pub struct LineEdgeEval {
+    /// `Basis(1:2) = LineNodalPBasis(q, u)`.
+    pub basis: [f64; 2],
+    /// `dBasisdx(1:2, :)`, through `ElementMetric`'s `LtoGMap`.
+    pub dbasis: [[f64; 3]; 2],
+    /// `EdgeBasis(1, :)`: the reference `+-1/2` mapped by `LtoGMap`.
+    pub edge: [f64; 3],
+    /// `DetF = DetJ`, `SQRT` of the metric determinant.
+    pub det: f64,
+}
+
+/// [`LineEdgeEval`] at `u` of the line through `nodes`. `reverse` is
+/// `ReverseSign(ActiveFaceId)` of `FaceElementOrientation` on the parent the
+/// caller resolved: the reference basis is `-1/2` then, else `1/2`.
+/// `Err` for a degenerate line (`ElementMetric` fails).
+pub fn line_edge_element_info(nodes: &[[f64; 3]; 2], u: f64, reverse: bool) -> Result<LineEdgeEval, String> {
+    // LineNodalPBasis / dLineNodalPBasis (PElementBase.F90:58-144).
+    let basis = [(1.0 - u) / 2.0, (1.0 + u) / 2.0];
+    let dl = [[-1.0 / 2.0, 0.0, 0.0], [1.0 / 2.0, 0.0, 0.0]];
+    let (_m, det_j, lg) = element_metric(1, 3, &nodes[..], 2, &dl).ok_or_else(|| "degenerate line element".to_string())?;
+    let e = if reverse { -0.5 } else { 0.5 };
+    // B(k) = SUM( LG(k,1:dim) * EdgeBasis(j,1:dim) ), dim = 1.
+    let mut edge = [0.0; 3];
+    for (k, ek) in edge.iter_mut().enumerate() {
+        *ek = lg[k][0] * e;
+    }
+    let mut dbasis = [[0.0f64; 3]; 2];
+    for i in 0..2 {
+        for j in 0..3 {
+            dbasis[i][j] += dl[i][0] * lg[j][0];
+        }
+    }
+    Ok(LineEdgeEval { basis, dbasis, edge, det: det_j })
+}
+
 /// Number of H(curl) basis functions of `EdgeElementInfo` (`DOFs`).
 pub fn edge_dofs(etype: ElementType, degree: u8) -> Result<usize, String> {
     let second = match degree {

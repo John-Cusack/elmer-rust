@@ -183,12 +183,35 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             if mortar && *k == "mortar bc" {
                 continue;
             }
+            // Thin lines: LocalMatrixThinLine in the boundary loop
+            // ([`thin_lines`]).
+            if *k == "thin line crossection area" {
+                continue;
+            }
+            // `Electric Current Density = 0` alone: LocalMatrixBC's
+            // matrices and vector are zero (see [`zero_current_density`]).
+            if *k == "electric current density" && zero_current_density(bc) {
+                continue;
+            }
             if has_prefix(bc, k) {
                 return Err(unsupported(format!("boundary condition '{k}'")));
             }
         }
     }
     Ok(())
+}
+
+/// Whether the BC's `Electric Current Density` keywords are the scalar
+/// alone, a constant zero. With no other term of the boundary loop
+/// (WhitneyAVSolver.F90:1078-1095; the others are refused) `LocalMatrixBC`
+/// (WhitneyAVSolver.F90:2691-2788) then builds zero `STIFF`, `MASS` and
+/// `FORCE`, whose `DefaultUpdateEquations` / `DefaultUpdateMass` leave the
+/// system as it is.
+fn zero_current_density(bc: &ParamMap) -> bool {
+    let prefix = elmer_core::normalize_key("electric current density");
+    bc.0.keys()
+        .filter(|k| k.starts_with(&prefix))
+        .all(|k| *k == prefix && const_real(bc, k).ok().flatten() == Some(0.0))
 }
 
 /// `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the Piola basis: 27 points on
@@ -555,6 +578,9 @@ fn edge_dirichlet(
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
     let mut fixed: Vec<(u32, f64)> = Vec::new();
     let mut slots = Vec::new();
+    let all_zero = ctx.sim.model.boundary_conditions.iter().all(|bc| {
+        bc.0.iter().filter(|(k, _)| k.starts_with(&prefix)).all(|(k, _)| const_real(bc, k).ok().flatten() == Some(0.0))
+    });
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
         if !has_prefix(bc, &prefix) {
@@ -572,6 +598,14 @@ fn edge_dirichlet(
         }
         let el = ctx.mesh.element(b);
         let fam = el.etype.0 / 100;
+        // A point element: DefaultDirichletBCs (DefUtils.F90) takes
+        // `BCMode = 0` with the face and edge counts SAVEd from the last
+        // element it treated, so it sets that face's DOFs again. With every
+        // `{e}` value a constant zero (checked below) those are zeros
+        // already set, or none.
+        if fam == 1 && all_zero {
+            continue;
+        }
         if fam != 3 && fam != 4 {
             return Err(unsupported(format!("'{prefix}' on element type {}", el.etype.0)));
         }
@@ -617,6 +651,113 @@ fn edge_dirichlet(
         }
     }
     Ok(fixed.into_iter().filter(|&(s, _)| s != NO_DOF).collect())
+}
+
+/// `LocalMatrixThinLine` (WhitneyAVSolver.F90:2885-2973) of the lowest-order
+/// basis: the `Area * C` weighted `(grad V, grad v)`, `(A, grad v)`,
+/// `(grad V, eta)` and `(A, eta)` along the line, at
+/// `GaussPoints(Element, EdgeBasis=.TRUE., PReferenceElement=.TRUE.)`
+/// (`EdgeElementGaussPoints`: GaussPoints1D(2), Integration.F90:3358).
+/// `xyz` and the nodal `area` and `cond` follow the line's nodes; `nd` is
+/// its DOF count, `np = nd - 1` of them nodal. Returns `(STIFF, MASS)`,
+/// row-major.
+fn thin_line_matrix(
+    xyz: &[[f64; 3]; 2],
+    reverse: bool,
+    area: &[f64],
+    cond: &[f64],
+    nd: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
+    let fatal = |m: String| SolverError::fatal(CALLER, m);
+    let mut stiff = vec![0.0; nd * nd];
+    let mut mass = vec![0.0; nd * nd];
+    let ip = elmer_fe::quadrature::gauss_points_1d(2).map_err(|e| fatal(e.to_string()))?;
+    // np = n*MAXVAL(Solver % Def_Dofs(2,:,1)): the line's nodes when the
+    // scalar potential is on (`n:1`), else none.
+    let np = nd - 1;
+    for t in 0..ip.len() {
+        let ev = elmer_fe_hp::edge::line_edge_element_info(xyz, ip.u[t], reverse).map_err(fatal)?;
+        let (basis, db, w, det_j) = (ev.basis, ev.dbasis, [ev.edge], ev.det);
+        let c = basis[0] * cond[0] + basis[1] * cond[1];
+        let a = basis[0] * area[0] + basis[1] * area[1];
+        if c.abs() > elmer_sparse::AEPS {
+            let s = ip.s[t];
+            let dot = |x: &[f64; 3], y: &[f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+            for p in 0..np {
+                for q in 0..np {
+                    stiff[p * nd + q] += a * c * dot(&db[q], &db[p]) * det_j * s;
+                }
+                for (j, wj) in w.iter().enumerate().take(nd - np) {
+                    let q = j + np;
+                    mass[p * nd + q] += a * c * dot(wj, &db[p]) * det_j * s;
+                    stiff[q * nd + p] += a * c * dot(&db[p], wj) * det_j * s;
+                }
+            }
+            for (i, wi) in w.iter().enumerate().take(nd - np) {
+                let p = i + np;
+                for (j, wj) in w.iter().enumerate().take(nd - np) {
+                    let q = j + np;
+                    mass[p * nd + q] += a * c * dot(wi, wj) * det_j * s;
+                }
+            }
+        }
+    }
+    Ok((stiff, mass))
+}
+
+/// The thin lines of the boundary loop (WhitneyAVSolver.F90:1097-1118): a
+/// boundary element of a BC with `Thin Line Crossection Area` is replaced by
+/// the mesh edge it lies on (`GetBoundaryEdgeIndex`), whose DOFs are its
+/// nodes' and the edge's: the boundary element's own slots, its nodes
+/// followed by its parent's matching edge. `LocalMatrixThinLine` goes to
+/// `DefaultUpdateEquations` and, transient, `DefaultUpdateMass`.
+///
+/// `EdgeElementInfo` takes the basis's sign from `FaceElementOrientation`
+/// of the edge's parent: the edge function points from the smaller to the
+/// larger global node number, as the bulk elements' edge functions do.
+fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<(), SolverError> {
+    let key = "thin line crossection area";
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let mut slots = Vec::new();
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b).cloned() else { continue };
+        if bc.get(key).is_none() {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        match el.etype.0 / 100 {
+            1 => continue,
+            2 => {}
+            c => return Err(unsupported(format!("'Thin Line Crossection Area' on element family {c}"))),
+        }
+        if el.etype.0 != 202 {
+            return Err(unsupported(format!("a thin line of element type {}", el.etype.0)));
+        }
+        if degree != 1 {
+            return Err(unsupported("thin lines of the second-order basis"));
+        }
+        let nodes = [el.nodes[0], el.nodes[1]];
+        // ActiveBoundaryElement(Edge): all its DOFs in the system.
+        ctx.element_slots(b, &mut slots);
+        let nd = slots.len();
+        if slots.contains(&NO_DOF) || !(nd == 1 || nd == 3) {
+            continue;
+        }
+        ctx.info(CALLER, "Found a Thin Line Element", 10);
+        let area = ctx.real_at_nodes(&bc, key, b)?.unwrap_or_else(|| vec![0.0; 2]);
+        let Some(cond) = ctx.real_at_nodes(&bc, "thin line conductivity", b)? else {
+            return Err(SolverError::fatal("DoSolve", "Thin Line Conductivity not found!"));
+        };
+        let xyz = [ctx.mesh.coord(nodes[0]), ctx.mesh.coord(nodes[1])];
+        let reverse = ctx.node_gid(nodes[1]) < ctx.node_gid(nodes[0]);
+        let (stiff, mass) = thin_line_matrix(&xyz, reverse, &area, &cond, nd)?;
+        let ls = LocalSystem { n: nd, stiff, mass: None, damp: None, force: vec![0.0; nd] };
+        ctx.default_update(&ls, b)?;
+        if transient {
+            ctx.default_update_mass(&mass, b)?;
+        }
+    }
+    Ok(())
 }
 
 /// `ConstrainUnused`: rows with a zero diagonal become identity rows.
@@ -741,6 +882,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError
                 }
             }
         }
+        thin_lines(ctx, degree, transient)?;
         ctx.default_finish_boundary_assembly()?;
         let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
         ctx.default_dirichlet_after(&fixed)?;
