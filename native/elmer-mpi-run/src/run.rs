@@ -802,10 +802,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::install_fe(coords.dim)?;
     // VectorHelmholtzSolver_Init0 gives the section its edge `Element`.
     elmer_run::case::vectorhelmholtz_init_sections(&mut model);
-    // WhitneyAVSolver_Init0 of a section with its own `Element` (the
-    // others keep their nodal-and-edge layout here), and
+    // WhitneyAVSolver_Init0 (its `Element` too) and
     // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
-    elmer_run::case::whitney_init_sections_with_element(&mut model);
+    elmer_run::case::whitney_init_sections(&mut model);
     elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
     let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
     let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);

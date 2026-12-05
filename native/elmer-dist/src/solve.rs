@@ -233,7 +233,14 @@ pub fn dist_solve_kept(
         huti.set_output(s);
     }
     let op = m.operator(comm);
-    let stats = huti.solve(&op, prec, &b_own, &mut x_own, comm)?;
+    let stats = if opts.huti.stop_crit == elmer_krylov::HutiStop::UserSupplied {
+        // `Linear System Componentwise Backward Error`, the only user stop
+        // criterion HutiConfig selects (IterSolve.F90:894-901).
+        let stop = |x: &[f64], b: &[f64], _r: &[f64]| componentwise_backward_error(comm, &m, x, b);
+        huti.solve_with_stop(&op, prec, &b_own, &mut x_own, comm, &stop)?
+    } else {
+        huti.solve(&op, prec, &b_own, &mut x_own, comm)?
+    };
 
     layout.owned_to_local(comm, &x_own, x);
     // ReverseRowEquilibration leaves x as it is.
@@ -244,6 +251,42 @@ pub fn dist_solve_kept(
         }
     }
     Ok((stats, opts.scaling.then_some((diag, rhs_scaling))))
+}
+
+/// `ComponentwiseBackwardError( x, b, r )` in parallel (BackwardError.F90:
+/// 170-217) on the owned HUTI vectors: `res = A x - b` (`SParMatrixVector`)
+/// and `d = |A| |x| + |b|` (`SParABSMatrixVector`), the largest
+/// `|res_i| / d_i` (`HUGE` where `d_i` vanishes but `res_i` does not), then
+/// `ParallelReduction(err, 2)`. Collective.
+fn componentwise_backward_error(comm: &dyn Exchange, m: &DistCsr, x: &[f64], b: &[f64]) -> f64 {
+    const AEPS: f64 = 10.0 * f64::EPSILON;
+    let n = x.len();
+    let mut res = vec![0.0; n];
+    m.matvec(comm, x, &mut res);
+    for (r, bi) in res.iter_mut().zip(b) {
+        *r -= bi;
+    }
+    let ax: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+    let mut d = vec![0.0; n];
+    m.abs_matvec(comm, &ax, &mut d);
+    for (di, bi) in d.iter_mut().zip(b) {
+        *di += bi.abs();
+    }
+    let mut err = 0.0f64;
+    for i in 0..n {
+        if d[i].abs() < AEPS {
+            if res[i].abs() > AEPS {
+                err = f64::MAX;
+                break;
+            }
+            err = err.max(0.0);
+        } else {
+            err = err.max(res[i].abs() / d[i]);
+        }
+    }
+    let mut e = [err];
+    comm.max_f64(&mut e);
+    e[0]
 }
 
 /// `RowEquilibration` (MatrixScaling.F90:488-634) of a rank's piece of a

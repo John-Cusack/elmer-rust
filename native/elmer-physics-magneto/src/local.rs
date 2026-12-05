@@ -410,7 +410,7 @@ pub(crate) fn add_newton_point(
 /// 2420-2422): `JAC(p,q) += muder * SUM(B_ip*RotWBasis(j,:)) *
 /// SUM(B_ip*RotWBasis(i,:)) * detJ * s / Babs`, `jac` row-major `nd x nd`.
 #[allow(clippy::too_many_arguments)]
-fn add_hb_newton_point(jac: &mut [f64], nd: usize, np: usize, curl: &[[f64; 3]], muder: f64, b_ip: &[f64; 3], babs: f64, det_j: f64, s: f64) {
+pub(crate) fn add_hb_newton_point(jac: &mut [f64], nd: usize, np: usize, curl: &[[f64; 3]], muder: f64, b_ip: &[f64; 3], babs: f64, det_j: f64, s: f64) {
     let ne = curl.len();
     for i in 0..ne {
         let p = np + i;
