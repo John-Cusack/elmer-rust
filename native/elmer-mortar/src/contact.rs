@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, LinearOperator, MeshView, NullLogger, Params, NO_DOF};
+use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, LinearOperator, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_solver::{SolverCtx, SolverError, Variable};
 
@@ -164,6 +164,28 @@ struct Generated {
     plane_normal: Vec<Option<[f64; 3]>>,
 }
 
+/// FlatInterfaceMeshes and PlaneInterfaceMeshes store what they detect in
+/// the boundary condition, `ListAddInteger( BParams, 'Flat Projector
+/// Coordinate', FlatDim )` and `ListAddConstRealArray( BParams, 'Plane
+/// Projector Normal', 3, 1, PlaneNormal )` (MortarUtils.F90:7955 and 8092),
+/// only when it does not have them: every later generation, the nonlinear
+/// ones on the displaced mesh included, reads them back instead of
+/// detecting again.
+fn store_detected(bcs: &mut [ParamMap], g: &Generated) {
+    for (i, bc) in bcs.iter_mut().enumerate() {
+        if let Some(d) = g.flat_dim.get(i).copied().filter(|&d| d > 0) {
+            if bc.get("flat projector coordinate").is_none() {
+                bc.insert("Flat Projector Coordinate", Value::Integer(vec![d as i32]));
+            }
+        }
+        if let Some(n) = g.plane_normal.get(i).copied().flatten() {
+            if bc.get("plane projector normal").is_none() {
+                bc.insert("Plane Projector Normal", Value::Real { rows: 3, cols: 1, data: n.to_vec() });
+            }
+        }
+    }
+}
+
 /// (moved coordinates, solution, perm, dofs) of a `DisplaceMesh(+1)`.
 type Moved = (Vec<[f64; 3]>, Vec<f64>, Vec<u32>, usize);
 
@@ -299,8 +321,9 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
 
 impl MortarContact {
     /// `GenerateProjectors( Model, Solver, Nonlinear )` on `view`, with the
-    /// interface data FlatInterfaceMeshes and PlaneInterfaceMeshes
-    /// re-detect at each generation (CU:260 and CU:263 read them back).
+    /// interface data FlatInterfaceMeshes and PlaneInterfaceMeshes detect
+    /// (CU:260 and CU:263 read them back); [`store_detected`] keeps them in
+    /// the boundary condition for the later generations.
     fn generate(&self, ctx: &SolverCtx<'_>, view: &DisplacedMesh<'_>, nonlinear: bool) -> Result<Generated, SolverError> {
         let model = &ctx.sim.model;
         let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
@@ -323,8 +346,8 @@ impl MortarContact {
             Some((_, true)) => return Err(unsupported("Save Projector And Stop")),
             None => vec![None; bcs.len()],
         };
-        // FlatInterfaceMeshes re-detects the coordinate at each generation
-        // and stores it in the boundary condition (CU:260 reads it back).
+        // FlatInterfaceMeshes detects the coordinate unless the boundary
+        // condition has it and stores it there (CU:260 reads it back).
         // PlaneInterfaceMeshes likewise the plane normal (CU:263).
         let mut flat_dim = vec![0usize; bcs.len()];
         let mut plane_normal = vec![None; bcs.len()];
@@ -359,7 +382,7 @@ impl MortarContact {
     /// The static projectors of this activation of the solver: generated
     /// on the undisplaced mesh when the (timestep, coupled iteration) is
     /// new, kept through its nonlinear iterations.
-    fn activate_statics(&self, ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+    fn activate_statics(&self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let it = |k: &str| ctx.sim.vars.scalar(k).map_or(0, |v| v.round() as i64);
         let key = (it("timestep"), it("coupled iter"));
         let id = ctx.solver_id();
@@ -371,6 +394,7 @@ impl MortarContact {
         let zeros = vec![0.0; f.values.len()];
         let view = DisplacedMesh { mesh: ctx.mesh, values: &zeros, perm: &perm, dofs: f.dofs };
         let g = self.generate(ctx, &view, false)?;
+        store_detected(&mut ctx.sim.model.boundary_conditions, &g);
         let mut state = self.state.lock().expect("contact state");
         let s = state.entry(id).or_default();
         s.statics = Some(g);
@@ -453,6 +477,9 @@ impl elmer_solver::ContactBackend for MortarContact {
         };
         if let (Some(m), Some((x, u, p, d))) = (mover(), &moved) {
             m(&displaced(x, u, -1.0, p, *d));
+        }
+        if let Some(g) = &generated {
+            store_detected(&mut ctx.sim.model.boundary_conditions, g);
         }
         let n_bcs = ctx.sim.model.boundary_conditions.len();
         let mut state = self.state.lock().expect("contact state");
@@ -1073,4 +1100,46 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MortarUtils.F90:7955 and 8092: the detected flat coordinate and plane
+    /// normal go into the boundary condition once; a stored one is kept.
+    #[test]
+    fn detected_interface_data_is_stored_once() {
+        let mut bcs = vec![ParamMap::new(), ParamMap::new(), ParamMap::new()];
+        bcs[2].insert("Plane Projector Normal", Value::Real { rows: 3, cols: 1, data: vec![0.0, 0.0, 1.0] });
+        let g = Generated {
+            projectors: vec![None; 3],
+            flat_dim: vec![2, 0, 0],
+            plane_normal: vec![None, Some([0.0, -1.0, 0.0]), Some([0.0, 0.6, 0.8])],
+        };
+        store_detected(&mut bcs, &g);
+        assert_eq!(bcs[0].integer("flat projector coordinate"), Some(2));
+        assert!(bcs[0].get("plane projector normal").is_none());
+        assert_eq!(
+            bcs[1].get("plane projector normal"),
+            Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, -1.0, 0.0] })
+        );
+        assert!(bcs[1].get("flat projector coordinate").is_none());
+        // A later generation's (here different) detection does not replace it.
+        let later = Generated {
+            projectors: vec![None; 3],
+            flat_dim: vec![3, 0, 0],
+            plane_normal: vec![None, Some([0.0003, -1.0, 0.0]), None],
+        };
+        store_detected(&mut bcs, &later);
+        assert_eq!(bcs[0].integer("flat projector coordinate"), Some(2));
+        assert_eq!(
+            bcs[1].get("plane projector normal"),
+            Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, -1.0, 0.0] })
+        );
+        assert_eq!(
+            bcs[2].get("plane projector normal"),
+            Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, 0.0, 1.0] })
+        );
+    }
 }
