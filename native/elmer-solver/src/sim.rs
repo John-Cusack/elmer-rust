@@ -2169,7 +2169,7 @@ impl Simulation {
         let r = self
             .refresh_mesh_copies(mr.get(), mesh, log)
             .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
-            .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log));
+            .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log, comm));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
         }
