@@ -62,6 +62,7 @@ mod mesh_pieces;
 mod plane;
 mod matvec;
 mod monolithic;
+mod cmg;
 mod multigrid;
 pub mod model;
 pub mod node_mover;
