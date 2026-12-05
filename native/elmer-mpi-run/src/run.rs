@@ -212,7 +212,7 @@ impl elmer_solver::NodeInterface for ParNodes {
 /// [`elmer_solver::ParCollection`] over the thread's [`RankContext`]:
 /// `SetupExtraDOFs` (ParallelUtils.F90) for constraint rows that each
 /// constrain a dof of the base system. A row's global number is that dof's
-/// `GlobalDOFs` plus its block times the base's greatest global number, its
+/// `GlobalDOFs` plus its block past the base's numbers ([`extra_gids`]), its
 /// owner that dof's, unless the owner has no such row: then the least rank
 /// that has it.
 struct ParCollect;
@@ -232,13 +232,9 @@ impl elmer_solver::ParCollection for ParCollect {
         let Some((mut gid, mut owner, dirichlet)) = found.filter(|_| bad[0] == 0.0) else {
             return Err(unsupported("linear constraints in a partitioned run whose rows are not each a dof's (SetupExtraDOFs' own rows)"));
         };
-        let mut g = [gid.iter().copied().max().unwrap_or(0) as f64];
-        ex.max_f64(&mut g);
-        let g_beg = g[0] as u64;
-        for &k in inv_perm {
-            let (row, block) = (k as usize % n, k as u64 / n as u64);
-            gid.push(gid[row] + (block + 1) * g_beg);
-            owner.push(owner[row]);
+        for (&k, g) in inv_perm.iter().zip(extra_gids(ex, &gid, inv_perm)) {
+            gid.push(g);
+            owner.push(owner[k as usize % n]);
         }
         // Which ranks have each constraint row: every rank's list to all.
         let extra: Vec<u64> = gid[n..].to_vec();
@@ -266,6 +262,23 @@ impl elmer_solver::ParCollection for ParCollect {
         ctx.set_dirichlet_rows(coll, dirichlet);
         Ok(())
     }
+}
+
+/// The global numbers of constraint rows (`SetupExtraDOFs`,
+/// ParallelUtils.F90:738 and 813-846): the row constraining base dof
+/// `k = InvPerm mod n` in block `b = InvPerm / n` is `GlobalDOFs(k) +
+/// (b+1)*g_beg`, `g_beg` the greatest base `GlobalDOFs` of all ranks.
+/// Elmer's numbers start at 1, so `g_beg` is the count of base dofs and each
+/// block follows the last; ours start at 0, so the stride is the greatest
+/// plus one (with the greatest itself, block 0's row on dof 0 took the last
+/// base dof's number). `pardofs_all` is 0: no global (AddMatrix) rows here.
+/// Collective.
+fn extra_gids(ex: &dyn Exchange, base_gid: &[u64], inv_perm: &[u32]) -> Vec<u64> {
+    let mut g = [base_gid.iter().copied().max().unwrap_or(0) as f64];
+    ex.max_f64(&mut g);
+    let g_beg = g[0] as u64 + 1;
+    let n = base_gid.len();
+    inv_perm.iter().map(|&k| base_gid[k as usize % n] + (k as u64 / n as u64 + 1) * g_beg).collect()
 }
 
 /// [`elmer_solver::ParMatrixVector`] over the thread's [`RankContext`]:
@@ -933,5 +946,40 @@ impl MpiEngine {
 impl Engine for MpiEngine {
     fn run(&self, req: &RunRequest<'_>, log: &ElmerLogger) -> EngineOutcome {
         self.run_sif(req.sif, log, &|caller, msg| log.fatal(caller, msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extra_gids;
+    use elmer_dist::ThreadComm;
+    use std::collections::HashMap;
+
+    /// Two ranks: rank 0 holds base dofs 0 1 2 and constrains dof 0 in
+    /// blocks 0 and 1; rank 1 holds 2 3 and constrains dof 3 in block 0.
+    /// Numbered with the greatest dof (3) as the stride, block 0's row on
+    /// dof 0 was 3, base dof 3's own number, and block 1's row on dof 0 and
+    /// block 0's on dof 3 were both 6. Elmer's 1-based numbers, less one,
+    /// are 4, 8 and 7.
+    #[test]
+    fn constraint_rows_number_apart_from_base_and_other_blocks() {
+        let out = ThreadComm::run(2, |ex| {
+            let (gid, inv_perm): (Vec<u64>, Vec<u32>) =
+                if elmer_core::Communicator::rank(ex) == 0 { (vec![0, 1, 2], vec![0, 3]) } else { (vec![2, 3], vec![1]) };
+            let extra = extra_gids(ex, &gid, &inv_perm);
+            let n = gid.len();
+            let rows: Vec<(u64, (u64, u64))> = inv_perm.iter().zip(&extra).map(|(&k, &g)| (g, (gid[k as usize % n], k as u64 / n as u64 + 1))).collect();
+            (gid, rows)
+        });
+        assert_eq!(out[0].1.iter().map(|r| r.0).collect::<Vec<_>>(), [4, 8]);
+        assert_eq!(out[1].1.iter().map(|r| r.0).collect::<Vec<_>>(), [7]);
+        // One meaning per global number: (dof, 0) for a base row, (dof, b+1)
+        // for block b's constraint row.
+        let mut seen: HashMap<u64, (u64, u64)> = HashMap::new();
+        for (gid, rows) in &out {
+            for (g, what) in gid.iter().map(|&g| (g, (g, 0))).chain(rows.iter().copied()) {
+                assert_eq!(*seen.entry(g).or_insert(what), what, "global number {g}");
+            }
+        }
     }
 }
