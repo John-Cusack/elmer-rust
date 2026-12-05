@@ -199,7 +199,7 @@ fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
 
 /// A real material keyword at element `e`'s nodes, interpolated with
 /// `basis` (a constant directly); `None` when absent.
-fn real_coeff(ctx: &SolverCtx<'_>, m: &ParamMap, k: &str, e: ElemId, basis: &[f64]) -> Result<Option<f64>, SolverError> {
+pub(crate) fn real_coeff(ctx: &SolverCtx<'_>, m: &ParamMap, k: &str, e: ElemId, basis: &[f64]) -> Result<Option<f64>, SolverError> {
     Ok(match m.get(k) {
         None => None,
         Some(Value::Real { data, .. }) if data.len() == 1 => Some(data[0]),
@@ -216,7 +216,7 @@ fn real_coeff(ctx: &SolverCtx<'_>, m: &ParamMap, k: &str, e: ElemId, basis: &[f6
 
 /// `ListGetElementComplex(h, Basis, Element)` of a material keyword (and
 /// its `im`): `None` when neither is given.
-fn complex_coeff(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, basis: &[f64]) -> Result<Option<C>, SolverError> {
+pub(crate) fn complex_coeff(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, basis: &[f64]) -> Result<Option<C>, SolverError> {
     let Some(m) = m else { return Ok(None) };
     let re = real_coeff(ctx, m, key, e, basis)?;
     let im = real_coeff(ctx, m, &format!("{key} im"), e, basis)?;

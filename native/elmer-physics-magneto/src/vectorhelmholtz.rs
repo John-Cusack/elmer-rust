@@ -94,7 +94,7 @@ fn gradient(p: &ParamMap) -> bool {
 }
 
 /// `EdgeElementStyle`: (Piola, second kind, degree).
-fn style(p: &ParamMap) -> (bool, bool, u8) {
+pub(crate) fn style(p: &ParamMap) -> (bool, bool, u8) {
     let quadratic = p.logical("quadratic approximation") == Some(true);
     let second = p.logical("second kind basis") == Some(true);
     let piola = p.logical("use piola transform") == Some(true) || quadratic || second;
