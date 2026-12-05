@@ -80,12 +80,6 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
             return Err(unsupported(format!("Simulation {key} in parallel")));
         }
     }
-    // ModelDescription.F90's `Partition Mesh`: the run partitions a serial
-    // mesh itself and sends the pieces out (ReDistributeMesh,
-    // MeshPartition.F90, not ported).
-    if sim.logical("partition mesh") == Some(true) {
-        return Err(unsupported("Simulation Partition Mesh (ReDistributeMesh) in parallel"));
-    }
     match sim.get("coordinate mapping") {
         None => {}
         Some(Value::Integer(v)) if v[..] == [1, 2, 3] => {}
@@ -161,6 +155,28 @@ fn agree<T>(comm: &dyn Communicator, local: Result<T, SolverError>) -> Result<T,
         Ok(_) if flag[0] != 0.0 => Err(SolverError::fatal("LoadMesh", "another rank could not load its partition")),
         Ok(v) => Ok(v),
     }
+}
+
+/// `Partition Mesh` (ModelDescription.F90:2985-3005): the serial mesh
+/// partitioned by `PartitionMeshSerial` with the Simulation section's
+/// keywords, and this rank's piece as `ReDistributeMesh` makes it
+/// ([`ParMesh::redistributed`]). Rank 0 loads and partitions the mesh there
+/// and sends the pieces; here every rank does the same deterministic work
+/// and keeps its own.
+fn partition_mesh(model: &Model, mesh_dir: &Path, rank: usize, np: usize, scale: f64, log: &dyn Logger) -> Result<ParMesh, SolverError> {
+    if np == 1 {
+        return Err(unsupported("Partition Mesh in a run of one rank"));
+    }
+    let serial = load_mesh(mesh_dir, 0, 1, scale)?;
+    // ListGetCReal of a constant; an expression would need the simulation.
+    let creal = |p: &ParamMap, k: &str| match p.get(k) {
+        None => Ok(None),
+        Some(_) => p.real(k).map(Some).ok_or_else(|| unsupported(format!("PartitionMeshSerial: {k} that is not a constant"))),
+    };
+    let env = elmer_run::mesh_partition::SerialEnv { mesh: &serial, model, log, pes: np as i32, creal: &creal };
+    let dg = model.solvers.iter().any(|s| s.logical("discontinuous galerkin") == Some(true));
+    let part = elmer_run::mesh_partition::partition_mesh_serial(&env, &model.simulation, dg)?;
+    serial.redistributed(&part, rank, np).map_err(|e| SolverError::fatal("RedistributeMesh", e))
 }
 
 /// This rank's mesh, refusing element types `elmer-fe` does not define.
@@ -617,6 +633,8 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
             Ok(ParMesh::from_slice(&slice, rank, np))
         });
         agree(&*ex, local)?
+    } else if model.simulation.logical("partition mesh") == Some(true) {
+        agree(&*ex, partition_mesh(&model, &loaded.mesh_dir, rank, np, scale, log))?
     } else {
         agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?
     };
