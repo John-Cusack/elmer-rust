@@ -173,26 +173,17 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
-/// `SUM(Basis(1:n) * v(1:n))`.
-fn interp(basis: &[f64], v: &[f64]) -> f64 {
-    let mut s = 0.0;
-    for (b, x) in basis.iter().zip(v) {
-        s += b * x;
-    }
-    s
-}
-
 /// `ListGetElementComplex(h, Basis, Element)` of `key` (and `key im`):
-/// `None` when neither is given.
+/// `None` when neither is given. A constant comes back as it is
+/// (ListGetElementReal's `ConstantEverywhere` / `GlobalInList` returns,
+/// Lists.F90), only a varying entry is interpolated from the nodes.
 fn complex_at_ip(ctx: &SolverCtx<'_>, p: &ParamMap, key: &str, im_key: &str, e: ElemId, basis: &[f64]) -> Result<Option<C>, SolverError> {
-    let re = ctx.real_at_nodes(p, key, e)?;
-    let im = ctx.real_at_nodes(p, im_key, e)?;
+    let re = crate::emport::real_coeff(ctx, p, key, e, basis)?;
+    let im = crate::emport::real_coeff(ctx, p, im_key, e, basis)?;
     if re.is_none() && im.is_none() {
         return Ok(None);
     }
-    let r = re.map_or(0.0, |v| interp(basis, &v));
-    let i = im.map_or(0.0, |v| interp(basis, &v));
-    Ok(Some(C::new(r, i)))
+    Ok(Some(C::new(re.unwrap_or(0.0), im.unwrap_or(0.0))))
 }
 
 /// `NormalVector(Element, Nodes)` of a linear triangle or quadrilateral
