@@ -5,7 +5,7 @@ mod support;
 use elmer_core::{ElementType, LocalSystem, Quadrature};
 use elmer_physics_heat::{
     heat_boundary_local, heat_bulk_local, CompressModel, Compressibility, Conductivity,
-    HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, HeatError, HeatMaterialAtNodes, InfinityBc,
+    HeatBcAtNodes, HeatBcConstants, HeatBoundaryConfig, HeatBulkConfig, HeatError, HeatMaterialAtNodes, InfinityBc,
     Stabilization,
 };
 use support::{TestBasis, TestQuadrature};
@@ -332,6 +332,36 @@ fn infinity_bc_replaces_the_transfer_coefficient() {
     // A constant offset: force = stiff . (Text, Text).
     for p in 0..2 {
         close(one.force[p], 5.0 * (one.stiff[2 * p] + one.stiff[2 * p + 1]));
+    }
+}
+
+/// A constant keyword is read as it is (`ListGetElementReal`), so only its
+/// first nodal value counts; the others are interpolated.
+#[test]
+fn constant_boundary_values_are_read_as_they_are() {
+    let xyz = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let nodal = HeatBcAtNodes {
+        heat_transfer_coefficient: Some(vec![2.0; 2]),
+        external_temperature: Some(vec![5.0; 2]),
+        ..Default::default()
+    };
+    let constant = HeatBcAtNodes {
+        heat_transfer_coefficient: Some(vec![2.0, 7.0]),
+        external_temperature: Some(vec![5.0, 9.0]),
+        constant: HeatBcConstants {
+            heat_transfer_coefficient: true,
+            external_temperature: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let a = bnd(&xyz, &nodal, &HeatBoundaryConfig::default());
+    let b = bnd(&xyz, &constant, &HeatBoundaryConfig::default());
+    for i in 0..4 {
+        close(a.stiff[i], b.stiff[i]);
+    }
+    for p in 0..2 {
+        close(a.force[p], b.force[p]);
     }
 }
 

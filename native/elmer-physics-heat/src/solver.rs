@@ -15,7 +15,7 @@ use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 use crate::condense::{condensate_p, condensate_p_transient};
 use elmer_fe::ElementInfoVec;
 use crate::material::{
-    Conductivity, HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, Stabilization,
+    Conductivity, HeatBcAtNodes, HeatBcConstants, HeatBoundaryConfig, HeatBulkConfig, Stabilization,
 };
 use crate::preflight::stabilized;
 use crate::radiation::{is_diffuse_gray, temps4, DiffuseGray};
@@ -916,7 +916,10 @@ fn check_bubble_time_integration(ctx: &SolverCtx<'_>) -> Result<(), SolverError>
 /// The [`InfinityBc`] of boundary element `e`: the parent material's `Heat
 /// Conductivity` (`ListGetElementRealParent`: the left parent's material,
 /// else the right one's; zero when neither has it), the offset, and the
-/// checked normal at each Gauss point of the boundary quadrature.
+/// checked normal at each Gauss point of the boundary quadrature
+/// (`NormalVector(Element, Nodes, u, v, .TRUE.)`, HeatSolve.F90:2584, from
+/// the element's `NodalFirstDerivatives`). With it, whether the
+/// conductivity and the offset are constants ([`HeatBcConstants`]).
 fn infinity_bc(
     ctx: &SolverCtx<'_>,
     quad: &dyn Quadrature,
@@ -924,7 +927,7 @@ fn infinity_bc(
     bc: &ParamMap,
     var_name: &str,
     e: ElemId,
-) -> Result<InfinityBc, SolverError> {
+) -> Result<(InfinityBc, [bool; 2]), SolverError> {
     let el = ctx.mesh.element(e);
     let n = el.nodes.len();
     let materials: Vec<&ParamMap> = el
@@ -943,6 +946,7 @@ fn infinity_bc(
             ));
         }
     }
+    let conductivity_const = materials.first().is_none_or(|m| is_constant(m, "Heat Conductivity"));
     let conductivity = match materials.first() {
         None => vec![0.0; n],
         Some(m) => {
@@ -954,16 +958,26 @@ fn infinity_bc(
             ctx.real_at_nodes(m, "Heat Conductivity", e)?.unwrap_or_else(|| vec![0.0; n])
         }
     };
+    let def = elmer_fe::element_type(el.etype.0).map_err(|err| SolverError::fatal("NormalVector", err.to_string()))?;
+    let mut dl = vec![[0.0; 3]; n];
     let normals = quad
         .gauss_points(el.etype, cfg.quad_points)
         .iter()
-        .map(|q| elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [q.uvw[0], q.uvw[1]]))
+        .map(|q| {
+            elmer_fe::basis::nodal_first_derivatives(def, q.uvw[0], q.uvw[1], 0.0, &mut dl);
+            elmer_solver::boundary_normal_from_derivatives(ctx.mesh, &ctx.sim.model, e, &dl)
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(InfinityBc {
-        conductivity,
-        offset: ctx.real_at_nodes(bc, &format!("Infinity BC {var_name} Offset"), e)?,
-        normals,
-    })
+    let offset_key = format!("Infinity BC {var_name} Offset");
+    let inf = InfinityBc { conductivity, offset: ctx.real_at_nodes(bc, &offset_key, e)?, normals };
+    Ok((inf, [conductivity_const, is_constant(bc, &offset_key)]))
+}
+
+/// Whether `ListGetElementReal` reads `key` of `p` as it is: a scalar
+/// constant, or absent (the default zero). Tables, MATC and procedures are
+/// evaluated at the nodes and interpolated.
+fn is_constant(p: &ParamMap, key: &str) -> bool {
+    matches!(p.get(key), None | Some(Value::Real { rows: 1, cols: 1, .. }))
 }
 
 impl Solver for HeatSolver {
@@ -1273,7 +1287,7 @@ impl Solver for HeatSolver {
                         }
                         None => None,
                     };
-                    HeatBcAtNodes {
+                    let mut bc = HeatBcAtNodes {
                         heat_flux: match flux_at_ips {
                             Some(_) => None,
                             None => real_at_nodes(ctx, p, "Heat Flux", e)?,
@@ -1286,13 +1300,25 @@ impl Solver for HeatSolver {
                             e,
                         )?,
                         external_temperature: real_at_nodes(ctx, p, "External Temperature", e)?,
-                        infinity: match p {
-                            Some(p) if p.logical(&format!("infinity bc {var_name}")) == Some(true) => {
-                                Some(infinity_bc(ctx, &*self.quad, &bnd_cfg, p, &var_name, e)?)
-                            }
-                            _ => None,
+                        infinity: None,
+                        constant: match p {
+                            Some(p) => HeatBcConstants {
+                                heat_flux: is_constant(p, "Heat Flux"),
+                                heat_transfer_coefficient: is_constant(p, "Heat Transfer Coefficient"),
+                                external_temperature: is_constant(p, "External Temperature"),
+                                ..Default::default()
+                            },
+                            // No condition: a radiator's power is all the flux.
+                            None => HeatBcConstants { heat_flux: true, ..Default::default() },
                         },
+                    };
+                    if let Some(p) = p.filter(|p| p.logical(&format!("infinity bc {var_name}")) == Some(true)) {
+                        let (inf, [k, offset]) = infinity_bc(ctx, &*self.quad, &bnd_cfg, p, &var_name, e)?;
+                        bc.infinity = Some(inf);
+                        bc.constant.infinity_conductivity = k;
+                        bc.constant.infinity_offset = offset;
                     }
+                    bc
                 };
                 // Radiator BC: the radiators' power adds to the flux, unless
                 // the element is a diffuse gray one.

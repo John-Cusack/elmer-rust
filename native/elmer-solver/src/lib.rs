@@ -31,7 +31,7 @@ pub mod change;
 pub mod conforming;
 mod child;
 mod nt;
-pub use nt::{boundary_normal, tangent_directions};
+pub use nt::{boundary_normal, boundary_normal_from_derivatives, tangent_directions};
 mod amg;
 mod constraint_modes;
 pub mod circuits;

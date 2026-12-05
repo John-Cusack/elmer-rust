@@ -364,6 +364,7 @@ impl HeatSolver {
                     heat_transfer_coefficient: Some(coeff),
                     external_temperature: None,
                     infinity: None,
+                    constant: Default::default(),
                 };
                 let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
                 heat_boundary_local(
