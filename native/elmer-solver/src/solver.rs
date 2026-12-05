@@ -2733,7 +2733,9 @@ impl<'a> SolverCtx<'a> {
         // of a real iterative solve with an ILU preconditioner.
         let first_solve;
         let p = &slot.params;
-        let keep_ilu = crate::linsys::keeps_ilu(p);
+        // Serial only: a distributed solve keeps its preconditioner in its
+        // own backend, which reads the reuse keywords from `p` itself.
+        let keep_ilu = self.comm.size() == 1 && crate::linsys::keeps_ilu(p);
         let p = if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
             first_solve = crate::linsys::without_precond_reuse(p);
             &first_solve
