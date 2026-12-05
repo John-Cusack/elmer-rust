@@ -543,6 +543,7 @@ impl elmer_solver::ContactBackend for MortarContact {
                 },
                 rhs: c.rhs,
                 inv_perm: c.inv_perm.into_iter().map(|i| i as u32).collect(),
+                tvalues: c.tvalues,
             }
         });
         ctx.set_generated_constraints(c);
