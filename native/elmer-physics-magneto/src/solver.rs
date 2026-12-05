@@ -252,8 +252,11 @@ impl Solver for WhitneyAv {
         }
         // `Apply Conforming BCs`: the conformed layout (mapped edge dofs
         // share their partner's slot) is assembled by the framework too,
-        // DefaultUpdateEquations applying the flips.
-        if !self.harmonic && ctx.params().logical("apply conforming bcs") == Some(true) {
+        // DefaultUpdateEquations applying the flips. So is `Apply Mortar
+        // BCs`, whose constraints the framework's SolveWithLinearRestriction
+        // adds to the assembled system.
+        let framework_bcs = ["apply conforming bcs", "apply mortar bcs"];
+        if !self.harmonic && framework_bcs.iter().any(|k| ctx.params().logical(k) == Some(true)) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);

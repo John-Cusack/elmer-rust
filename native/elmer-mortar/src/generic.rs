@@ -13,8 +13,8 @@
 //! With a repeating (rotational) interface the master element is shifted by
 //! whole periods `ArcRange` until it meets the slave element, and an
 //! antisymmetric one changes sign on odd periods. Ported: nodal dofs, the
-//! edge dofs of the lowest-order Piola basis on triangles and of the
-//! Whitney basis (`GetEdgeBasis`) on triangles and quadrilaterals (`DoEdges`: row
+//! edge dofs of the lowest-order Piola basis and of the Whitney basis
+//! (`GetEdgeBasis`) on triangles and quadrilaterals (`DoEdges`: row
 //! of slave edge `j` gets `W_j . W_i w` on the slave edges and `-sgn
 //! EdgeScale W_j . M_k w` on the master edges, entries above 1e-12),
 //! `Projector Node Multiplier`, `Projector Edge Multiplier`, `Projector Max
@@ -102,6 +102,10 @@ pub(crate) struct GenericEdges<'a> {
     /// its nodal basis; else `GetEdgeBasis` at the standard element's
     /// point, the nodal basis `ElementInfo`'s.
     pub piola: bool,
+    /// `FaceRow0`: the face rows follow the edge rows.
+    pub face_row0: usize,
+    /// The first face dof of a boundary element's mesh face.
+    pub face_dof0: crate::projector::FaceDof0<'a>,
 }
 
 /// The geometry `LevelProjector` sets up for the integrator.
@@ -115,6 +119,12 @@ pub(crate) struct GenericSetup<'a> {
     pub ytol: f64,
     pub xrange: f64,
     pub rel_tol_y: f64,
+    /// `RelTolX`: 1e-6 for a repeating interface or a full circle, else
+    /// `RelTolY`.
+    pub rel_tol_x: f64,
+    /// `Naxial` (`Axial Projector Periods`): above 1 the angles about the
+    /// axis decide the overlaps and the master turns by whole periods.
+    pub naxial: i32,
     pub repeating: bool,
     pub anti_repeating: bool,
     pub full_circle: bool,
@@ -146,6 +156,83 @@ fn min_of(v: impl Iterator<Item = f64>) -> f64 {
 }
 fn max_of(v: impl Iterator<Item = f64>) -> f64 {
     v.fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// `SegmentOriginDistance2` (MortarUtils.F90:6309): the squared distance
+/// from the origin to the segment, as the Fortran has it (its parameter
+/// `q` is scaled by `|p1| |p1 - p2|`, not by `|p1 - p2|^2`).
+fn segment_origin_distance2(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let eps = f64::MIN_POSITIVE.sqrt();
+    let r2 = x1 * x1 + y1 * y1;
+    if r2 <= eps {
+        return r2;
+    }
+    let s2 = (x1 - x2).powi(2) + (y1 - y2).powi(2);
+    if s2 <= eps {
+        return r2;
+    }
+    let q = (x1 * (x1 - x2) + y1 * (y1 - y2)) / (r2 * s2).sqrt();
+    if q <= 0.0 {
+        r2
+    } else if q >= 1.0 {
+        x2 * x2 + y2 * y2
+    } else {
+        let (xc, yc) = (x1 + q * (x2 - x1), y1 + q * (y2 - y1));
+        xc * xc + yc * yc
+    }
+}
+
+/// The squared radius range of a polygon about the origin: the largest
+/// corner, and the nearest edge by [`segment_origin_distance2`].
+fn radius2_range(c: &[[f64; 3]]) -> (f64, f64) {
+    let ne = c.len();
+    let rmax2 = c.iter().map(|p| p[0] * p[0] + p[1] * p[1]).fold(0.0f64, f64::max);
+    let rmin2 = (0..ne)
+        .map(|j| {
+            let k = if j + 1 >= ne { 0 } else { j + 1 };
+            segment_origin_distance2(c[j][0], c[j][1], c[k][0], c[k][1])
+        })
+        .fold(f64::MAX, f64::min);
+    (rmin2, rmax2)
+}
+
+/// The angles of a polygon's corners about the axis in degrees, the axis
+/// node (`center`) taking the mean of the others, and their range; mapped
+/// to [0, 360) when the range reaches `wide` (`>= 180` for the slave, `>
+/// 180` for the master).
+fn corner_angles(c: &[[f64; 3]], center: Option<usize>, slave: bool) -> (Vec<f64>, f64, f64) {
+    let ne = c.len();
+    let mut alpha: Vec<f64> = c.iter().map(|p| (180.0 / std::f64::consts::PI) * p[1].atan2(p[0])).collect();
+    let mean_center = |alpha: &mut Vec<f64>| {
+        if let Some(j) = center {
+            alpha[j] = 0.0;
+            alpha[j] = alpha.iter().sum::<f64>() / (ne - 1) as f64;
+        }
+    };
+    mean_center(&mut alpha);
+    let range = |a: &[f64]| (min_of(a.iter().copied()), max_of(a.iter().copied()));
+    let (mut amin, mut amax) = range(&alpha);
+    let wide = if slave { amax - amin >= 180.0 } else { amax - amin > 180.0 };
+    if wide {
+        for a in alpha.iter_mut() {
+            if *a < 0.0 {
+                *a += 360.0;
+            }
+        }
+        mean_center(&mut alpha);
+        (amin, amax) = range(&alpha);
+    }
+    (alpha, amin, amax)
+}
+
+/// Turns the points by `dalpha` radians about the axis.
+fn rotate(c: &mut [[f64; 3]], dalpha: f64) {
+    let (sn, cs) = dalpha.sin_cos();
+    for p in c.iter_mut() {
+        let (x0, y0) = (p[0], p[1]);
+        p[0] = cs * x0 - sn * y0;
+        p[1] = sn * x0 + cs * y0;
+    }
 }
 
 /// `Element % TYPE % NumberOfEdges` of a face element.
@@ -197,6 +284,19 @@ pub(crate) fn weak_generic(
         let z = m.element(ElemId(e as u32)).nodes[..ne].iter().map(|&n| m.coords[n as usize][2]);
         (min_of(z.clone()), max_of(z))
     };
+    // The axis nodes of an axial interface (CenterI, CenterIM).
+    let axial = s.naxial > 1;
+    let center_node = |m: &InterfaceMesh| {
+        if axial {
+            m.coords.iter().position(|c| c[0] * c[0] + c[1] * c[1] < 1.0e-20)
+        } else {
+            None
+        }
+    };
+    let (center_i, center_im) = (center_node(b1), center_node(b2));
+    let center_of = |m: &InterfaceMesh, e: usize, ne: usize, c: Option<usize>| {
+        c.and_then(|c| m.element(ElemId(e as u32)).nodes[..ne].iter().position(|&k| k as usize == c))
+    };
     for ind in 0..b1.n_bulk() {
         let el = b1.element(ElemId(ind as u32));
         let code = el.etype.0;
@@ -205,6 +305,13 @@ pub(crate) fn weak_generic(
         let ne = n_edges(code)?;
         let shape = linear_shape(code, ne)?;
         let mut nodes = plane_nodes(b1, ind, s.arc_coeff);
+        // The axial interface: the slave's squared radius range and its
+        // angles (MortarUtils.F90:4556-4611).
+        let (mut rmin2, mut rmax2, mut amin, mut amax) = (0.0, 0.0, 0.0, 0.0);
+        if axial {
+            (rmin2, rmax2) = radius2_range(&nodes[..ne]);
+            (_, amin, amax) = corner_angles(&nodes[..ne], center_of(b1, ind, ne, center_i), true);
+        }
         let mut left_circle = false;
         if s.full_circle {
             left_circle = nodes[..ne].iter().all(|c| c[0].abs() > s.arc_coeff * 90.0);
@@ -246,13 +353,25 @@ pub(crate) fn weak_generic(
                 }
             }
             let mut nodes_m = plane_nodes(b2, indm, s.arc_coeff);
-            let yminm = min_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
-            if yminm > ymax {
-                continue;
-            }
-            let ymaxm = max_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
-            if ymaxm < ymin {
-                continue;
+            let (mut yminm, mut ymaxm) = (0.0, 0.0);
+            let (mut aminm, mut amaxm) = (0.0, 0.0);
+            if !axial {
+                yminm = min_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
+                if yminm > ymax {
+                    continue;
+                }
+                ymaxm = max_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
+                if ymaxm < ymin {
+                    continue;
+                }
+            } else {
+                // The radius first, as it does not repeat; the y check
+                // waits until the master has turned.
+                let (rmin2m, rmax2m) = radius2_range(&nodes_m[..ne_corner]);
+                if rmax2m < rmin2 || rmin2m > rmax2 {
+                    continue;
+                }
+                (_, aminm, amaxm) = corner_angles(&nodes_m[..ne_corner], center_of(b2, indm, ne_corner, center_im), false);
             }
             if left_circle {
                 if nodes_m[..ne_corner].iter().all(|c| c[0].abs() - s.arc_coeff * 90.0 < arc_tol) {
@@ -265,7 +384,19 @@ pub(crate) fn weak_generic(
                 }
             }
             let (mut nrange, mut nrange1, mut nrange2) = (0i64, 0i64, 0i64);
-            if s.repeating {
+            if s.repeating && axial {
+                // Turn the master by whole periods towards the slave.
+                let na = f64::from(s.naxial);
+                nrange1 = (na * (amaxm - amin + s.rel_tol_x) / 360.0).floor() as i64;
+                nrange2 = (na * (amax - aminm + s.rel_tol_x) / 360.0).floor() as i64;
+                if (nrange1 - nrange2).rem_euclid(i64::from(s.naxial)) == 0 {
+                    nrange2 = nrange1;
+                }
+                if nrange1.rem_euclid(i64::from(s.naxial)) != 0 {
+                    rotate(&mut nodes_m, nrange1 as f64 * 2.0 * std::f64::consts::PI / na);
+                }
+                nrange = nrange1;
+            } else if s.repeating {
                 let xminm = min_of(nodes_m.iter().map(|c| c[0]));
                 let xmaxm = max_of(nodes_m.iter().map(|c| c[0]));
                 nrange1 = ((xmaxm - xmin + arc_tol) / arc_range).floor() as i64;
@@ -286,7 +417,14 @@ pub(crate) fn weak_generic(
             let shape_m = linear_shape(code_m, ne_m)?;
             // Label 200; label 100 shifts a repeating master once more.
             loop {
-                if !(xminm > xmax || xmaxm < xmin) {
+                // The turned master's y range (label 200).
+                let mut overlap = !(xminm > xmax || xmaxm < xmin);
+                if overlap && axial {
+                    yminm = min_of(nodes_m.iter().map(|c| c[1]));
+                    ymaxm = max_of(nodes_m.iter().map(|c| c[1]));
+                    overlap = !(yminm > ymax || ymaxm < ymin);
+                }
+                if overlap {
                     elem_cands += 1;
                     let mut x: Vec<f64> = Vec::new();
                     let mut y: Vec<f64> = Vec::new();
@@ -424,13 +562,15 @@ pub(crate) fn weak_generic(
                                         wbm = w;
                                     } else if let Some(ed) = &s.edges {
                                         let gi: Vec<i64> = el.nodes.iter().map(|&k| i64::from(b1.inv_perm[k as usize])).collect();
-                                        let (w, nb) = (ed.basis)(code, &nodes[..n], &gi, p_reference_triangle(uvw))
+                                        // ConvertToPReference(303) for triangles only.
+                                        let pref = |c: u16, p: [f64; 3]| if c / 100 == 3 { p_reference_triangle(p) } else { p };
+                                        let (w, nb) = (ed.basis)(code, &nodes[..n], &gi, pref(code, uvw))
                                             .map_err(|e| MortarError::Fatal(format!("{CALLER}: {e}")))?;
                                         wb = w;
                                         bs.basis.clear();
                                         bs.basis.extend_from_slice(&nb[..n]);
                                         let gim: Vec<i64> = elm.nodes.iter().map(|&k| i64::from(b2.inv_perm[k as usize])).collect();
-                                        let Ok((w, nb)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, p_reference_triangle(uvw_m)) else {
+                                        let Ok((w, nb)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, pref(code_m, uvw_m)) else {
                                             continue;
                                         };
                                         wbm = w;
@@ -463,29 +603,47 @@ pub(crate) fn weak_generic(
                                         }
                                     }
                                     if let Some(ed) = &s.edges {
-                                        let edges = b1.element_edges(ind);
-                                        let edges_m = b2.element_edges(indm);
-                                        for (j, &jj) in edges.iter().enumerate() {
-                                            let er = ed.edge_perm[jj as usize];
-                                            if er == 0 {
-                                                continue;
+                                        // `Indexes(nn+1:)`: the face's edge dofs, then its
+                                        // face dofs (`vecdofs = edofs + bdofs`).
+                                        let dofs = |m: &InterfaceMesh, e: usize, nw: usize| -> Result<Vec<u32>, MortarError> {
+                                            let mut d: Vec<u32> = m.element_edges(e).iter().map(|&k| (ed.n_nodes + k as usize) as u32).collect();
+                                            let bd = nw.saturating_sub(d.len());
+                                            if bd > 0 {
+                                                let f0 = (ed.face_dof0)(m.parent(e)).ok_or_else(|| {
+                                                    MortarError::Fatal(format!("{CALLER}: a boundary element without its mesh face"))
+                                                })?;
+                                                d.extend((0..bd).map(|i| (f0 + i) as u32));
                                             }
-                                            let nrow = ed.edge_row0 + er;
-                                            inv_perm[nrow - 1] = (ed.n_nodes + jj as usize) as u32;
+                                            Ok(d)
+                                        };
+                                        let ix = dofs(b1, ind, wb.len())?;
+                                        let ix_m = dofs(b2, indm, wbm.len())?;
+                                        let edofs = b1.element_edges(ind).len();
+                                        let bdofs = ix.len() - edofs;
+                                        for (j, &jdof) in ix.iter().enumerate() {
+                                            let nrow = if j < edofs {
+                                                let er = ed.edge_perm[b1.element_edges(ind)[j] as usize];
+                                                if er == 0 {
+                                                    continue;
+                                                }
+                                                ed.edge_row0 + er
+                                            } else {
+                                                ed.face_row0 + bdofs * ind + (j - edofs) + 1
+                                            };
+                                            inv_perm[nrow - 1] = jdof;
                                             let row = &mut list[nrow - 1];
-                                            for (i, &ii) in edges.iter().enumerate() {
+                                            for (i, &ii) in ix.iter().enumerate() {
                                                 let val = wtemp * dot3(&wb[j], &wb[i]);
                                                 if val.abs() > 1.0e-12 {
                                                     nslave += 1;
-                                                    *row.entry((ed.n_nodes + ii as usize) as u32).or_insert(0.0) += ed.edge_coeff * val;
+                                                    *row.entry(ii).or_insert(0.0) += ed.edge_coeff * val;
                                                 }
                                             }
-                                            for (i, &ii) in edges_m.iter().enumerate() {
+                                            for (i, &ii) in ix_m.iter().enumerate() {
                                                 let val = -wtemp * sgn0 * dot3(&wb[j], &wbm[i]);
                                                 if val.abs() > 1.0e-12 {
                                                     nmaster += 1;
-                                                    *row.entry((ed.n_nodes + ii as usize) as u32).or_insert(0.0) +=
-                                                        ed.edge_scale * ed.edge_coeff * val;
+                                                    *row.entry(ii).or_insert(0.0) += ed.edge_scale * ed.edge_coeff * val;
                                                 }
                                             }
                                         }
@@ -497,9 +655,14 @@ pub(crate) fn weak_generic(
                 }
                 // Label 100.
                 if s.repeating && nrange != nrange2 {
-                    nrange = nrange2;
-                    for c in nodes_m.iter_mut() {
-                        c[0] += arc_range * (nrange2 - nrange1) as f64;
+                    if axial {
+                        rotate(&mut nodes_m, 2.0 * std::f64::consts::PI * (nrange2 - nrange) as f64 / f64::from(s.naxial));
+                        nrange = nrange2;
+                    } else {
+                        nrange = nrange2;
+                        for c in nodes_m.iter_mut() {
+                            c[0] += arc_range * (nrange2 - nrange1) as f64;
+                        }
                     }
                     xminm = min_of(nodes_m[..ne_m].iter().map(|c| c[0]));
                     xmaxm = max_of(nodes_m[..ne_m].iter().map(|c| c[0]));
@@ -561,5 +724,51 @@ mod tests {
         // As the Fortran sorts: descending.
         assert_eq!(b, vec![2.0, 0.3, 0.1, -0.5, -1.0]);
         assert_eq!(a, vec![2, 0, 3, 4, 1]);
+    }
+
+    #[test]
+    fn segment_origin_distance2_as_the_fortran() {
+        // The nearer end when the origin lies behind either end.
+        assert_eq!(segment_origin_distance2(1.0, 0.0, 2.0, 0.0), 1.0);
+        assert_eq!(segment_origin_distance2(2.0, 0.0, 1.0, 0.0), 1.0);
+        // A degenerate segment, or one starting at the origin.
+        assert_eq!(segment_origin_distance2(3.0, 4.0, 3.0, 4.0), 25.0);
+        assert_eq!(segment_origin_distance2(0.0, 0.0, 1.0, 1.0), 0.0);
+        // q is scaled by |p1| |p1 - p2|, not |p1 - p2|^2: across the x
+        // axis q = 1/sqrt(2) where the foot of the normal has 1/2, so the
+        // result is 4 - 2 sqrt(2), not the true 1.
+        let d = segment_origin_distance2(1.0, 1.0, 1.0, -1.0);
+        assert!((d - (4.0 - 2.0 * 2.0f64.sqrt())).abs() < 1e-15, "{d}");
+        let d = segment_origin_distance2(1.0, 0.0, 0.0, 1.0);
+        let q = 1.0 / 2.0f64.sqrt();
+        assert!((d - ((1.0 - q).powi(2) + q * q)).abs() < 1e-15, "{d}");
+    }
+
+    #[test]
+    fn radius_range_and_angles_of_a_polygon() {
+        let c = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 1.0, 0.0]];
+        let (rmin2, rmax2) = radius2_range(&c);
+        assert_eq!(rmax2, 4.0);
+        assert!(rmin2 <= 1.0);
+        let (a, amin, amax) = corner_angles(&c, None, true);
+        assert_eq!((amin, amax), (0.0, 90.0));
+        assert_eq!(a, vec![0.0, 0.0, 90.0, 90.0]);
+        // Across the negative x axis the angles move to [0, 360).
+        let c = [[-1.0, 0.1, 0.0], [-1.0, -0.1, 0.0], [-2.0, 0.0, 0.0]];
+        let (_, amin, amax) = corner_angles(&c, None, true);
+        assert!(amin > 170.0 && amax < 190.0, "{amin} {amax}");
+        // The axis node takes the mean of the others.
+        let c = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let (a, amin, amax) = corner_angles(&c, Some(0), true);
+        assert_eq!(a, vec![45.0, 0.0, 90.0]);
+        assert_eq!((amin, amax), (0.0, 90.0));
+    }
+
+    #[test]
+    fn rotate_turns_about_the_axis() {
+        let mut c = [[1.0, 0.0, 0.5]];
+        rotate(&mut c, std::f64::consts::FRAC_PI_2);
+        assert!(c[0][0].abs() < 1e-15 && (c[0][1] - 1.0).abs() < 1e-15);
+        assert_eq!(c[0][2], 0.5);
     }
 }
