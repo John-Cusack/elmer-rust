@@ -39,7 +39,7 @@ mod solve;
 pub mod split;
 mod standard;
 
-pub use inner::{ElmerInner, InnerSolver, InnerStats};
+pub use inner::{ElmerInner, InnerMultigrid, InnerSolver, InnerStats};
 pub use operator::BlockOperator;
 pub use precond::{BlockPreconditioner, InnerRecord, PrecBlock, PrecSettings};
 pub use solve::{
