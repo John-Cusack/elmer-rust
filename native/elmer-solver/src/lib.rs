@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod adjoint;
 mod anderson;
 pub mod backend;
 mod components;
@@ -34,6 +35,7 @@ mod nt;
 pub use nt::{boundary_normal, tangent_directions};
 mod amg;
 mod constraint_modes;
+pub mod craig_bampton;
 pub mod circuits;
 mod constraints;
 mod coupling_assembly;

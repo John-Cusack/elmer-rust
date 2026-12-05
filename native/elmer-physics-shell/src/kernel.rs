@@ -36,6 +36,10 @@ pub(crate) struct KernelOpts {
     pub membrane_alpha: f64,
     pub stretch_alpha: f64,
     pub benchmark: bool,
+    /// `DrillingDOFs` with `DrillingPar`, the `Drilling Stabilization
+    /// Parameter`: the rotations become Cartesian components and the
+    /// in-plane rotation a drilling DOF.
+    pub drilling: Option<f64>,
 }
 
 /// Nodal material and load data of the element.
@@ -138,6 +142,19 @@ fn shear_correction(h: f64, x: &[f64; 4], y: &[f64; 4], stab: f64) -> f64 {
 
 /// `ElasticityMatrix( CMat, GMat, A1, A2, E, nu )` without drilling DOFs.
 pub(crate) fn elasticity(a1: f64, a2: f64, e: f64, nu: f64) -> ([[f64; 4]; 4], [[f64; 2]; 2]) {
+    elasticity_drilling(a1, a2, e, nu, None)
+}
+
+/// `ElasticityMatrix(CMat, GMat, A1, A2, E, nu, DrillingDOFs, StabPar)`
+/// (ShellSolver.F90:5642-5697): with drilling DOFs the fourth row is the
+/// drilling penalty `StabPar * 2E/(1+nu)` in place of the normal stress.
+pub(crate) fn elasticity_drilling(
+    a1: f64,
+    a2: f64,
+    e: f64,
+    nu: f64,
+    drilling: Option<f64>,
+) -> ([[f64; 4]; 4], [[f64; 2]; 2]) {
     let mut c = [[0.0f64; 4]; 4];
     c[0][0] = 1.0;
     c[0][1] = nu;
@@ -154,7 +171,10 @@ pub(crate) fn elasticity(a1: f64, a2: f64, e: f64, nu: f64) -> ([[f64; 4]; 4], [
     c[1][0] /= a1.powi(2) * a2.powi(2);
     c[1][1] /= a2.powi(4);
     c[2][2] /= a1.powi(2) * a2.powi(2);
-    c[3][3] = (1.0 - nu) * e / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    c[3][3] = match drilling {
+        Some(stab) => stab * 2.0 * e / (1.0 + nu),
+        None => (1.0 - nu) * e / ((1.0 + nu) * (1.0 - 2.0 * nu)),
+    };
     let mut g = [[0.0f64; 2]; 2];
     g[0][0] = e / (2.0 * (1.0 + nu) * a1.powi(2));
     g[1][1] = e / (2.0 * (1.0 + nu) * a2.powi(2));
@@ -411,7 +431,30 @@ pub(crate) fn shell_local_matrix(
         for r in 0..3 {
             for c in 0..3 {
                 q[(i0 + r) * DOFS + i0 + c] = block[r][c];
-                q[(i0 + 3 + r) * DOFS + i0 + 3 + c] = block[r][c];
+            }
+        }
+        if o.drilling.is_some() {
+            // ShellSolver.F90:3725-3743: the Cartesian components of theta,
+            // `-Du[d] = d x theta + <theta,d>d`, with `RotMat * v = d x v`.
+            let d = s.a3;
+            let rot_col = |k: usize| -> [f64; 3] {
+                match k {
+                    0 => [0.0, d[2], -d[1]],
+                    1 => [-d[2], 0.0, d[0]],
+                    _ => [d[1], -d[0], 0.0],
+                }
+            };
+            for k in 0..3 {
+                let r = rot_col(k);
+                q[(i0 + 3) * DOFS + i0 + 3 + k] = r[0] * s.a1[0] + r[1] * s.a1[1] + r[2] * s.a1[2];
+                q[(i0 + 4) * DOFS + i0 + 3 + k] = r[0] * s.a2[0] + r[1] * s.a2[1] + r[2] * s.a2[2];
+                q[(i0 + 5) * DOFS + i0 + 3 + k] = d[k];
+            }
+        } else {
+            for r in 0..3 {
+                for c in 0..3 {
+                    q[(i0 + 3 + r) * DOFS + i0 + 3 + c] = block[r][c];
+                }
             }
         }
     }
@@ -457,11 +500,13 @@ pub(crate) fn shell_local_matrix(
         let nu = interp(inp.poisson, &basis);
         let e = interp(inp.youngs, &basis);
         let traction = interp(inp.pressure, &basis);
-        let (mut cmat, gmat) = elasticity(a1n, a2n, e, nu);
+        let (mut cmat, gmat) = elasticity_drilling(a1n, a2n, e, nu, o.drilling);
         let kappa_s = shear_correction(h, &xs, &ys, o.shear_alpha);
         let kappa_m = shear_correction(h, &xs, &ys, o.membrane_alpha);
         let kappa_str = shear_correction(h, &xs, &ys, o.stretch_alpha);
-        cmat[3][3] = kappa_str / kappa_m * cmat[3][3];
+        if o.drilling.is_none() {
+            cmat[3][3] = kappa_str / kappa_m * cmat[3][3];
+        }
         let mut weight = h * s.sqrt_det_a * det_j * sq;
         let (c111, c112, c221, c222, c211, c212) = (s.c111, s.c112, s.c221, s.c222, s.c211, s.c212);
         let (b11, b22, a11, a22) = (s.b11, s.b22, s.a11, s.a22);
@@ -518,10 +563,20 @@ pub(crate) fn shell_local_matrix(
                 bm[2][p * M + 1] = dbasis[p][0] - 2.0 * c212 * basis[p];
             }
         }
-        for p in 0..ND {
-            bm[3][p * M + 5] = -basis[p];
-        }
-        {
+        if o.drilling.is_some() {
+            // ShellSolver.F90:4040-4048: the terms that define the drilling
+            // DOFs.
+            for p in 0..ND {
+                bm[3][p * M + 5] = basis[p];
+            }
+            for p in 0..ND {
+                bm[3][p * M + 1] = -0.5 * dbasis[p][0];
+                bm[3][p * M] = 0.5 * dbasis[p][1];
+            }
+        } else {
+            for p in 0..ND {
+                bm[3][p * M + 5] = -basis[p];
+            }
             let f1 = nu / ((1.0 - nu) * a1n.powi(2));
             let f2 = nu / ((1.0 - nu) * a2n.powi(2));
             for c in 0..DOFS {
@@ -740,8 +795,11 @@ pub(crate) fn shell_local_matrix(
                 bb[2][p * M] = b11 / a11 * c211 * bp - b22 / a22 * (dy - c211 * bp);
                 bb[2][p * M + 1] = -b11 / a11 * (dx - c212 * bp) + b22 / a22 * c212 * bp;
             }
-            bb[0][p * M + 5] = -b11 * bp;
-            bb[1][p * M + 5] = -b22 * bp;
+            // ShellSolver.F90:4346-4351: not with drilling DOFs.
+            if o.drilling.is_none() {
+                bb[0][p * M + 5] = -b11 * bp;
+                bb[1][p * M + 5] = -b22 * bp;
+            }
         }
         if ld && nb {
             bw[7] = bb[0].clone();
@@ -930,8 +988,9 @@ pub(crate) fn shell_local_matrix(
             }
         }
 
-        // The drilling rotation: its gradient against the shear modulus.
-        if !o.benchmark {
+        // The normal rotation: its gradient against the shear modulus
+        // (ShellSolver.F90:4499: not with drilling DOFs).
+        if o.drilling.is_none() && !o.benchmark {
             for p in 0..ND {
                 bs[2][p * M + 5] = dbasis[p][0];
                 bs[3][p * M + 5] = dbasis[p][1];
@@ -1050,6 +1109,10 @@ pub(crate) fn shell_local_matrix(
                         let (r, c) = (i * M + k, j * M + k);
                         mm[r * DOFS + c] += basis[i] * basis[j] * w;
                         dd[r * DOFS + c] += damp_coef * basis[i] * basis[j] * w;
+                        // ShellSolver.F90:4595.
+                        if k > 1 && o.drilling.is_some() {
+                            continue;
+                        }
                         let (r, c) = (i * M + 3 + k, j * M + 3 + k);
                         mm[r * DOFS + c] += h * h / 12.0 * basis[i] * basis[j] * w;
                     }
@@ -1185,6 +1248,7 @@ mod tests {
             membrane_alpha: 0.0,
             stretch_alpha: 0.0,
             benchmark: false,
+            drilling: None,
         };
         let four = |v: f64| [v; 4];
         let (t, nu_, e, p, r, d) = (four(h), four(0.3), four(1.0e9), four(0.0), four(rho), four(0.0));
@@ -1216,5 +1280,36 @@ mod tests {
         assert!((sum(3) - 3.0 * total * h * h / 12.0).abs() < 1e-12 * total);
         assert!(damp.iter().all(|&x| x == 0.0));
         assert!(shell_local_matrix(&frame, &input(None), &opts).unwrap().mass.is_none());
+
+        // Drilling DOFs (ShellSolver.F90:4040-4048, 4595, 5682-5684): the
+        // sixth dof of a flat plate is the rotation about its normal; it
+        // carries no mass, but the drilling penalty gives it stiffness.
+        let drill = KernelOpts { drilling: Some(0.5), ..opts };
+        let out = shell_local_matrix(&frame, &input(Some((&r[..], &d[..]))), &drill).unwrap();
+        let (m, _) = out.mass.unwrap();
+        for i in 0..ND {
+            for j in 0..ND {
+                assert_eq!(m[(i * M + 5) * DOFS + j * M + 5], 0.0);
+            }
+            assert!(out.stiff[(i * M + 5) * DOFS + i * M + 5] > 0.0);
+        }
+        for i in 0..DOFS {
+            for j in 0..DOFS {
+                let (a, b) = (out.stiff[i * DOFS + j], out.stiff[j * DOFS + i]);
+                assert!((a - b).abs() <= 1e-9 * (a.abs() + b.abs()).max(1.0));
+            }
+        }
+    }
+
+    /// `ElasticityMatrix` with drilling DOFs: the fourth row is the
+    /// drilling penalty `StabPar * 2E/(1+nu)`, the rest as without.
+    #[test]
+    fn drilling_elasticity_row() {
+        let (c0, g0) = elasticity(1.0, 1.0, 2.0e9, 0.3);
+        let (c, g) = elasticity_drilling(1.0, 1.0, 2.0e9, 0.3, Some(0.5));
+        assert_eq!(c[3][3], 0.5 * 2.0 * 2.0e9 / 1.3);
+        assert_eq!(c[0], c0[0]);
+        assert_eq!(c[2], c0[2]);
+        assert_eq!(g, g0);
     }
 }

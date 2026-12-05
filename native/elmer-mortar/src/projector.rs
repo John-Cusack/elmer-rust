@@ -117,7 +117,17 @@ pub struct ProjectorEnv<'a> {
     /// another partition (`PartIndex /= myPE`); `None` serially or without
     /// halo elements.
     pub halo: Option<&'a [bool]>,
+    /// `ListGetReal( BC, key, n, NodeIndexes )` of boundary condition `bc`
+    /// (1-based) at the nodes of a parent mesh element, with the element
+    /// current, paired with the nodes; `None` where the caller cannot evaluate keywords (a
+    /// projector that needs one is then refused).
+    pub bc_values: Option<BcNodeValues<'a>>,
 }
+
+/// `ListGetReal( Model % BCs(bc) % Values, key, n, NodeIndexes, Found )`
+/// at the nodes of a parent mesh element, as `(node, value)`: `None` when
+/// the key is absent.
+pub type BcNodeValues<'a> = &'a dyn Fn(usize, &str, elmer_core::ElemId) -> Result<Option<Vec<(u32, f64)>>, String>;
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
 /// USolver )` of the Piola basis at a p-reference point: the edge basis
@@ -390,6 +400,8 @@ pub fn periodic_projector(
             do_nodes,
             edges: if do_edges { env.edges } else { None },
             halo: env.halo,
+            bc_values: env.bc_values,
+            bc_index: this,
         };
         crate::level::level_projector(&b1, &b2, &o, env.log)?
     } else if weak {
