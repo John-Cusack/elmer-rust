@@ -402,6 +402,12 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
         "BestApproximationSolver",
         Hook::Solver(edge_fe_interpolation::factory),
     ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        Hook::Solver(edge_fe_interpolation::factory),
+    ),
     ("FaceElement2D_BCs", "FaceFEInterpolationTest", "BestApproximationSolver", Hook::Solver(face_fe_interpolation::factory)),
     // fem/src/modules/SunAngle.F90, built into the case as `./SunAngle`.
     ("SunAngle", "./SunAngle", "SunAngleSolver", Hook::Solver(sun_angle::factory)),
@@ -454,6 +460,12 @@ const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
     ("ElementUnitTest_edge_quadratic", "SingleEdgeElements", "SingleEdgeElements", single_edge_elements::init_section),
     (
         "SecondOrderEdgeElement2D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        edge_fe_interpolation::init_section,
+    ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
         "EdgeFEInterpolationTest",
         "BestApproximationSolver",
         edge_fe_interpolation::init_section,
