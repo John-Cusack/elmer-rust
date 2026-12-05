@@ -2291,8 +2291,10 @@ impl Simulation {
 
     /// `ListPushNamespace(ns)` over the model's sections and the solvers'
     /// lists: each `<ns> <key>` entry (lower-cased, as `ListFind` builds it)
-    /// takes the place of `<key>`. Returns what it replaced.
-    fn push_namespace(&mut self, ns: &str, log: &dyn Logger) -> Vec<(usize, String, Option<Value>)> {
+    /// takes the place of `<key>`. Returns what it replaced. Also
+    /// `ListSetNamespace(ns)` of a solver that sets and clears its own
+    /// namespace (DirectionSolver's `body i:`).
+    pub fn push_namespace(&mut self, ns: &str, log: &dyn Logger) -> Vec<(usize, String, Option<Value>)> {
         let ns = ns.trim().to_lowercase();
         log.info("ListPushNameSpace", &format!("Adding name space: {ns}"), 12);
         let mut saved = Vec::new();
@@ -2312,7 +2314,7 @@ impl Simulation {
     }
 
     /// `ListPopNamespace`: puts back what [`push_namespace`](Self::push_namespace) replaced.
-    fn pop_namespace(&mut self, saved: Vec<(usize, String, Option<Value>)>) {
+    pub fn pop_namespace(&mut self, saved: Vec<(usize, String, Option<Value>)>) {
         let mut lists = self.namespace_lists();
         for (i, k, old) in saved.into_iter().rev() {
             match old {
