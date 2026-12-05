@@ -44,6 +44,7 @@ pub use control::lu_solve;
 pub mod coupled;
 pub mod error;
 mod exported;
+mod fct;
 pub mod follow_p;
 /// `RANDOM_NUMBER` of the run's seeded stream (`EvenRandom`).
 pub use elmer_itermethods::even_random;

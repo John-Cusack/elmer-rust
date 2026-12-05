@@ -51,7 +51,7 @@ The two generic transport solvers of the Rust-native Elmer rewrite:
 
 Non-Cartesian coordinate systems (`DiffuseConvectiveGenCompose`), compressible
 species transport, `Concentration Units = Mass To Max Solubility` and the
-solubility-jump boundary, FCT (`Use Global Mass Matrix`); for ModelPDE
+solubility-jump boundary, `Use Global Mass Matrix` (and FCT) with bubbles; for ModelPDE
 p-elements (`Element = "p:2"`), CutFEM and the adaptive integration keywords of
 `GaussPointsAdapt`.
 

@@ -22,8 +22,12 @@
 //! (`ListAddConstReal(Model % Simulation, ...)`) queues it with
 //! [`LiveModel::add_result`]; the simulation adds the queue to the section
 //! after the timestep size is evaluated and after every solver visit.
+//!
+//! `Model % Solver`, the solver a function's `ListGetSolverParams()` reads,
+//! is published as its 1-based id ([`LiveModel::current_solver`]).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use elmer_core::{normalize_key, MeshView, ParamMap, Value};
@@ -43,6 +47,8 @@ pub struct LiveModel {
     simulation: RwLock<BTreeMap<String, f64>>,
     /// `res:` results added by user functions, in call order.
     results: Mutex<Vec<(String, f64)>>,
+    /// `Model % Solver` as a 1-based solver id; 0 before any is set.
+    solver: AtomicUsize,
 }
 
 impl LiveModel {
@@ -53,7 +59,19 @@ impl LiveModel {
             assigned: Mutex::new(Vec::new()),
             simulation: RwLock::new(BTreeMap::new()),
             results: Mutex::new(Vec::new()),
+            solver: AtomicUsize::new(0),
         }
+    }
+
+    /// `Model % Solver` (the section `ListGetSolverParams()` reads): its
+    /// 1-based solver id, `None` before the simulation set one.
+    pub fn current_solver(&self) -> Option<usize> {
+        Some(self.solver.load(Ordering::Relaxed)).filter(|&s| s > 0)
+    }
+
+    /// `Model % Solver => Solver` of solver `id` (1-based).
+    pub(crate) fn set_current_solver(&self, id: usize) {
+        self.solver.store(id, Ordering::Relaxed);
     }
 
     /// `ListGetConstReal(Model % Simulation, key, Found)` of a constant

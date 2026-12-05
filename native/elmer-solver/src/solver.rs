@@ -1509,6 +1509,11 @@ impl<'a> SolverCtx<'a> {
             self.default_finish_bulk_assembly()?;
         }
         if !self.sim.slots[self.slot].asm.boundary_done {
+            // DefUtils.F90:7988-7995: `Linear System FCT` makes the low order
+            // matrix before the global time terms.
+            if crate::fct::active(self.params()) {
+                crate::fct::low_order(self)?;
+            }
             self.global_time_terms()?;
             self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
             self.sim.slots[self.slot].asm.boundary_done = true;
@@ -1632,6 +1637,10 @@ impl<'a> SolverCtx<'a> {
         if slot.params.logical("lumped mass matrix") == Some(true) {
             return Err(SolverError::Unsupported("Use Global Mass Matrix with a lumped mass matrix".into()));
         }
+        // `A % MassValuesLumped` (only CRS_FCTLowOrder makes it here), which
+        // NewmarkBeta_CRS takes in place of the consistent mass.
+        let lumped = crate::fct::lumped(self);
+        let slot = &self.sim.slots[self.slot];
         let scheme = elmer_timeint::Scheme::from_params(&slot.params, &self.sim.model.simulation, 1)
             .map_err(|e| SolverError::fatal("Add1stOrderTime_CRS", e.to_string()))?
             .for_step(slot.done_time);
@@ -1650,7 +1659,7 @@ impl<'a> SolverCtx<'a> {
             return Ok(());
         };
         let h = crate::global_time::History { prev: &prev, dts: &dts };
-        crate::global_time::add_1st_order_time_crs(&mut sys.matrix, mass, &mut sys.rhs, dt, scheme, n, &h)
+        crate::global_time::add_1st_order_time_crs(&mut sys.matrix, mass, lumped.as_deref(), &mut sys.rhs, dt, scheme, n, &h)
     }
 
     /// The Dirichlet values this solver's variable gets from boundary
@@ -2452,6 +2461,18 @@ impl<'a> SolverCtx<'a> {
     /// solved and split again; otherwise see [`solve_system`](Self::solve_system).
     /// Returns the variable norm.
     pub fn default_solve(&mut self) -> Result<f64, SolverError> {
+        let disabled = self.params().logical("linear system solver disabled") == Some(true);
+        let norm = self.default_solve_namespaces()?;
+        // DefUtils.F90:4621-4624: with flux corrected transport the
+        // corrector goes on the low order solution.
+        if crate::fct::active(self.params()) && !disabled {
+            crate::fct::correction(self)?;
+        }
+        Ok(norm)
+    }
+
+    /// [`default_solve`](Self::default_solve) up to the FCT correction.
+    fn default_solve_namespaces(&mut self) -> Result<f64, SolverError> {
         // DefUtils.F90:4502-4508: `Linear System Namespace Number` n > 0
         // pushes the namespace `linsys<n>:`, so that `linsys<n>: <key>`
         // stands for `<key>` until the solve returns.
