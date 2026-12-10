@@ -289,9 +289,10 @@ pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussR
 /// lowest-order basis (DefUtils.F90): the integral over the edge of `L +
 /// V . e`, `L` the scalar `Name` and `V` the components `Name 1..3` at the
 /// edge's nodes, `e` the unit tangent from node `a` to node `b` (the
-/// parent's edge map), negated when `b`'s global id is the smaller.
-pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32) -> Result<f64, SolverError> {
-    let nodes = [a, b];
+/// parent's edge map), negated when `b`'s global id is the smaller. The
+/// Gauss points run along `nodes`, the mesh edge's own `NodeIndexes`, which
+/// may list `b` first ([`edge_nodes`]).
+pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32, nodes: [u32; 2]) -> Result<f64, SolverError> {
     let zero = || vec![0.0; 2];
     let load = ctx.real_at_node_list(list, name, &nodes)?.unwrap_or_else(zero);
     let mut vload = [zero(), zero(), zero()];
@@ -300,8 +301,9 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
             *v = x;
         }
     }
-    let xyz = [ctx.mesh.coord(a), ctx.mesh.coord(b)];
-    let mut e = [xyz[1][0] - xyz[0][0], xyz[1][1] - xyz[0][1], xyz[1][2] - xyz[0][2]];
+    let xyz = nodes.map(|n| ctx.mesh.coord(n));
+    let (pa, pb) = (ctx.mesh.coord(a), ctx.mesh.coord(b));
+    let mut e = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
     let len = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
     for x in e.iter_mut() {
         *x /= len;
@@ -323,6 +325,15 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
         integral = -integral;
     }
     Ok(integral)
+}
+
+/// `Mesh % Edges(k) % NodeIndexes` of the edge between `a` and `b` of
+/// element `parent`: the order of the element that created the edge.
+fn edge_nodes(ctx: &SolverCtx<'_>, parent: ElemId, a: u32, b: u32) -> [u32; 2] {
+    ctx.solver_dofs()
+        .and_then(|d| d.element_edges(parent))
+        .and_then(|es| es.into_iter().map(|(_, n)| n).find(|&n| n == [a, b] || n == [b, a]))
+        .unwrap_or([a, b])
 }
 
 /// `InitCond` for `<var> {e}` (ElmerSolver.F90:2332-2347): each active bulk
@@ -362,7 +373,7 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
             if slot == NO_DOF {
                 continue;
             }
-            set.push((slot, edge_dof_value(ctx, &ic, &key, nodes[i], nodes[j])?));
+            set.push((slot, edge_dof_value(ctx, &ic, &key, nodes[i], nodes[j], edge_nodes(ctx, e, nodes[i], nodes[j]))?));
         }
     }
     let id = ctx.solver_id();
@@ -860,7 +871,8 @@ pub(crate) fn edge_dirichlet(
         for (l, &[i, j]) in emap.iter().enumerate() {
             if bnodes.contains(&pnodes[i]) && bnodes.contains(&pnodes[j]) {
                 if nonzero {
-                    let v = edge_dof_value(ctx, bc, &prefix, pnodes[i], pnodes[j])?;
+                    let (a, b) = (pnodes[i], pnodes[j]);
+                    let v = edge_dof_value(ctx, bc, &prefix, a, b, edge_nodes(ctx, parent, a, b))?;
                     fixed.push((slots[np + l], v));
                 } else {
                     fixed.extend(slots[np + edofs * l..np + edofs * (l + 1)].iter().map(|&s| (s, 0.0)));

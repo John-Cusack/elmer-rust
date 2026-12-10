@@ -473,7 +473,7 @@ fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Op
         }
         for &[i, j] in crate::topology::edge_map(fam) {
             let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
-            let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
+            let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi, [lo, hi])?;
             map.insert((lo, hi), v);
         }
     }
