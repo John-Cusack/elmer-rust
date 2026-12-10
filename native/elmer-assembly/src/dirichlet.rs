@@ -294,7 +294,7 @@ fn diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Vec<f64> 
 /// (Elmer would read the next row's first entry as the imaginary part).
 fn complex_diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Result<Vec<f64>, LinalgError> {
     let n = a.nrows;
-    if n % 2 != 0 {
+    if !n.is_multiple_of(2) {
         return Err(LinalgError::Unsupported(format!(
             "complex diagonal scaling of a matrix with an odd number of rows ({n})"
         )));
