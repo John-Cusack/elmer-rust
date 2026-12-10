@@ -86,30 +86,33 @@ pub(crate) fn rotate_c(c: &[[f64; 6]; 6], t: &Tensor3, dim: usize) -> [[f64; 6];
             full[q][p][s][r] = v;
         }
     }
-    let mut rot = [[[[0.0; 3]; 3]; 3]; 3];
-    for a in 0..dim {
-        for b in 0..dim {
-            for cc in 0..dim {
-                for d in 0..dim {
-                    let mut s = 0.0;
-                    for p in 0..dim {
-                        for q in 0..dim {
-                            for r in 0..dim {
-                                for u in 0..dim {
-                                    s += t[a][p] * t[b][q] * t[cc][r] * t[d][u] * full[p][q][r][u];
-                                }
-                            }
+    // `Rotate4IndexTensor` (Stress.F90:2262-2298): one index at a time, last
+    // to first, each a sum over j from zero. The order fixes the rounding.
+    for axis in (0..4).rev() {
+        let mut rot = [[[[0.0; 3]; 3]; 3]; 3];
+        for (i, row) in t.iter().enumerate().take(dim) {
+            for (j, &tij) in row.iter().enumerate().take(dim) {
+                for x in 0..dim {
+                    for y in 0..dim {
+                        for z in 0..dim {
+                            let (to, from) = match axis {
+                                3 => ([x, y, z, i], [x, y, z, j]),
+                                2 => ([x, y, i, z], [x, y, j, z]),
+                                1 => ([x, i, y, z], [x, j, y, z]),
+                                _ => ([i, x, y, z], [j, x, y, z]),
+                            };
+                            rot[to[0]][to[1]][to[2]][to[3]] += tij * full[from[0]][from[1]][from[2]][from[3]];
                         }
                     }
-                    rot[a][b][cc][d] = s;
                 }
             }
         }
+        full = rot;
     }
     let mut out = *c;
     for i in 0..nv {
         for j in 0..nv {
-            out[i][j] = rot[I1[i]][I2[i]][I1[j]][I2[j]];
+            out[i][j] = full[I1[i]][I2[i]][I1[j]][I2[j]];
         }
     }
     out

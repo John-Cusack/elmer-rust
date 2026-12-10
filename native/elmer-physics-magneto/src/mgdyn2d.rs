@@ -915,24 +915,12 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     // values win (with its `<name> Condition` mask).
     fixed.extend(ctx.body_force_dirichlet()?);
     let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
-    if ctx.sim.slots[ix].add_matrix.is_some() {
-        // The same application, recording `A % ConstrainedDOF`, which the
-        // merge of the circuit rows reads.
-        return ctx.apply_dirichlet_values(&fixed);
-    }
-    let sim = &mut *ctx.sim;
-    let backend = sim
-        .backends
-        .assembly
-        .as_ref()
-        .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-    let slot = &mut sim.slots[ix];
-    let sys = slot
-        .system
-        .as_mut()
-        .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
-    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
-    Ok(())
+    // `A % ConstrainedDOF` is recorded for the restriction solve: with
+    // `Enforce Exact Dirichlet BCs` (default) SolveWithLinearRestriction
+    // moves the column of a Dirichlet dof out of the mortar rows, and makes
+    // a row whose own dof is Dirichlet `lambda = 0` (SolveCore.F90:5822-5856,
+    // 5862-5877). The merge of the circuit rows reads it too.
+    ctx.apply_dirichlet_values(&fixed)
 }
 
 #[cfg(test)]

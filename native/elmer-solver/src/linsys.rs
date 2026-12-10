@@ -893,6 +893,7 @@ pub(crate) fn solve_complex_iterative_with(
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
+    complex_backward_error(p)?;
     let mut solver = complex_method(p, log)?;
     Ok(solver.solve(op, precond, b, x, comm)?)
 }
