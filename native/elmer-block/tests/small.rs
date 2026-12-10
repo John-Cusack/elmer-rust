@@ -393,7 +393,7 @@ fn a_live_block_is_scaled_back_in_place() {
     let mut live = a.clone();
     let mut x2 = vec![0.0; a.nrows];
     ElmerInner::new(&NullLogger, &SerialComm, true)
-        .solve_live(0, &p, &mut live, &b, &mut x2)
+        .solve_in_place(0, &p, &mut live, &mut b.clone(), &mut x2)
         .unwrap();
     assert_eq!(x1, x2);
     let mut expect = a.clone();

@@ -12,6 +12,7 @@ pub mod legendre;
 pub mod line;
 pub mod maps;
 pub mod pbasis;
+pub mod pelement_base;
 mod scalar;
 mod scalar_tetra;
 pub mod pyramid;

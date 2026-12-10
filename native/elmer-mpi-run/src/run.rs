@@ -142,7 +142,13 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         // The Circuit preconditioner of a complex system is the complex
         // solve's ([`crate::complex`]); the real one is refused there.
         let circuit = p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "circuit");
-        if circuit && p.logical("linear system complex") == Some(true) {
+        // A complex system's p-multigrid preconditioner is the complex
+        // solve's own ([`crate::complex::complex_solve`]), which checks it.
+        let complex_pmg = p.logical("linear system complex") == Some(true)
+            && p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "multigrid")
+            && p.string("mg method").map_or(p.logical("mg pelement") == Some(true), |s| normalize_key(s) == "p");
+        let complex_circuit = circuit && p.logical("linear system complex") == Some(true);
+        if complex_circuit || complex_pmg {
             let mut q = p.clone();
             q.insert("Linear System Preconditioning", Value::Str("none".into()));
             dist_options(&q)?;
@@ -672,9 +678,53 @@ fn register_edge_matrices(
         }
         let owned: std::sync::Arc<[bool]> = owner.iter().map(|&o| o == rank).collect();
         ctx.register_rows(gid, owner, &a);
+        ctx.set_ginterface(&a, edge_ginterface(mesh, &perm, dofs as usize, a.nrows, (offset, edofs, edges), (f_offset, fdofs, faces), |f| d.face_bdofs(f)));
         sim.slots[ix].owned_rows = Some(owned);
     }
     Ok(())
+}
+
+/// `GInterface` of the rows of an edge element matrix
+/// (MatrixParallelInfoDefault, ParallelUtils.F90:561, 604, 639, 673): a
+/// node's row is interface when the node is on more than one partition, an
+/// edge's when the edge is (`EdgeInterface`: [`crate::edges::edge_numbers_3d`]
+/// lists the partitions of an interface edge, only this one otherwise), a
+/// face's by `FaceInterface`, a bubble's never.
+fn edge_ginterface(
+    mesh: &ParMesh,
+    perm: &[u32],
+    dofs: usize,
+    nrows: usize,
+    (offset, edofs, edges): (usize, usize, &[(u64, Vec<usize>)]),
+    (f_offset, fdofs, faces): (usize, usize, &crate::faces::FaceNumbering),
+    face_bdofs: impl Fn(usize) -> usize,
+) -> Vec<bool> {
+    let mut g = vec![false; nrows];
+    let mut set = |s: u32, v: bool| {
+        if s != NO_DOF {
+            for k in 0..dofs {
+                if let Some(x) = g.get_mut(s as usize * dofs + k) {
+                    *x = v;
+                }
+            }
+        }
+    };
+    for (node, h) in mesh.node_parts().iter().enumerate() {
+        set(perm.get(node).copied().unwrap_or(NO_DOF), h.len() > 1);
+    }
+    for (i, (_, holders)) in edges.iter().enumerate() {
+        for j in 0..edofs {
+            set(perm.get(offset + edofs * i + j).copied().unwrap_or(NO_DOF), holders.len() > 1);
+        }
+    }
+    if fdofs > 0 {
+        for (i, &iface) in faces.interface.iter().enumerate() {
+            for j in 0..face_bdofs(i) {
+                set(perm.get(f_offset + fdofs * i + j).copied().unwrap_or(NO_DOF), iface);
+            }
+        }
+    }
+    g
 }
 
 /// The edges of a 2D element type as 0-based node pairs (`GetEdgeMap`).
@@ -918,15 +968,10 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::case::legacy_solvers(&mut model, coords);
     elmer_run::case::radiation_factor_mesh(&mut model, &loaded.mesh_dir);
     elmer_run::install_fe(coords.dim)?;
-    // VectorHelmholtzSolver_Init0 gives the section its edge `Element`.
-    elmer_run::case::vectorhelmholtz_init_sections(&mut model);
-    // WhitneyAVSolver_Init0 (its `Element` too) and
-    // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
-    elmer_run::case::whitney_init_sections(&mut model);
-    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init: a circuit
-    // solver with a declared host runs from the host's slots.
-    elmer_run::case::circuits_init_sections(&mut model, log)?;
-    elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
+    // The electromagnetic solvers' _Init0 / _Init, as the serial run: the
+    // edge solvers' `Element`, the circuit solvers' host slots,
+    // MagnetoDynamics2D's `Apply Mortar BCs`.
+    elmer_run::case::magneto_init_sections(&mut model, coords.dim, log)?;
     let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
     let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
     let comm: &dyn Communicator = &*ctx.ex;

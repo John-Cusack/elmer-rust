@@ -32,7 +32,6 @@
 #![forbid(unsafe_code)]
 
 mod inner;
-mod live;
 pub mod namespace;
 mod operator;
 mod precond;
@@ -41,7 +40,6 @@ pub mod split;
 mod standard;
 
 pub use inner::{ElmerInner, InnerSolver, InnerStats};
-pub use live::LiveBlocks;
 pub use operator::BlockOperator;
 pub use precond::{BlockPreconditioner, InnerRecord, PrecBlock, PrecSettings};
 pub use solve::{

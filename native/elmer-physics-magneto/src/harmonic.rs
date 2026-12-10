@@ -7,7 +7,7 @@
 //! ```
 //!
 //! on the lowest-order Whitney basis (`Element = "n:1 e:1"`), for real
-//! material and source values, solved as a native complex system the way
+//! conductivities and a real or complex reluctivity, solved as a native complex system the way
 //! `SolveLinearSystem` treats `Linear System Complex`. The norm is
 //! `ComputeNorm` over all real components of the interleaved variable
 //! (`[re, im]` per slot), as this solver sets no `Norm Permutation`.
@@ -122,7 +122,6 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     if case.components.iter().any(Option::is_some) {
         return Err(MagnetoError::unsupported("Component sections (coils)"));
     }
-    let im_key = |p: &ParamMap| p.0.keys().any(|k| k.ends_with(" im") || k.contains(" im "));
     for bf in case.body_forces.iter().flatten() {
         for k in ["angular velocity", "lorentz velocity", "current density multiplier"] {
             if has_prefix(bf, k) {
@@ -140,7 +139,8 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
                 return Err(MagnetoError::unsupported(format!("material '{k}'")));
             }
         }
-        if im_key(m) {
+        // `Reluctivity im` is read with the reluctivity.
+        if m.0.keys().any(|k| (k.ends_with(" im") || k.contains(" im ")) && !matches!(k.as_str(), "reluctivity im" | "relative reluctivity im")) {
             return Err(MagnetoError::unsupported("imaginary material values"));
         }
     }
@@ -288,7 +288,8 @@ pub fn solve_harmonic_ext(
         let material = case
             .material(el.body)
             .ok_or_else(|| MagnetoError::Input(format!("body {} has no material", el.body)))?;
-        let nu = reluctivity(material, &case.constants)?;
+        let nu_c = crate::material::complex_reluctivity(material, &case.constants)?;
+        let nu = if nu_c.is_some() { 0.0 } else { reluctivity(material, &case.constants)? };
         let sigma = conductivity(material)?;
         let mut load = [0.0; 7];
         let current = inputs.current.get(e).and_then(|c| c.as_ref());
@@ -322,6 +323,9 @@ pub fn solve_harmonic_ext(
             load: loads,
         };
         let lam = laminate(material, nn, omega)?;
+        if nu_c.is_some() && lam.is_some() {
+            return Err(MagnetoError::unsupported("a laminate stack with a tensor or complex reluctivity"));
+        }
         let eps = if electro { Some(vec![permittivity(material, &case.constants)?; nn]) } else { None };
         let (xyz, gindex) = geometry(case, &el.nodes);
         // `JfixPot(1:n)` (WhitneyAVHarmonicSolver.F90:1293).
@@ -340,6 +344,7 @@ pub fn solve_harmonic_ext(
             jfix_collect: fix.is_some(),
             jfix_pot: pot.as_ref().map(|(re, im)| (&re[..], &im[..])),
             coil: None,
+            nu: nu_c.as_ref().map(|(re, im)| (re, im)),
             permittivity: eps.as_deref(),
         };
         let h = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co, lam.as_ref(), &src)?;
@@ -518,6 +523,18 @@ pub fn solve_harmonic_ext(
             }
         }
     }
+    for (name, fixed) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)] {
+        for (i, v) in crate::steady::point_values(case, name)? {
+            let s = lay.node_slot[i as usize];
+            if s != u32::MAX {
+                fixed[s as usize] = Some(v);
+            }
+        }
+    }
+    let on_points = |bc: &ParamMap| bc.get("target nodes").is_some() || bc.get("target coordinates").is_some();
+    if case.bcs.iter().flatten().any(|bc| bc.get(&whole).is_some() && on_points(bc)) {
+        return Err(MagnetoError::unsupported(format!("the whole-variable value '{whole}' on target nodes")));
+    }
     let mut fixed: Vec<Option<Complex64>> = Vec::with_capacity(n);
     // Rows with only the real part constrained (see [`enforce_dirichlet`]).
     let mut fixed_re_only: Vec<Option<f64>> = vec![None; n];
@@ -566,16 +583,12 @@ pub fn solve_harmonic_ext(
     }
     enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix);
 
-    // `Solver % Variable % Values` as the initial guess: the previous
-    // nonlinear iterate, else the Dirichlet values.
-    let mut x: Vec<Complex64> = match (inputs.prev, order) {
+    // `Solver % Variable % Values` as the initial guess. Without it (the
+    // crate's own entry points, or a variable not numbered yet), zeros.
+    let mut x: Vec<Complex64> = match (inputs.prev.filter(|p| p.len() == n), order) {
         (Some(p), Some(order)) => crate::layout::to_order(p, order),
         (Some(p), None) => p.to_vec(),
-        (None, _) => fixed
-            .iter()
-            .zip(&fixed_re_only)
-            .map(|(v, r)| v.unwrap_or_else(|| Complex64::new(r.unwrap_or(0.0), 0.0)))
-            .collect(),
+        (None, _) => vec![Complex64::new(0.0, 0.0); n],
     };
     let stats = solve_complex(sp, &mut a, &mut rhs, &mut x)?;
     if let Some(order) = order {

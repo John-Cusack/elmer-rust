@@ -593,6 +593,38 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].dofs.as_deref()
     }
 
+    /// `Linear System Block Mode` without `Block Solvers` (BlockSolveExt
+    /// splitting the solver's own matrix) for a system the solver assembled
+    /// and keeps itself, in its slot's dof order (or `Linear System Solver =
+    /// Block` with such a split, SolveLinearSystem's scaling included): `x` holds the initial
+    /// guess and gets the solution. Call
+    /// [`block_solve_own_done`](Self::block_solve_own_done) after it.
+    pub fn block_solve_own_system(
+        &self,
+        a: &elmer_core::CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<(), SolverError> {
+        crate::block_own::solve_system(self, a, b, x)
+    }
+
+    /// BlockSolveInt allocated the solver's block matrix (`TotMatrix`).
+    pub fn block_solve_own_done(&mut self) {
+        crate::block_own::mark_block_matrix(self.sim, self.slot);
+    }
+
+    /// Whether SolveLinearSystem calls BlockSolveExt (`Linear System Solver
+    /// = Block`): [`block_solve_own_system`](Self::block_solve_own_system)
+    /// then scales the system around the block solve.
+    pub fn block_linear_solver(&self) -> bool {
+        crate::block_alias::is_block(self.params())
+    }
+
+    /// Whether `default_solve` goes through `Linear System Block Mode`.
+    pub fn block_mode(&self) -> bool {
+        crate::block_mode::active(self.params())
+    }
+
     /// [`solver_dofs`](Self::solver_dofs) of solver `id` (1-based): what
     /// `GetElementDOFs(.., USolver = Model % Solvers(id))` reads.
     pub fn solver_dofs_of(&self, id: usize) -> Option<&dyn crate::SolverDofs> {
@@ -2655,8 +2687,9 @@ impl<'a> SolverCtx<'a> {
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
         // DefUtils.F90:6326 and 6662-6726: `release <var> {e}` takes the
-        // edge DOFs of a BC's faces out of every Dirichlet condition. Not
-        // ported.
+        // edge DOFs of a BC's faces out of every Dirichlet condition. Only
+        // for a solver that gathers them itself
+        // ([`default_dirichlet_released`](Self::default_dirichlet_released)).
         if let Some(var) = self.variable_name() {
             let key = format!("release {} {{e}}", var.to_ascii_lowercase());
             let released = self.sim.model.boundary_conditions.iter().any(|bc| {
@@ -2668,6 +2701,17 @@ impl<'a> SolverCtx<'a> {
                 )));
             }
         }
+        self.default_dirichlet_released(first, &std::collections::HashSet::new())
+    }
+
+    /// [`default_dirichlet_after`](Self::default_dirichlet_after) with the
+    /// dofs `released` (`ReleaseDir`) taken out of every condition once all
+    /// are known (DefUtils.F90:7106-7121).
+    pub fn default_dirichlet_released(
+        &mut self,
+        first: &[(u32, f64)],
+        released: &std::collections::HashSet<u32>,
+    ) -> Result<(), SolverError> {
         self.default_finish_boundary_assembly()?;
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
@@ -2693,6 +2737,7 @@ impl<'a> SolverCtx<'a> {
         fixed.extend(self.explicit_periodic_values()?);
         fixed.extend(values);
         self.passive_values(&mut fixed)?;
+        fixed.retain(|s, _| !released.contains(s));
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
         self.plane_rows()?;
@@ -2901,6 +2946,21 @@ impl<'a> SolverCtx<'a> {
         }
         // SolveSystem's BlockMode (SolveCore.F90:3242): BlockSolveExt in
         // place of SolveLinearSystem.
+        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535) comes before
+        // SolveSystem: the block solve of the harmonic system.
+        if crate::block_mode::active(self.params())
+            && self.params().logical("harmonic mode") == Some(true)
+            && self.params().logical("harmonic mode real") != Some(true)
+            && !crate::eigen::active(self)
+            && !crate::harmonic::active(self)
+        {
+            for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
+                if self.params().logical(k) == Some(true) {
+                    return Err(SolverError::Unsupported(format!("{k} with Linear System Block Mode")));
+                }
+            }
+            return crate::harmonic::harmonic_mode(self);
+        }
         if crate::block_mode::active(self.params()) {
             for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
                 if self.params().logical(k) == Some(true) {
@@ -3024,23 +3084,28 @@ impl<'a> SolverCtx<'a> {
         // The preconditioner of a matrix's first solve is computed whatever
         // `Linear System Precondition Recompute` and friends say; a later
         // solve would reuse it, which the preconditioner factory refuses.
-        // IterSolve.F90:1108-1118: with `No Precondition Recompute`, or
-        // `Linear System Refactorize = False` and no `Linear System
-        // Precondition Recompute` above 1, the ILU (`A % ILUValues`) of the
-        // first solve is kept for every later one: the kept preconditioner
-        // of a real iterative solve with an ILU preconditioner.
+        // IterSolve.F90:1108-1118: with `Linear System Refactorize = False`
+        // and no `Linear System Precondition Recompute` above 1, the ILU
+        // (`A % ILUValues`) of the first solve is kept for every later one:
+        // the kept preconditioner of a real iterative solve with an ILU
+        // preconditioner. `No Precondition Recompute` uses the ILU an
+        // earlier solve left, and makes none itself.
         let first_solve;
         let p = &slot.params;
         // Serial only: a distributed solve keeps its preconditioner in its
         // own backend, which reads the reuse keywords from `p` itself.
         let keep_ilu = self.comm.size() == 1 && crate::linsys::keeps_ilu(p);
-        let p = if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
+        let no_ilu = keep_ilu && p.logical("no precondition recompute") == Some(true) && slot.kept_ilu.borrow().is_none();
+        let p = if no_ilu {
+            first_solve = crate::linsys::without_ilu(p);
+            &first_solve
+        } else if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
             first_solve = crate::linsys::without_precond_reuse(p);
             &first_solve
         } else {
             p
         };
-        let kept_ilu = if keep_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
+        let kept_ilu = if keep_ilu && !no_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
         slot.linear_solves += 1;
         for k in [
             "nonlinear system acceleration scaled",
@@ -3964,11 +4029,31 @@ pub fn solve_other_matrix(
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
     x.iter_mut().for_each(|v| *v = 0.0);
+    solve_given_matrix(linear, simulation, p, matrix, b, x, precond, log, comm)
+}
+
+/// [`solve_other_matrix`] from the `x` given, as `SolveLinearSystem( A, b,
+/// x, ... )` starts an iterative solver from `x`: for a solver that
+/// assembles and solves a one-dof system itself. A zero right-hand side
+/// leaves `x = 0` (SolveCore.F90:1186).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_given_matrix(
+    linear: &crate::LinearSolverRegistry,
+    simulation: &ParamMap,
+    p: &ParamMap,
+    matrix: &mut elmer_core::CsrMatrix<f64>,
+    b: &mut [f64],
+    x: &mut [f64],
+    precond: Option<&PrecondCache>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
     let mut bb = [b.iter().fold(0.0, |s, b| s + b * b)];
     comm.sum_f64(&mut bb);
     let bnorm = bb[0].sqrt();
     if bnorm <= f64::MIN_POSITIVE && p.logical("skip zero rhs test") != Some(true) {
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
+        x.iter_mut().for_each(|v| *v = 0.0);
         return Ok(true);
     }
     let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None, vanka: None };
@@ -3997,7 +4082,7 @@ pub(crate) fn solve_linear(
         let Some(solve) = linear.complex_parallel() else {
             return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
         };
-        return solve(p, matrix, block.prec_values, block.ndeg, b, x, nullify, log);
+        return solve(p, matrix, block.prec_values, block.ndeg, block.p_degrees, b, x, nullify, log);
     }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
@@ -4337,7 +4422,7 @@ fn mprgp(
 /// Coordinates Eps` over as many coordinates as given
 /// (`TargetCoordinatesToTargetNodes`, `FindClosestNode`). `None` without
 /// either.
-pub(crate) fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
+pub fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
     let n = mesh.n_nodes();
     if let Some(Value::Integer(ids)) = bc.get("target nodes") {
         return Some(ids.iter().filter(|&&i| i >= 1 && i as usize <= n).map(|&i| i as u32 - 1).collect());
