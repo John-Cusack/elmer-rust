@@ -1394,6 +1394,9 @@ impl Solver for FlowSolver {
                     };
                     let rule = quad.gauss_points(el.etype, None);
                     cylindric_boundary_local(basis, &rule, &inp, &mut self.local)?;
+                    if transient {
+                        boundary_time_terms(ctx, &mut self.local, e, dt)?;
+                    }
                     ctx.default_update(&self.local, e)?;
                     continue;
                 }
@@ -1445,6 +1448,9 @@ impl Solver for FlowSolver {
                         velocity: &velocity,
                     };
                     navier_stokes_wall_law(basis, quad, &inp, &mut self.local)?;
+                }
+                if transient {
+                    boundary_time_terms(ctx, &mut self.local, e, dt)?;
                 }
                 ctx.default_update(&self.local, e)?;
             }
@@ -1501,6 +1507,15 @@ impl Solver for FlowSolver {
         }
         Ok(())
     }
+}
+
+/// FlowSolve.F90:1404-1407: a boundary element's system goes through
+/// `Default1stOrderTime` with a zero mass matrix, which weights its matrix
+/// and adds the previous step's part under Crank-Nicolson, a `Newmark Beta`
+/// below 1 and the other schemes that are not fully implicit.
+fn boundary_time_terms(ctx: &mut SolverCtx<'_>, local: &mut LocalSystem, e: ElemId, dt: f64) -> Result<(), SolverError> {
+    local.mass = Some(vec![0.0; local.stiff.len()]);
+    ctx.default_first_order_time(local, e, dt)
 }
 
 /// FlowSolve.F90:1533-1610: the pressures left at zero at the nodes the

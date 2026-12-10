@@ -62,3 +62,49 @@ fn absent_max_iterations_runs_nothing() {
         assert_eq!(v, &vec![u, u, 1.0e-6], "node {}", k + 1);
     }
 }
+
+/// FlowSolve.F90:1404-1407: the boundary terms are integrated in time as the
+/// bulk is. A viscous plug in a channel of length 2 braked by `Slip
+/// Coefficient 1 = s` on its two ends keeps a uniform `U` with `rho L U' =
+/// -2 s U`, so a step of `Newmark Beta = b` multiplies it by `(1 - (1 - b)
+/// a) / (1 + b a)`, `a = 2 s dt / (rho L)`. The first step is implicit
+/// whatever `b` (InitializeTimestep).
+#[test]
+fn boundary_terms_follow_the_timestepping_method() {
+    let mesh = TestMesh::read(&data("stokes_channel"), 2);
+    let x: Vec<f64> = mesh.coords.iter().map(|c| c[0]).collect();
+    let length = x.iter().cloned().fold(f64::MIN, f64::max) - x.iter().cloned().fold(f64::MAX, f64::min);
+    let (s, dt) = (0.7, 0.5);
+    for beta in [1.0, 0.5] {
+        let simulation = sec(&[
+            ("Coordinate System", st("Cartesian")),
+            ("Simulation Type", st("Transient")),
+            ("Timestepping Method", st("Newmark")),
+            ("Newmark Beta", real(beta)),
+            ("Timestep Sizes", real(dt)),
+            ("Timestep Intervals", ints(&[2])),
+        ]);
+        let solver = flow_solver(
+            2,
+            &[
+                ("Flow Model", st("No Convection")),
+                ("Stabilize", logical(true)),
+                ("Nonlinear System Max Iterations", ints(&[1])),
+            ],
+        );
+        let bcs = vec![
+            sec(&[("Target Boundaries", ints(&[1, 3])), ("Velocity 2", real(0.0))]),
+            sec(&[("Target Boundaries", ints(&[2, 4])), ("Slip Coefficient 1", real(s))]),
+        ];
+        let stiff = sec(&[("Density", real(1.0)), ("Viscosity", real(1.0e5))]);
+        let mut m = model(simulation, solver, stiff, None, bcs);
+        m.initial_conditions = vec![sec(&[("Velocity 1", real(1.0)), ("Velocity 2", real(0.0)), ("Pressure", real(0.0))])];
+        m.bodies[0].insert("Initial Condition", ints(&[1]));
+        let sim = run(m, &mesh).unwrap();
+        let a = 2.0 * s * dt / length;
+        let want = 1.0 / (1.0 + a) * (1.0 - (1.0 - beta) * a) / (1.0 + beta * a);
+        for v in nodal(&sim, mesh.coords.len()) {
+            assert!((v[0] - want).abs() < 1e-4, "beta {beta}: {} against {want}", v[0]);
+        }
+    }
+}
