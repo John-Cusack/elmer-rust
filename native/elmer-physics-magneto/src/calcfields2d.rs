@@ -2425,7 +2425,7 @@ fn p_tetra_4() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
 }
 
 /// The edge-element kernel of a steady Piola target (bricks, first-order
-/// tetrahedra): `GaussPoints(Element, EdgeBasis=.TRUE.,
+/// tetrahedra and wedges): `GaussPoints(Element, EdgeBasis=.TRUE.,
 /// PReferenceElement=.TRUE., EdgeBasisDegree)` (`EdgeElementGaussPoints`:
 /// `GaussPointsPBrick(3,3,3)`, [`p_tetra_4`]),
 /// `ElementInfo(..., EdgeBasis, RotBasis, USolver=pSolver)` through
@@ -2439,6 +2439,8 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
     let rule = match el.etype.0 {
         c if c / 100 == 8 => p_brick_27()?,
         504 if degree == 1 => p_tetra_4()?,
+        // EdgeElementGaussPoints(7, .TRUE., 1): GaussPointsWedge2(6, 3).
+        706 if degree == 1 => crate::piola::rule(706, degree)?,
         c => return Err(unsupported(format!("a Piola edge-element target on element type {c}"))),
     };
     let n = el.nodes.len();
