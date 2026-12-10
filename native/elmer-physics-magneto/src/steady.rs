@@ -602,6 +602,30 @@ pub fn solve_steady_ext(
 /// right-hand side shortcut, `Linear System Scaling` around the solve and
 /// the solver the section selects.
 pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]) -> Result<(), MagnetoError> {
+    if let Ok(p) = std::env::var("ELMER_DBG_SYS") {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        let lim: usize = std::env::var("ELMER_DBG_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        if k < lim {
+            let p = format!("{p}_av{k}");
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_a.dat")).unwrap());
+            for i in 0..a.nrows {
+                for q in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    writeln!(f, "{} {} {:?}", i + 1, a.col_idx[q] + 1, a.values[q]).unwrap();
+                }
+            }
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_b.dat")).unwrap());
+            for (i, v) in b.iter().enumerate() {
+                writeln!(f, "{} {:?}", i + 1, v).unwrap();
+            }
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_x.dat")).unwrap());
+            for (i, v) in x.iter().enumerate() {
+                writeln!(f, "{} {:?}", i + 1, v).unwrap();
+            }
+        }
+    }
     let log = NullLogger;
     let comm = SerialComm;
     let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();

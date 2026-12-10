@@ -3752,6 +3752,30 @@ pub(crate) fn solve_linear(
     log: &dyn Logger,
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
+    if let Ok(p) = std::env::var("ELMER_DBG_SYS") {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        let lim: usize = std::env::var("ELMER_DBG_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        if k < lim {
+            let p = format!("{p}_fw{k}");
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_a.dat")).unwrap());
+            for i in 0..matrix.nrows {
+                for q in matrix.row_ptr[i]..matrix.row_ptr[i + 1] {
+                    writeln!(f, "{} {} {:?}", i + 1, matrix.col_idx[q] + 1, matrix.values[q]).unwrap();
+                }
+            }
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_b.dat")).unwrap());
+            for (i, v) in b.iter().enumerate() {
+                writeln!(f, "{} {:?}", i + 1, v).unwrap();
+            }
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{p}_x.dat")).unwrap());
+            for (i, v) in x.iter().enumerate() {
+                writeln!(f, "{} {:?}", i + 1, v).unwrap();
+            }
+        }
+    }
     let complex = p.logical("linear system complex") == Some(true)
         && p.logical("linear system skip complex") != Some(true);
     // The complex solves below are rank-local: in parallel each partition
