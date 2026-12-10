@@ -385,19 +385,6 @@ impl IterativeSolver<f64> for DistIterative {
             ctx.put_kept(&self.a, kept);
             let (stats, diag) = r?;
             self.diag = diag;
-            // IterSolve.F90:1652-1659 on whichever rank did not converge:
-            // its Fatal ends the run on every rank.
-            let failed = self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged);
-            let mut any = [if failed { 1.0 } else { 0.0 }];
-            ctx.ex.max_f64(&mut any);
-            if any[0] != 0.0 {
-                let detail = if failed {
-                    format!("failed convergence tolerances after {} iterations", stats.iterations)
-                } else {
-                    "failed convergence tolerances on another rank".to_string()
-                };
-                return Err(LinalgError::Breakdown { method: "IterSolve", detail });
-            }
             return Ok(stats);
         }
         let stats = match &self.itermethod {
@@ -411,13 +398,7 @@ impl IterativeSolver<f64> for DistIterative {
             }
             Some(cfg) => itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?,
         };
-        // IterSolve.F90:1652-1659.
-        if self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
-            return Err(LinalgError::Breakdown {
-                method: "IterSolve",
-                detail: format!("failed convergence tolerances after {} iterations", stats.iterations),
-            });
-        }
+        // What a status other than converged means is `lin_converged`'s.
         Ok(stats)
     }
 

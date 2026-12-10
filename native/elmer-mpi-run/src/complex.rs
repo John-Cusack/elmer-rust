@@ -209,7 +209,7 @@ pub(crate) fn complex_solve(
     x: &mut [f64],
     nullify: bool,
     log: &dyn Logger,
-) -> Result<bool, SolverError> {
+) -> Result<SolveStatus, SolverError> {
     let ctx = RankContext::current()
         .ok_or_else(|| SolverError::NotWired("a complex linear system in parallel outside a partitioned run".into()))?;
     let ex: &dyn Exchange = &*ctx.ex;
@@ -364,14 +364,7 @@ pub(crate) fn complex_solve(
         Some(m) => solve_complex_iterative_with(p, &op, m, &b_own, &mut x_own, log, comm),
         None => solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm),
     };
-    let mut r = stats.and_then(|stats| {
-        // IterSolve.F90:1652-1659.
-        let abort = p.logical("linear system abort not converged").unwrap_or(true);
-        if abort && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
-            return Err(SolverError::fatal("IterSolve", "Numerical Error: Too many iterations were needed."));
-        }
-        Ok(stats)
-    });
+    let mut r = stats.map(|stats| stats.status);
     if unshared {
         // One rank's Fatal ends the run on all of them.
         let mut any = [if r.is_err() { 1.0 } else { 0.0 }];
@@ -390,7 +383,7 @@ pub(crate) fn complex_solve(
         scaling_round_trip(a, &d);
         rhs_round_trip(b, &d, rhs_scaling);
     }
-    r.map(|_| true)
+    r
 }
 
 #[cfg(test)]

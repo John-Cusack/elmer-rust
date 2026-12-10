@@ -126,7 +126,7 @@ pub(crate) fn solve(
         let mut solver = crate::linsys::complex_method(p, log)?;
         let op = crate::matvec::ElmerComplexMatvec(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
-            Ok(_) => Ok(true),
+            Ok(s) => Ok(s.status),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
         }
     };
@@ -137,7 +137,7 @@ pub(crate) fn solve(
         x[2 * k] = z.re;
         x[2 * k + 1] = z.im;
     }
-    r
+    crate::lin_status::lin_converged(&r?, p, &sim.model.simulation, log, comm)
 }
 
 /// `ScaleLinearSystemVectors(Amat, b, n, x, BackScaling)` (MatrixScaling.F90)
