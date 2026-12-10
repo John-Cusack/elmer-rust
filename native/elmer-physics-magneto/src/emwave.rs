@@ -218,7 +218,7 @@ fn edge_dirichlet(ctx: &SolverCtx<'_>, var: &str) -> Result<Vec<(u32, f64)>, Sol
     let mut ev = BasisEval::default();
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
-        if !has_prefix(bc, &prefix) {
+        if !has_prefix(bc, &prefix) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
             continue;
         }
         let el = ctx.mesh.element(b);

@@ -948,7 +948,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {
@@ -1038,7 +1038,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {

@@ -451,8 +451,12 @@ pub fn solve_harmonic_ext(
     for b in &case.mesh.boundary {
         let Some(bc) = case.bc(b.constraint) else { continue };
         for ((name, fixed), ev) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)].into_iter().zip(inputs.edge_values) {
-            if bc.get(&format!("{name} condition")).is_some() {
-                return Err(MagnetoError::unsupported(format!("'{name} Condition'")));
+            // `{e}` values look at the whole variable's condition
+            // (DefUtils.F90:6759).
+            for c in [format!("{name} condition"), format!("{whole} condition")] {
+                if bc.get(&c).is_some() {
+                    return Err(MagnetoError::unsupported(format!("'{c}'")));
+                }
             }
             if let Some(v) = const_real(bc, name)? {
                 for &i in &b.nodes {
