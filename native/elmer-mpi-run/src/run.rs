@@ -967,6 +967,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // WhitneyAVSolver_Init0 (its `Element` too) and
     // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
     elmer_run::case::whitney_init_sections(&mut model);
+    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init: a circuit
+    // solver with a declared host runs from the host's slots.
+    elmer_run::case::circuits_init_sections(&mut model, log)?;
     elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
     let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
     let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
