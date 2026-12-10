@@ -3385,10 +3385,28 @@ impl<'a> SolverCtx<'a> {
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
-        if kept_ilu.is_some() && (ca.is_some() || eliminate || block_plan.is_some() || mg.is_some()) {
+        if kept_ilu.is_some() && (eliminate || block_plan.is_some() || mg.is_some()) {
             return Err(SolverError::Unsupported(
-                "a kept ILU (Linear System Refactorize = False) with linear constraints, EliminateDirichlet, a block or multigrid solve".into(),
+                "a kept ILU (Linear System Refactorize = False) with EliminateDirichlet, a block or multigrid solve".into(),
             ));
+        }
+        // SolveCore.F90:5632-5662: without `Linear System Refactorize` the
+        // collection matrix keeps its structure, and with it its ILU.
+        if let (Some(_), Some(a)) = (&kept_ilu, &ca) {
+            let params = &slot.params;
+            if params.logical("linear system refactorize") != Some(false)
+                || params.logical("eliminate linear constraints") == Some(true)
+                || residual_mode
+                || add_nrows > 0
+            {
+                return Err(SolverError::Unsupported(
+                    "a kept ILU with linear constraints that are eliminated, in residual mode, of an AddMatrix or refactorized".into(),
+                ));
+            }
+            let size = (a.nrows, a.values.len());
+            if slot.kept_ilu_size.replace(size).is_some_and(|s| s != size) {
+                return Err(SolverError::Unsupported("a kept ILU with linear constraints whose matrix changes its structure".into()));
+            }
         }
         if anderson.is_some() && (ca.is_some() || eliminate) {
             return Err(SolverError::Unsupported("Nonlinear System Acceleration with linear constraints or EliminateDirichlet".into()));
@@ -3408,7 +3426,7 @@ impl<'a> SolverCtx<'a> {
                 multigrid: mg.as_deref(),
                 p_degrees: None,
                 alias: None,
-                precond: None,
+                precond: kept_ilu.as_ref(),
                 prec_values: None,
                 limits: None,
                 vanka: None,

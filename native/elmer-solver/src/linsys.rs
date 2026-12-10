@@ -1342,4 +1342,32 @@ mod tests {
         let f = backward_error_stop(&p, &a).unwrap();
         assert_eq!(f(&[1.0], &[1.0], &[0.0]), 1.0 / 3.0);
     }
+
+    /// `Edge Basis`: the complex ILU(n) is that of the identity with the
+    /// entries of the extra rows and columns (IterSolve.F90:1136-1200).
+    #[test]
+    fn complex_edge_basis_ilu_is_the_identity_without_extra_rows() {
+        let c = |re: f64, im: f64| Complex64::new(re, im);
+        let a = CsrMatrix {
+            nrows: 3,
+            ncols: 3,
+            row_ptr: vec![0, 2, 5, 7],
+            col_idx: vec![0, 1, 0, 1, 2, 1, 2],
+            values: vec![c(4.0, 1.0), c(1.0, 0.0), c(1.0, 0.0), c(3.0, -1.0), c(0.5, 0.0), c(0.5, 0.0), c(2.0, 0.0)],
+            diag: Some(vec![0, 3, 6]),
+        };
+        let m = null_edges_matrix(&a, 0);
+        assert_eq!((m.col_idx, m.values), (vec![0, 1, 2], vec![c(1.0, 0.0); 3]));
+        let m = null_edges_matrix(&a, 1);
+        assert_eq!(m.col_idx, vec![0, 1, 2, 1, 2]);
+        assert_eq!(m.values, vec![c(1.0, 0.0), c(1.0, 0.0), c(0.5, 0.0), c(0.5, 0.0), c(2.0, 0.0)]);
+        let mut p = ParamMap::new();
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("ILU".into()));
+        p.insert("Edge Basis", elmer_core::Value::Logical(true));
+        let m = complex_precond(&p, &a, &elmer_core::NullLogger).unwrap();
+        let r = [c(1.0, 2.0), c(-3.0, 0.5), c(0.25, 1.0)];
+        let mut z = r;
+        m.apply(&r, &mut z);
+        assert_eq!(z, r);
+    }
 }
