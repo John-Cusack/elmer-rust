@@ -106,8 +106,16 @@ fn vector_at_nodes(
     e: ElemId,
 ) -> Result<Option<Vec<Vec<f64>>>, SolverError> {
     let n = ctx.mesh.element(e).nodes.len();
-    if p.get(name).is_some() {
-        return Err(unsupported(&format!("{name} as an array keyword")));
+    if p.logical(&format!("{name} property rotate")) == Some(true) {
+        return Err(unsupported(&format!("{name} Property Rotate")));
+    }
+    match p.get(name) {
+        None => {}
+        // LIST_TYPE_CONSTANT_TENSOR (Lists.F90:9415): one column for all nodes.
+        Some(Value::Real { rows, cols: 1, data }) if *rows == k => {
+            return Ok(Some(data.iter().map(|&v| vec![v; n]).collect()));
+        }
+        Some(_) => return Err(unsupported(&format!("{name} as an array keyword that is not a constant of {k} components"))),
     }
     let mut out = vec![vec![0.0; n]; k];
     let mut found = false;
@@ -125,7 +133,10 @@ fn vector_at_nodes(
 /// `RHSForce`, `None` when the boundary has none of them. With p elements
 /// (`pversion`) the edge's p basis and rule come from the solver's dof
 /// layout and the local system covers its `nd` dofs; `local_sol` is
-/// `LocalSol(k, j)` at `j * M + k`.
+/// `LocalSol(k, j)` at `j * M + k`. With `mass_assembly` the `Mass` of the
+/// boundary condition gives the third value, `Mass` for `DefaultUpdateMass`
+/// (ShellSolver.F90:4756-4760, :4895-4919).
+#[allow(clippy::type_complexity)]
 fn boundary_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
@@ -133,14 +144,16 @@ fn boundary_matrix(
     local_sol: &[f64],
     pversion: bool,
     live: Option<&LiveData<'_>>,
-) -> Result<Option<(LocalSystem, Vec<f64>)>, SolverError> {
+    mass_assembly: bool,
+) -> Result<Option<(LocalSystem, Vec<f64>, Option<Vec<f64>>)>, SolverError> {
     let Some(bc) = ctx.bc_params(e) else {
         return Ok(None);
     };
     let force = vector_at_nodes(ctx, bc, "resultant force", 3, e)?;
     let couple = vector_at_nodes(ctx, bc, "resultant couple", 3, e)?;
     let springs = vector_at_nodes(ctx, bc, "spring", 6, e)?;
-    if force.is_none() && couple.is_none() && springs.is_none() {
+    let masses = if mass_assembly { vector_at_nodes(ctx, bc, "mass", 6, e)? } else { None };
+    if force.is_none() && couple.is_none() && springs.is_none() && masses.is_none() {
         return Ok(None);
     }
     let el = ctx.mesh.element(e);
@@ -208,12 +221,14 @@ fn boundary_matrix(
     let force = force.map(reorder).transpose()?;
     let couple = couple.map(reorder).transpose()?;
     let springs = springs.map(reorder).transpose()?;
+    let masses = masses.map(reorder).transpose()?;
     let dofs = M * nd;
     let xyz: Vec<V3> = order.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let zero = vec![vec![0.0; n]; 3];
     let fz = force.unwrap_or_else(|| zero.clone());
     let cz = couple.unwrap_or(zero);
     let mut stiff = vec![0.0f64; dofs * dofs];
+    let mut mass = masses.as_ref().map(|_| vec![0.0f64; dofs * dofs]);
     let mut f = vec![0.0f64; dofs];
     let mut ev = elmer_core::BasisEval::default();
     for qp in &rule {
@@ -248,16 +263,10 @@ fn boundary_matrix(
             }
         }
         if let Some(sp) = &springs {
-            let spring: [f64; 6] = std::array::from_fn(|k| dot(&sp[k], bn));
-            for k in 0..3 {
-                for i in 0..nd {
-                    for j in 0..nd {
-                        stiff[(i * M + k) * dofs + j * M + k] += spring[k] * b[i] * b[j] * w;
-                        stiff[(i * M + 3 + k) * dofs + j * M + 3 + k] +=
-                            spring[k + 3] * b[i] * b[j] * w;
-                    }
-                }
-            }
+            add_diagonal(&mut stiff, std::array::from_fn(|k| dot(&sp[k], bn)), b, w);
+        }
+        if let (Some(ms), Some(mass)) = (&masses, mass.as_mut()) {
+            add_diagonal(mass, std::array::from_fn(|k| dot(&ms[k], bn)), b, w);
         }
     }
     let rhs = f.clone();
@@ -279,7 +288,23 @@ fn boundary_matrix(
             force: f,
         },
         rhs,
+        mass,
     )))
+}
+
+/// The `Spring` and `Mass` terms of `ShellBoundaryMatrix` at one point
+/// (ShellSolver.F90:4881-4909): `A((i-1)m+k, (j-1)m+k) += v(k) Basis(i)
+/// Basis(j) Weight` for the six components `k`.
+fn add_diagonal(a: &mut [f64], v: [f64; M], b: &[f64], w: f64) {
+    let nd = b.len();
+    let dofs = M * nd;
+    for (k, vk) in v.iter().enumerate() {
+        for i in 0..nd {
+            for j in 0..nd {
+                a[(i * M + k) * dofs + j * M + k] += vk * b[i] * b[j] * w;
+            }
+        }
+    }
 }
 
 /// What the live edge loads of p elements need from the solve.
@@ -1185,6 +1210,7 @@ impl Solver for ShellSolver {
         _dt: f64,
         _transient: bool,
     ) -> Result<(), SolverError> {
+        ctx.default_start()?;
         let p = ctx.params().clone();
         // `Displace Mesh`: back to the reference position from the second
         // visit on (TotalSol associated).
@@ -1281,9 +1307,6 @@ impl Solver for ShellSolver {
             }
             if !beams.is_empty() {
                 return Err(unsupported("eigen analysis with beam sections (BeamStiffnessMatrix mass)"));
-            }
-            if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get("mass").is_some()) {
-                return Err(unsupported("eigen analysis with a boundary Mass (ShellBoundaryMatrix mass)"));
             }
         }
         // SKIP_BLENDING: no directors and no reparametrization.
@@ -1494,9 +1517,12 @@ impl Solver for ShellSolver {
                         }
                     }
                 }
-                let Some((ls, rhs)) = boundary_matrix(ctx, e, ld, &sol, pv, live.as_ref())? else {
+                let Some((ls, rhs, mass)) = boundary_matrix(ctx, e, ld, &sol, pv, live.as_ref(), mass_assembly)? else {
                     continue;
                 };
+                if let Some(m) = &mass {
+                    ctx.default_update_mass(m, e)?;
+                }
                 ctx.default_update(&ls, e)?;
                 if ld && iter == 1 {
                     for (i, &s) in slots.iter().enumerate() {
@@ -1597,5 +1623,34 @@ impl Solver for ShellSolver {
             displace(ctx, 1.0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Mass` (or `Spring`) of one value per component on a 2-node edge of
+    /// length 3: each component's block is `v L/6 [2 1; 1 2]`, and the
+    /// components do not couple.
+    #[test]
+    fn boundary_mass_of_an_edge() {
+        let len = 3.0;
+        let v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut a = vec![0.0; 144];
+        let g = 1.0 / 3.0f64.sqrt();
+        for u in [-g, g] {
+            add_diagonal(&mut a, v, &[(1.0 - u) / 2.0, (1.0 + u) / 2.0], len / 2.0);
+        }
+        for r in 0..12 {
+            for c in 0..12 {
+                let want = match (r % M == c % M, r / M == c / M) {
+                    (true, true) => v[r % M] * len / 3.0,
+                    (true, false) => v[r % M] * len / 6.0,
+                    _ => 0.0,
+                };
+                assert!((a[r * 12 + c] - want).abs() < 1e-14, "{r} {c}");
+            }
+        }
     }
 }
