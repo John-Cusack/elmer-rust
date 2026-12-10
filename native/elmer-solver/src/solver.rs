@@ -4319,7 +4319,7 @@ fn mprgp(
 /// Coordinates Eps` over as many coordinates as given
 /// (`TargetCoordinatesToTargetNodes`, `FindClosestNode`). `None` without
 /// either.
-pub(crate) fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
+pub fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
     let n = mesh.n_nodes();
     if let Some(Value::Integer(ids)) = bc.get("target nodes") {
         return Some(ids.iter().filter(|&&i| i >= 1 && i as usize <= n).map(|&i| i as u32 - 1).collect());

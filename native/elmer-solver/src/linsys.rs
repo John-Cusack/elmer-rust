@@ -880,6 +880,13 @@ fn complex_precond(
         if extra > 0 && cdofs > 0 {
             return Ok(Box::new(CircuitPrecComplex::new(p, a, extra, cdofs, log)?));
         }
+        // No ILU order, no factors (ILUn = -1, IterSolve.F90:1099): then
+        // CRS_ComplexLUSolve returns its input (CRSMatrix.F90:5499). A
+        // partition without circuit rows of its own comes here while the
+        // owner of the circuit goes on.
+        if extra == 0 && p.integer("linear system ilu order").is_none() {
+            return Ok(Box::new(elmer_core::IdentityPrecond));
+        }
         return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
     }
     if name == "diagonal" {
@@ -1129,6 +1136,30 @@ mod tests {
         assert_eq!(circuit_ilu_order(&p).unwrap(), 2);
         p.insert(EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![3]));
         assert!(circuit_ilu_order(&p).is_err());
+    }
+
+    /// A complex system without circuit rows (the partitions that own none)
+    /// and without an ILU order has the identity (CRSMatrix.F90:5499);
+    /// extra rows that are not circuit rows stay refused.
+    #[test]
+    fn complex_circuit_preconditioner_without_rows_or_order_is_the_identity() {
+        let a = CsrMatrix::<Complex64> {
+            nrows: 1,
+            ncols: 1,
+            row_ptr: vec![0, 1],
+            col_idx: vec![0],
+            values: vec![Complex64::new(4.0, 1.0)],
+            diag: Some(vec![0]),
+        };
+        let mut p = ParamMap::default();
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("Circuit".into()));
+        let prec = complex_precond(&p, &a, &elmer_core::NullLogger).unwrap();
+        let r = [Complex64::new(1.0, -2.0)];
+        let mut z = [Complex64::new(0.0, 0.0)];
+        prec.apply(&r, &mut z);
+        assert_eq!(z, r);
+        p.insert(EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![2]));
+        assert!(complex_precond(&p, &a, &elmer_core::NullLogger).is_err());
     }
 
     /// Complex `bicgstab2` is BiCGStab(l) (IterSolve.F90:753): the same
