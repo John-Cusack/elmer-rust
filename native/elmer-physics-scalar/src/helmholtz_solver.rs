@@ -202,6 +202,9 @@ impl Solver for HelmholtzSolver {
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let mut dofs = Vec::new();
 
+        // HelmholtzSolve.F90:296: the `Pre Solvers`.
+        ctx.default_start()?;
+
         for iter in 1..=maxiter {
             ctx.info(CALLER, " ", 4);
             ctx.info(CALLER, "-------------------------------------", 4);
@@ -317,7 +320,7 @@ impl Solver for HelmholtzSolver {
                 break;
             }
         }
-        Ok(())
+        ctx.default_finish()
     }
 }
 
