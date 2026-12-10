@@ -172,6 +172,22 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "wSIAB", |m| Udf::Node(crate::ismip_c::w_siab_fn(m))),
     ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "pSIAB", |m| Udf::Node(crate::ismip_c::p_siab_fn(m))),
     ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "Sliding", |m| Udf::Node(crate::ismip_c::sliding_fn(m, stdout_sink()))),
+    // `mhd/exmag.f90`: the applied vertical field `B0 sin(w t)` and
+    // `-dB/dt = -B0 w cos(w t)` (`B0 = 1e-4`, `f = 3`, `w = 2 PI f`) of
+    // their argument (`Time`).
+    ("mhd", "exmag", "appliedB", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            b0 * (2.0 * std::f64::consts::PI * f * t[0]).sin()
+        }))
+    }),
+    ("mhd", "exmag", "applieddBdt", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            let w = 2.0 * std::f64::consts::PI * f;
+            -(b0 * w * (w * t[0]).cos())
+        }))
+    }),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {
@@ -264,6 +280,8 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // pressure derivative, with the material's reference state.
     ("CompressIdealGas2", "DensityFun", "GasDensity", |_, s, m| crate::density_fun::gas_density(s, m)),
     ("CompressIdealGas2", "DensityFun", "GasDrhodp", |_, s, m| crate::density_fun::gas_drhodp(s, m)),
+    // `mgdyn2D_bh_relfun/reluctivity.F90`: the 2x2 one, `diag(nu, 1.5 nu)`.
+    ("mgdyn2D_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb_2d),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside
@@ -446,6 +464,8 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
     ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
+    ("H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory)),
+    ("SD_H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory_sd)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
     ("StokesProj", "Pressure", "PressureSolver", Hook::Solver(stokes_proj::pressure_factory)),
     ("StokesProj", "Velocity", "VelocitySolver", Hook::Solver(stokes_proj::velocity_factory)),

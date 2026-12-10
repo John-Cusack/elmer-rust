@@ -48,7 +48,8 @@ pub(crate) fn nt_name(var: &str) -> String {
     }
 }
 
-/// `TangentDirections(Normal, Tangent1, Tangent2)`.
+/// `TangentDirections(Normal, Tangent1, Tangent2)` with `Tangent2` present
+/// (ElementUtils.F90:2634-2670); the call without it takes `(n_y, -n_x, 0)`.
 pub fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let (n1, n2, n3) = (n[0].abs(), n[1].abs(), n[2].abs());
     let mut t1 = if n1 <= n3 && n2 <= n3 { [0.0, -n[2], n[1]] } else { [-n[1], n[0], 0.0] };
@@ -587,8 +588,11 @@ impl NtSystem {
         }
     }
 
-    /// `BackRotateNTSystem(Solution, Perm, NDOFs)`.
-    pub(crate) fn back_rotate(&self, x: &mut [f64], perm: &[u32], ndofs: usize, dim: usize) {
+    /// `BackRotateNTSystem(Solution, Perm, NDOFs)`. With `Apply Conforming
+    /// BCs`, `conforming` is `Mesh % PeriodicPerm`: a node that takes its
+    /// partner's dof is skipped, so the shared dof turns back once, with
+    /// the partner's normal (SolverBasics.F90:3066-3086).
+    pub(crate) fn back_rotate(&self, x: &mut [f64], perm: &[u32], ndofs: usize, dim: usize, conforming: Option<&crate::conforming::ConformingMap>) {
         if ndofs < dim {
             return;
         }
@@ -598,6 +602,9 @@ impl NtSystem {
             }
             let Some(&j) = perm.get(i) else { continue };
             if j == elmer_core::NO_DOF {
+                continue;
+            }
+            if conforming.is_some_and(|m| m.is_mapped(i as u32)) {
                 continue;
             }
             let (k, j) = (k as usize - 1, j as usize);

@@ -596,6 +596,7 @@ impl elmer_solver::ContactBackend for MortarContact {
             dim: self.coord_dim,
             perm,
             n_rows: f.values.len(),
+            flip: None,
         };
         let c = generate_constraint_matrix(&bcs, &projectors, &target, ctx.log).map_err(mortar_err)?;
         // `Save Constraint Matrix`: the last generation's.
@@ -618,6 +619,7 @@ impl elmer_solver::ContactBackend for MortarContact {
                 },
                 rhs: c.rhs,
                 inv_perm: c.inv_perm.into_iter().map(|i| i as u32).collect(),
+                tvalues: c.tvalues,
             }
         });
         ctx.set_generated_constraints(c);

@@ -139,6 +139,9 @@ impl MeshView for OwnedMovableMesh {
     fn edge_order(&self) -> Option<&[u64]> {
         self.mesh.edge_order()
     }
+    fn face_order(&self) -> Option<&[u64]> {
+        self.mesh.face_order()
+    }
 }
 
 /// Restores the previously installed mesh motion on drop.
@@ -189,6 +192,9 @@ impl MeshView for MovableMesh<'_> {
     }
     fn edge_order(&self) -> Option<&[u64]> {
         self.mesh.edge_order()
+    }
+    fn face_order(&self) -> Option<&[u64]> {
+        self.mesh.face_order()
     }
 }
 

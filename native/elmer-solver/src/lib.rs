@@ -26,6 +26,7 @@ pub mod backend;
 mod components;
 mod block_alias;
 mod block_mode;
+mod block_own;
 mod block_driver;
 mod block_system;
 pub mod change;
@@ -35,7 +36,7 @@ mod nt;
 pub mod geometry_fit;
 pub use nt::{boundary_normal, boundary_normal_from_derivatives, tangent_directions};
 mod amg;
-mod pmg;
+pub mod pmg;
 mod slaveprec;
 mod constraint_modes;
 pub mod craig_bampton;
@@ -84,6 +85,7 @@ pub mod sim;
 pub mod solver;
 pub mod time;
 pub mod variable;
+mod vanka;
 pub mod zirka;
 
 pub use assembly::ElmerAssembly;
@@ -101,7 +103,10 @@ pub use backend::{
     TimeBackend, TimeTerms,
 };
 pub use coupled::{AssemblySolver, CoupledSystem};
-pub use constraint_modes::{constraint_modes_lumping, lumping_init, Lumping, CAPACITANCE, CONDUCTANCE, CONDUCTIVITY};
+pub use constraint_modes::{
+    constraint_modes_lumping, finalize_run_control, lumping_init, run_control_mode_count, Lumping, WaveFlux, WaveFluxFn, CAPACITANCE,
+    CONDUCTANCE, CONDUCTIVITY,
+};
 pub use constraints::ConstraintMatrix;
 pub use change::{compute_change, ChangeEnv, ChangeReport, SolverState};
 pub use error::SolverError;
@@ -114,5 +119,5 @@ pub use norm::{compute_norm, NormSpec};
 pub use reference::{compare_to_reference, finalize_reference, ReferenceTally};
 pub use time::ElmerTime;
 pub use sim::{ExecWhen, LinearSystem, RunReport, SaveCurrent, Simulation, SolverSlot};
-pub use solver::{solve_other_matrix, PrecondCache, AssemblyFactory, ElementAssembly, Solver, SolverCtx, SolverFactory, SolverRegistry};
+pub use solver::{solve_given_matrix, solve_other_matrix, PrecondCache, AssemblyFactory, ElementAssembly, Solver, SolverCtx, SolverFactory, SolverRegistry};
 pub use variable::{FieldMut, Strided, StridedMut, VarHandle, VarId, Variable, VariableStore};

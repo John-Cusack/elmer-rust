@@ -14,7 +14,6 @@
 //! iteration, the fixing potential solved then ([`SteadyInputs`]).
 
 use elmer_core::{CsrMatrix, NullLogger, ParamMap, Params, SerialComm};
-use elmer_solver::backend::LinearSolverChoice;
 
 use crate::case::{has_prefix, Case};
 use crate::error::MagnetoError;
@@ -40,6 +39,9 @@ pub struct AvSolution {
     /// `Jfix`: its permutation (node to slot) and values, with `Fix Input
     /// Current Density`.
     pub jfix: Option<(Vec<u32>, Vec<f64>)>,
+    /// Edges of the `Magnetic Flux Density` faces, and the gauge tree's
+    /// among them.
+    pub flux_edges: Option<(usize, usize)>,
 }
 
 /// Keywords whose behaviour is not ported, refused when set in the solver
@@ -69,6 +71,11 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "nonlinear system relaxation factor",
 ];
 
+/// `Precomputed Source Term` and `Precomputed Fixing Term`
+/// (WhitneyAVSolver.F90:1027, 1047): the plain steady solve takes `g` and
+/// `g fix` from [`SteadyInputs`]; the other solves refuse them.
+const PRECOMPUTED: [&str; 2] = ["precomputed source term", "precomputed fixing term"];
+
 pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "perfect electric conductor",
     "outflow bc",
@@ -85,8 +92,12 @@ pub(crate) fn inert(k: &str, v: &elmer_core::Value) -> bool {
     k == "nonlinear system relaxation factor" && matches!(v, elmer_core::Value::Real { rows: 1, cols: 1, data } if data[0] == 1.0)
 }
 
-fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
+fn check_solver(case: &Case, sp: &ParamMap, flux: bool) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
+        // Taken from [`SteadyInputs`], whose absence is refused below.
+        if PRECOMPUTED.contains(k) {
+            continue;
+        }
         match sp.get(k) {
             None | Some(elmer_core::Value::Logical(false)) => {}
             Some(v) if inert(k, v) => {}
@@ -112,9 +123,6 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         // Elmer then defaults to a tree gauge (WhitneyAVSolver.F90:534).
         return Err(MagnetoError::unsupported("the tree gauge of a direct solve"));
     }
-    if sp.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
-        return Err(MagnetoError::unsupported("Linear System Solver = block"));
-    }
     if case.components.iter().any(Option::is_some) {
         return Err(MagnetoError::unsupported("Component sections (coils)"));
     }
@@ -132,7 +140,8 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     }
     for bc in case.bcs.iter().flatten() {
         for k in REFUSED_BC_PREFIXES {
-            if has_prefix(bc, k) {
+            // Taken from [`SteadyInputs`].
+            if has_prefix(bc, k) && !(flux && *k == crate::fluxbc::KEY) {
                 return Err(MagnetoError::unsupported(format!("boundary condition '{k}'")));
             }
         }
@@ -181,6 +190,11 @@ pub fn solve_steady_ordered(case: &Case, solver_id: usize, order: Option<&[u32]>
     solve_steady_with(case, solver_id, order, &[])
 }
 
+/// The solve of the assembled system `(A, b, x)` in place of
+/// [`solve_linear`]: the caller's `Linear System Block Mode` (BlockSolveExt
+/// from DefaultSolve's SolveSystem), on the system in Elmer's slot order.
+pub type SystemSolve<'a> = &'a dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) -> Result<(), MagnetoError>;
+
 /// [`solve_steady_ordered`] with the material `Magnetization` of each bulk
 /// element at its nodes (`material_mag[e]`, evaluated by the caller where
 /// it depends on fields), used where the body force gives none
@@ -226,6 +240,17 @@ pub struct SteadyInputs<'a> {
     /// constant zero, by the edge's sorted node pair: the integral of the
     /// tangential component from the smaller to the larger global node.
     pub edge_values: Option<&'a std::collections::HashMap<(u32, u32), f64>>,
+    /// The block solve of the assembled system (`Linear System Block Mode`
+    /// or `Linear System Solver = Block`).
+    pub system_solve: Option<SystemSolve<'a>>,
+    /// `Precomputed Source Term`: `g % Values` in Elmer's slot order (the
+    /// `order` of the solve), added to the right-hand side.
+    pub source_term: Option<&'a [f64]>,
+    /// `Precomputed Fixing Term`: the `Perm` (mesh node to slot) and values
+    /// of `g fix`, added to the fixing potential's right-hand side.
+    pub fixing_term: Option<(&'a [u32], &'a [f64])>,
+    /// The `Magnetic Flux Density` conditions' values (`DirichletAfromB`).
+    pub flux_density: Option<&'a crate::fluxbc::FluxLoads>,
 }
 
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
@@ -239,7 +264,18 @@ pub fn solve_steady_ext(
     let sp = case
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
-    check_solver(case, sp)?;
+    check_solver(case, sp, inputs.flux_density.is_some())?;
+    if inputs.system_solve.is_none() && sp.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
+        return Err(MagnetoError::unsupported("Linear System Solver = block"));
+    }
+    let set = |k: &str| sp.get(k).is_some_and(|v| *v != elmer_core::Value::Logical(false));
+    if set(PRECOMPUTED[0]) && (inputs.source_term.is_none() || order.is_none()) {
+        return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed source term' here"));
+    }
+    // Read only while the fixing potential is solved (`JFixSolve`).
+    if set(PRECOMPUTED[1]) && jfix(case, sp) && inputs.jfix_pot.is_none() && inputs.fixing_term.is_none() {
+        return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed fixing term' here"));
+    }
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
     }
@@ -252,7 +288,7 @@ pub fn solve_steady_ext(
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
-    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
+    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n, None)?) } else { None };
 
     // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529) on the nodal DOFs.
     let gauge = if sp.logical("use lagrange gauge") == Some(true) {
@@ -368,7 +404,12 @@ pub fn solve_steady_ext(
     // Phase 2 and `LocalFixMatrix`: the fixing potential's gradient on
     // the right-hand side (WhitneyAVSolver.F90:1020-1046).
     if let Some(f) = fix.as_mut() {
-        f.solve(case)?;
+        // `JFixRhs = JfixRhs + Var % Values` of `g fix`
+        // (WhitneyAVSolver.F90:1027-1031).
+        if let Some((perm, values)) = inputs.fixing_term.filter(|_| set(PRECOMPUTED[1])) {
+            f.add_precomputed(perm, values)?;
+        }
+        f.solve(case, None)?;
         for (k, &e) in lay.active.iter().enumerate() {
             let el = &case.mesh.bulk[e];
             let np = if with_v { el.nodes.len() } else { 0 };
@@ -380,6 +421,17 @@ pub fn solve_steady_ext(
                     rhs[r] += v;
                 }
             }
+        }
+    }
+
+    // `Solver % Matrix % Rhs + Var % Values` of `g`, before the boundary
+    // terms (WhitneyAVSolver.F90:1047-1051); `g` is in Elmer's slot order.
+    if let (Some(g), Some(order)) = (inputs.source_term.filter(|_| set(PRECOMPUTED[0])), order) {
+        if g.len() != n {
+            return Err(MagnetoError::Input(format!("g has {} values, the system {n}", g.len())));
+        }
+        for (r, &o) in rhs.iter_mut().zip(order) {
+            *r += g[o as usize];
         }
     }
 
@@ -486,6 +538,19 @@ pub fn solve_steady_ext(
         fixed = crate::layout::to_order(&fixed, order);
     }
 
+    // `CALL DirichletAfromB()` (WhitneyAVSolver.F90:1276): it reads and sets
+    // the system's rows at once, after DefaultDirichletBCs has enforced the
+    // values above (EnforceDirichletConditions, DefUtils.F90:7137).
+    let mode = elmer_solver::assembly::dirichlet_mode(sp)?;
+    let mut flux_edges = None;
+    if let Some(loads) = inputs.flux_density {
+        let list: Vec<(u32, f64)> = fixed.iter().enumerate().filter_map(|(r, v)| v.map(|v| (r as u32, v))).collect();
+        elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+        // `Perm(nNodes + edge)`.
+        let slot: Vec<usize> = (n_nodal..n).map(|i| order.map_or(i, |o| o[i] as usize)).collect();
+        flux_edges = Some(crate::fluxbc::dirichlet_a_from_b(case, &lay, &slot, &edge_key, loads, &mut a, &mut rhs)?);
+    }
+
     // ConstrainUnused: rows with a zero diagonal (e.g. the potential
     // outside conductors) become identity rows.
     let diag = a.diag.clone().expect("diagonal");
@@ -498,14 +563,15 @@ pub fn solve_steady_ext(
         }
     }
 
-    // EnforceDirichletConditions, done at solve time in Elmer.
+    // EnforceDirichletConditions; done above already before DirichletAfromB.
     let list: Vec<(u32, f64)> = fixed
         .iter()
         .enumerate()
         .filter_map(|(r, v)| v.map(|v| (r as u32, v)))
         .collect();
-    let mode = elmer_solver::assembly::dirichlet_mode(sp)?;
-    elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+    if flux_edges.is_none() {
+        elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+    }
 
     let mut x = match (inputs.prev, order) {
         (Some(p), Some(order)) => crate::layout::to_order(p, order),
@@ -515,7 +581,15 @@ pub fn solve_steady_ext(
     // The initial guess is the variable as it stands: Elmer stores the
     // Dirichlet values in `A % Dvalues` only (DefUtils.F90:6878,
     // BoundaryConditionUtils.F90:163), not in the solution vector.
-    solve_linear(sp, &mut a, &mut rhs, &mut x)?;
+    match inputs.system_solve {
+        Some(f) => {
+            if order.is_none() {
+                return Err(MagnetoError::unsupported("a block linear system without Elmer's DOF layout"));
+            }
+            f(&a, &rhs, &mut x)?;
+        }
+        None => solve_linear(sp, &mut a, &mut rhs, &mut x)?,
+    }
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);
     }
@@ -535,56 +609,21 @@ pub fn solve_steady_ext(
         edges: lay.edges,
         norm,
         jfix: fix.map(|f| (f.perm, f.values)),
+        flux_edges,
     })
 }
 
-/// `SolveLinearSystem` (SolveCore.F90:1186) for a real system: the zero
-/// right-hand side shortcut, `Linear System Scaling` around the solve and
-/// the solver the section selects.
+/// `SolveLinearSystem` (SolveCore.F90:1186) for a real system this crate
+/// assembles itself: `elmer-solver`'s solve, so that the zero right-hand side
+/// shortcut, the scaling, the solver choice and the Krylov methods' product
+/// (`CRS_MatrixVectorMultiply`, CRSMatrix.F90:1648, rows unrolled by four)
+/// are Elmer's.
 pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]) -> Result<(), MagnetoError> {
-    let log = NullLogger;
-    let comm = SerialComm;
-    let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();
-    if bnorm <= f64::MIN_POSITIVE && sp.logical("skip zero rhs test") != Some(true) {
-        x.fill(0.0);
-        return Ok(());
-    }
     if sp.logical("linear system complex") == Some(true) {
         return Err(MagnetoError::unsupported("a complex linear system"));
     }
-    let scale = sp.logical("linear system skip scaling") != Some(true) && sp.logical("linear system scaling").unwrap_or(true);
-    let scaling = if scale {
-        let method = if sp.logical("linear system row equilibration") == Some(true) {
-            elmer_sparse::ScalingMethod::RowEquilibration
-        } else {
-            elmer_sparse::ScalingMethod::from_keyword(sp.string("linear system scaling method").unwrap_or("diagonal"))?
-        };
-        let opts = elmer_sparse::ScaleOptions {
-            method,
-            apply: true,
-            rhs_scaling: bnorm != 0.0,
-        };
-        Some(elmer_sparse::scale_system(a, Some(&mut *b), Some(&mut *x), &opts))
-    } else {
-        None
-    };
     let registry = elmer_solver::linsys::elmer_registry();
-    let solved = match registry.select_for(sp, a, &log)? {
-        LinearSolverChoice::Direct(mut d) => d.factor(a).and_then(|_| {
-            let mut y = b.to_vec();
-            d.solve_in_place(&mut y).map(|_| x.copy_from_slice(&y))
-        }),
-        LinearSolverChoice::Iterative { mut solver, precond } => {
-            let m: Box<dyn elmer_core::Preconditioner<f64> + Send> = match precond {
-                Some(f) => f(sp, a)?,
-                None => Box::new(elmer_core::IdentityPrecond),
-            };
-            solver.solve(a, &*m, b, x, &comm).map(|_| ())
-        }
-    };
-    if let Some(rs) = scaling {
-        rs.unscale(a, Some(b), Some(x));
-    }
-    solved?;
-    Ok(())
+    elmer_solver::solve_given_matrix(&registry, &ParamMap::default(), sp, a, b, x, None, &NullLogger, &SerialComm)
+        .map(|_| ())
+        .map_err(MagnetoError::Solver)
 }

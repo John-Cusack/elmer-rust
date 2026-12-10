@@ -117,6 +117,7 @@ fn own_constraints(row: impl Fn(&[u32]) -> (u32, u32, f64), integral: bool) -> R
         },
         rhs: vec![value],
         inv_perm: vec![rep],
+        tvalues: None,
     };
     elmer_solver::SolverCtx::new(&mut sim, 0, &mesh, &log, &SerialComm).set_constraint_matrix(Some(c));
     sim.run(&mesh, &log, &SerialComm)?;

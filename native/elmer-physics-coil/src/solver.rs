@@ -44,10 +44,12 @@ fn coil_closed(p: &ParamMap) -> bool {
 /// no-output `CoilTmp` variable, the exported `CoilPot`, `CoilFix`,
 /// `CoilPotB`, `PotSelect`, `CoilSet(B)` and the `dim`-component nodal
 /// `CoilCurrent`, and `Calculate Loads`. Call it before the variables are
-/// created. `dim` is `CoordinateSystemDimension()`. The elemental
-/// `CoilCurrent e` field is left to the solver to refuse.
+/// created. `dim` is `CoordinateSystemDimension()`. `Calculate Elemental
+/// Fields`, or `Fix Input Current Density` (which can fix only that), adds
+/// the DG `CoilCurrent e` before the nodal one.
 pub fn solver_defaults(p: &mut ParamMap, dim: usize) {
     let nodal = p.logical("calculate nodal fields").unwrap_or(true);
+    let elemental = flag(p, "calculate elemental fields") || flag(p, "fix input current density");
     if p.get("variable").is_none() {
         p.insert("Variable", Value::Str("-nooutput CoilTmp".into()));
     }
@@ -67,6 +69,9 @@ pub fn solver_defaults(p: &mut ParamMap, dim: usize) {
     }
     if flag(p, "save coil index") {
         add_exported(p, "-elem CoilIndex e");
+    }
+    if elemental {
+        add_exported(p, &format!("-dg -dofs {dim} CoilCurrent e"));
     }
     if nodal {
         add_exported(p, &format!("-dofs {dim} CoilCurrent"));
@@ -351,13 +356,7 @@ fn local_flux(
 impl Solver for CoilSolver {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let p = ctx.params();
-        for k in [
-            "single coil cut",
-            "test coil cut",
-            "calculate elemental fields",
-            "fix input current density",
-            "use wall distance",
-        ] {
+        for k in ["single coil cut", "test coil cut", "use wall distance"] {
             if flag(p, k) {
                 return Err(unsupported(k));
             }
@@ -379,9 +378,6 @@ impl Solver for CoilSolver {
             if !closed && flag(c, "coil closed") {
                 return Err(unsupported("Coil Closed in a Component section"));
             }
-        }
-        if p.logical("calculate nodal fields") == Some(false) {
-            return Err(unsupported("Calculate Nodal Fields = False"));
         }
         let cs = ctx
             .simulation_params()
@@ -709,6 +705,9 @@ impl Solver for CoilSolver {
             } else {
                 None
             };
+            let elemental = ctx.variable("coilcurrent e").is_some();
+            // Without `Calculate Nodal Fields` only the elemental field.
+            let nodal_field = ctx.variable("coilcurrent").is_some();
             let mut min_curr = [0.0f64; 3];
             let mut max_curr = [0.0f64; 3];
             // The Fortran repeats the components for each part; the
@@ -720,7 +719,7 @@ impl Solver for CoilSolver {
                     &format!("Computing current component: {}", dimi + 1),
                     6,
                 );
-                if ctx.variable("coilcurrent").is_none() {
+                if !nodal_field && !elemental {
                     return Err(SolverError::fatal(CALLER, "CoilCurrent not associated!"));
                 }
                 ctx.default_initialize()?;
@@ -729,6 +728,38 @@ impl Solver for CoilSolver {
                     let fx = fix.as_ref().map(|f| nodal(f, &perm, &nodes));
                     let ls = local_flux(ctx, &o, e, &element_pot(ctx, e), fx.as_deref(), dimi)?;
                     ctx.default_update(&ls, e)?;
+                    if elemental {
+                        // The element's own L2 projection: `LUdecomp` and
+                        // `LUSolve` of STIFF and FORCE into `CoilCurrent e
+                        // <dimi>` at its DG indexes.
+                        // STIFF(p,q) column-major from the row-major local matrix.
+                        let n = ls.force.len();
+                        let mut a = vec![0.0; n * n];
+                        for p in 0..n {
+                            for q in 0..n {
+                                a[p + q * n] = ls.stiff[p * n + q];
+                            }
+                        }
+                        let mut x = ls.force.clone();
+                        let mut pivot = vec![0; n];
+                        if !lu_decomp(&mut a, n, &mut pivot) {
+                            return Err(SolverError::fatal("LocalFluxMatrix", "LU-decomposition fails"));
+                        }
+                        lu_solve(&a, n, &mut x, &pivot);
+                        let rows = dg_rows(ctx, e)?;
+                        let f = ctx.variable_mut("coilcurrent e").expect("checked");
+                        for (r, v) in rows.iter().zip(&x) {
+                            f.values[dim * r + dimi] = *v;
+                        }
+                    }
+                }
+                // CoilSolver.F90:591-604.
+                if !nodal_field {
+                    let f = ctx.variable("coilcurrent e").expect("checked").values;
+                    let comp = || f.iter().skip(dimi).step_by(dim).copied();
+                    min_curr[dimi] = comp().fold(f64::INFINITY, f64::min);
+                    max_curr[dimi] = comp().fold(f64::NEG_INFINITY, f64::max);
+                    continue;
                 }
                 ctx.set_param("Skip Compute Nonlinear Change", Value::Logical(true));
                 ctx.default_solve()?;
@@ -762,6 +793,10 @@ impl Solver for CoilSolver {
                 ctx.info(CALLER, "No normalization of current requested!", 20);
             }
             ctx.set_param("Calculate Loads", Value::Logical(true));
+        }
+
+        if flag(&p, "fix input current density") {
+            fix_input_current_density(ctx, &elems, &perm, closed)?;
         }
 
         // `CoilSet` (and `CoilSetB`): the fixing sets by Perm entry.
@@ -1048,7 +1083,8 @@ fn scale_potential(
     Ok(())
 }
 
-/// `NormalizeCurrentDensity` for the nodal `CoilCurrent`: in each coil
+/// `NormalizeCurrentDensity` for the nodal `CoilCurrent` and the elemental
+/// `CoilCurrent e`, whichever exist: in each coil
 /// that asks for it, each node's current is scaled to the desired density,
 /// or to the coil's average density when only the current is given.
 fn normalize_current_density(
@@ -1064,13 +1100,16 @@ fn normalize_current_density(
         5,
     );
     let multi = coils.len() > 1;
-    let cperm = {
-        let f = ctx.variable("coilcurrent").ok_or_else(|| {
-            SolverError::fatal(CALLER, "CoilCurrent (nodal and elemental) not associated!")
-        })?;
-        f.perm
+    let n_nodes = ctx.mesh.n_nodes();
+    let elemental = ctx.variable("coilcurrent e").is_some();
+    let cperm = match ctx.variable("coilcurrent") {
+        Some(f) => f
+            .perm
             .ok_or_else(|| SolverError::fatal(CALLER, "CoilCurrent without Perm"))?
-            .to_vec()
+            .to_vec(),
+        // `Calculate Nodal Fields = False`: no nodal field to scale.
+        None if elemental => Vec::new(),
+        None => return Err(SolverError::fatal(CALLER, "CoilCurrent (nodal and elemental) not associated!")),
     };
     for (c, coil) in coils.iter().enumerate() {
         let no = c + 1;
@@ -1078,7 +1117,9 @@ fn normalize_current_density(
             continue;
         }
         let target = if !coil.got_dens && coil.got_curr {
-            let values = ctx.variable("coilcurrent").expect("checked").values.to_vec();
+            // The elemental field when there is one, else the nodal.
+            let name = if elemental { "coilcurrent e" } else { "coilcurrent" };
+            let values = ctx.variable(name).expect("checked").values.to_vec();
             let (mut tot_vol, mut tot_curr) = (0.0, 0.0);
             for &e in elems {
                 let nodes = ctx.mesh.element(e).nodes.to_vec();
@@ -1086,10 +1127,15 @@ fn normalize_current_density(
                     continue;
                 }
                 let n = nodes.len();
+                let rows: Vec<usize> = if elemental {
+                    dg_rows(ctx, e)?
+                } else {
+                    nodes.iter().map(|&k| cperm[k as usize] as usize).collect()
+                };
                 let mut nc = vec![vec![0.0; n]; dim];
                 for d in 0..dim {
-                    for (i, &k) in nodes.iter().enumerate() {
-                        nc[d][i] = values[dim * cperm[k as usize] as usize + d];
+                    for (i, &r) in rows.iter().enumerate() {
+                        nc[d][i] = values[dim * r + d];
                     }
                 }
                 for pt in element_points(ctx, e)? {
@@ -1112,17 +1158,15 @@ fn normalize_current_density(
         } else {
             coil.desired_dens
         };
-        let n_nodes = ctx.mesh.n_nodes();
-        let f = ctx.variable_mut("coilcurrent").expect("checked");
-        for i in 0..n_nodes {
+        for (i, &j) in cperm.iter().enumerate().take(n_nodes) {
             if multi && coil_index[i] != no {
                 continue;
             }
-            let j = cperm[i];
             if j == NO_DOF {
                 continue;
             }
             let j = j as usize;
+            let f = ctx.variable_mut("coilcurrent").expect("checked");
             let local: Vec<f64> = f.values[dim * j..dim * j + dim].to_vec();
             let abs = norm(&local);
             if abs > f64::MIN_POSITIVE {
@@ -1132,8 +1176,218 @@ fn normalize_current_density(
                 }
             }
         }
+        if elemental {
+            // The elemental field, at each element's DG indexes.
+            for &e in elems {
+                let nodes = ctx.mesh.element(e).nodes;
+                if multi && nodes.iter().any(|&k| coil_index[k as usize] != no) {
+                    continue;
+                }
+                let rows = dg_rows(ctx, e)?;
+                let f = ctx.variable_mut("coilcurrent e").expect("checked");
+                for j in rows {
+                    let local: Vec<f64> = f.values[dim * j..dim * j + dim].to_vec();
+                    let abs = norm(&local);
+                    if abs > f64::MIN_POSITIVE {
+                        let scale = target / abs;
+                        for d in 0..dim {
+                            f.values[dim * j + d] = scale * local[d];
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// The rows of element `e`'s nodes in `CoilCurrent e`: `FluxVarE %
+/// Perm(Element % DGIndexes)`.
+fn dg_rows(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Vec<usize>, SolverError> {
+    let missing = || SolverError::fatal(CALLER, "CoilCurrent e without its DG indexes");
+    let dg = ctx.sim.dg_indexes.as_ref().ok_or_else(missing)?;
+    let v = ctx.variable("coilcurrent e").ok_or_else(missing)?;
+    let perm = v.perm.ok_or_else(missing)?;
+    let n = ctx.mesh.element(e).nodes.len();
+    dg.index[e.0 as usize][..n]
+        .iter()
+        .map(|&ix| match perm.get(ix as usize) {
+            Some(&r) if r != NO_DOF => Ok(r as usize),
+            _ => Err(missing()),
+        })
+        .collect()
+}
+
+/// `Fix Input Current Density` (CoilSolver.F90:627-688): the potential
+/// whose Laplacian is the divergence of `CoilCurrent e` (`LocalCorrMatrix`),
+/// zero on the `Coil Start` and `Coil End` boundaries of an open coil or at
+/// the first dof of a closed one, solved from zero; then each element's
+/// L2 projection of its gradient (`LocalCorrCurrent`) is subtracted from
+/// the elemental current.
+fn fix_input_current_density(ctx: &mut SolverCtx<'_>, elems: &[ElemId], perm: &[u32], closed: bool) -> Result<(), SolverError> {
+    ctx.info(CALLER, "Finding fixing potential for elemental current density!", 4);
+    if ctx.variable("coilcurrent e").is_none() {
+        return Err(SolverError::fatal(CALLER, "Fixing can be done only for elemental coil current!"));
+    }
+    if ctx.comm.size() > 1 {
+        return Err(unsupported("Fix Input Current Density in parallel"));
+    }
+    if ctx.mesh.dim() != 3 {
+        // LocalCorrMatrix reads three components per node.
+        return Err(unsupported("Fix Input Current Density outside 3D"));
+    }
+    ctx.default_initialize()?;
+    for &e in elems {
+        let rows = dg_rows(ctx, e)?;
+        let cur = ctx.variable("coilcurrent e").expect("checked");
+        // Lfix(1:3,i) = Values(3*j-2:3*j).
+        let lfix: Vec<[f64; 3]> = rows.iter().map(|&j| [cur.values[3 * j], cur.values[3 * j + 1], cur.values[3 * j + 2]]).collect();
+        let n = rows.len();
+        let mut ls = LocalSystem::zeros(n);
+        for pt in element_points(ctx, e)? {
+            let w = pt.weight;
+            // L = MATMUL(Lfix(1:3,1:n), Basis(1:n)).
+            let mut l = [0.0f64; 3];
+            for (k, lk) in l.iter_mut().enumerate() {
+                for i in 0..n {
+                    *lk += lfix[i][k] * pt.basis[i];
+                }
+            }
+            for p in 0..n {
+                for q in 0..n {
+                    let g = pt.dbasis[q][0] * pt.dbasis[p][0] + pt.dbasis[q][1] * pt.dbasis[p][1] + pt.dbasis[q][2] * pt.dbasis[p][2];
+                    ls.stiff[p * n + q] += w * g;
+                }
+                let d = l[0] * pt.dbasis[p][0] + l[1] * pt.dbasis[p][1] + l[2] * pt.dbasis[p][2];
+                ls.force[p] += d * w;
+            }
+        }
+        ctx.default_update(&ls, e)?;
+    }
+    // "Only Default dirichlet conditions activate the BCs above": the
+    // variable fixed to zero on the coil ends, or `UpdateDirichletDof(A,
+    // 1, 0)` at the first dof of a closed coil.
+    let mut fixed: Vec<(u32, f64)> = Vec::new();
+    if closed {
+        fixed.push((0, 0.0));
+    } else {
+        let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
+        for e in bnd {
+            let Some(bc) = ctx.bc_params(e) else { continue };
+            if !(flag(bc, "coil start") || flag(bc, "coil end")) {
+                continue;
+            }
+            for &k in ctx.mesh.element(e).nodes {
+                if let Some(&j) = perm.get(k as usize).filter(|&&j| j != NO_DOF) {
+                    fixed.push((j, 0.0));
+                }
+            }
+        }
+    }
+    ctx.default_dirichlet_after(&fixed)?;
+    ctx.primary_mut().expect("checked").values.fill(0.0);
+    ctx.default_solve()?;
+    ctx.info(CALLER, "Fixing elemental current density to be divergence free!", 4);
+    let sol: Vec<f64> = ctx.primary().expect("checked").values.to_vec();
+    for &e in elems {
+        let nodes = ctx.mesh.element(e).nodes.to_vec();
+        let pot = nodal(&sol, perm, &nodes);
+        let n = nodes.len();
+        let mut stiff = vec![0.0; n * n];
+        let mut force = vec![[0.0f64; 3]; n];
+        for pt in element_points(ctx, e)? {
+            let w = pt.weight;
+            for p in 0..n {
+                for q in 0..n {
+                    stiff[p + q * n] += w * pt.basis[p] * pt.basis[q];
+                }
+                for (k, f) in force[p].iter_mut().enumerate() {
+                    *f += w * pt.basis[p] * grad_i(&pt.dbasis, k, &pot);
+                }
+            }
+        }
+        let mut pivot = vec![0; n];
+        if !lu_decomp(&mut stiff, n, &mut pivot) {
+            return Err(SolverError::fatal("LocalCorrCurrent", "LU-decomposition fails"));
+        }
+        let rows = dg_rows(ctx, e)?;
+        for k in 0..3 {
+            let mut x: Vec<f64> = force.iter().map(|f| f[k]).collect();
+            lu_solve(&stiff, n, &mut x, &pivot);
+            let cur = ctx.variable_mut("coilcurrent e").expect("checked");
+            for (i, &j) in rows.iter().enumerate() {
+                cur.values[3 * j + k] -= x[i];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `LUDecomp` (LinearAlgebra.F90:191) of the column-major `n x n` matrix:
+/// column pivoting, the diagonal replaced by its reciprocal; false on a
+/// zero pivot (`Erroneous`).
+fn lu_decomp(a: &mut [f64], n: usize, pivot: &mut [usize]) -> bool {
+    let at = |i: usize, j: usize| j * n + i;
+    for i in 0..n {
+        let mut j = i;
+        for k in i + 1..n {
+            if a[at(i, k)].abs() > a[at(i, j)].abs() {
+                j = k;
+            }
+        }
+        if a[at(i, j)].abs() == 0.0 {
+            return false;
+        }
+        pivot[i] = j;
+        if j != i {
+            for k in 0..=i {
+                a.swap(at(k, j), at(k, i));
+            }
+        }
+        for k in i + 1..n {
+            a[at(i, k)] /= a[at(i, i)];
+        }
+        for k in i + 1..n {
+            if j != i {
+                a.swap(at(k, i), at(k, j));
+            }
+            for l in i + 1..n {
+                a[at(k, l)] -= a[at(k, i)] * a[at(i, l)];
+            }
+        }
+    }
+    pivot[n - 1] = n - 1;
+    for i in 0..n {
+        if a[at(i, i)].abs() == 0.0 {
+            return false;
+        }
+        a[at(i, i)] = 1.0 / a[at(i, i)];
+    }
+    true
+}
+
+/// `LUSolve` (LinearAlgebra.F90:132) with the pivots of [`lu_decomp`].
+fn lu_solve(a: &[f64], n: usize, x: &mut [f64], pivot: &[usize]) {
+    let at = |i: usize, j: usize| j * n + i;
+    for i in 0..n {
+        let mut s = x[i];
+        for j in 0..i {
+            s -= a[at(i, j)] * x[j];
+        }
+        x[i] = a[at(i, i)] * s;
+    }
+    for i in (0..n).rev() {
+        let mut s = x[i];
+        for j in i + 1..n {
+            s -= a[at(i, j)] * x[j];
+        }
+        x[i] = s;
+    }
+    for i in (0..n).rev() {
+        if pivot[i] != i {
+            x.swap(i, pivot[i]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1159,6 +1413,17 @@ mod tests {
             ["CoilPot", "CoilFix", "CoilSet", "-dofs 3 CoilCurrent"]
         );
         assert_eq!(p.logical("calculate loads"), Some(true));
+    }
+
+    #[test]
+    fn init_adds_the_elemental_current_before_the_nodal_one() {
+        let mut p = ParamMap::new();
+        p.insert("Fix Input Current Density", Value::Logical(true));
+        solver_defaults(&mut p, 3);
+        let exported: Vec<String> = (1..=3)
+            .filter_map(|k| s(&p, &format!("exported variable {k}")))
+            .collect();
+        assert_eq!(exported, ["CoilPot", "-dg -dofs 3 CoilCurrent e", "-dofs 3 CoilCurrent"]);
     }
 
     #[test]

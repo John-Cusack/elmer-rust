@@ -30,18 +30,22 @@
 //! approximated.
 #![forbid(unsafe_code)]
 
+pub mod avharmonic;
 pub mod bsolver;
 pub mod calcfields;
 pub mod calcfields2d;
 pub mod case;
 pub mod circuits;
+pub mod coordinate_transform;
 pub mod dcrcomplex;
 pub mod direction;
 pub mod emport;
 pub mod emwave;
 pub mod error;
+pub mod fluxbc;
 pub mod fourierloss;
 pub mod harmonic;
+pub mod harmonic_signals;
 pub(crate) mod jfix;
 pub mod helmholtz_bem;
 pub mod poisson_bem;
@@ -60,6 +64,7 @@ pub mod topology;
 pub mod zlapack;
 pub mod vectorhelmholtz;
 pub mod vhnodal;
+pub mod wsolve;
 pub(crate) mod zirka;
 
 pub use calcfields::{calc_fields, CalcFieldsResult, Potential};

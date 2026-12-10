@@ -9,7 +9,8 @@
 //! block's inner solve reads the section of the solver whose matrix it is.
 //! SolveSystem calls BlockSolveExt in place of SolveLinearSystem: no
 //! scaling of the whole system and no `ComputeChange`; the solution is
-//! written back into every block solver's variable.
+//! written back into every block solver's variable. Without `Block
+//! Solvers` the solver's own matrix is split ([`crate::block_own`]).
 //!
 //! Refused: parallel runs, linear constraints and AddMatrices, the residual
 //! mode, constraint modes, `Before/After Linsolve`, eigen and harmonic
@@ -44,11 +45,8 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let ids: Vec<i32> = match p.get("block solvers") {
         Some(Value::Integer(v)) => v.clone(),
         Some(_) => return Err(SolverError::fatal(CALLER, "Block Solvers is not an integer array")),
-        None => {
-            return Err(SolverError::Unsupported(
-                "Linear System Block Mode without Block Solvers (a split of the solver's own matrix)".into(),
-            ))
-        }
+        // BlockSolveInt splitting the solver's own matrix.
+        None => return crate::block_own::solve(ctx),
     };
     for k in [
         "linear system residual mode",
@@ -233,6 +231,8 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
             schur: None,
             sections: Some(&sections),
             complex: None,
+            own: false,
+            prec: None,
         };
         if p.get("block matrix schur variable").is_some() {
             return Err(SolverError::Unsupported(
@@ -400,6 +400,7 @@ fn monolithic_solve(
         prec_values: None,
         limits: None,
         p_degrees: None,
+        vanka: None,
     };
     crate::solver::solve_linear(&sim.backends.linear, &env, &q, a, b, x, bnorm, nullify, log, comm)?;
     Ok(())

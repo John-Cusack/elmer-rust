@@ -28,6 +28,13 @@ struct Registered {
     /// The preconditioner of its last distributed solve (the split inside
     /// matrix's `ILUValues`), for `No Precondition Recompute`.
     kept: elmer_dist::KeptPrecond,
+    /// Rows on mesh nodes shared with another partition (`COUNT( Matrix %
+    /// ParallelInfo % GInterface )` of a nodal matrix); `None` for rows
+    /// given by [`RankContext::register_rows`].
+    interface: Option<usize>,
+    /// `Matrix % ParallelInfo % GInterface` of every row, where known: a
+    /// nodal row's node's, or what [`RankContext::set_ginterface`] gave.
+    ginterface: Option<Vec<bool>>,
 }
 
 /// Transport and ownership of one rank.
@@ -35,6 +42,8 @@ pub struct RankContext {
     pub ex: Box<dyn Exchange>,
     node_gid: Vec<u64>,
     node_owner: Vec<usize>,
+    /// Mesh nodes held by more than one partition (`GInterface`).
+    node_shared: Vec<bool>,
     matrices: RefCell<Vec<Registered>>,
     /// The mesh nodes as dofs, built on first use.
     nodes: RefCell<Option<Rc<DofLayout>>>,
@@ -54,10 +63,11 @@ impl Drop for ContextGuard {
 }
 
 impl RankContext {
-    /// Makes this the thread's context until the guard drops. `node_gid`
-    /// and `node_owner` describe the local mesh nodes.
-    pub fn install(ex: Box<dyn Exchange>, node_gid: Vec<u64>, node_owner: Vec<usize>) -> (Rc<Self>, ContextGuard) {
-        let ctx = Rc::new(RankContext { ex, node_gid, node_owner, matrices: RefCell::new(Vec::new()), nodes: RefCell::new(None) });
+    /// Makes this the thread's context until the guard drops. `node_gid`,
+    /// `node_owner` and `node_shared` (held by more than one partition)
+    /// describe the local mesh nodes.
+    pub fn install(ex: Box<dyn Exchange>, node_gid: Vec<u64>, node_owner: Vec<usize>, node_shared: Vec<bool>) -> (Rc<Self>, ContextGuard) {
+        let ctx = Rc::new(RankContext { ex, node_gid, node_owner, node_shared, matrices: RefCell::new(Vec::new()), nodes: RefCell::new(None) });
         CONTEXT.with(|c| *c.borrow_mut() = Some(Rc::clone(&ctx)));
         (ctx, ContextGuard(()))
     }
@@ -73,6 +83,8 @@ impl RankContext {
     pub fn register(&self, perm: &[u32], dofs: usize, a: &CsrMatrix<f64>) {
         let mut gid = vec![0u64; a.nrows];
         let mut owner = vec![0usize; a.nrows];
+        let mut interface = 0;
+        let mut ginterface = vec![false; a.nrows];
         let d = dofs as u64;
         for (node, &slot) in perm.iter().enumerate().take(self.node_gid.len()) {
             if slot == NO_DOF {
@@ -83,6 +95,11 @@ impl RankContext {
                 if row < a.nrows {
                     gid[row] = d * (self.node_gid[node] - 1) + k as u64;
                     owner[row] = self.node_owner[node];
+                    // MatrixParallelInfoDefault: a nodal row's GInterface
+                    // is its node's (ParallelUtils.F90:561).
+                    let shared = self.node_shared.get(node).copied().unwrap_or(false);
+                    interface += usize::from(shared);
+                    ginterface[row] = shared;
                 }
             }
         }
@@ -97,6 +114,8 @@ impl RankContext {
             dofs,
             dirichlet: Vec::new(),
             kept: None,
+            interface: Some(interface),
+            ginterface: Some(ginterface),
         });
     }
 
@@ -112,7 +131,22 @@ impl RankContext {
         // The dofs the matrix was created with stay.
         let dofs = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(1, |r| r.dofs);
         m.retain(|r| r.row_ptr != a.row_ptr || r.col_idx != a.col_idx);
-        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None });
+        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None, interface: None, ginterface: None });
+    }
+
+    /// Records `GInterface` of every row of a registered matrix (an edge
+    /// element matrix's, from its nodes', edges' and faces' interface flags).
+    pub fn set_ginterface(&self, a: &CsrMatrix<f64>, ginterface: Vec<bool>) {
+        let mut m = self.matrices.borrow_mut();
+        if let Some(r) = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
+            r.ginterface = Some(ginterface);
+        }
+    }
+
+    /// `GInterface` of every row of a registered matrix, when known.
+    pub fn ginterface_of(&self, a: &CsrMatrix<f64>) -> Option<Vec<bool>> {
+        let m = self.matrices.borrow();
+        m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).and_then(|r| r.ginterface.clone())
     }
 
     /// Every holder's value of each shared mesh node summed into each copy,
@@ -187,6 +221,29 @@ impl RankContext {
     pub fn dirichlet_rows(&self, a: &CsrMatrix<f64>) -> Vec<u32> {
         let m = self.matrices.borrow();
         m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map(|r| r.dirichlet.clone()).unwrap_or_default()
+    }
+
+    /// `Matrix % ParallelInfo % NothingShared` (ParallelInitMatrix,
+    /// ParallelUtils.F90:250-252): no rank has a row of `a` on the
+    /// partition interface. A nodal matrix counts its rows on shared mesh
+    /// nodes. The rows of [`register_rows`](Self::register_rows) (DG, p
+    /// elements, constraint rows) all derive their `GInterface` from shared
+    /// nodes, so without any shared mesh node on any rank none of them is
+    /// shared; otherwise they are taken as shared, which keeps the
+    /// distributed solve for them. Collective. `a` not registered here
+    /// counts as unshared on this rank.
+    pub fn nothing_shared(&self, a: &CsrMatrix<f64>) -> bool {
+        let local = {
+            let m = self.matrices.borrow();
+            match m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
+                Some(Registered { interface: Some(k), .. }) => *k,
+                Some(_) => self.node_shared.iter().filter(|&&s| s).count(),
+                None => 0,
+            }
+        };
+        let mut count = [local as f64];
+        self.ex.sum_f64(&mut count);
+        count[0] == 0.0
     }
 
     /// The dof layout of a matrix registered with [`register`](Self::register),
@@ -268,12 +325,12 @@ pub(crate) mod tests {
     #[test]
     fn a_matrix_unknown_on_any_rank_fails_every_rank() {
         // Unknown here: this rank's own error.
-        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1], vec![0]);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1], vec![0], vec![false]);
         assert!(matches!(ctx.layout_of(&matrix()), Err(DistError::Local { rank: 0, .. })));
         drop(_g);
         // Known here but unknown on the other rank: a remote failure, before
         // the collective DofLayout::new that the other rank would never join.
-        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 1.0 }), vec![1], vec![0]);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 1.0 }), vec![1], vec![0], vec![false]);
         ctx.register(&[0], 1, &matrix());
         assert!(matches!(ctx.layout_of(&matrix()), Err(DistError::Remote { rank: 0 })));
     }
@@ -283,7 +340,7 @@ pub(crate) mod tests {
     #[test]
     fn register_other_keeps_a_known_matrix() {
         use elmer_solver::{AssemblyBackend, Perm};
-        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1], vec![0]);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1], vec![0], vec![false]);
         let perm = Perm { perm: vec![0], n_slots: 1 };
         assert!(!ctx.is_registered(&matrix()));
         crate::backend::ParAssembly.register_other(&perm, 1, &matrix());
@@ -291,5 +348,33 @@ pub(crate) mod tests {
         ctx.set_dirichlet_rows(&matrix(), vec![0]);
         crate::backend::ParAssembly.register_other(&perm, 1, &matrix());
         assert_eq!(ctx.dirichlet_rows(&matrix()), vec![0]);
+    }
+
+    /// `NothingShared` (ParallelUtils.F90:250-252): the matrix's rows on
+    /// shared mesh nodes, counted over every rank.
+    #[test]
+    fn nothing_shared_counts_interface_rows_on_every_rank() {
+        let two = || CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 1, 2], col_idx: vec![0, 1], values: vec![1.0, 1.0], diag: None };
+        // No shared node here nor on the other rank.
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1, 2, 3], vec![0; 3], vec![false, false, true]);
+        ctx.register(&[0, 1, NO_DOF], 1, &two());
+        assert!(ctx.nothing_shared(&two()));
+        // The other rank has an interface row.
+        drop(_g);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 1.0 }), vec![1, 2, 3], vec![0; 3], vec![false, false, true]);
+        ctx.register(&[0, 1, NO_DOF], 1, &two());
+        assert!(!ctx.nothing_shared(&two()));
+        // A row on the shared node.
+        drop(_g);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1, 2, 3], vec![0; 3], vec![false, false, true]);
+        ctx.register(&[0, NO_DOF, 1], 1, &two());
+        assert!(!ctx.nothing_shared(&two()));
+        // Rows given directly are shared as soon as a mesh node is.
+        ctx.register_rows(vec![0, 1], vec![0, 0], &two());
+        assert!(!ctx.nothing_shared(&two()));
+        drop(_g);
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1, 2], vec![0; 2], vec![false, false]);
+        ctx.register_rows(vec![0, 1], vec![0, 0], &two());
+        assert!(ctx.nothing_shared(&two()));
     }
 }

@@ -197,11 +197,17 @@ pub(crate) fn postprocess(
             basis, quad, el.etype, &xyz, &pot, &coef, scale, cfg, scratch,
         )?;
         let post = &*scratch;
-        total += post.heat_integral;
+        // `HeatingTot = HeatingTot + Weight * Heat`, and the body averages,
+        // point by point over all elements (StatCurrentSolve.F90:1124-1135).
+        for t in &post.points {
+            total += t[1];
+        }
         if calc_ave {
             if let Some(b) = ctx.body_params(e) {
-                pot_vol[b.body_id - 1] += post.volume;
-                pot_int[b.body_id - 1] += post.potential_integral;
+                for t in &post.points {
+                    pot_vol[b.body_id - 1] += t[0];
+                    pot_int[b.body_id - 1] += t[2];
+                }
             }
         }
         if need_scaling {
