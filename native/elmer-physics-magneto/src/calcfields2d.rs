@@ -448,11 +448,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "average within materials",
         "discontinuous galerkin",
         "impose circuit current",
-        "precomputed electric potential",
     ] {
         if logical(&sp, k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
         }
+    }
+    // A variable name (CalcFields.F90:756), not a logical.
+    if sp.get("precomputed electric potential").is_some() {
+        return Err(unsupported("'Precomputed Electric Potential'"));
     }
     if sp.integer("calculate elemental mode").is_some_and(|m| m != 0) {
         return Err(unsupported("'Calculate Elemental Mode'"));
@@ -769,6 +772,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let eq_n = n;
         let bp = ctx.body_params(e);
+        // `GetComponentParams`: `Components(i)` of the body's `Component`,
+        // which Elmer indexes unchecked.
+        if let Some(c) = bp.as_ref().and_then(|b| b.body.integer("component")) {
+            let nc = ctx.sim.model.components.len();
+            if usize::try_from(c).map_or(true, |c| c == 0 || c > nc) {
+                return Err(SolverError::fatal(CALLER, format!("a body has Component = {c}, but the case has {nc} components")));
+            }
+        }
         let material = bp.as_ref().and_then(|b| b.material).cloned();
         let body_force = bp.as_ref().and_then(|b| b.body_force).cloned();
         omega = angular_frequency(ctx, &psp, e)?.unwrap_or(0.0);
@@ -1096,7 +1107,19 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
             }
             let joule_from_current = np == 0 && !bf_potential_on;
-            // Energy(1:2): 0.5 |eps| E.E and w_dens = 0.5 B.(Nu B).
+            // `HdotB` and `w_dens` (CalcFields.F90:1700-1714, 1757-1768,
+            // 1800-1805): the H-B curve's integral, else 0.5 B.(Nu B); a
+            // harmonic field's is twice the time average.
+            let hb = |x: &[f64; 3]| {
+                let mut t = 0.0;
+                for k in 0..3 {
+                    t += nub(x, k) * x[k];
+                }
+                t
+            };
+            let hdotb = if real { hb(&b[0]) } else { hb(&b[0]) + hb(&b[1]) };
+            let w_dens = hb_w.unwrap_or(0.5 * hdotb);
+            // Energy(1:3): 0.5 |eps| E.E, w_dens and HdotB - w_dens.
             {
                 let pr_ip = dot(basis, &pr_nodes);
                 // SUM(E**2), E(2,3) in column-major order.
@@ -1107,89 +1130,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                 }
                 energy[0] += s * 0.5 * pr_ip.abs() * e2;
-                let w_dens = if let Some(w) = hb_w {
-                    w
-                } else if real {
-                    let mut t = 0.0;
-                    for k in 0..3 {
-                        t += b[0][k] * nub(&b[0], k);
-                    }
-                    0.5 * t
-                } else {
-                    let (mut t1, mut t2) = (0.0, 0.0);
-                    for k in 0..3 {
-                        t1 += nub(&b[0], k) * b[0][k];
-                    }
-                    for k in 0..3 {
-                        t2 += nub(&b[1], k) * b[1][k];
-                    }
-                    0.5 * (t1 + t2)
-                };
                 energy[1] += s * w_dens;
-                // HdotB, and Energy(3) = Energy(3) + (HdotB - w_dens) * s.
-                let hb = |x: &[f64; 3]| {
-                    let mut t = 0.0;
-                    for k in 0..3 {
-                        t += nub(x, k) * x[k];
-                    }
-                    t
-                };
-                let hdotb = if real { hb(&b[0]) } else { hb(&b[0]) + hb(&b[1]) };
                 energy[2] += (hdotb - w_dens) * s;
             }
-            // NF_ip (CalcFields.F90:1810-1818): the virtual work of the field,
-            // -(Nu B)_l (grad N_k . B) + (H.B - w) d N_k / d x_l.
-            let mut nf_ip = vec![[0.0f64; 3]; if nf.any() { n } else { 0 }];
-            if nf.any() {
-                let b0 = &b[0];
-                // HdotB and w_dens; a harmonic field adds its imaginary part
-                // (w_dens "twice the time average", CalcFields.F90:1766).
-                let mut hdotb = 0.0;
-                for k in 0..3 {
-                    hdotb += nub(b0, k) * b0[k];
-                }
-                let w_dens = if real {
-                    let mut wt = 0.0;
-                    for k in 0..3 {
-                        wt += b0[k] * nub(b0, k);
-                    }
-                    0.5 * wt
-                } else {
-                    let mut h1 = 0.0;
-                    for k in 0..3 {
-                        h1 += nub(&b[1], k) * b[1][k];
-                    }
-                    hdotb += h1;
-                    let (mut t1, mut t2) = (0.0, 0.0);
-                    for k in 0..3 {
-                        t1 += nub(b0, k) * b0[k];
-                    }
-                    for k in 0..3 {
-                        t2 += nub(&b[1], k) * b[1][k];
-                    }
-                    0.5 * (t1 + t2)
-                };
-                // `w_dens = IntegrateCurve(...)` of an H-B curve
-                // (CalcFields.F90:1711, used at :1813).
-                let w_dens = hb_w.unwrap_or(w_dens);
-                for (k, nfk) in nf_ip.iter_mut().enumerate() {
-                    let d = ip.db[k];
-                    for l in 0..3 {
-                        let val = d[0] * b0[0] + d[1] * b0[1] + d[2] * b0[2];
-                        nfk[l] = nfk[l] - nub(b0, l) * val + (hdotb - w_dens) * d[l];
-                    }
-                }
-                if !real {
-                    let b1 = &b[1];
-                    for (k, nfk) in nf_ip.iter_mut().enumerate() {
-                        let d = ip.db[k];
-                        let val = d[0] * b1[0] + d[1] * b1[1] + d[2] * b1[2];
-                        for (l, f) in nfk.iter_mut().enumerate() {
-                            *f -= nub(b1, l) * val;
-                        }
-                    }
-                }
-            }
+            let nf_ip = if nf.any() { nodal_force_ip(&b[..vdofs], &nu_t, hdotb - w_dens, &ip.db[..n]) } else { Vec::new() };
             for p in 0..eq_n {
                 for q in 0..eq_n {
                     mass[q * eq_n + p] += s * basis[p] * basis[q];
@@ -1330,7 +1274,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 // The flux linkage of the element's component
                 // (CalcFields.F90:2180-2220).
                 if flux_linkage {
-                    if let Some(cid) = bp.as_ref().and_then(|b| b.body.integer("component")).filter(|&c| c >= 1) {
+                    if let Some(cid) = bp.as_ref().and_then(|b| b.body.integer("component")) {
                         let fl = &mut comp_flux[cid as usize];
                         let im = num_complex::Complex64::new(0.0, 1.0);
                         let curdens: [num_complex::Complex64; 3] = std::array::from_fn(|l| jat[0][l] + im * jat[1][l]);
@@ -1593,6 +1537,33 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         ctx.sim.vars.by_id_mut(hr).conv.norm = save_norm;
     }
     Ok(())
+}
+
+/// `NF_ip` (CalcFields.F90:1807-1826): the virtual work of the field,
+/// `-(Nu B)_l (grad N_k . B) + (HdotB - w_dens) dN_k/dx_l`; a harmonic
+/// field (two `B`) subtracts its imaginary part's first term as well.
+/// `coenergy` is `HdotB - w_dens`, `db` the nodal `dBasisdx`.
+fn nodal_force_ip(b: &[[f64; 3]], nu: &[[f64; 3]; 3], coenergy: f64, db: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let mut out = vec![[0.0f64; 3]; db.len()];
+    for (m, bm) in b.iter().enumerate() {
+        let h: [f64; 3] = std::array::from_fn(|l| {
+            let mut v = 0.0;
+            for (c, bc) in bm.iter().enumerate() {
+                v += nu[l][c] * bc;
+            }
+            v
+        });
+        for (f, d) in out.iter_mut().zip(db) {
+            let val = d[0] * bm[0] + d[1] * bm[1] + d[2] * bm[2];
+            for l in 0..3 {
+                f[l] -= h[l] * val;
+                if m == 0 {
+                    f[l] += coenergy * d[l];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// CalcFields.F90:2657-2690 (no air gap, a nodal `Nodal Force`): the
