@@ -280,6 +280,15 @@ impl MagnetoDynamics2DSteady {
                 }
             }
         }
+        // ParallelReduction of each sum (MagnetoDynamics2D.F90:718-719, 739,
+        // 776).
+        if ctx.comm.size() > 1 {
+            let mut t = [torq, torq_area];
+            ctx.comm.sum_f64(&mut t);
+            [torq, torq_area] = t;
+            ctx.comm.sum_f64(&mut a);
+            ctx.comm.sum_f64(&mut u);
+        }
         if calc_pot {
             for i in 0..nbf {
                 if a[i] > 0.0 {
