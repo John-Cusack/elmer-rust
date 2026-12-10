@@ -962,15 +962,10 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::case::legacy_solvers(&mut model, coords);
     elmer_run::case::radiation_factor_mesh(&mut model, &loaded.mesh_dir);
     elmer_run::install_fe(coords.dim)?;
-    // VectorHelmholtzSolver_Init0 gives the section its edge `Element`.
-    elmer_run::case::vectorhelmholtz_init_sections(&mut model);
-    // WhitneyAVSolver_Init0 (its `Element` too) and
-    // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
-    elmer_run::case::whitney_init_sections(&mut model);
-    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init: a circuit
-    // solver with a declared host runs from the host's slots.
-    elmer_run::case::circuits_init_sections(&mut model, log)?;
-    elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
+    // The electromagnetic solvers' _Init0 / _Init, as the serial run: the
+    // edge solvers' `Element`, the circuit solvers' host slots,
+    // MagnetoDynamics2D's `Apply Mortar BCs`.
+    elmer_run::case::magneto_init_sections(&mut model, coords.dim, log)?;
     let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
     let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
     let comm: &dyn Communicator = &*ctx.ex;

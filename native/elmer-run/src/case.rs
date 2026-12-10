@@ -1684,6 +1684,52 @@ pub fn whitney_init_sections(model: &mut Model) {
     }
 }
 
+/// The `_Init0` / `_Init` routines of the electromagnetic solvers on the
+/// model's solver sections, which LoadModel's AddEquationBasics and
+/// AddEquationSolution call in serial and partitioned runs alike.
+pub fn magneto_init_sections(model: &mut Model, dim: usize, log: &dyn Logger) -> Result<(), SolverError> {
+    whitney_init_sections(model);
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
+        elmer_physics_magneto::mgdyn2d_steady::init_section(p);
+    }
+    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
+    circuits_init_sections(model, log)?;
+    // DirectionSolver_Init0: the elemental `<var> Direction`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
+        elmer_physics_magneto::direction::init_section(p);
+    }
+    // Wsolve_Init0: the DG `W Potential` and `W Vector E`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::wsolve::is_section(p)) {
+        elmer_physics_magneto::wsolve::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
+        elmer_physics_magneto::bsolver::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::fourierloss::is_section(p)) {
+        elmer_physics_magneto::fourierloss::init_section(p, &model.materials);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::statmag::is_section(p)) {
+        elmer_physics_magneto::statmag::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emport::is_section(p)) {
+        elmer_physics_magneto::emport::init_section(p, &mut model.boundary_conditions);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emwave::is_section(p)) {
+        elmer_physics_magneto::emwave::init_section(p);
+    }
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::emwave::is_calc_section(&model.solvers[i]) {
+            elmer_physics_magneto::emwave::calc_init_section(&mut model.solvers, i);
+        }
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vhnodal::is_section(p)) {
+        elmer_physics_magneto::vhnodal::init_section(p);
+    }
+    vectorhelmholtz_init_sections(model);
+    calcfields_init_sections(model, dim);
+    Ok(())
+}
+
 /// `CircuitsAndDynamics_init`, `CircuitsAndDynamicsHarmonic_init` and
 /// `CircuitsOutput_init`, which bind a circuit solver to the slots of its
 /// declared host; the serial and the partitioned run both apply it.
@@ -1819,45 +1865,7 @@ fn run_case_meshes(
         elmer_physics_advdiff::model_pde_cutfem::init_section(p);
     }
     isosurface_init_sections(&mut model);
-    whitney_init_sections(&mut model);
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
-        elmer_physics_magneto::mgdyn2d_steady::init_section(p);
-    }
-    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
-    circuits_init_sections(&mut model, log)?;
-    // DirectionSolver_Init0: the elemental `<var> Direction`.
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
-        elmer_physics_magneto::direction::init_section(p);
-    }
-    // Wsolve_Init0: the DG `W Potential` and `W Vector E`.
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::wsolve::is_section(p)) {
-        elmer_physics_magneto::wsolve::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
-        elmer_physics_magneto::bsolver::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::fourierloss::is_section(p)) {
-        elmer_physics_magneto::fourierloss::init_section(p, &model.materials);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::statmag::is_section(p)) {
-        elmer_physics_magneto::statmag::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emport::is_section(p)) {
-        elmer_physics_magneto::emport::init_section(p, &mut model.boundary_conditions);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emwave::is_section(p)) {
-        elmer_physics_magneto::emwave::init_section(p);
-    }
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::emwave::is_calc_section(&model.solvers[i]) {
-            elmer_physics_magneto::emwave::calc_init_section(&mut model.solvers, i);
-        }
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vhnodal::is_section(p)) {
-        elmer_physics_magneto::vhnodal::init_section(p);
-    }
-    vectorhelmholtz_init_sections(&mut model);
-    calcfields_init_sections(&mut model, coords.dim);
+    magneto_init_sections(&mut model, coords.dim, log)?;
     // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
     crate::scanned_field::init_sections(&mut model.solvers)?;
     let mut sim = Simulation::new(model);
