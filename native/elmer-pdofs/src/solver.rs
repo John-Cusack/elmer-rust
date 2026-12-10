@@ -202,6 +202,13 @@ impl SolverDofs for PSetup {
             .map_err(|err| err.to_string())
     }
 
+    fn element_rule_rel(&self, e: ElemId, rel: i32) -> Result<Vec<QuadPoint>, String> {
+        self.layout()
+            .gauss_rule_rel(e.0 as usize, rel)
+            .map(|r| r.points())
+            .map_err(|err| err.to_string())
+    }
+
     fn element_nodes(&self, e: ElemId) -> Vec<u32> {
         PSetup::element_nodes(self, e).to_vec()
     }

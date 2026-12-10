@@ -211,6 +211,13 @@ impl Frontend for SifFrontend {
             }
             reloads.push(to_model(block)?);
         }
+        // The parameters have to be set before the first reading of the model
+        // (ElmerSolver.F90:360-382), so a section that `run_control` did not
+        // reach, behind another section or in an included file, is refused
+        // instead of running the case once without its loop.
+        if control.is_none() && first.control.is_some() {
+            return Err("a Run Control section that is not the first section of the case file itself".into());
+        }
         if let Some(rc) = control.as_mut() {
             if !reloads.is_empty() {
                 return Err("Run Control with more than one RUN block".into());
