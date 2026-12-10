@@ -43,9 +43,28 @@ pub struct DistSolveOptions {
     /// The matrix's `A % ndeg`, which the split inside matrix inherits
     /// ([`DistCsr::with_ndeg`]); 0 keeps the default product.
     pub ndeg: usize,
+    /// `Edge Basis = True`: ILU(n) is taken of
+    /// [`elmer_sparse::null_edges_matrix`] (IterSolve.F90:1216-1268), with
+    /// this rank's number of extra rows (`SourceMatrix % ExtraDOFs`, the
+    /// last local rows).
+    pub null_edges: Option<usize>,
 }
 
 impl DistSolveOptions {
+    /// The matrix ILU(n) factors: `inside`, or with `Edge Basis` its
+    /// `PrecMat`, whose extra rows are the owned ones among the last local
+    /// rows (`InsideMatrix % ExtraDOFs`, SParIterSolver.F90:2566-2575).
+    pub fn ilu_matrix<'a>(&self, layout: &DofLayout, inside: &'a CsrMatrix<f64>) -> std::borrow::Cow<'a, CsrMatrix<f64>> {
+        match self.null_edges {
+            None => std::borrow::Cow::Borrowed(inside),
+            Some(extra) => {
+                let first = layout.n_local().saturating_sub(extra);
+                let owned = layout.owned().iter().filter(|&&i| i as usize >= first).count();
+                std::borrow::Cow::Owned(elmer_sparse::null_edges_matrix(inside, owned))
+            }
+        }
+    }
+
     pub fn new(huti: HutiConfig) -> Self {
         DistSolveOptions {
             huti,
@@ -53,6 +72,7 @@ impl DistSolveOptions {
             scaling: true,
             row_equilibration: false,
             ndeg: 0,
+            null_edges: None,
         }
     }
 
@@ -119,6 +139,7 @@ impl DistSolveOptions {
             scaling,
             row_equilibration,
             ndeg: 0,
+            null_edges: (p.logical("Edge Basis") == Some(true)).then_some(0),
         })
     }
 }
@@ -217,7 +238,7 @@ pub fn dist_solve_kept(
             DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
             DistPrecond::Ilu(k) => Box::new(agree(
                 comm,
-                Ilu::ilu_n(m.inside(), *k).map_err(|e| e.to_string()),
+                Ilu::ilu_n(&opts.ilu_matrix(layout, m.inside()), *k).map_err(|e| e.to_string()),
             )?),
             DistPrecond::Ilut(tol) => Box::new(agree(
                 comm,
