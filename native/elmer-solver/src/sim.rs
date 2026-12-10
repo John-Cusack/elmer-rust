@@ -207,6 +207,12 @@ pub struct SolverSlot {
     /// assemblies: the last `DefaultFinishBulkAssembly` snapshot (`Constant
     /// Bulk System` and friends reuse it).
     pub(crate) saved_bulk: Option<(Vec<f64>, Vec<f64>)>,
+    /// `Nonlinear Timestepping`: `A % BulkValues`, `A % BulkRHS` of
+    /// DefaultFinishAssembly's `CopyBulkMatrix` (the assembled system before
+    /// the time terms and the Dirichlet conditions), and `A % BulkResidual`
+    /// that InitializeTimestep makes of them and the last solution.
+    pub(crate) nlts_bulk: Option<(Vec<f64>, Vec<f64>)>,
+    pub(crate) bulk_residual: Option<Vec<f64>>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -289,6 +295,8 @@ impl SolverSlot {
             instance: None,
             asm: Default::default(),
             saved_bulk: None,
+            nlts_bulk: None,
+            bulk_residual: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
@@ -499,6 +507,8 @@ pub struct Simulation {
     /// here the coordinates they were last computed at
     /// ([`Simulation::displace_stab`], [`Simulation::stab_coords`]).
     stab_frozen: std::collections::HashMap<u32, Vec<[f64; 3]>>,
+    /// `StoreCyclicSolution`'s saved `Sols`, by solver id.
+    pub(crate) cyclic: std::collections::HashMap<usize, crate::cyclic::CyclicSol>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
     pub(crate) p_ndeg_parts: Option<(usize, usize)>,
@@ -516,6 +526,10 @@ pub struct Simulation {
     /// the restart (InitCond, Restart, then the boundary values), so a
     /// restarted field takes its boundary condition values at the boundary.
     pub restart_follows: bool,
+    /// The `Run Control` loop (ElmerSolver.F90:640-735) compares to the
+    /// reference norms once, after its last run: [`run`](Self::run) then
+    /// leaves `CompareToReferenceSolution` to the caller.
+    pub defer_reference: bool,
     /// The circuit models of the circuit solvers (`CurrentModel %
     /// CircuitModels`, [`crate::circuits`]).
     pub circuits: crate::circuits::Circuits,
@@ -670,6 +684,7 @@ impl Simulation {
             dg_indexes: None,
             p_coords: None,
             stab_frozen: Default::default(),
+            cyclic: Default::default(),
             prev_sizes: vec![0.0; 5],
             pred_corr: (0.0, 0.0, 1.0),
             live: None,
@@ -693,6 +708,7 @@ impl Simulation {
             adaptive: Default::default(),
             meshes: Default::default(),
             restart_follows: false,
+            defer_reference: false,
             circuits: Default::default(),
             zirka: Default::default(),
             saved_timesteps: 1,
@@ -1098,7 +1114,11 @@ impl Simulation {
                 && slot.params.get("procedure").is_none()
                 && slot.params.logical("assembly solver") != Some(true));
         if let Some(vs) = slot.params.string("variable").filter(|_| !coupled).map(str::to_string) {
-            let spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            let mut spec = parse_variable_spec(&vs, slot.params.integer("variable dofs"))?;
+            // `Variable Global = True` is `-global` (MainUtils.F90:1527).
+            if slot.params.logical("variable global") == Some(true) {
+                spec.kind = FieldKind::Global;
+            }
             self.publish_live();
             self.add_solver_variable(&mut slot, &spec, mesh, apply_ics)?;
             if let Some(id) = slot.variable {
@@ -1430,6 +1450,8 @@ impl Simulation {
         if self.model.simulation.logical("initialize dirichlet conditions") == Some(false) {
             return Ok(());
         }
+        // User functions see every variable the solvers created.
+        self.publish_live();
         let transient = self.is_transient();
         let names = self.vars.names_in_order();
         let nb = mesh.n_bulk() as u32;
@@ -1693,6 +1715,11 @@ impl Simulation {
             (None, None) => node_order_perm(mesh, layout_active),
         };
         let mut perm = perm;
+        // MainUtils.F90:1344-1353: nonlinear timestepping needs the global
+        // matrices for time integration.
+        if slot.params.logical("nonlinear timestepping") == Some(true) {
+            slot.params.insert("Use Global Mass Matrix", Value::Logical(true));
+        }
         if conforming {
             // MainUtils: conforming BCs enforce `Use Global Mass Matrix`.
             slot.params.insert("Use Global Mass Matrix", Value::Logical(true));
@@ -1806,7 +1833,11 @@ impl Simulation {
             let params = self.slots[ix].params.clone();
             let mut specs = Vec::new();
             if let (Some(vs), Some(_)) = (params.string("variable"), self.slots[ix].variable) {
-                specs.push(parse_variable_spec(vs, params.integer("variable dofs"))?);
+                let mut spec = parse_variable_spec(vs, params.integer("variable dofs"))?;
+                if params.logical("variable global") == Some(true) {
+                    spec.kind = FieldKind::Global;
+                }
+                specs.push(spec);
             }
             for l in 1.. {
                 let key = format!("exported variable {l}");
@@ -1955,20 +1986,21 @@ impl Simulation {
     /// `InitializeTimestep` history commit for a first-order solver
     /// (SolverBasics.F90:2758-2770, 2786-2797): shift
     /// `PrevValues(:,Order..2)` down by one, then `PrevValues(:,1) = Values`,
-    /// with `Order = min(DoneTime, Solver % Order)`.
-    pub fn initialize_timestep(&mut self, ix: usize) -> Result<(), SolverError> {
+    /// with `Order = min(DoneTime, Solver % Order)`. `true` when the
+    /// history was committed, `false` at the routine's early returns.
+    pub fn initialize_timestep(&mut self, ix: usize) -> Result<bool, SolverError> {
         let slot = &mut self.slots[ix];
         slot.done_time += 1;
-        let Some(id) = slot.variable else { return Ok(()) };
+        let Some(id) = slot.variable else { return Ok(false) };
         if slot.time_order == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if slot
             .params
             .string("timestepping method")
             .is_some_and(|m| normalize_key(m) == "none")
         {
-            return Ok(());
+            return Ok(false);
         }
         if self.model.simulation.logical("timestep extrapolation") == Some(true) {
             return Err(SolverError::Unsupported("Timestep Extrapolation".into()));
@@ -1977,7 +2009,7 @@ impl Simulation {
         let second = slot.time_order == 2;
         let v = self.vars.by_id_mut(id);
         if v.prev_values.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if second {
             // SolverBasics.F90:2788-2792: x, v, a of the step from the values
@@ -1989,14 +2021,33 @@ impl Simulation {
             hi[1].copy_from_slice(&lo[1]);
             let (lo, hi) = pv.split_at_mut(6);
             hi[0].copy_from_slice(&lo[5]);
-            return Ok(());
+            return Ok(true);
         }
         for i in (1..order).rev() {
             let (lo, hi) = v.prev_values.split_at_mut(i);
             hi[0].copy_from_slice(&lo[i - 1]);
         }
         v.prev_values[0].copy_from_slice(&v.values);
-        Ok(())
+        // SolverBasics.F90:2796-2813: `Nonlinear Timestepping` keeps the
+        // previous step's residual `BulkValues x - BulkRHS`.
+        let slot = &self.slots[ix];
+        if slot.params.logical("nonlinear timestepping") == Some(true) && slot.done_time > 1 {
+            let (Some((bulk, brhs)), Some(sys)) = (slot.nlts_bulk.as_ref(), slot.system.as_ref()) else {
+                return Err(SolverError::fatal("InitializeTimestep", "BulkValues should be associated!"));
+            };
+            let x = &self.vars.by_id(id).values;
+            let a = &sys.matrix;
+            let mut r = vec![0.0; a.nrows];
+            for (i, ri) in r.iter_mut().enumerate() {
+                let mut s = 0.0;
+                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    s += bulk[k] * x[a.col_idx[k] as usize];
+                }
+                *ri = s - brhs[i];
+            }
+            self.slots[ix].bulk_residual = Some(r);
+        }
+        Ok(true)
     }
 
     /// `Update2ndOrder` (SolveCore.F90:3317) after a solve of a second-order
@@ -2165,7 +2216,7 @@ impl Simulation {
         let r = self
             .refresh_mesh_copies(mr.get(), mesh, log)
             .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
-            .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log));
+            .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log, comm));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
         }
@@ -2414,6 +2465,22 @@ impl Simulation {
         Ok(())
     }
 
+    /// `Variable % Solver` of an exported variable: the id of the first
+    /// solver (in section order, the one whose `VariableAdd` created it)
+    /// with an `Exported Variable n` of that name; `None` when none exports it.
+    pub fn exporting_solver(&self, name: &str) -> Option<usize> {
+        let want = normalize_key(name);
+        self.slots.iter().find_map(|slot| {
+            (1..)
+                .map_while(|l| slot.params.string(&format!("exported variable {l}")).map(|t| (l, t)))
+                .any(|(l, t)| {
+                    parse_variable_spec(t, slot.params.integer(&format!("exported variable {l} dofs")))
+                        .is_ok_and(|spec| normalize_key(&spec.name) == want)
+                })
+                .then_some(slot.id)
+        })
+    }
+
     /// `DefaultSlaveSolvers(Solver, name)` (DefUtils.F90:3750): every solver
     /// listed in slot `master`'s `key` (`Slave Solvers`, `Nonlinear Pre
     /// Solvers`, `Nonlinear Post Solvers`) is activated with the current
@@ -2427,15 +2494,38 @@ impl Simulation {
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
+        self.run_slave_solvers_at(master, name, None, mesh, log, comm).map(|_| ())
+    }
+
+    /// `DefaultSlaveSolvers(Solver, name, SlaveInd, SlaveCnt)`
+    /// (DefUtils.F90:3750): with `slave_ind = Some(j)` (1-based) only the
+    /// `j`th solver of the list is activated. Returns `SlaveCnt`, the length
+    /// of the list (0 without the keyword).
+    pub(crate) fn run_slave_solvers_at(
+        &mut self,
+        master: usize,
+        name: &str,
+        slave_ind: Option<usize>,
+        mesh: &dyn MeshView,
+        log: &dyn Logger,
+        comm: &dyn Communicator,
+    ) -> Result<usize, SolverError> {
         let ids = match self.slots[master].params.get(&normalize_key(name)) {
             Some(Value::Integer(v)) => v.clone(),
-            _ => return Ok(()),
+            _ => return Ok(0),
         };
-        log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name}"), 6);
+        match slave_ind {
+            Some(j) => log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name} : {j}"), 6),
+            None => log.info("DefaultSlaveSolvers", &format!("Executing slave solvers: {name}"), 6),
+        }
         let dt = self.vars.scalar("timestep size").unwrap_or(0.0);
         let transient = self.is_transient();
         let iter = self.vars.scalar("nonlin iter");
-        for k in ids {
+        let count = ids.len();
+        for (j, k) in ids.into_iter().enumerate() {
+            if slave_ind.is_some_and(|s| s != j + 1) {
+                continue;
+            }
             let ix = usize::try_from(k)
                 .ok()
                 .and_then(|k| self.slot_ix(k))
@@ -2455,7 +2545,7 @@ impl Simulation {
         if let Some(it) = iter {
             self.vars.set_scalar("nonlin iter", it.round());
         }
-        Ok(())
+        Ok(count)
     }
 
     /// `SolveEquations` (MainUtils.F90:2987) without Runge-Kutta or
@@ -2501,8 +2591,10 @@ impl Simulation {
             cmin = self.model.simulation.integer("steady state min iterations").unwrap_or(0);
             cmax = self.model.simulation.integer("steady state max iterations").unwrap_or(1).max(1);
             for ix in 0..self.slots.len() {
-                if self.slots[ix].has_procedure() {
-                    self.initialize_timestep(ix)?;
+                // SolverBasics.F90:2846-2851: `Store Cyclic System` after
+                // the history commit.
+                if self.slots[ix].has_procedure() && self.initialize_timestep(ix)? {
+                    self.store_cyclic(ix, log, comm)?;
                 }
             }
         }
@@ -2553,7 +2645,9 @@ impl Simulation {
                 let pc = s.exec_when == ExecWhen::PredCorr;
                 if s.has_procedure() && (s.exec_when == ExecWhen::AfterTimestep || pc) && !skip_first(s) {
                     if pc {
-                        self.initialize_timestep(ix)?;
+                        if self.initialize_timestep(ix)? {
+                            self.store_cyclic(ix, log, comm)?;
+                        }
                         self.slots[ix].params.insert("Predictor Phase", Value::Logical(false));
                     }
                     self.solver_activate(ix, dt, transient, mesh, log, comm)?;
@@ -2780,11 +2874,21 @@ impl Simulation {
         let transient = self.is_transient();
         let scanning = self.is_scanning();
         let timed = transient || scanning;
-        if simp.get("parallel timestepping").is_some_and(|v| *v != Value::Logical(false)) {
-            return Err(SolverError::Unsupported("Simulation keyword parallel timestepping".into()));
+        // ElmerSolver.F90:2782-2793: `Parallel Timestepping` over the ranks
+        // of a `Single Mesh` job (its `ParEnv`); a partitioned mesh cannot
+        // have it.
+        let job = comm.single_mesh_job();
+        let ptime_asked = simp.logical("parallel timestepping") == Some(true);
+        if ptime_asked && job.is_none() && comm.size() > 1 {
+            return Err(SolverError::fatal("ExecSimulation", "Parallel time and slices only available with \"Single Mesh\""));
         }
+        let ptime = ptime_asked && job.is_some_and(|j| j.size() > 1);
+        let (n_times, i_time) = match job {
+            Some(j) if ptime => (j.size() as i32, j.rank() as i32),
+            _ => (1, 0),
+        };
         let periodic = is_periodic(&simp);
-        let n_periodic = simp.integer("periodic timesteps").unwrap_or(0);
+        let mut n_periodic = simp.integer("periodic timesteps").unwrap_or(0);
         let real_array = |k: &str| match simp.get(k) {
             Some(Value::Real { data, .. }) => Some(data.clone()),
             _ => None,
@@ -2872,6 +2976,34 @@ impl Simulation {
             crate::mesh_pieces::calculate_mesh_pieces(mesh, desired, comm.size() > 1, &mut self.vars, log)?;
         }
 
+        // ElmerSolver.F90:2824-2860: one time sector of the period per rank,
+        // the intervals and `Periodic Timesteps` shared out among them.
+        let intervals: Vec<i32> = if ptime {
+            self.model.simulation.insert("Number Of Times", Value::Integer(vec![n_times]));
+            self.model.simulation.insert("Number Of Slices", Value::Integer(vec![1]));
+            log.info("ExecSimulation", "Setting one time sector for each partition!", 4);
+            if intervals.iter().any(|n| n % n_times != 0) {
+                return Err(SolverError::fatal(
+                    "ExecSimulation",
+                    format!("\"Timestep Intervals\" should be divisible by nTimes: {n_times}"),
+                ));
+            }
+            log.info("ExecSimulation", "Divided timestep intervals equally for each partition!", 4);
+            if n_periodic <= 0 {
+                return Err(SolverError::fatal("ExecSimulation", "Parallel timestepping requires \"Periodic Timesteps\""));
+            }
+            if n_periodic % n_times != 0 {
+                return Err(SolverError::fatal(
+                    "ExecSimulation",
+                    "For parallel timestepping \"Periodic Timesteps\" must be divisible by #np",
+                ));
+            }
+            n_periodic /= n_times;
+            intervals.iter().map(|n| n / n_times).collect()
+        } else {
+            intervals
+        };
+
         let mut report = RunReport::default();
         let mut cum = 0;
         let mut dt = 1.0;
@@ -2917,9 +3049,22 @@ impl Simulation {
                     t += dt;
                 }
                 self.vars.set_scalar("time", t);
-                // ElmerSolver.F90:3045-3062.
+                // ElmerSolver.F90:3045-3062: a time-parallel rank starts at
+                // its own sector and jumps over the others' at each new
+                // period.
                 if n_periodic > 0 {
-                    time_period = n_periodic as f64 * dt;
+                    if ptime {
+                        time_period = (n_times * n_periodic) as f64 * dt;
+                        if cum == 1 {
+                            t += (i_time * n_periodic) as f64 * dt;
+                        } else if cum % n_periodic == 1 {
+                            log.info("ExecSimulation", "Making jump in time-parallel scheme!", 4);
+                            t += (n_periodic * (n_times - 1)) as f64 * dt;
+                        }
+                        self.vars.set_scalar("time", t);
+                    } else {
+                        time_period = n_periodic as f64 * dt;
+                    }
                 }
                 if periodic {
                     self.vars.set_scalar("periodic cycle", t / time_period);
@@ -3078,7 +3223,9 @@ impl Simulation {
         if !last_saved {
             self.save_step(dt, transient, mesh, log, comm)?;
         }
-        crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        if !self.defer_reference {
+            crate::reference::compare_to_reference(self, mesh, log, comm)?;
+        }
         Ok(report)
     }
 

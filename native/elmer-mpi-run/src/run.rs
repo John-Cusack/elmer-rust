@@ -75,7 +75,7 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         return Err(unsupported("-distribute keywords in parallel (the entity weights' reduction)"));
     }
     // `Post File` is a ResultOutputSolver section by now (`prepare_vtu_output`).
-    for key in ["post file", "coordinate transformation", "extruded mesh levels"] {
+    for key in ["post file", "coordinate transformation"] {
         if sim.get(key).is_some() {
             return Err(unsupported(format!("Simulation {key} in parallel")));
         }
@@ -155,6 +155,28 @@ fn agree<T>(comm: &dyn Communicator, local: Result<T, SolverError>) -> Result<T,
         Ok(_) if flag[0] != 0.0 => Err(SolverError::fatal("LoadMesh", "another rank could not load its partition")),
         Ok(v) => Ok(v),
     }
+}
+
+/// `Partition Mesh` (ModelDescription.F90:2985-3005): the serial mesh
+/// partitioned by `PartitionMeshSerial` with the Simulation section's
+/// keywords, and this rank's piece as `ReDistributeMesh` makes it
+/// ([`ParMesh::redistributed`]). Rank 0 loads and partitions the mesh there
+/// and sends the pieces; here every rank does the same deterministic work
+/// and keeps its own.
+fn partition_mesh(model: &Model, mesh_dir: &Path, rank: usize, np: usize, scale: f64, log: &dyn Logger) -> Result<ParMesh, SolverError> {
+    if np == 1 {
+        return Err(unsupported("Partition Mesh in a run of one rank"));
+    }
+    let serial = load_mesh(mesh_dir, 0, 1, scale)?;
+    // ListGetCReal of a constant; an expression would need the simulation.
+    let creal = |p: &ParamMap, k: &str| match p.get(k) {
+        None => Ok(None),
+        Some(_) => p.real(k).map(Some).ok_or_else(|| unsupported(format!("PartitionMeshSerial: {k} that is not a constant"))),
+    };
+    let env = elmer_run::mesh_partition::SerialEnv { mesh: &serial, model, log, pes: np as i32, creal: &creal };
+    let dg = model.solvers.iter().any(|s| s.logical("discontinuous galerkin") == Some(true));
+    let part = elmer_run::mesh_partition::partition_mesh_serial(&env, &model.simulation, dg)?;
+    serial.redistributed(&part, rank, np).map_err(|e| SolverError::fatal("RedistributeMesh", e))
 }
 
 /// This rank's mesh, refusing element types `elmer-fe` does not define.
@@ -560,8 +582,15 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
     let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
-    if loaded.model.simulation.logical("single mesh") == Some(true) {
+    // `Extruded Mesh Slices` turns a Single Mesh job into a partitioned run
+    // of the ranks' slices (MeshExtrudeSlices: `Mesh_out % SingleMesh =
+    // .FALSE.`).
+    let slices = np > 1 && loaded.model.simulation.logical("extruded mesh slices") == Some(true);
+    if loaded.model.simulation.logical("single mesh") == Some(true) && !slices {
         return run_single_mesh(loaded, &*ex, log);
+    }
+    if slices && loaded.model.simulation.logical("single mesh") != Some(true) {
+        return Err(SolverError::fatal("MeshExtrudeSlices", "This routine expects either Mesh Modulo or Single Mesh!"));
     }
     let reloads = loaded.reloads;
     let mut model = loaded.model;
@@ -598,18 +627,62 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     }
 
     let scale = model.simulation.real("coordinate scaling").unwrap_or(1.0);
-    let mut mesh = agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?;
+    let mut mesh = if slices {
+        let local = load_mesh(&loaded.mesh_dir, 0, 1, scale).and_then(|base| {
+            let slice = elmer_run::case::extrude_slice(&mut model, &base, rank, np)?;
+            Ok(ParMesh::from_slice(&slice, rank, np))
+        });
+        agree(&*ex, local)?
+    } else if model.simulation.logical("partition mesh") == Some(true) {
+        agree(&*ex, partition_mesh(&model, &loaded.mesh_dir, rank, np, scale, log))?
+    } else {
+        agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?
+    };
+    // CreateExtrudedMesh (ElmerSolver.F90:897): MeshExtrude of this rank's
+    // piece. A first pass on a copy of the model finds the rank's maxima,
+    // which the second takes reduced over the ranks.
+    let mut maxima = Vec::new();
+    let first = if slices {
+        Ok(None)
+    } else {
+        elmer_run::case::extrude_partition(&mut model.clone(), &mesh, &mut |x| {
+            maxima.push(x);
+            x
+        })
+    };
+    if agree(&*ex, first)?.is_some() {
+        // LoadMesh2 makes the discontinuous boundaries and the mesh levels
+        // of the mesh before it is extruded.
+        if model.simulation.integer("mesh levels").unwrap_or(1) > 1
+            || elmer_run::follow::any_follow(&model.boundary_conditions)
+            || model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true))
+        {
+            return Err(unsupported("an extruded partitioned mesh with Mesh Levels, Discontinuous Boundary or Follow * Boundary"));
+        }
+        let mut g: Vec<f64> = maxima.iter().map(|&x| f64::from(x)).collect();
+        ex.max_f64(&mut g);
+        let mut g = g.into_iter();
+        let ext = elmer_run::case::extrude_partition(&mut model, &mesh, &mut |x| g.next().map_or(x, |v| v as i32))?
+            .ok_or_else(|| unsupported("an extrusion the first pass did not make"))?;
+        let local = mesh.extruded(&*ex, &ext.mesh, ext.layers, &ext.kept).map_err(|e| SolverError::fatal("MeshExtrude", e));
+        mesh = agree(&*ex, local)?;
+    }
     // `Solver i :: Mesh = "<name>"`: this rank's piece of each solver mesh
     // under the Mesh DB directory (LoadModel's solver meshes).
-    let mut solver_meshes: Vec<(String, ParMesh)> = Vec::new();
+    // `Mesh = -single <name>` is read whole by every rank (`Mesh %
+    // SingleMesh`, ModelDescription.F90:3189-3196, 3328-3340).
+    let mut solver_meshes: Vec<(String, ParMesh, bool)> = Vec::new();
     for s in &model.solvers {
-        let Some(name) = s.string("mesh").map(str::trim) else { continue };
-        if name.split_whitespace().count() != 1 || solver_meshes.iter().any(|(n, _)| n == name) {
+        let Some(text) = s.string("mesh").map(str::trim) else { continue };
+        let single = text.starts_with("-single ");
+        let name = elmer_solver::multimesh::solver_mesh_name(text).unwrap_or(text);
+        if name.split_whitespace().count() != 1 || solver_meshes.iter().any(|(n, _, _)| n == name) {
             continue;
         }
         let db = loaded.mesh_dir.parent().unwrap_or(&loaded.mesh_dir);
-        let m = agree(&*ex, load_mesh(&db.join(name), rank, np, scale))?;
-        solver_meshes.push((name.to_string(), m));
+        let m = if single { load_mesh(&db.join(name), 0, 1, scale) } else { load_mesh(&db.join(name), rank, np, scale) };
+        let m = agree(&*ex, m)?;
+        solver_meshes.push((name.to_string(), m, single));
     }
     // CreateDiscontMesh (LoadMesh2) on the loaded piece.
     let n_splits = crate::levels::splits(&model.simulation)?;
@@ -666,13 +739,17 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let moving = elmer_run::MovableMesh::new(&mesh);
     let _motion = moving.install();
     elmer_run::elmer_fixtures::registry::init_sections(&fixture_case, &mut model);
+    elmer_run::case::isosurface_init_sections(&mut model);
     // The lumped-matrix flags' `_init` expansion (constraint modes, `Optimize
     // Bandwidth = False`) before the permutations exist.
     elmer_run::lumped_matrix_inits(&mut model);
     let mut sim = Simulation::new(model);
-    let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
-    for (name, m) in solver_meshes {
-        sim.add_solver_mesh(&name, Arc::new(m));
+    let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _, _)| n.clone()).collect();
+    for (name, m, single) in solver_meshes {
+        let ix = sim.add_solver_mesh(&name, Arc::new(m));
+        if single {
+            sim.set_solver_mesh_single(ix);
+        }
     }
     sim.backends.points = Some(Box::new(ParPoints));
     sim.backends.matvec = Some(Box::new(ParMatVec));
@@ -707,7 +784,17 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // ConformingEdgePerm of its own partition, as PeriodicPermutation
     // makes them.
     sim.backends.conforming = elmer_run::conforming_map(&sim.model, &mesh, coords.dim, log)?.map(Arc::new);
+    // `SetInitialConditions`: the initial conditions (in `setup`), the
+    // solvers' and the Simulation's `Restart File`, then the Dirichlet
+    // initialisation (in the restart), as the serial run composes them.
+    let restarts = sim.model.simulation.get("restart file").is_some()
+        || sim.model.simulation.logical("restart before initial conditions") == Some(true)
+        || sim.model.solvers.iter().any(|p| p.get("restart file").is_some());
+    sim.restart_follows = restarts;
     sim.setup(&moving, &registry, log, comm)?;
+    if restarts {
+        elmer_solver::restart_partitioned(&mut sim, &moving, &loaded.mesh_dir, &case_dir, log, comm)?;
+    }
     register_dg_matrices(&mut sim, &mesh, &ctx)?;
     if np > 1 {
         register_p_matrices(&mut sim, &mesh, &ctx, &p_edges)?;

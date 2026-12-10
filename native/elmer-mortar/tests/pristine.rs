@@ -73,6 +73,7 @@ fn check_kind(name: &str, kind: Kind) {
         discont_perm: None,
         edges: None,
         halo: None,
+        rotor: None,
     };
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("elmer-mortar")

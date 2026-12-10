@@ -41,6 +41,9 @@ use crate::variable::{VarHandle, Variable, VariableStore};
 pub struct SolverMesh {
     pub name: String,
     pub mesh: Arc<dyn MeshView>,
+    /// `Mesh % SingleMesh`: read whole by every rank of a parallel run
+    /// (`Mesh = -single <name>`, ModelDescription.F90:3189-3196, 3340).
+    pub single: bool,
 }
 
 /// An interpolated copy of a field on a mesh that reads it.
@@ -118,10 +121,17 @@ impl Simulation {
         if mm.parked.is_empty() {
             mm.parked.push(None);
         }
-        mm.list.push(SolverMesh { name: name.to_string(), mesh });
+        mm.list.push(SolverMesh { name: name.to_string(), mesh, single: false });
         mm.parked.push(Some(VariableStore::new()));
         mm.writers.push(None);
         mm.list.len()
+    }
+
+    /// Marks solver mesh `m` (1-based) `Mesh % SingleMesh`.
+    pub fn set_solver_mesh_single(&mut self, m: usize) {
+        if let Some(sm) = self.meshes.list.get_mut(m.wrapping_sub(1)) {
+            sm.single = true;
+        }
     }
 
     /// The solver meshes, in the order they were added.

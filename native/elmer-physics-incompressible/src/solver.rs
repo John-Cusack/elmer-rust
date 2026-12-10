@@ -69,17 +69,17 @@ fn unsupported(what: impl std::fmt::Display) -> SolverError {
     SolverError::Unsupported(format!("{CALLER}: {what}"))
 }
 
-fn flag(p: &ParamMap, key: &str) -> bool {
+pub(crate) fn flag(p: &ParamMap, key: &str) -> bool {
     p.logical(key).unwrap_or(false)
 }
 
-fn has_prefix(p: &ParamMap, prefix: &str) -> bool {
+pub(crate) fn has_prefix(p: &ParamMap, prefix: &str) -> bool {
     p.0.keys().any(|k| k.starts_with(prefix))
 }
 
 /// `ListAddString(NextFreeKeyword('Exported Variable'), spec)`, unless the
 /// section exports that variable already.
-fn add_exported(p: &mut ParamMap, spec: &str) {
+pub(crate) fn add_exported(p: &mut ParamMap, spec: &str) {
     let name = spec.split_whitespace().filter(|w| !w.starts_with('-')).collect::<Vec<_>>().join(" ").to_lowercase();
     for l in 1.. {
         let key = format!("exported variable {l}");
@@ -213,7 +213,7 @@ fn save_viscosity_fields(
     Ok(())
 }
 
-fn add_new(p: &mut ParamMap, key: &str, v: Value) {
+pub(crate) fn add_new(p: &mut ParamMap, key: &str, v: Value) {
     if p.get(key).is_none() {
         p.insert(key, v);
     }
@@ -732,7 +732,7 @@ fn check_bc(bc: &ParamMap, var_name: &str) -> Result<(), SolverError> {
     Ok(())
 }
 
-fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
+pub(crate) fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
     let id = ctx.solver_id();
     &mut ctx
         .sim
@@ -743,7 +743,7 @@ fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
         .params
 }
 
-fn newton_active(ctx: &SolverCtx<'_>) -> bool {
+pub(crate) fn newton_active(ctx: &SolverCtx<'_>) -> bool {
     let id = ctx.solver_id();
     ctx.sim.slots.iter().find(|s| s.id == id).is_some_and(|s| s.state.newton_active)
 }
@@ -842,7 +842,7 @@ struct PElement {
 }
 
 /// `values` (at `mesh_nodes`) at `nodes` instead.
-fn reorder<T: Copy>(values: Vec<T>, mesh_nodes: &[u32], nodes: &[u32]) -> Vec<T> {
+pub(crate) fn reorder<T: Copy>(values: Vec<T>, mesh_nodes: &[u32], nodes: &[u32]) -> Vec<T> {
     if mesh_nodes == nodes {
         return values;
     }
@@ -881,7 +881,7 @@ fn p_element(
     })
 }
 
-fn node_xyz(mesh: &dyn elmer_core::MeshView, nodes: &[u32]) -> Vec<[f64; 3]> {
+pub(crate) fn node_xyz(mesh: &dyn elmer_core::MeshView, nodes: &[u32]) -> Vec<[f64; 3]> {
     nodes.iter().map(|&n| mesh.coord(n)).collect()
 }
 

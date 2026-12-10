@@ -483,6 +483,12 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].dofs.as_deref()
     }
 
+    /// [`solver_dofs`](Self::solver_dofs) of solver `id` (1-based): what
+    /// `GetElementDOFs(.., USolver = Model % Solvers(id))` reads.
+    pub fn solver_dofs_of(&self, id: usize) -> Option<&dyn crate::SolverDofs> {
+        self.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.dofs.as_deref())
+    }
+
     /// `key` of `section` on boundary element `e` at the boundary points
     /// `uvw`, when it depends on an integration-point variable
     /// (`ListGetElementReal(.., GaussPoint)` with `EvaluateAtIp`); `None`
@@ -717,6 +723,17 @@ impl<'a> SolverCtx<'a> {
         let fields = self.fields();
         let sf = crate::expr::SectionFields { inner: &fields, section, matc: b.matc.as_deref(), udfs: &b.udfs, depth: 0 };
         crate::expr::eval_at_nodes_with(v, nodes, &sf, b.matc.as_deref(), &b.udfs).map(Some)
+    }
+
+    /// The coordinates of bulk element `e`'s nodes as its stored
+    /// stabilization parameters (`Element % hK`, `StabilizationMK`) see
+    /// them: [`Simulation::stab_coords`] when its nodes moved without the
+    /// parameters being recomputed, else the current ones.
+    pub fn stab_xyz(&self, e: ElemId) -> Vec<[f64; 3]> {
+        match self.sim.stab_coords(e) {
+            Some(c) => c.to_vec(),
+            None => self.mesh.element(e).nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+        }
     }
 
     /// Makes `e` the `Model % CurrentElement` user functions see
@@ -1564,8 +1581,16 @@ impl<'a> SolverCtx<'a> {
             self.default_finish_bulk_assembly()?;
         }
         if !self.sim.slots[self.slot].asm.boundary_done {
-            self.global_time_terms()?;
-            self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            if self.params().logical("nonlinear timestepping") == Some(true) {
+                // DefaultFinishBoundaryAssembly's nodal loads, then
+                // DefaultFinishAssembly: CopyBulkMatrix before the time terms.
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                self.copy_bulk_for_timestepping()?;
+                self.global_time_terms()?;
+            } else {
+                self.global_time_terms()?;
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            }
             self.sim.slots[self.slot].asm.boundary_done = true;
             // DefUtils.F90:7917: `Constant System` keeps the whole system
             // (bulk and boundary, before the Dirichlet conditions) in
@@ -1636,6 +1661,30 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].constraints = c;
     }
 
+    /// DefaultFinishAssembly's `CopyBulkMatrix(A)` of `Nonlinear
+    /// Timestepping` (DefUtils.F90:7983): the system as assembled, for the
+    /// next step's residual. Kept apart from the `Calculate Loads` bulk
+    /// system, with which Elmer would share `BulkValues` (refused), and
+    /// taken before the matrix-level implicit friction, which Elmer applies
+    /// first (refused).
+    fn copy_bulk_for_timestepping(&mut self) -> Result<(), SolverError> {
+        let p = self.params();
+        if crate::loads::keeps_bulk(p)? {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping with a saved bulk system (Calculate Loads and the like)".into()));
+        }
+        if self.sim.model.boundary_conditions.iter().any(|bc| bc.get("implicit friction coefficient").is_some()) {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping with Implicit Friction Coefficient".into()));
+        }
+        if self.sim.slots[self.slot].time_order != 1 {
+            return Err(SolverError::Unsupported("Nonlinear Timestepping of a second-order equation".into()));
+        }
+        let slot = &mut self.sim.slots[self.slot];
+        if let Some(sys) = slot.system.as_ref() {
+            slot.nlts_bulk = Some((sys.matrix.values.clone(), sys.rhs.clone()));
+        }
+        Ok(())
+    }
+
     /// DefaultFinishAssembly's `Use Global Mass Matrix` branch: in a
     /// transient run (`Steady State Condition` not positive) of time order
     /// 1, `Default1stOrderTimeGlobal` -> `Add1stOrderTime_CRS`.
@@ -1697,14 +1746,34 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::fatal("Default1stOrderTimeGlobal", "solver has no variable"))?;
         let prev = self.sim.vars.by_id(id).prev_values.clone();
         let dts = self.sim.prev_sizes.clone();
-        let sys = self.sim.slots[self.slot]
+        let slot = &mut self.sim.slots[self.slot];
+        let residual = slot.bulk_residual.as_deref();
+        let sys = slot
             .system
             .as_mut()
             .ok_or_else(|| SolverError::fatal("Default1stOrderTimeGlobal", "call default_initialize first"))?;
-        let Some(mass) = sys.mass.as_ref() else {
-            return Ok(());
+        // MainUtils.F90:2175-2178: `Nonlinear Timestepping` allocates
+        // MassValues, zero, at the start, so the time terms run even when no
+        // element adds mass (FlowSolve's condensed transient bubbles
+        // integrate locally). `Linear System FCT` and `Apply Conforming BCs`
+        // allocate it too; they are left as they were.
+        let zero;
+        let mass = match sys.mass.as_ref() {
+            Some(m) => m,
+            None if slot.params.logical("nonlinear timestepping") == Some(true) => {
+                zero = elmer_core::CsrMatrix {
+                    nrows: sys.matrix.nrows,
+                    ncols: sys.matrix.ncols,
+                    row_ptr: sys.matrix.row_ptr.clone(),
+                    col_idx: sys.matrix.col_idx.clone(),
+                    values: vec![0.0; sys.matrix.values.len()],
+                    diag: sys.matrix.diag.clone(),
+                };
+                &zero
+            }
+            None => return Ok(()),
         };
-        let h = crate::global_time::History { prev: &prev, dts: &dts };
+        let h = crate::global_time::History { prev: &prev, dts: &dts, residual };
         crate::global_time::add_1st_order_time_crs(&mut sys.matrix, mass, &mut sys.rhs, dt, scheme, n, &h)
     }
 
@@ -1758,7 +1827,7 @@ impl<'a> SolverCtx<'a> {
     /// a component) fixes its nodes at those values, except where `<name>
     /// Condition` is negative. Refused: `<name> DOFs`, the passive
     /// variants, p elements and the solver's own n-t system.
-    fn body_force_dirichlet(&self) -> Result<Vec<(u32, f64)>, SolverError> {
+    pub fn body_force_dirichlet(&self) -> Result<Vec<(u32, f64)>, SolverError> {
         let Some(id) = self.sim.slots[self.slot].variable else { return Ok(Vec::new()) };
         let v = self.sim.vars.by_id(id);
         let names = self.sim.vars.component_names(id);
@@ -2706,6 +2775,13 @@ impl<'a> SolverCtx<'a> {
         }
         let schur = schur_matrix(sim, slot_ix, &sim.slots[slot_ix].params);
         let mg = crate::multigrid::transfers(sim, slot_ix, mesh)?;
+        let pmg_degrees = match crate::amg::wants_preconditioner(&sim.slots[slot_ix].params)? {
+            Some(crate::amg::MgPrec::PElement) => {
+                let n = sim.slots[slot_ix].variable.map_or(0, |id| sim.vars.by_id(id).values.len());
+                Some(crate::pmg::degrees(sim, slot_ix, mesh, n)?)
+            }
+            _ => None,
+        };
         let eliminate = before_linsolve(&sim.slots[slot_ix].params)?;
         // BlockSolve.F90's shared block matrix ([`crate::block_alias`]).
         let mut block_plan = crate::block_alias::plan(sim, slot_ix, !eliminate, comm.size() > 1);
@@ -2765,10 +2841,18 @@ impl<'a> SolverCtx<'a> {
         // Multiplier Name`), the initial guess of the next solve.
         // SolveCore.F90:5688-5693: the multipliers of the constraint rows,
         // or the AddMatrix's rows past the system's (the circuit unknowns).
+        // HaveRestrictionMatrix (SolveCore.F90:3064-3087) reduces over the
+        // ranks of a partitioned run: one without constraint rows of its own
+        // still solves with restrictions, and exports none (j = 0).
+        let any_constraints = sim.backends.collection.as_ref().map(|_| {
+            let mut any = [if slot.constraints.is_some() || slot.own_constraints.is_some() { 1.0 } else { 0.0 }];
+            comm.max_f64(&mut any);
+            any[0] != 0.0
+        });
         let restriction_rows = match (slot.constraints.as_ref().or(slot.own_constraints.as_ref()), slot.add_matrix.as_ref()) {
             (Some(c), _) => Some(c.matrix.nrows),
             (None, Some(add)) => Some(add.matrix.nrows.saturating_sub(sys.matrix.nrows)),
-            (None, None) => None,
+            (None, None) => (any_constraints == Some(true)).then_some(0),
         };
         let mult: Option<(crate::VarId, Vec<f64>)> = match restriction_rows {
             Some(m) if slot.params.logical("export lagrange multiplier") == Some(true) => {
@@ -2859,8 +2943,11 @@ impl<'a> SolverCtx<'a> {
             if let (Some(nt), Some(perm)) = (slot.nt.as_ref(), var.perm.as_deref()) {
                 nt.rotate_all(&mut x0, perm, var.dofs, mesh.dim());
             }
+            // LinearSystemResidual (SolveCore.F90:2991-3015): the product is
+            // MatrixVectorMultiply's, CRS_MatrixVectorMultiply for the
+            // system's `A % ndeg` (its dofs).
             let mut r = vec![0.0; n];
-            elmer_core::LinearOperator::apply(&sys.matrix, &x0, &mut r);
+            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
             for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
                 *ri = bi - *ri;
             }
@@ -2888,14 +2975,12 @@ impl<'a> SolverCtx<'a> {
         let no_rows;
         let local = match (local, &sim.backends.collection) {
             (local, Some(_)) => {
-                let mut any = [if local.is_some() { 1.0 } else { 0.0 }];
-                comm.max_f64(&mut any);
                 no_rows = crate::constraints::ConstraintMatrix {
                     matrix: elmer_core::CsrMatrix { nrows: 0, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None },
                     rhs: Vec::new(),
                     inv_perm: Vec::new(),
                 };
-                local.or((any[0] != 0.0).then_some(&no_rows))
+                local.or((any_constraints == Some(true)).then_some(&no_rows))
             }
             (local, None) => local,
         };
@@ -3037,6 +3122,7 @@ impl<'a> SolverCtx<'a> {
                 simulation: &sim.model.simulation,
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
+                p_degrees: None,
                 alias: None,
                 precond: None,
                 prec_values: None,
@@ -3114,6 +3200,33 @@ impl<'a> SolverCtx<'a> {
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
             }
             log.info("SolveWithLinearRestriction", "All done", 10);
+        } else if crate::slaveprec::wanted(p) {
+            // `Linear System Preconditioning = auxiliary space solver`
+            // (IterSolve's SlavePrec): each Krylov step runs the `Prec
+            // Solvers`, which needs the whole simulation; the system and the
+            // solution leave their slot and variable for the solve and come
+            // back after it. Only this path does that.
+            crate::slaveprec::refuse_with(eliminate, anderson.is_some(), slot.nt.is_some(), prec_values.is_some(), residual_mode)?;
+            if block_plan.as_ref().and_then(|b| b.alias()).is_some() {
+                return Err(SolverError::Unsupported("the auxiliary space preconditioner of a shared block matrix".into()));
+            }
+            let p = p.clone();
+            let empty = elmer_core::CsrMatrix { nrows: 0, ncols: 0, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+            let mut matrix = std::mem::replace(&mut sys.matrix, empty);
+            let rhs = std::mem::take(&mut sys.rhs);
+            let mut x = std::mem::take(&mut var.values);
+            let r = crate::slaveprec::solve(sim, slot_ix, &p, &mut matrix, &rhs[..n], &mut x[..n], nullify, mesh, log, comm);
+            if let Some(s) = sim.slots[slot_ix].system.as_mut() {
+                s.matrix = matrix;
+                s.rhs = rhs;
+            }
+            let var = sim.vars.by_id_mut(id);
+            var.values = x;
+            var.values_changed = true;
+            sim.slots[slot_ix].lin_converged = r?;
+            sim.calculate_loads(slot_ix, n, true, mesh, log)?;
+            sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
+            sim.calculate_loads(slot_ix, n, false, mesh, log)?;
         } else {
             let x = &mut var.values[..n];
             let env = BlockEnv {
@@ -3122,6 +3235,7 @@ impl<'a> SolverCtx<'a> {
                 simulation: &sim.model.simulation,
                 schur: schur.as_ref(),
                 multigrid: mg.as_deref(),
+                p_degrees: pmg_degrees.as_deref(),
                 alias: if eliminate { None } else { block_plan.as_ref().and_then(|b| b.alias()) },
                 precond: kept_ilu.as_ref(),
                 prec_values: prec_values.as_deref(),
@@ -3188,11 +3302,27 @@ impl<'a> SolverCtx<'a> {
             .map_or(0.0, |id| self.sim.vars.by_id(id).conv.norm))
     }
 
-    /// `DefaultConverged`: the last nonlinear `ComputeChange` converged.
-    pub fn default_converged(&self) -> bool {
-        self.sim.slots[self.slot]
-            .variable
-            .is_some_and(|id| self.sim.vars.by_id(id).conv.nonlin_converged > 0)
+    /// `DefaultConverged` (DefUtils.F90:4666): the last nonlinear
+    /// `ComputeChange` converged. With `Parallel Timestepping` the ranks of
+    /// the job agree on the least converged status (`ParallelReduction`
+    /// min and max over `ParEnv`, a `Single Mesh` job's here). Collective
+    /// then.
+    pub fn default_converged(&mut self) -> bool {
+        let Some(id) = self.sim.slots[self.slot].variable else { return false };
+        if self.sim.model.simulation.logical("parallel timestepping") == Some(true) {
+            let i = self.sim.vars.by_id(id).conv.nonlin_converged;
+            self.log.info("DefaultConverged", &format!("Convergence status: {i}"), 12);
+            if let Some(job) = self.comm.single_mesh_job() {
+                let mut b = [f64::from(i), -f64::from(i)];
+                job.max_f64(&mut b);
+                let (imax, imin) = (b[0] as i32, -b[1] as i32);
+                if imin != imax {
+                    self.log.info("DefaultConverged", "Parallel timestepping converging at different rates!", 6);
+                    self.sim.vars.by_id_mut(id).conv.nonlin_converged = imin;
+                }
+            }
+        }
+        self.sim.vars.by_id(id).conv.nonlin_converged > 0
     }
 
     /// `A % BulkValues` and `A % BulkRHS`: the last bulk snapshot of this
@@ -3340,6 +3470,9 @@ pub(crate) struct BlockEnv<'a> {
     pub schur: Option<&'a elmer_core::CsrMatrix<f64>>,
     /// The interpolation operators of geometric multigrid, level 2 up.
     pub multigrid: Option<&'a [elmer_core::CsrMatrix<f64>]>,
+    /// The basis degree of each matrix row, for the p-multigrid
+    /// preconditioner ([`crate::pmg`]).
+    pub p_degrees: Option<&'a [u32]>,
     /// For a block solve through another solver's block matrix: that
     /// solver's variable values, the start and the destination of the
     /// solution ([`crate::block_alias`]).
@@ -3524,7 +3657,7 @@ pub fn solve_other_matrix(
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
         return Ok(true);
     }
-    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, alias: None, precond, prec_values: None, limits: None };
+    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
@@ -3615,7 +3748,31 @@ pub(crate) fn solve_linear(
         // block branch for an even `ndeg` above 2, which is not ported.
         let block_crs = p.logical("linear system block crs") != Some(false);
         let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
-        let r = crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true);
+        // `Linear System Preconditioning = multigrid` with `MG Method = p`:
+        // MultigridPrec over the scaled interleaved system (`GlobalMatrix`).
+        let pmg = crate::amg::wants_preconditioner(p)? == Some(crate::amg::MgPrec::PElement)
+            && p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "iterative");
+        let r = if pmg {
+            if prec_c.is_some() {
+                return Err(SolverError::Unsupported("p-multigrid with a preconditioning matrix".into()));
+            }
+            let degrees = block
+                .p_degrees
+                .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
+            let ar = crate::linsys::to_interleaved(&ac);
+            let q = crate::pmg::lowest_params(p);
+            let q_dm = crate::linsys::serial_direct_default(&q, comm);
+            let q = q_dm.as_ref().unwrap_or(&q);
+            let direct = match linear.select_for(q, &ar, log)? {
+                LinearSolverChoice::Direct(d) => d,
+                _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
+            };
+            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, direct)?;
+            let op = crate::matvec::ElmerComplexMatvec(&ac);
+            crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
+        } else {
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true)
+        };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
         }
@@ -3683,9 +3840,14 @@ pub(crate) fn solve_linear(
             // algebraic`: the Krylov method with the AMG cycle as its
             // preconditioner (`MultigridPrec`), built here as the registry's
             // factories do not know the dofs.
-            let amg_prec = crate::amg::wants_preconditioner(p)?;
+            let mg_prec = crate::amg::wants_preconditioner(p)?;
+            let amg_prec = mg_prec == Some(crate::amg::MgPrec::Algebraic);
+            let pmg_prec = mg_prec == Some(crate::amg::MgPrec::PElement);
             if amg_prec && comm.size() > 1 {
                 return Err(SolverError::fatal("AMGSolve", "This algebraic multigrid is not parallel"));
+            }
+            if pmg_prec && comm.size() > 1 {
+                return Err(SolverError::Unsupported("parallel p-multigrid".into()));
             }
             // `Linear System Preconditioning = BILU<n>`: ILU(n) of the
             // block diagonal, which needs the dofs too.
@@ -3700,7 +3862,7 @@ pub(crate) fn solve_linear(
                 q.insert("Linear System Preconditioning", elmer_core::Value::Str(format!("ilu{k}")));
                 p_sel = q;
                 &p_sel
-            } else if amg_prec || bilu_prec {
+            } else if amg_prec || pmg_prec || bilu_prec {
                 let mut q = p.clone();
                 q.insert("Linear System Preconditioning", elmer_core::Value::Str("none".into()));
                 p_sel = q;
@@ -3736,6 +3898,20 @@ pub(crate) fn solve_linear(
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
                     _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),
+                    _ if pmg_prec => {
+                        // The lowest level's direct solver (`mglowest:`
+                        // namespace, the section's direct method).
+                        let q = crate::pmg::lowest_params(p);
+                        let q_dm = crate::linsys::serial_direct_default(&q, comm);
+                        let q = q_dm.as_ref().unwrap_or(&q);
+                        let degrees = block
+                            .p_degrees
+                            .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
+                        match linear.select_for(q, matrix, log)? {
+                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, d),
+                            _ => Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
+                        }
+                    }
                     _ if bilu_prec => crate::linsys::bilu(matrix, block.dofs, bilu.unwrap_or(0)),
                     // A kept preconditioner (`BlockEnv::precond`): the first
                     // solve's, for every later one of the matrix.
@@ -3746,7 +3922,7 @@ pub(crate) fn solve_linear(
                 let r = m.and_then(|m| {
                     // `Variable % LinConverged` (IterSolve.F90:1646, 1664).
                     let a = crate::matvec::ElmerMatvec::new(matrix, block.ndeg);
-                    let kept = block.precond.filter(|_| precond.is_some() && !amg_prec && !bilu_prec);
+                    let kept = block.precond.filter(|_| precond.is_some() && !amg_prec && !pmg_prec && !bilu_prec);
                     if let Some(c) = kept {
                         if c.borrow().is_none() {
                             *c.borrow_mut() = Some(m);
@@ -3919,7 +4095,7 @@ mod eliminate_tests {
         p.insert("Linear System Complex", Value::Logical(true));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None, prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None, prec_values: None, limits: None };
         let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
         let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
         assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
@@ -3950,7 +4126,7 @@ mod eliminate_tests {
         p.insert("Linear System Direct Method", Value::Str("umfpack".into()));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, alias: None, precond: None , prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None , prec_values: None, limits: None };
         let mut x = vec![0.0; n];
         eliminate_dirichlet(&linear, &env, &p, &a, &b, &mut x, false, &NullLogger, &SerialComm).unwrap();
         assert_eq!((x[0], x[n - 1]), (0.5, -0.25));

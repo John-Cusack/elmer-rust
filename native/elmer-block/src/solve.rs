@@ -7,7 +7,7 @@ use crate::namespace::{block_namespace, resolve};
 use crate::precond::PrecBlock;
 use crate::standard::standard_iter;
 use crate::{
-    BlockError, BlockLayout, BlockOperator, BlockPreconditioner, BlockSystem, ElmerInner, InnerRecord, InnerSolver,
+    BlockError, BlockLayout, BlockOperator, BlockPreconditioner, BlockSystem, ElmerInner, InnerRecord, InnerSolver, LiveBlocks,
     PrecSettings,
 };
 
@@ -518,8 +518,12 @@ fn krylov_iter<'a>(
     }
     let mv_dummy = (0..nb).map(|i| dummy(&outer, i)).collect();
 
-    let op = BlockOperator::new(op_sys, mv_dummy);
-    let prec = BlockPreconditioner::new(op_sys, settings, inner);
+    // A block solved on the block system's own matrix changes it in place
+    // (LiveBlocks): the block of `op_sys`, which is `sys` here since `Block
+    // Scaling` solves every block through a PrecBlock.
+    let live = LiveBlocks::new(op_sys, |i| settings.prec[i].is_none());
+    let op = BlockOperator::new(op_sys, mv_dummy).with_live(&live);
+    let prec = BlockPreconditioner::new(op_sys, settings, inner).with_live(&live);
     // The outer IterSolver gets the block operator and preconditioner; the
     // stationary methods read matrix entries and have none to read.
     let mut solver = iterative(&outer, None)?;
@@ -689,6 +693,7 @@ fn prec_settings<'a>(
     let block_view = resolve(&base, &["outer:", "block:"], add);
     let dummy = (0..nb).map(|i| dummy(&block_view, i)).collect();
     let mut inner = Vec::with_capacity(nb);
+    let mut later = Vec::with_capacity(nb);
     let mut passive = vec![vec![false; nb]; nb];
     for i in 0..nb {
         let ns = block_namespace(i);
@@ -698,6 +703,8 @@ fn prec_settings<'a>(
             base.insert("linear system skip scaling", Value::Logical(skip));
         }
         let view = resolve(&base, &["outer:", "block:", &ns], add);
+        base.insert("linear system refactorize", Value::Logical(false));
+        let view_later = resolve(&base, &["outer:", "block:", &ns], add);
         for (k, row) in passive.iter_mut().enumerate() {
             let key = normalize_key(&format!("block gauss-seidel passive {}{}", k + 1, i + 1));
             row[i] = view.logical(&key) == Some(true);
@@ -705,8 +712,15 @@ fn prec_settings<'a>(
         // A block of another solver is solved with that solver's section
         // (`SolveLinearSystem(A, ..., ASolver)`), under the same namespaces.
         match opts.sections.and_then(|s| s[i].as_ref()) {
-            Some(own) => inner.push(resolve(own, &["outer:", "block:", &ns], add)),
-            None => inner.push(view),
+            Some(own) => {
+                let own = resolve(own, &["outer:", "block:", &ns], add);
+                later.push(own.clone());
+                inner.push(own);
+            }
+            None => {
+                inner.push(view);
+                later.push(view_later);
+            }
         }
     }
     Ok(PrecSettings {
@@ -714,6 +728,7 @@ fn prec_settings<'a>(
         gauss_seidel,
         dummy,
         inner,
+        later,
         passive,
         prec,
         rhs_scale: vec![None; nb],

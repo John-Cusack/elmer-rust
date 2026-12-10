@@ -21,7 +21,8 @@
 //! Variable i`, `Variable Additive i`, `Target Mesh Solver Index`, a named
 //! field this mesh does not have, fields on the nodes of elements (DG),
 //! more than two meshes, another solver sharing this solver's mesh (`Mesh
-//! Enforce Local Copy`) and a parallel run.
+//! Enforce Local Copy`) and a parallel run from a partitioned mesh. From a
+//! `-single` mesh each rank maps onto its partition from its own copy.
 
 use std::sync::Arc;
 
@@ -75,6 +76,8 @@ pub(crate) struct Request {
     names: Vec<String>,
     /// The solver's section (`CurrentModel % Solver % Values`).
     params: ParamMap,
+    /// `ParEnv % PEs > 1`, the source a `-single` mesh.
+    parallel: bool,
 }
 
 /// `Variable 1, 2, ...` up to the first missing one (at most 100).
@@ -90,11 +93,15 @@ pub struct Mesh2MeshSolver;
 impl Solver for Mesh2MeshSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, _transient: bool) -> Result<(), SolverError> {
         ctx.info(CALLER, "Mapping result between meshes", 4);
-        if ctx.comm.size() > 1 {
-            return Err(unsupported("a parallel run (ParEnv % PEs > 1)"));
-        }
         let params = ctx.params().clone();
         let this = ctx.sim.slots[ctx.slot].mesh_ix;
+        // In parallel only a whole (`-single`) mesh maps from: each rank then
+        // finds every node it can in its own copy (InterpolateMeshToMesh.F90:
+        // 131-161), and the partition exchange is never reached.
+        let parallel = ctx.comm.size() > 1;
+        if parallel && (this == 0 || !ctx.sim.solver_meshes()[this - 1].single) {
+            return Err(unsupported("a parallel run from a partitioned mesh (the partitions' exchange of unfound nodes)"));
+        }
         let name = if this == 0 {
             ctx.sim.model.header.string("mesh name").unwrap_or("").to_string()
         } else {
@@ -165,7 +172,7 @@ impl Solver for Mesh2MeshSolver {
             }
         }
         ctx.info(CALLER, "Mapping all fields in primary mesh to target mesh!", 7);
-        ctx.sim.meshes.mesh2mesh = Some(Request { target, names, params });
+        ctx.sim.meshes.mesh2mesh = Some(Request { target, names, params, parallel });
         Ok(())
     }
 }
@@ -215,7 +222,7 @@ impl Simulation {
     /// Carries out the mapping a Mesh2MeshSolver visit recorded
     /// (Mesh2MeshSolver.F90:221-306): `mesh` is the solver's mesh (the
     /// active one), `first` the run's first mesh.
-    pub(crate) fn mesh_to_mesh_pending(&mut self, mesh: &dyn MeshView, first: &dyn MeshView, log: &dyn Logger) -> Result<(), SolverError> {
+    pub(crate) fn mesh_to_mesh_pending(&mut self, mesh: &dyn MeshView, first: &dyn MeshView, log: &dyn Logger, comm: &dyn elmer_core::Communicator) -> Result<(), SolverError> {
         let Some(req) = self.meshes.mesh2mesh.take() else { return Ok(()) };
         // FromVars: the named fields of this mesh.
         let old: Vec<FieldData> = req.names.iter().filter_map(|n| field_of(&self.vars, n)).collect();
@@ -226,7 +233,12 @@ impl Simulation {
         };
         // `CurrentModel % Solver` is this solver: its `Interpolation
         // Passive Coordinate` and `Interpolation Cylindric` count.
-        let opts = InterpOptions::from_params(&self.model.simulation, Some(&req.params));
+        let mut opts = InterpOptions::from_params(&self.model.simulation, Some(&req.params));
+        // InterpolateMeshToMeshQ in parallel leaves out the search through
+        // every element after the quadrant tree (InterpolateMeshToMesh.F90:905).
+        if req.parallel {
+            opts.try_linear_search = false;
+        }
         let loc = Locator::new(mesh, opts).map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?;
         let store = self.meshes.parked[req.target].as_mut().expect("the target mesh's variable list");
         // NewVariables: the target mesh's fields of the same names
@@ -241,8 +253,17 @@ impl Simulation {
                 None => {}
             }
         }
-        interpolate(&loc, target, &old, &mut new, &Extras::default(), log)
+        let report = interpolate(&loc, target, &old, &mut new, &Extras::default(), log)
             .map_err(|e| SolverError::fatal("InterpolateMeshToMesh", e.to_string()))?;
+        if req.parallel {
+            // SParActiveSUM of the unfound nodes; a single mesh is the same
+            // in every partition, so there is nothing more to find.
+            let mut dn = [report.n_not_found as f64];
+            comm.sum_f64(&mut dn);
+            if dn[0] != 0.0 {
+                log.warn("InterpolateMeshToMesh", &format!("Could not find all dofs in single mesh: {}", dn[0] as i64));
+            }
+        }
         for f in &new {
             store_field(store, &f.name, f);
         }

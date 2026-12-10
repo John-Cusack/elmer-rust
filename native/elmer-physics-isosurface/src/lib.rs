@@ -10,11 +10,20 @@
 //! (`SaveGmshGeo2D`). The other uses of the isoline mesh are not produced
 //! here and are refused: `Save STL File`, `Isosurface Interpolant`
 //! fields on an isomesh that a `ResultOutputSolver` writes, 3D meshes
-//! (isosurfaces), `Create Isosurface` masks, `Moving Mesh`, parallel runs.
+//! (isosurfaces), `Create Isosurface` masks, `Moving Mesh`.
+//!
+//! In a partitioned run every partition builds the isolines of its own
+//! elements, and the reported sizes count each mesh node, temporal edge and
+//! isoline node once, on its owner: an edge belongs to the lowest partition
+//! holding it (`IsoEdgeOwners`), an isoline node to the owner of its edge
+//! (`CountOwned`). The isoline nodes are numbered globally
+//! (`BuildIsoParallelInfo`) and the Gmsh file is written by partition 0 from
+//! the lines gathered there (`GatherGeoLines`). Refused there: halo
+//! elements.
 
 use std::collections::HashMap;
 
-use elmer_core::{ElemId, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{all_gather_f64, ElemId, ParamMap, Params, Value, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 pub const PROCEDURE: (&str, &str) = ("Isosurface", "IsosurfaceSolver");
@@ -62,7 +71,12 @@ impl Solver for Isosurface {
             }
         }
         if ctx.comm.size() > 1 {
-            return Err(unsupported("parallel runs"));
+            if ctx.sim.node_gids().is_none() || ctx.sim.node_parts().is_none() {
+                return Err(unsupported("a parallel run without the partitions' node numbering"));
+            }
+            if ctx.sim.halo_elements().is_some() {
+                return Err(unsupported("halo elements in a parallel run"));
+            }
         }
         if ctx.sim.model.boundary_conditions.iter().chain(&ctx.sim.model.body_forces).any(|s| s.get("create isosurface").is_some()) {
             return Err(unsupported("'Create Isosurface' masks"));
@@ -91,20 +105,23 @@ impl Solver for Isosurface {
         let sizes = match (fixed, self.saved) {
             (true, Some(s)) => {
                 ctx.info(CALLER, "Remapping the fields", 4);
-                Some(s)
+                Some((reduce_sizes(ctx, s), None))
             }
             _ => match build(ctx, &p)? {
-                Some((s, iso)) => {
+                Some((mut s, iso)) => {
+                    let gids = if ctx.comm.size() > 1 { Some(parallel_info(ctx, &iso, &mut s)?) } else { None };
                     self.saved = Some(s);
-                    if p.logical("save gmsh geo file") == Some(true) {
-                        save_gmsh_geo(ctx, &p, &iso)?;
-                    }
-                    Some(s)
+                    let total = reduce_sizes(ctx, s);
+                    Some((total, Some((iso, gids))))
                 }
                 None => None,
             },
         };
-        let sizes = sizes.unwrap_or([0; 6]);
+        // `ParSizes`: the sizes summed over the partitions (collective).
+        let (sizes, iso) = match sizes {
+            Some((s, iso)) => (s, iso),
+            None => (reduce_sizes(ctx, [0; 6]), None),
+        };
         if self.saved.is_some() {
             let msg = [
                 ("Initial mesh has ", " nodes"),
@@ -117,6 +134,18 @@ impl Solver for Isosurface {
             ctx.info("IsoSurfaceSolver", "Information on isosurface mesh sizes", 4);
             for (k, (a, b)) in msg.iter().enumerate() {
                 ctx.info("IsoSurfaceSolver", &format!("{a}{}{b}", sizes[k]), 4);
+            }
+            if let Some((iso, gids)) = &iso {
+                if p.logical("save gmsh geo file") == Some(true) {
+                    match gids {
+                        Some(g) => {
+                            if let Some(all) = gather_geo_lines(ctx, iso, g)? {
+                                save_gmsh_geo(ctx, &p, &all)?;
+                            }
+                        }
+                        None => save_gmsh_geo(ctx, &p, iso)?,
+                    }
+                }
             }
         }
         // `Solver % Variable % Values = SUM(ParSizes)`, its norm too.
@@ -212,6 +241,12 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             dim = dim.max(3);
         }
     }
+    // The leading dimension agrees in every partition (MPI_MAX).
+    if ctx.comm.size() > 1 {
+        let mut b = [dim as f64];
+        ctx.comm.max_f64(&mut b);
+        dim = b[0] as usize;
+    }
     ctx.info(CALLER, &format!("Leading element dimension is {dim}"), 4);
     if dim == 3 {
         return Err(unsupported("3D meshes (isosurfaces)"));
@@ -285,7 +320,7 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
     let mut eperm = vec![0usize; n_edges];
     let mut n_iso_nodes = 0usize;
     let mut iso = IsoLines::default();
-    for &lv in &levels {
+    for (lev, &lv) in levels.iter().enumerate() {
         for (i, &(n1, n2)) in edges.iter().enumerate() {
             let (Some(m1), Some(m2)) = (level.slot(n1), level.slot(n2)) else { continue };
             let t1 = level.value(m1) - lv;
@@ -302,6 +337,10 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             let t = (t1 / (t2 - t1)).abs();
             let (x1, x2) = (mesh.coord(n1), mesh.coord(n2));
             iso.nodes.push(std::array::from_fn(|a| (1.0 - t) * x1[a] + t * x2[a]));
+            // `IsoEdge`, `IsoLevel` and `InvPerm` of the node.
+            iso.edge.push(i);
+            iso.level.push(lev + 1);
+            iso.parents.push((n1, n2));
         }
     }
 
@@ -342,6 +381,7 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
             }
         }
     }
+    iso.edges = edges;
     Ok(Some((
         [
             mesh.n_nodes() as i64,
@@ -355,11 +395,163 @@ fn build(ctx: &mut SolverCtx<'_>, p: &ParamMap) -> Result<Option<([i64; 6], IsoL
     )))
 }
 
-/// The isoline mesh: its nodes and its line elements (1-based nodes).
+/// The isoline mesh: its nodes and its line elements (1-based nodes), with
+/// what a partitioned run needs of the temporal mesh: its edges (parent
+/// nodes), and the edge, 1-based level and parent nodes of each isoline node.
 #[derive(Default)]
 struct IsoLines {
     nodes: Vec<[f64; 3]>,
     lines: Vec<[usize; 2]>,
+    edges: Vec<(u32, u32)>,
+    edge: Vec<usize>,
+    level: Vec<usize>,
+    parents: Vec<(u32, u32)>,
+}
+
+/// The six sizes summed over the partitions (`MPI_ALLREDUCE`, `MPI_SUM`).
+fn reduce_sizes(ctx: &SolverCtx<'_>, s: [i64; 6]) -> [i64; 6] {
+    if ctx.comm.size() <= 1 {
+        return s;
+    }
+    let mut b = s.map(|v| v as f64);
+    ctx.comm.sum_f64(&mut b);
+    b.map(|v| v as i64)
+}
+
+/// [`all_gather_f64`] as a solver error for a NaN.
+fn gather(ctx: &SolverCtx<'_>, mine: &[f64]) -> Result<Vec<Vec<f64>>, SolverError> {
+    all_gather_f64(ctx.comm, mine).ok_or_else(|| unsupported("a NaN sent between partitions"))
+}
+
+/// `IsoEdgeOwners`, `CountOwned` and `BuildIsoParallelInfo` (Isosurface.F90:
+/// 621-959): every partition sends the edges it holds to the partitions
+/// that hold both their nodes, named by the global numbers of the nodes; an
+/// edge that another partition also holds is owned by the lowest of them.
+/// `sizes` become the owned counts of the mesh nodes, edges and isoline
+/// nodes. The isoline nodes are numbered from each partition's offset in
+/// the running total of owned nodes, and the owners tell the sharers the
+/// numbers of the others, named by the edge's node numbers and the level.
+/// Returns the global numbers (1-based) of this partition's isoline nodes
+/// and whether it owns each. Collective.
+fn parallel_info(ctx: &mut SolverCtx<'_>, iso: &IsoLines, sizes: &mut [i64; 6]) -> Result<(Vec<u64>, Vec<bool>), SolverError> {
+    let me = ctx.comm.rank();
+    let (gids, parts) = match (ctx.sim.node_gids(), ctx.sim.node_parts()) {
+        (Some(g), Some(p)) => (g.to_vec(), p.to_vec()),
+        _ => return Err(unsupported("a parallel run without the partitions' node numbering")),
+    };
+    let key = |a: u32, b: u32| {
+        let (g1, g2) = (gids[a as usize], gids[b as usize]);
+        (g1.min(g2), g1.max(g2))
+    };
+    // IsoEdgeOwners: (partition, g1, g2) for every possible sharer.
+    let n_edges = iso.edges.len();
+    let mut send = Vec::new();
+    let mut by_key: HashMap<(u64, u64), usize> = HashMap::with_capacity(n_edges);
+    for (i, &(n1, n2)) in iso.edges.iter().enumerate() {
+        let k = key(n1, n2);
+        by_key.insert(k, i);
+        let b = &parts[n2 as usize];
+        for &a in parts[n1 as usize].iter().filter(|&&a| a != me) {
+            if b.contains(&a) {
+                send.extend([a as f64, k.0 as f64, k.1 as f64]);
+            }
+        }
+    }
+    let mut owner = vec![me; n_edges];
+    let mut nbrs: Vec<Vec<usize>> = vec![vec![me]; n_edges];
+    for (p, recv) in gather(ctx, &send)?.iter().enumerate() {
+        for r in recv.as_chunks::<3>().0 {
+            if r[0] as usize != me {
+                continue;
+            }
+            if let Some(&i) = by_key.get(&(r[1] as u64, r[2] as u64)) {
+                owner[i] = owner[i].min(p);
+                nbrs[i].push(p);
+            }
+        }
+    }
+    for n in &mut nbrs {
+        n.sort_unstable();
+    }
+    // CountOwned.
+    sizes[0] = parts.iter().filter(|p| p.first() == Some(&me)).count() as i64;
+    sizes[3] = owner.iter().filter(|&&o| o == me).count() as i64;
+    let n_iso = iso.nodes.len();
+    let own = |j: usize| owner[iso.edge[j]] == me;
+    sizes[4] = (0..n_iso).filter(|&j| own(j)).count() as i64;
+    // BuildIsoParallelInfo: MPI_SCAN of the owned counts.
+    let n_own = sizes[4] as f64;
+    let counts = gather(ctx, &[n_own])?;
+    let offset: u64 = counts[..me].iter().map(|c| c[0] as u64).sum();
+    let mut gid = vec![0u64; n_iso];
+    let mut k = 0;
+    for (j, g) in gid.iter_mut().enumerate() {
+        if own(j) {
+            k += 1;
+            *g = offset + k;
+        }
+    }
+    let mut send = Vec::new();
+    for j in (0..n_iso).filter(|&j| own(j)) {
+        let (a, b) = key(iso.parents[j].0, iso.parents[j].1);
+        for &p in nbrs[iso.edge[j]].iter().filter(|&&p| p != me) {
+            send.extend([p as f64, a as f64, b as f64, iso.level[j] as f64, gid[j] as f64]);
+        }
+    }
+    for recv in gather(ctx, &send)? {
+        for r in recv.as_chunks::<5>().0.iter().filter(|r| r[0] as usize == me) {
+            let (a, b, lev, g) = (r[1] as u64, r[2] as u64, r[3] as usize, r[4] as u64);
+            if let Some(j) = (0..n_iso).find(|&j| gid[j] == 0 && iso.level[j] == lev && key(iso.parents[j].0, iso.parents[j].1) == (a, b)) {
+                gid[j] = g;
+            }
+        }
+    }
+    let unnumbered = gid.iter().filter(|&&g| g == 0).count();
+    if unnumbered > 0 {
+        ctx.log.warn(CALLER, &format!("Left {unnumbered} isosurface nodes unnumbered!"));
+    }
+    let mut b = [gid.iter().copied().max().unwrap_or(0) as f64];
+    ctx.comm.max_f64(&mut b);
+    ctx.info(CALLER, &format!("Isosurface mesh global nodes: {}", b[0] as u64), 7);
+    Ok((gid, (0..n_iso).map(own).collect()))
+}
+
+/// `GatherGeoLines` (Isosurface.F90:1718): the isoline nodes a partition
+/// owns, by their global numbers, and its line elements gathered on
+/// partition 0, whose mesh has the nodes in global order. `None` on the
+/// other partitions. Collective.
+fn gather_geo_lines(ctx: &mut SolverCtx<'_>, iso: &IsoLines, (gid, owned): &(Vec<u64>, Vec<bool>)) -> Result<Option<IsoLines>, SolverError> {
+    let me = ctx.comm.rank();
+    let mut nodes = Vec::new();
+    let mut xyz = Vec::new();
+    // The owned nodes: the first of their sharers, the edge's owner.
+    for (j, c) in iso.nodes.iter().enumerate() {
+        if owned[j] {
+            nodes.push(gid[j] as f64);
+            xyz.extend_from_slice(c);
+        }
+    }
+    let all_gid = gather(ctx, &nodes)?;
+    let all_xyz = gather(ctx, &xyz)?;
+    // Every line element is this partition's own (no halo).
+    let segs: Vec<f64> = iso.lines.iter().flat_map(|&[a, b]| [gid[a - 1] as f64, gid[b - 1] as f64]).collect();
+    let all_segs = gather(ctx, &segs)?;
+    if me != 0 {
+        return Ok(None);
+    }
+    let ntot: usize = all_gid.iter().map(Vec::len).sum();
+    let n_geo = all_gid.iter().flatten().fold(0u64, |m, &g| m.max(g as u64)) as usize;
+    let mut out = IsoLines { nodes: vec![[0.0; 3]; n_geo], ..Default::default() };
+    for (g, c) in all_gid.iter().zip(&all_xyz) {
+        for (k, &gj) in g.iter().enumerate() {
+            out.nodes[gj as usize - 1] = [c[3 * k], c[3 * k + 1], c[3 * k + 2]];
+        }
+    }
+    out.lines = all_segs.iter().flat_map(|s| s.as_chunks::<2>().0.iter().map(|p| [p[0] as usize, p[1] as usize])).collect();
+    if ntot != n_geo {
+        ctx.log.warn("SaveGmshGeo2D", &format!("Gathered {ntot} nodes but the numbers run to {n_geo}!"));
+    }
+    Ok(Some(out))
 }
 
 /// gfortran's `ESw.d`.

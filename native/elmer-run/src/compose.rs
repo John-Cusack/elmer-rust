@@ -21,6 +21,9 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_physics_flow::register(&mut reg);
     crate::flow_amr::register(&mut reg);
     elmer_physics_incompressible::register(&mut reg);
+    // HydrostaticNSSolver takes its columns from DetectExtrudedStructure.
+    let _ = elmer_physics_incompressible::install_up_down(elmer_physics_meshtools::up_down_pointers);
+    elmer_physics_incompressible::register_hydrostatic(&mut reg);
     elmer_physics_scalar::register(&mut reg);
     elmer_physics_advdiff::register(&mut reg);
     elmer_physics_meshtools::register(&mut reg);
@@ -46,6 +49,7 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_pdofs::mixed_poisson::register(&mut reg);
     crate::find_optimum::register(&mut reg);
     elmer_solver::mesh2mesh::register(&mut reg);
+    crate::nonphysical_mesh::register(&mut reg);
     reg
 }
 

@@ -10,7 +10,9 @@
 //! the convection term, the `Div`, `Gradp` and `Laplace Discretization`
 //! variants, mesh velocity, and the mass matrix for a transient solve.
 //! A rotating frame (`Angular Velocity`) adds its centrifugal force and
-//! Coriolis term. Bubbles, P2/P1, VMS, compressible models, porous drag,
+//! Coriolis term. P2/P1 (`Stabilization Method = p2/p1`): the pressure
+//! on the linear element's basis, the other pressure dofs held at zero.
+//! Bubbles, VMS, compressible models, porous drag,
 //! Lorentz and potential forces, anisotropic and non-newtonian viscosity are
 //! not ported; the solver refuses cases that ask for them. Of the latter the
 //! power law, the k-epsilon viscosity (`ke`, `k-epsilon`), the
@@ -103,6 +105,41 @@ pub struct FlowBulkInput<'a> {
     /// of `LorentzForce`, whose force per unit mass `LrF / rho` is added to
     /// the momentum load (NavierStokes.F90:476-479).
     pub lorentz: Option<crate::lorentz::LorentzNodal<'a>>,
+    /// `Compressibility Model = pressure dependent` (`Cmodel ==
+    /// UserDefined2`): the nodal pressure and `drho/dp`. Compressible as
+    /// `thermal` is (`-2/3 mu div`, continuity weighted by `rho`); the
+    /// continuity gains `drho/dp u . grad p`, half on the pressure and half
+    /// on the velocity (NavierStokes.F90:892-901), and the pressure mass is
+    /// `drho/dp` (:942-958).
+    pub pressure_dependent: Option<PressureDependent<'a>>,
+    /// `Stabilization Method = p2/p1` on a higher-order element: the
+    /// pressure test and trial functions are those of the linear element of
+    /// the same family (`pBasis` of NavierStokes.F90:392), without
+    /// stabilization; the rows and columns of the pressure at the other
+    /// nodes are zeroed with a unit diagonal (NavierStokes.F90:1290).
+    pub p2p1: bool,
+}
+
+/// The nodal values `Compressibility Model = pressure dependent` reads.
+#[derive(Clone, Copy)]
+pub struct PressureDependent<'a> {
+    /// `NodalPressure`: the flow solution's pressure.
+    pub pressure: &'a [f64],
+    /// `drhodp_n`: `drho/dp` of the material, zero when not given.
+    pub drhodp: &'a [f64],
+}
+
+/// `LinearCode(3:8)` of NavierStokesCompose: the linear element of a family.
+fn linear_code(family: u16) -> Result<u16, FlowError> {
+    Ok(match family {
+        3 => 303,
+        4 => 404,
+        5 => 504,
+        6 => 605,
+        7 => 706,
+        8 => 808,
+        f => return Err(FlowError::Unsupported(format!("P2/P1 on element family {f}"))),
+    })
 }
 
 /// The nodal parameters of the power-law viscosity `mu = Viscosity *
@@ -196,6 +233,18 @@ pub fn flow_bulk_local(
             return Err(FlowError::Unsupported("an SST k-omega viscosity with another viscosity model".into()));
         }
     }
+    // Cmodel /= Incompressible.
+    let compressible = inp.thermal || inp.pressure_dependent.is_some();
+    if let Some(pd) = inp.pressure_dependent {
+        check_len("pressure", n, pd.pressure.len())?;
+        check_len("drho/dp", n, pd.drhodp.len())?;
+        if inp.thermal {
+            return Err(FlowError::Unsupported("two compressibility models at once".into()));
+        }
+    }
+    if inp.p2p1 && (inp.bubbles || compressible) {
+        return Err(FlowError::Unsupported("P2/P1 with bubbles or a compressibility model".into()));
+    }
     if inp.bubbles && inp.power_law.is_some() {
         return Err(FlowError::Unsupported("a power-law viscosity with legacy bubbles".into()));
     }
@@ -232,6 +281,15 @@ pub fn flow_bulk_local(
         dnodal[k].copy_from_slice(&be.dbasis_dx[..n]);
     }
 
+    // LinearType and LinearBasis of a P2/P1 element.
+    let (ltype, nlin) = if inp.p2p1 {
+        let lt = ElementType(linear_code(inp.etype.family())?);
+        (Some(lt), lt.n_nodes())
+    } else {
+        (None, n)
+    };
+    let mut lbe = BasisEval::default();
+
     let np = if inp.bubbles { Some(def.gauss_points2) } else { inp.np };
     let points = quad.gauss_points(inp.etype, np);
     if points.is_empty() {
@@ -253,6 +311,12 @@ pub fn flow_bulk_local(
             .eval(inp.etype, inp.xyz, qp.uvw, &mut be)
             .map_err(FlowError::Basis)?;
         let s = be.det_j * qp.weight;
+        // pBasis, pdBasisdx: ElementInfo with Element % TYPE => LinearType.
+        if let Some(lt) = ltype {
+            basis
+                .eval(lt, &inp.xyz[..nlin], qp.uvw, &mut lbe)
+                .map_err(FlowError::Basis)?;
+        }
         let phi = &be.basis[..n];
         let dphi = &be.dbasis_dx[..n];
         // The basis of the assembly loops: the nodal one, then the bubbles.
@@ -267,6 +331,14 @@ pub fn flow_bulk_local(
         // drhodx(i) = SUM(Nodalrho(1:n) * dBasisdx(1:n,i)).
         let drhodx: [f64; 3] = std::array::from_fn(|i| (0..n).fold(0.0, |acc, k| acc + inp.density[k] * dphi[k][i]));
         let mut mu = interp(&|k| inp.viscosity[k]);
+        // UserDefined2: dPressuredx and drhodp at the point.
+        let (dpdx, drhodp) = match inp.pressure_dependent {
+            Some(pd) => (
+                std::array::from_fn::<f64, 3, _>(|i| (0..n).fold(0.0, |acc, k| acc + pd.pressure[k] * dphi[k][i])),
+                (0..n).fold(0.0, |acc, k| acc + pd.drhodp[k] * phi[k]),
+            ),
+            None => ([0.0; 3], 0.0),
+        };
 
         let mut velo = [0.0; 3];
         let mut uvelo = [0.0; 3];
@@ -364,7 +436,7 @@ pub fn flow_bulk_local(
         for (i, d) in dmudx.iter_mut().enumerate() {
             *d = (0..n).map(|k| inp.viscosity[k] * dphi[k][i]).sum();
         }
-        let (tau, delta) = if inp.bubbles {
+        let (tau, delta) = if inp.bubbles || inp.p2p1 {
             (0.0, 0.0)
         } else if inp.convect {
             let vnorm = velo[..dim].iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0e-12);
@@ -438,7 +510,7 @@ pub fn flow_bulk_local(
                         } else if !disc.laplace {
                             a[ij(at(p, i), at(q, j))] += s * mu * bdphi[q][i] * bdphi[p][j];
                         }
-                        if inp.thermal {
+                        if compressible {
                             a[ij(at(p, i), at(q, j))] -= s * (2.0 / 3.0) * mu * bdphi[q][j] * bdphi[p][i];
                         }
                     }
@@ -458,20 +530,40 @@ pub fn flow_bulk_local(
                 }
                 // Pressure gradient and continuity.
                 // ComprConvConst.
-                let cont = if inp.convect || inp.thermal { rho } else { 1.0 };
+                let cont = if inp.convect || compressible { rho } else { 1.0 };
+                // P2/P1: the pressure columns of the momentum equations run
+                // over the linear basis only (P2P1stop = LinearBasis), and the
+                // continuity rows are weighted by BasePVec.
+                let pq = q < nlin;
+                let base_p = if inp.p2p1 && p < nlin { lbe.basis[p] } else { bphi[p] };
                 for i in 0..dim {
                     if disc.gradp {
-                        a[ij(at(p, i), at(q, dim))] += s * bdphi[q][i] * bphi[p];
+                        if !inp.p2p1 {
+                            a[ij(at(p, i), at(q, dim))] += s * bdphi[q][i] * bphi[p];
+                        } else if pq {
+                            a[ij(at(p, i), at(q, dim))] += s * lbe.dbasis_dx[q][i] * bphi[p];
+                        }
                         a[ij(at(p, dim), at(q, i))] -= s * rho * bphi[q] * bdphi[p][i];
                     } else {
-                        a[ij(at(p, i), at(q, dim))] -= s * bphi[q] * bdphi[p][i];
-                        a[ij(at(p, dim), at(q, i))] += s * cont * bdphi[q][i] * bphi[p];
+                        if !inp.p2p1 {
+                            a[ij(at(p, i), at(q, dim))] -= s * bphi[q] * bdphi[p][i];
+                        } else if pq {
+                            a[ij(at(p, i), at(q, dim))] -= s * lbe.basis[q] * bdphi[p][i];
+                        }
+                        a[ij(at(p, dim), at(q, i))] += s * cont * bdphi[q][i] * base_p;
                     }
                 }
                 // Cmodel == Thermal: drhodx(i) * Basis(q) * BasePVec(p).
                 if inp.thermal && !disc.gradp {
                     for i in 0..dim {
                         a[ij(at(p, dim), at(q, i))] += s * drhodx[i] * bphi[q] * bphi[p];
+                    }
+                }
+                // Cmodel == UserDefined2: A(c,c) and A(c,i).
+                if inp.pressure_dependent.is_some() && !disc.gradp {
+                    for i in 0..dim {
+                        a[ij(at(p, dim), at(q, dim))] += s * drhodp * bdphi[q][i] * velo[i] * base_p / 2.0;
+                        a[ij(at(p, dim), at(q, i))] += s * drhodp * dpdx[i] * bphi[q] * base_p / 2.0;
                     }
                 }
                 if inp.porous.is_some() {
@@ -482,6 +574,10 @@ pub fn flow_bulk_local(
                 if let Some(m) = mass.as_mut() {
                     for i in 0..dim {
                         m[ij(at(p, i), at(q, i))] += s * rho * bphi[q] * bphi[p];
+                    }
+                    // M(c,c) with CmodelConst = drhodp.
+                    if inp.pressure_dependent.is_some() {
+                        m[ij(at(p, dim), at(q, dim))] += s * drhodp * bphi[q] * base_p;
                     }
                 }
                 // Coriolis (NavierStokes.F90:971-1002). The Fortran's last 3D
@@ -500,7 +596,7 @@ pub fn flow_bulk_local(
                 }
 
                 // Stabilization.
-                if inp.bubbles {
+                if inp.bubbles || inp.p2p1 {
                     continue;
                 }
                 for i in 0..c {
@@ -528,7 +624,7 @@ pub fn flow_bulk_local(
             for (i, f) in force.iter().enumerate().take(c) {
                 out.force[at(p, i)] += s * rho * f * bphi[p];
             }
-            if inp.bubbles {
+            if inp.bubbles || inp.p2p1 {
                 continue;
             }
             for i in 0..dim {
@@ -550,6 +646,23 @@ pub fn flow_bulk_local(
         }
         for r in 0..nd {
             out.force[r] += (0..nd).fold(0.0, |acc, k| acc + jac[ij(r, k)] * sol[k]);
+        }
+    }
+    // P2/P1: zero pressure at the nodes the linear pressure does not use;
+    // FlowSolve interpolates them after the nonlinear iteration.
+    if inp.p2p1 {
+        for i in nlin..nbs {
+            let r = at(i, dim);
+            for k in 0..nd {
+                out.stiff[ij(r, k)] = 0.0;
+                out.stiff[ij(k, r)] = 0.0;
+                if let Some(m) = mass.as_mut() {
+                    m[ij(r, k)] = 0.0;
+                    m[ij(k, r)] = 0.0;
+                }
+            }
+            out.force[r] = 0.0;
+            out.stiff[ij(r, r)] = 1.0;
         }
     }
     out.mass = mass;

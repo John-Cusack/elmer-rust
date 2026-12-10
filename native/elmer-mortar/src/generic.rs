@@ -17,9 +17,11 @@
 //! of slave edge `j` gets `W_j . W_i w` on the slave edges and `-sgn
 //! EdgeScale W_j . M_k w` on the master edges, entries above 1e-12),
 //! `Projector Node Multiplier`, `Projector Edge Multiplier`, `Projector Max
-//! Distance`, full circles.
+//! Distance`, full circles, and axial interfaces (`Naxial`, `Axial Projector
+//! Periods`): elements prefiltered by their radius range, the master turned
+//! about the axis by whole periods found from the elements' angles.
 //! Refused (by the caller): other edge bases, p-elements, biorthogonal bases,
-//! `Axial Projector Periods`, `Projector Symmetry X/Y`.
+//! `Projector Symmetry X/Y`; here `Axial Projector Periods` on a full circle.
 
 use std::collections::BTreeMap;
 
@@ -109,10 +111,14 @@ pub(crate) struct GenericSetup<'a> {
     pub xtol: f64,
     pub ytol: f64,
     pub xrange: f64,
+    pub rel_tol_x: f64,
     pub rel_tol_y: f64,
     pub repeating: bool,
     pub anti_repeating: bool,
     pub full_circle: bool,
+    /// `Naxial` (`Axial Projector Periods`): above 1 the periods are turns
+    /// about the z axis of the plane, found from the elements' angles.
+    pub naxial: i32,
     pub gauss_points: Option<usize>,
     pub coord_dim: usize,
     pub edges: Option<GenericEdges<'a>>,
@@ -134,6 +140,85 @@ fn plane_nodes(m: &InterfaceMesh, e: usize, arc: f64) -> Vec<[f64; 3]> {
         [arc * c[0], c[1], 0.0]
     })
     .collect()
+}
+
+/// `SegmentOriginDistance2` (MortarUtils.F90:6309): the squared distance
+/// of the origin from the segment `(x1,y1)`-`(x2,y2)`.
+fn segment_origin_distance2(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let eps = f64::MIN_POSITIVE.sqrt();
+    let r2 = x1 * x1 + y1 * y1;
+    if r2 <= eps {
+        return r2;
+    }
+    let s2 = (x1 - x2).powi(2) + (y1 - y2).powi(2);
+    if s2 <= eps {
+        return r2;
+    }
+    let q = (x1 * (x1 - x2) + y1 * (y1 - y2)) / (r2 * s2).sqrt();
+    if q <= 0.0 {
+        r2
+    } else if q >= 1.0 {
+        x2 * x2 + y2 * y2
+    } else {
+        let xc = x1 + q * (x2 - x1);
+        let yc = y1 + q * (y2 - y1);
+        xc * xc + yc * yc
+    }
+}
+
+/// The angles (degrees) of the first `ne` nodes of an axial projector's
+/// element, the centre node (`center`, its index in the element) taking the
+/// mean of the others; mapped to `[0, 360]` when they span 180 degrees or
+/// more (`wide`). Returns the angles' minimum and maximum
+/// (MortarUtils.F90:4555-4611, 4774-4809).
+fn axial_angles(nodes: &[[f64; 3]], ne: usize, center: Option<usize>, wide: &dyn Fn(f64, f64) -> bool) -> (f64, f64) {
+    let rad2deg = 180.0 / std::f64::consts::PI;
+    // The release build vectorizes this loop (MortarUtils.F90:4577-4579,
+    // 4772-4774) two nodes at a time through libmvec's atan2.
+    let (y, x): (Vec<f64>, Vec<f64>) = nodes[..ne].iter().map(|c| (c[1], c[0])).unzip();
+    let mut alpha: Vec<f64> = elmer_fe::libmvec::atan2_vec_loop(&y, &x, 2).into_iter().map(|a| rad2deg * a).collect();
+    let mean = |alpha: &mut Vec<f64>, j: usize| {
+        alpha[j] = 0.0;
+        alpha[j] = alpha.iter().sum::<f64>() / (ne - 1) as f64;
+    };
+    if let Some(j) = center {
+        mean(&mut alpha, j);
+    }
+    let (mut amin, mut amax) = (min_of(alpha.iter().copied()), max_of(alpha.iter().copied()));
+    if wide(amin, amax) {
+        for a in alpha.iter_mut() {
+            if *a < 0.0 {
+                *a += 360.0;
+            }
+        }
+        if let Some(j) = center {
+            mean(&mut alpha, j);
+        }
+        (amin, amax) = (min_of(alpha.iter().copied()), max_of(alpha.iter().copied()));
+    }
+    (amin, amax)
+}
+
+/// The smallest and largest squared distance of an element's corners and
+/// edges from the origin (MortarUtils.F90:4558-4574).
+fn radius_range2(nodes: &[[f64; 3]], ne: usize) -> (f64, f64) {
+    let rmax2 = nodes[..ne].iter().map(|c| c[0] * c[0] + c[1] * c[1]).fold(0.0, f64::max);
+    let rmin2 = (0..ne)
+        .map(|j| {
+            let k = if j + 1 >= ne { 0 } else { j + 1 };
+            segment_origin_distance2(nodes[j][0], nodes[j][1], nodes[k][0], nodes[k][1])
+        })
+        .fold(f64::MAX, f64::min);
+    (rmin2, rmax2)
+}
+
+/// Turns the plane nodes by `dalpha` radians about the origin.
+fn rotate(nodes: &mut [[f64; 3]], dalpha: f64) {
+    for c in nodes.iter_mut() {
+        let (x0, y0) = (c[0], c[1]);
+        c[0] = dalpha.cos() * x0 - dalpha.sin() * y0;
+        c[1] = dalpha.sin() * x0 + dalpha.cos() * y0;
+    }
 }
 
 fn min_of(v: impl Iterator<Item = f64>) -> f64 {
@@ -188,6 +273,17 @@ pub(crate) fn weak_generic(
     let (mut max_err, mut min_err) = (0.0f64, f64::MAX);
     let (mut max_ind, mut min_ind) = (0usize, 0usize);
     let (mut nslave, mut nmaster) = (0usize, 0usize);
+    let naxial = s.naxial;
+    if naxial > 1 && s.full_circle {
+        return Err(MortarError::Unsupported("Axial Projector Periods on a full circle".into()));
+    }
+    // The centre nodes of an axial interface, where the angle is undefined
+    // (MortarUtils.F90:4484-4508).
+    let centre = |m: &InterfaceMesh| m.coords.iter().position(|c| c[0] * c[0] + c[1] * c[1] < 1.0e-20);
+    let (center_i, center_im) = if naxial > 1 { (centre(b1), centre(b2)) } else { (None, None) };
+    let center_of = |m: &InterfaceMesh, e: usize, ne: usize, c: Option<usize>| {
+        c.and_then(|c| m.element(ElemId(e as u32)).nodes[..ne].iter().position(|&k| k as usize == c))
+    };
     let z_range = |m: &InterfaceMesh, e: usize, ne: usize| -> (f64, f64) {
         let z = m.element(ElemId(e as u32)).nodes[..ne].iter().map(|&n| m.coords[n as usize][2]);
         (min_of(z.clone()), max_of(z))
@@ -200,6 +296,11 @@ pub(crate) fn weak_generic(
         let ne = n_edges(code)?;
         let shape = linear_shape(code, ne)?;
         let mut nodes = plane_nodes(b1, ind, s.arc_coeff);
+        let (mut rmin2, mut rmax2, mut amin, mut amax) = (0.0, 0.0, 0.0, 0.0);
+        if naxial > 1 {
+            (rmin2, rmax2) = radius_range2(&nodes, ne);
+            (amin, amax) = axial_angles(&nodes, ne, center_of(b1, ind, ne, center_i), &|a, b| b - a >= 180.0);
+        }
         let mut left_circle = false;
         if s.full_circle {
             left_circle = nodes[..ne].iter().all(|c| c[0].abs() > s.arc_coeff * 90.0);
@@ -241,13 +342,24 @@ pub(crate) fn weak_generic(
                 }
             }
             let mut nodes_m = plane_nodes(b2, indm, s.arc_coeff);
-            let yminm = min_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
-            if yminm > ymax {
-                continue;
-            }
-            let ymaxm = max_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
-            if ymaxm < ymin {
-                continue;
+            let (mut yminm, mut ymaxm) = (0.0, 0.0);
+            let (mut aminm, mut amaxm) = (0.0, 0.0);
+            if naxial <= 1 {
+                yminm = min_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
+                if yminm > ymax {
+                    continue;
+                }
+                ymaxm = max_of(nodes_m[..ne_corner].iter().map(|c| c[1]));
+                if ymaxm < ymin {
+                    continue;
+                }
+            } else {
+                // The radius first: it knows no periods.
+                let (rmin2m, rmax2m) = radius_range2(&nodes_m, ne_corner);
+                if rmax2m < rmin2 || rmin2m > rmax2 {
+                    continue;
+                }
+                (aminm, amaxm) = axial_angles(&nodes_m, ne_corner, center_of(b2, indm, ne_corner, center_im), &|a, b| b - a > 180.0);
             }
             if left_circle {
                 if nodes_m[..ne_corner].iter().all(|c| c[0].abs() - s.arc_coeff * 90.0 < arc_tol) {
@@ -260,7 +372,19 @@ pub(crate) fn weak_generic(
                 }
             }
             let (mut nrange, mut nrange1, mut nrange2) = (0i64, 0i64, 0i64);
-            if s.repeating {
+            if s.repeating && naxial > 1 {
+                // The master turned by whole periods onto the slave.
+                let n = f64::from(naxial);
+                nrange1 = (n * (amaxm - amin + s.rel_tol_x) / 360.0).floor() as i64;
+                nrange2 = (n * (amax - aminm + s.rel_tol_x) / 360.0).floor() as i64;
+                if (nrange1 - nrange2).rem_euclid(i64::from(naxial)) == 0 {
+                    nrange2 = nrange1;
+                }
+                if nrange1.rem_euclid(i64::from(naxial)) != 0 {
+                    rotate(&mut nodes_m, nrange1 as f64 * 2.0 * std::f64::consts::PI / n);
+                }
+                nrange = nrange1;
+            } else if s.repeating {
                 let xminm = min_of(nodes_m.iter().map(|c| c[0]));
                 let xmaxm = max_of(nodes_m.iter().map(|c| c[0]));
                 nrange1 = ((xmaxm - xmin + arc_tol) / arc_range).floor() as i64;
@@ -281,7 +405,13 @@ pub(crate) fn weak_generic(
             let shape_m = linear_shape(code_m, ne_m)?;
             // Label 200; label 100 shifts a repeating master once more.
             loop {
-                if !(xminm > xmax || xmaxm < xmin) {
+                // An axial turn moves y too: its check waits until here.
+                let y_apart = naxial > 1 && {
+                    yminm = min_of(nodes_m.iter().map(|c| c[1]));
+                    ymaxm = max_of(nodes_m.iter().map(|c| c[1]));
+                    yminm > ymax || ymaxm < ymin
+                };
+                if !(xminm > xmax || xmaxm < xmin || y_apart) {
                     elem_cands += 1;
                     let mut x: Vec<f64> = Vec::new();
                     let mut y: Vec<f64> = Vec::new();
@@ -356,7 +486,12 @@ pub(crate) fn weak_generic(
                         initial_hits += kmax;
                         let xt = x.iter().sum::<f64>() / kmax as f64;
                         let yt = y.iter().sum::<f64>() / kmax as f64;
-                        let mut phi: Vec<f64> = (0..kmax).map(|k| (y[k] - yt).atan2(x[k] - xt)).collect();
+                        // MortarUtils.F90:5031-5034, which the release build
+                        // vectorizes four corners at a time (the loop also
+                        // stores the integer inds) through libmvec's atan2.
+                        let dy: Vec<f64> = y.iter().map(|&v| v - yt).collect();
+                        let dx: Vec<f64> = x.iter().map(|&v| v - xt).collect();
+                        let mut phi = elmer_fe::libmvec::atan2_vec_loop(&dy, &dx, 4);
                         let mut inds: Vec<usize> = (0..kmax).collect();
                         sort_r(&mut inds, &mut phi);
                         let xs: Vec<f64> = inds.iter().map(|&k| x[k]).collect();
@@ -476,10 +611,14 @@ pub(crate) fn weak_generic(
                 }
                 // Label 100.
                 if s.repeating && nrange != nrange2 {
-                    nrange = nrange2;
-                    for c in nodes_m.iter_mut() {
-                        c[0] += arc_range * (nrange2 - nrange1) as f64;
+                    if naxial > 1 {
+                        rotate(&mut nodes_m, 2.0 * std::f64::consts::PI * (nrange2 - nrange) as f64 / f64::from(naxial));
+                    } else {
+                        for c in nodes_m.iter_mut() {
+                            c[0] += arc_range * (nrange2 - nrange1) as f64;
+                        }
                     }
+                    nrange = nrange2;
                     xminm = min_of(nodes_m[..ne_m].iter().map(|c| c[0]));
                     xmaxm = max_of(nodes_m[..ne_m].iter().map(|c| c[0]));
                     continue;

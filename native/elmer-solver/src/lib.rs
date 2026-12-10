@@ -31,8 +31,10 @@ pub mod change;
 pub mod conforming;
 mod child;
 mod nt;
-pub use nt::{boundary_normal, tangent_directions};
+pub use nt::{boundary_normal, boundary_normal_from_derivatives, tangent_directions};
 mod amg;
+mod pmg;
+mod slaveprec;
 mod constraint_modes;
 pub mod circuits;
 mod constraints;
@@ -47,6 +49,7 @@ pub mod coupled;
 pub mod error;
 mod exported;
 pub mod follow_p;
+pub mod gauss_adapt;
 /// `RANDOM_NUMBER` of the run's seeded stream (`EvenRandom`).
 pub use elmer_itermethods::even_random;
 pub use exported::{dg_edges, dg_interfaces, ip_to_dg_in_element, parse_elemental_gauss_rules, DgIndexes};
@@ -59,6 +62,7 @@ mod loads;
 mod lumped;
 mod mesh_pieces;
 mod plane;
+mod cyclic;
 mod matvec;
 mod monolithic;
 mod multigrid;
@@ -83,7 +87,7 @@ pub use assembly::ElmerAssembly;
 pub use elmer_saveio;
 /// User functions and the current element they see, for solver crates.
 pub use elmer_expr;
-pub use restart::{load_restart, restart};
+pub use restart::{load_restart, restart, restart_partitioned};
 /// The dense symmetric eigensolver (`DSYEV`) and the eigen analysis, for
 /// solver crates that depend on this one only.
 pub use elmer_eigen;

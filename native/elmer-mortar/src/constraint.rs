@@ -104,6 +104,12 @@ pub fn generate_constraint_matrix(
         .logical("linear system complex")
         .unwrap_or(t.dofs == 2 * t.dim);
     let contact = flag(s, "apply contact bcs");
+    if complex && !(t.dofs == t.dim || t.dofs == 2) {
+        return Err(MortarError::Fatal(format!(
+            "{CALLER}: Invalid number of dofs for field: {}",
+            t.dofs
+        )));
+    }
     let cdofs = if t.dofs == 1 || t.dofs == t.dim {
         t.dofs
     } else if t.dofs == t.dim + 1 {
@@ -118,12 +124,6 @@ pub fn generate_constraint_matrix(
             t.dofs
         )));
     };
-    if t.dofs > 1 && complex {
-        return Err(MortarError::Unsupported(format!(
-            "mortar constraints on a complex {}-component field",
-            t.dofs
-        )));
-    }
     if t.dofs > 1 && summed {
         return Err(MortarError::Unsupported(
             "Mortar BCs Additive on a vector field".into(),
@@ -235,7 +235,7 @@ pub fn generate_constraint_matrix(
                     "MortarBC Diag on a vector field".into(),
                 ));
             }
-            add_vector(p, &comp_active, cdofs, eps, rowoffset, t, &mut rows, &mut rhs, &mut inv_perm)?;
+            add_vector(p, &comp_active, cdofs, complex, eps, rowoffset, t, &mut rows, &mut rhs, &mut inv_perm)?;
             rowoffset += t.n_rows;
             prev_priority = priority;
             continue;
@@ -418,11 +418,18 @@ pub fn generate_constraint_matrix(
 /// active component `j` (and active `MortarBC % Active(cdofs*i + j)`), a row
 /// on the matrix dofs `dofs * Perm(col) + j`. `wsum` counts only the nodal
 /// projector's own entries or, with `MortarBC % Perm`, the slave ones.
+///
+/// For a complex matrix the row also gets, after its own entries, zero
+/// entries on the other part (re <-> im) of every column of the projector
+/// row and of the self entry: ProjectorUtils.F90:1488-1496, 1606-1647 set
+/// their columns but never their values ("both entries must be created
+/// since preconditioning benefits"). That loop drops no small entries.
 #[allow(clippy::too_many_arguments)]
 fn add_vector(
     p: &Projector,
     comp_active: &[bool],
     cdofs: usize,
+    complex: bool,
     eps: f64,
     rowoffset: usize,
     t: &ConstraintTarget<'_>,
@@ -497,6 +504,26 @@ fn add_vector(
             }
             if create_self {
                 rows[row].push(((dofs * kk as usize + j) as u32, p.slave_scale * wsum));
+            }
+            if complex {
+                // MODULO(j, 2) == 0 ? j-1 : j+1, 1-based.
+                let j2 = j ^ 1;
+                for (col, _) in p.row(i) {
+                    // The Fortran keeps the previous col2 for a column past
+                    // the permutation.
+                    let Some(&col2) = t.perm.get(col as usize) else {
+                        return Err(MortarError::Unsupported(
+                            "a complex mortar projector column past the permutation".into(),
+                        ));
+                    };
+                    if col2 == NO_DOF {
+                        continue;
+                    }
+                    rows[row].push(((dofs * col2 as usize + j2) as u32, 0.0));
+                }
+                if create_self {
+                    rows[row].push(((dofs * kk as usize + j2) as u32, 0.0));
+                }
             }
             if let Some(r) = &p.rhs {
                 rhs[row] = wsum * r[cdofs * i + j];
@@ -596,5 +623,36 @@ mod tests {
         // Without the declared names the keys are `Mortar BC Flow Solution
         // <i>`, none of them set: every component is constrained.
         assert_eq!(rows(&[]), 3);
+    }
+    /// A complex (re, im) field: each component's row gets, after its own
+    /// entries, zero entries on the other part of the same columns
+    /// (ProjectorUtils.F90:1606-1630).
+    #[test]
+    fn complex_rows_carry_the_other_part_as_zeros() {
+        let p = Projector {
+            rows: vec![0, 2],
+            cols: vec![0, 1],
+            values: vec![1.0, -1.0],
+            inv_perm: vec![0],
+            projector_bc: 1,
+            galerkin: true,
+            slave_scale: 1.0,
+            master_scale: 1.0,
+            mortar_perm: false,
+            rhs: None,
+            diag: None,
+            active: None,
+        };
+        let mut solver = ParamMap::new();
+        solver.insert("Linear System Complex", Value::Logical(true));
+        let bc = ParamMap::new();
+        let bcs: Vec<&dyn Params> = vec![&bc];
+        let perm: Vec<u32> = vec![0, 1];
+        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 4 };
+        let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
+        assert_eq!(c.n_rows(), 2);
+        assert_eq!(c.inv_perm, vec![0, 1]);
+        assert_eq!(c.cols, vec![0, 2, 1, 3, 1, 3, 0, 2]);
+        assert_eq!(c.values, vec![1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0]);
     }
 }

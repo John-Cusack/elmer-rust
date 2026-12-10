@@ -3,7 +3,9 @@
 //! normal traction (pressure) and spring conditions.
 //!
 //! Not covered: FSI traction, large-deflection cofactor terms, lumping loads
-//! and `Normal-Tangential` rotation (the assembler's job).
+//! and `Normal-Tangential` rotation (the assembler's job). The normal is
+//! `NormalVector`'s, and the load is multiplied by its length
+//! (`MetricTerm`) as LocalBoundaryMatrix does.
 
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, QuadPoint, Quadrature};
 
@@ -42,45 +44,56 @@ pub struct StressBoundaryInput<'a> {
     /// Dofs per basis function in the local system (`cdim`, or `cdim + 1`
     /// under `Incompressible`); 0 means `cdim`.
     pub stride: usize,
+    /// `Pseudo-Traction` (the BC's, else the solver's): the load is not
+    /// multiplied by the length of the normal (`MetricTerm`).
+    pub pseudo_traction: bool,
 }
 
-/// Unit normal at a point from the tangential gradients the basis returns:
-/// `sum_k x_k (x) grad N_k` is the projector onto the tangent space.
-fn normal_from_projector(
-    xyz: &[[f64; 3]],
-    dbasis_dx: &[[f64; 3]],
-    cdim: usize,
-    edim: usize,
-) -> Result<[f64; 3], StressError> {
-    let mut proj = [[0.0; 3]; 3];
-    for (x, d) in xyz.iter().zip(dbasis_dx) {
-        for a in 0..3 {
-            for b in 0..3 {
-                proj[a][b] += x[a] * d[b];
+/// `NormalVector(Boundary, Nodes, u, v)` (ElementGeometry.F90:634-751)
+/// before its orientation check: of a line in a 2-D mesh `(-dy/du, dx/du,
+/// 0) / SQRT(dx/du**2 + dy/du**2)`, of a surface `dx/du x dx/dv` times
+/// `1/SQRT(Auu*Avv - Auv*Auv)`, the tangents `DOT_PRODUCT`s of the local
+/// derivatives (`NodalFirstDerivatives`) with the nodes. `None` for other
+/// elements and where Elmer would divide by zero.
+pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64) -> Option<[f64; 3]> {
+    let def = elmer_fe::element_type(etype.0).ok()?;
+    let n = def.n_nodes;
+    if xyz.len() < n {
+        return None;
+    }
+    let mut dl = vec![[0.0f64; 3]; n];
+    let dot = |dl: &[[f64; 3]], k: usize, c: usize| (0..n).fold(0.0, |acc, i| acc + dl[i][k] * xyz[i][c]);
+    match def.dim {
+        1 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, 0.0, 0.0, &mut dl);
+            let (dxdu, dydu) = (dot(&dl, 0, 0), dot(&dl, 0, 1));
+            let det = dxdu * dxdu + dydu * dydu;
+            if det <= 0.0 {
+                return None;
             }
+            let det = 1.0 / det.sqrt();
+            Some([-dydu * det, dxdu * det, 0.0])
         }
-    }
-    let mut nn = [[0.0; 3]; 3];
-    for a in 0..cdim {
-        for b in 0..cdim {
-            nn[a][b] = if a == b { 1.0 } else { 0.0 } - proj[a][b];
+        2 => {
+            elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            let (dxdu, dydu, dzdu) = (dot(&dl, 0, 0), dot(&dl, 0, 1), dot(&dl, 0, 2));
+            let (dxdv, dydv, dzdv) = (dot(&dl, 1, 0), dot(&dl, 1, 1), dot(&dl, 1, 2));
+            let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+            let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+            let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+            let a = auu * avv - auv * auv;
+            if a <= 0.0 {
+                return None;
+            }
+            let det = 1.0 / a.sqrt();
+            Some([
+                (dydu * dzdv - dydv * dzdu) * det,
+                (dxdv * dzdu - dxdu * dzdv) * det,
+                (dxdu * dydv - dxdv * dydu) * det,
+            ])
         }
+        _ => None,
     }
-    // edim == cdim - 1: nn is the rank-one n n^T.
-    debug_assert_eq!(edim + 1, cdim);
-    let c = (0..cdim)
-        .max_by(|&a, &b| nn[a][a].partial_cmp(&nn[b][b]).unwrap())
-        .unwrap();
-    let d = nn[c][c];
-    if d <= 0.0 {
-        return Err(StressError::Basis("degenerate boundary element".into()));
-    }
-    let inv = 1.0 / d.sqrt();
-    let mut n = [0.0; 3];
-    for a in 0..cdim {
-        n[a] = nn[a][c] * inv;
-    }
-    Ok(n)
 }
 
 /// Boundary element force and spring matrix. Overwrites `out`.
@@ -146,7 +159,9 @@ fn boundary_impl(
     let ndof = nd * st;
     *out = LocalSystem::zeros(ndof);
 
-    // Orientation is a property of the element: decided at its centre.
+    // CheckNormalDirection: the element's centre (NodalBasisFunctions at
+    // u = 1/3 | 0) against the parent's; the normal at each point is turned
+    // to point away from the parent.
     let centre_uvw = if inp.etype.family() == 3 {
         [1.0 / 3.0, 1.0 / 3.0, 0.0]
     } else {
@@ -158,12 +173,7 @@ fn boundary_impl(
         .map_err(StressError::Basis)?;
     let centre: [f64; 3] =
         std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
-    let n_centre = normal_from_projector(inp.xyz, &be.dbasis_dx, cdim, edim)?;
-    let flip = (0..3)
-        .map(|a| (inp.parent_center[a] - centre[a]) * n_centre[a])
-        .sum::<f64>()
-        > 0.0;
-    let sign = if flip { -1.0 } else { 1.0 };
+    let dcoord: [f64; 3] = std::array::from_fn(|a| inp.parent_center[a] - centre[a]);
 
     for qp in points {
         basis
@@ -178,19 +188,42 @@ fn boundary_impl(
             let r: f64 = (0..n).map(|k| bas[k] * inp.xyz[k][0]).sum();
             s *= r;
         }
-        let mut normal = normal_from_projector(inp.xyz, &be.dbasis_dx, cdim, edim)?;
-        for v in &mut normal {
-            *v *= sign;
+        // LocalBoundaryMatrix (ElasticSolve.F90:5499-5505), small displacements:
+        // `RefNormal = NormalVector(Element, Nodes, u, v, .TRUE.)`, `Normal`
+        // the same (CofDefG = I) and `MetricTerm = SQRT(SUM(Normal**2))`.
+        let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw[0], qp.uvw[1])
+            .ok_or_else(|| StressError::Basis("degenerate boundary element".into()))?;
+        if (0..3).map(|a| dcoord[a] * normal[a]).sum::<f64>() > 0.0 {
+            for v in &mut normal {
+                *v = -*v;
+            }
         }
+        let metric = (0..cdim).map(|i| normal[i] * normal[i]).sum::<f64>().sqrt();
 
+        // `Force = SUM(NodalBeta*Basis) * Normal` is added first, then
+        // `Force(i) = SUM(LoadVector(i,:)*Basis)` times `MetricTerm` unless
+        // `Pseudo-Traction`.
         let beta: f64 = (0..n).map(|k| inp.normal_traction[k] * bas[k]).sum();
-        let mut force = [0.0; 3];
-        for i in 0..cdim {
-            force[i] = beta * normal[i] + (0..n).map(|k| inp.traction[k][i] * bas[k]).sum::<f64>();
-        }
+        let fb: [f64; 3] = std::array::from_fn(|i| beta * normal[i]);
         for q in 0..nd {
             for i in 0..cdim {
-                out.force[q * st + i] += s * bas[q] * force[i];
+                out.force[q * st + i] += s * bas[q] * fb[i];
+            }
+        }
+        let force: [f64; 3] = std::array::from_fn(|i| {
+            if i < cdim {
+                (0..n).map(|k| inp.traction[k][i] * bas[k]).sum::<f64>()
+            } else {
+                0.0
+            }
+        });
+        for q in 0..nd {
+            for i in 0..cdim {
+                out.force[q * st + i] += if inp.pseudo_traction {
+                    s * bas[q] * force[i]
+                } else {
+                    s * bas[q] * force[i] * metric
+                };
             }
         }
 

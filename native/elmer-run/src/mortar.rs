@@ -64,6 +64,8 @@ pub fn wrap(
             ready: false,
             discont_perm: discont_perm.clone(),
             jump: Default::default(),
+            static_projectors: Default::default(),
+            rotor: Default::default(),
         }));
     }
     Ok(())
@@ -83,6 +85,13 @@ pub(crate) struct MortarSolver {
     /// A mortar jump was set: the constraints are rebuilt before each solve
     /// (`MortarBCsChanged`).
     pub jump: std::cell::Cell<bool>,
+    /// `Solver % MortarBCs(i) % Projector` of the `Mortar BC Static`
+    /// boundaries, as first generated: GenerateProjectors keeps them
+    /// (ProjectorUtils.F90:169-173) while it regenerates the others.
+    pub static_projectors: std::cell::RefCell<Vec<Option<Projector>>>,
+    /// `Rotor Radius` and `Rotor Periods` from the last rotational
+    /// interface the projectors were built on.
+    pub rotor: std::cell::Cell<Option<(f64, Option<i32>)>>,
 }
 
 impl MortarSolver {
@@ -120,13 +129,31 @@ impl MortarSolver {
             discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),
             edges,
             halo: ctx.sim.halo_elements(),
+            rotor: Some(&self.rotor),
         };
         let name = ctx.variable_name().ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
-        let mut projectors: Vec<Option<Projector>> = match generate_mortar_projectors(&env, &[], false, &self.case_dir, 0)? {
-            Some((p, false)) => p,
-            Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
-            None => vec![None; bcs.len()],
-        };
+        // `Save Projector Timestep Numbering` names the files by the
+        // `timestep` variable (MortarUtils.F90:8574-8579).
+        let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
+        let mut projectors: Vec<Option<Projector>> =
+            match generate_mortar_projectors(&env, &[], false, &self.case_dir, timestep)? {
+                Some((p, false)) => p,
+                Some((_, true)) => return Err(SolverError::Unsupported("Save Projector And Stop".into())),
+                None => vec![None; bcs.len()],
+            };
+        {
+            let mut kept = self.static_projectors.borrow_mut();
+            kept.resize(projectors.len(), None);
+            for (i, p) in projectors.iter_mut().enumerate() {
+                if model.boundary_conditions[i].logical("mortar bc static") != Some(true) {
+                    continue;
+                }
+                match &kept[i] {
+                    Some(k) => *p = Some(k.clone()),
+                    None => kept[i] = p.clone(),
+                }
+            }
+        }
         // SetPeriodicBoundariesPass1: a Lagrange periodic boundary becomes a
         // constraint, SlaveScale = -Scale and MasterScale = -1.
         for (i, bc) in bcs.iter().enumerate() {
@@ -293,25 +320,28 @@ impl Solver for MortarSolver {
         }
         // SolverActivate (MainUtils.F90:5473-5476) regenerates the projectors
         // at each activation, a moving mesh's included, unless `Mortar BCs
-        // Fixed`; GenerateProjectors keeps a `Mortar BC Static` boundary's.
-        let regenerate = if ctx.params().logical("mortar bcs fixed") == Some(true) {
-            false
-        } else {
-            let mortar: Vec<bool> = ctx
+        // Fixed`; GenerateProjectors keeps a `Mortar BC Static` boundary's
+        // (`static_projectors`), so with all of them static nothing changes.
+        let regenerate = ctx.params().logical("mortar bcs fixed") != Some(true)
+            && !ctx
                 .sim
                 .model
                 .boundary_conditions
                 .iter()
                 .filter(|bc| bc.get("mortar bc").is_some())
-                .map(|bc| bc.logical("mortar bc static") == Some(true))
-                .collect();
-            if mortar.iter().any(|&s| s) && !mortar.iter().all(|&s| s) {
-                return Err(SolverError::Unsupported("Mortar BC Static on only some of the mortar boundaries".into()));
-            }
-            !mortar.iter().all(|&s| s)
-        };
+                .all(|bc| bc.logical("mortar bc static") == Some(true));
         if !self.ready || self.jump.get() || regenerate {
             let c = self.constraint_matrix(ctx)?;
+            // RotationalInterfaceMeshes' ListAddConstReal / ListAddInteger
+            // on the Simulation section (MortarUtils.F90:7546, 7620), which
+            // CalculateLumped* read for the air gap torque.
+            if let Some((radius, periods)) = self.rotor.get() {
+                let sim = &mut ctx.sim.model.simulation;
+                sim.insert("Rotor Radius", elmer_core::Value::real(radius));
+                if let Some(i) = periods {
+                    sim.insert("Rotor Periods", elmer_core::Value::Integer(vec![i]));
+                }
+            }
             ctx.set_constraint_matrix(c);
             self.ready = true;
         }

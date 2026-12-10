@@ -277,7 +277,7 @@ impl Hierarchy {
 
     /// `MGSmooth` with the `jacobi`, `sgs` and `bicgstab` smoothers; the
     /// residual `b - A x` is left in `r` and its norm returned.
-    fn smooth(&self, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], opts: &MgOptions, pre: bool) -> Result<f64, SolverError> {
+    pub(crate) fn smooth(&self, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], opts: &MgOptions, pre: bool) -> Result<f64, SolverError> {
         let lv = &self.levels[level - 1];
         let a = &lv.a;
         let n = a.nrows;
