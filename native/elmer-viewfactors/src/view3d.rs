@@ -17,27 +17,26 @@
 //! alone (`vrand_seed(vrand_pair_key(i, j, N))`), so the result does not
 //! depend on the order the pairs are done in: they are spread over threads.
 //!
-//! Every ray is tested against the whole box tree (`RayHitGeometry`). The
-//! C culls the rays of a pair to the candidates of its shaft (`ShaftCull.c`)
-//! when `Nrays * sqrt(N) >= 70` or `Viewfactor Shaft Cull` asks; it says the
-//! answer is the same bit for bit, and `radiator3d_box2` (culled there)
-//! agrees, so the cull is left out.
+//! The rays of a pair are tested against the whole box tree
+//! (`RayHitGeometry`), or only against the candidates of the pair's shaft
+//! (`ShaftCull.c`) when `Nrays * sqrt(N) >= 70` or `Viewfactor Shaft Cull`
+//! asks for it, with the same answer. The inner integral in closed form and
+//! the visibility by clipping are in [`crate::clip`], the shadow mesh that
+//! `Viewfactor Combine Elements` makes of a 3D mesh in [`crate::reduce`].
 //!
-//! Not ported: the closed form inner integral (`Viewfactor Closed Form
-//! Integration`), clipping (`Viewfactor Shadowing = clipping`), separate
-//! shadow meshes and the planar reduction of `Viewfactor Combine Elements`
-//! in 3D, and the bicubic and biquadratic geometries.
+//! Not ported: the bicubic and biquadratic geometries.
 
+use crate::clip::{visible, Shaft, Target, SC_MAXCAND};
 use crate::radiator::{RadiatorParams, Rules};
 use crate::Error;
 
 /// `PolyFactors`: coefficients of the coordinates (rows 0-2) and of the
 /// normal (rows 3-5) in `1, u` (lines), `1, u, v` (triangles) or
 /// `1, u, v, uv` (quads).
-type Poly = [[f64; 4]; 6];
+pub(crate) type Poly = [[f64; 4]; 6];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Line,
     Tri,
     Quad,
@@ -95,7 +94,7 @@ impl Kind {
 }
 
 /// `InitPolyFactors` of one element (no normal for a shadowing element).
-fn poly_of(kind: Kind, x: &[[f64; 3]], normal: Option<[f64; 3]>) -> Poly {
+pub(crate) fn poly_of(kind: Kind, x: &[[f64; 3]], normal: Option<[f64; 3]>) -> Poly {
     let m = kind.shape();
     let nc = kind.corners();
     let mut p: Poly = [[0.0; 4]; 6];
@@ -132,7 +131,7 @@ fn bilin(u: f64, v: f64, n: &[f64; 4]) -> f64 {
 
 /// `FunctionValue`.
 #[inline]
-fn value(kind: Kind, p: &Poly, u: f64, v: f64, row: usize) -> f64 {
+pub(crate) fn value(kind: Kind, p: &Poly, u: f64, v: f64, row: usize) -> f64 {
     match kind {
         Kind::Line => lin(u, &p[row]),
         Kind::Tri => tri(u, v, &p[row]),
@@ -339,7 +338,7 @@ fn ida_line(p: &Poly, f: [f64; 3], nf: [f64; 3], r: &Rules) -> f64 {
     out
 }
 
-/// `TriangleIntegrateDiffToArea` (no cylinder) for the triangle `p` of area
+/// `TriangleIntegrateDiffToArea` (no cylinder, by quadrature) for the triangle `p` of area
 /// `area`.
 fn ida_tri(p: &Poly, area: f64, f: [f64; 3], nf: [f64; 3], r: &Rules) -> f64 {
     let mut nf = nf;
@@ -378,7 +377,7 @@ fn ida_tri(p: &Poly, area: f64, f: [f64; 3], nf: [f64; 3], r: &Rules) -> f64 {
     out
 }
 
-/// `BiLinearIntegrateDiffToArea` (no cylinder, no closed form).
+/// `BiLinearIntegrateDiffToArea` (no cylinder, by quadrature).
 fn ida_quad(p: &Poly, f: [f64; 3], nf: [f64; 3], r: &Rules) -> f64 {
     let mut nf = nf;
     let mut rn = nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2];
@@ -466,18 +465,18 @@ fn linear_view_factor(a: &Poly, b: &Poly) -> f64 {
 
 /// `BBox_t`.
 #[derive(Copy, Clone, Debug)]
-struct BBox {
-    xmin: f64,
-    ymin: f64,
-    zmin: f64,
-    xmax: f64,
-    ymax: f64,
-    zmax: f64,
+pub(crate) struct BBox {
+    pub(crate) xmin: f64,
+    pub(crate) ymin: f64,
+    pub(crate) zmin: f64,
+    pub(crate) xmax: f64,
+    pub(crate) ymax: f64,
+    pub(crate) zmax: f64,
 }
 
 /// The C's `MIN` and `MAX` macros.
 #[inline]
-fn cmin(x: f64, y: f64) -> f64 {
+pub(crate) fn cmin(x: f64, y: f64) -> f64 {
     if x > y {
         y
     } else {
@@ -486,7 +485,7 @@ fn cmin(x: f64, y: f64) -> f64 {
 }
 
 #[inline]
-fn cmax(x: f64, y: f64) -> f64 {
+pub(crate) fn cmax(x: f64, y: f64) -> f64 {
     if x > y {
         x
     } else {
@@ -934,6 +933,11 @@ struct Shared {
     pi: f64,
     rt: Vec<(Kind, Poly)>,
     volumes: Vec<Volume>,
+    /// `ShaftRayCull`: the rays of a pair see its candidates only.
+    cull: bool,
+    /// `RTElementBBox` and the `ContourPrepare` of every shadowing element
+    /// (`None` without a normal), for the shafts.
+    rt_shaft: Vec<(BBox, Option<Target>)>,
 }
 
 impl Shared {
@@ -954,6 +958,37 @@ impl Shared {
             return self.hit_volume(r, f, d);
         }
         v.elements.iter().any(|&j| ray_hit(&self.rt[j], f, d, self.p.ray_eps))
+    }
+
+    /// `ShaftCandidates`: the shadowing elements that can block the shaft,
+    /// `None` when there are more than `SC_MAXCAND`.
+    fn candidates(&self, s: &Shaft) -> Option<Vec<usize>> {
+        let mut list = Vec::new();
+        self.walk(0, s, &mut list)?;
+        Some(list)
+    }
+
+    /// `Walk`.
+    fn walk(&self, at: usize, s: &Shaft, list: &mut Vec<usize>) -> Option<()> {
+        let v = &self.volumes[at];
+        if !s.meets(&v.bbox) {
+            return Some(());
+        }
+        if let Some([l, r]) = v.kids {
+            self.walk(l, s, list)?;
+            return self.walk(r, s, list);
+        }
+        for &j in &v.elements {
+            let (bbox, target) = &self.rt_shaft[j];
+            if !s.meets(bbox) || s.cannot_block(target.as_ref()) || list.contains(&j) {
+                continue;
+            }
+            if list.len() >= SC_MAXCAND {
+                return None;
+            }
+            list.push(j);
+        }
+        Some(())
     }
 }
 
@@ -983,9 +1018,94 @@ impl Pair<'_> {
         let n = &self.nodes[x];
         match n.kind {
             Kind::Line => ida_line(&n.poly, f, nf, &self.sh.rules),
-            Kind::Tri => ida_tri(&n.poly, n.area, f, nf, &self.sh.rules),
-            Kind::Quad => ida_quad(&n.poly, f, nf, &self.sh.rules),
+            Kind::Tri | Kind::Quad => {
+                if self.sh.p.closed_form {
+                    let r = nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2];
+                    if let (true, Some(t)) = (r != 0.0, Target::prepare(n.kind, &n.poly)) {
+                        let r = 1.0 / r.sqrt();
+                        return t.contour(f, nf.map(|c| c * r));
+                    }
+                }
+                if n.kind == Kind::Tri {
+                    ida_tri(&n.poly, n.area, f, nf, &self.sh.rules)
+                } else {
+                    ida_quad(&n.poly, f, nf, &self.sh.rules)
+                }
+            }
         }
+    }
+
+    /// The shaft of the pair: the target `b` and the candidate blockers,
+    /// when the cull or the clipping wants them and the pair has one.
+    fn shaft(&self, a: usize, b: usize) -> Option<(Target, Vec<usize>)> {
+        if !(self.sh.cull || self.sh.p.clip) {
+            return None;
+        }
+        let of = |x: usize| Target::prepare(self.nodes[x].kind, &self.nodes[x].poly);
+        let (ta, tb) = (of(a)?, of(b)?);
+        let cand = self.sh.candidates(&Shaft::new(&ta, &tb))?;
+        Some((tb, cand))
+    }
+
+    /// The integral over `a` (points, normals and weights from `points`) of
+    /// what is visible of the shaft's target, with the blockers clipped
+    /// away; `None` when the pair must be resolved by rays.
+    fn clipped(&self, shaft: &(Target, Vec<usize>), points: &[([f64; 3], [f64; 3], f64)]) -> Option<f64> {
+        let mut f = 0.0;
+        for &(x, n, w) in points {
+            let r = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            if r <= 0.0 {
+                return None;
+            }
+            let r = 1.0 / r.sqrt();
+            let blockers = shaft.1.iter().map(|&j| self.sh.rt_shaft[j].1.as_ref());
+            f += w * visible(&shaft.0, blockers, x, n.map(|c| c * r), &self.sh.rules, self.sh.p.closed_form)?;
+        }
+        Some(f)
+    }
+
+    /// The integration points of `a`: the point, the normal and `S * EA`.
+    fn points(&self, a: usize) -> Vec<([f64; 3], [f64; 3], f64)> {
+        let (r, n) = (&self.sh.rules, &self.nodes[a]);
+        let (us, vs, ss) = match n.kind {
+            Kind::Tri => (&r.ut, &r.vt, &r.st),
+            _ => (&r.uq, &r.vq, &r.sq),
+        };
+        let at = |u: f64, v: f64, r0: usize| [0, 1, 2].map(|c| value(n.kind, &n.poly, u, v, r0 + c));
+        (0..us.len())
+            .map(|i| {
+                let (u, v) = (us[i], vs[i]);
+                let w = match n.kind {
+                    Kind::Tri => ss[i] * 2.0 * n.area,
+                    _ => ss[i] * eofa_quad(u, v, &n.poly),
+                };
+                (at(u, v, 0), at(u, v, 3), w)
+            })
+            .collect()
+    }
+
+    /// The outer integral of an unclipped pair, the target prepared once
+    /// for the closed form.
+    fn integrate(&self, a: usize, b: usize) -> f64 {
+        let nb = &self.nodes[b];
+        let target = if self.sh.p.closed_form { Target::prepare(nb.kind, &nb.poly) } else { None };
+        let mut f = 0.0;
+        for (x, d, w) in self.points(a) {
+            let df = match &target {
+                Some(t) => {
+                    let r = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    if r > 0.0 {
+                        let r = 1.0 / r.sqrt();
+                        t.contour(x, d.map(|c| c * r))
+                    } else {
+                        0.0
+                    }
+                }
+                None => self.ida(b, x, d),
+            };
+            f += w * df;
+        }
+        f
     }
 
     /// The children of `x`, subdivided (with their areas) on first use.
@@ -1055,8 +1175,9 @@ impl Pair<'_> {
     }
 
     /// `n_rays` rays from random points of `a` (drawn by `source`) to the
-    /// mirrored points of `b`: the number that get through.
-    fn cast_rays(&mut self, a: usize, b: usize, source: impl Fn(&mut Pcg, &Poly) -> ([f64; 3], f64, f64)) -> f64 {
+    /// mirrored points of `b`: the number that get through. With `cand` the
+    /// rays only meet these shadowing elements.
+    fn cast_rays(&mut self, a: usize, b: usize, cand: Option<&[usize]>, source: impl Fn(&mut Pcg, &Poly) -> ([f64; 3], f64, f64)) -> f64 {
         let n_rays = self.sh.p.n_rays;
         let mut hit = n_rays as f64;
         let kb = self.nodes[b].kind;
@@ -1079,7 +1200,11 @@ impl Pair<'_> {
             if self.nodes[a].kind == Kind::Line {
                 d[2] = 0.0;
             }
-            if self.sh.ray_blocked(f, d) {
+            let blocked = match cand {
+                Some(c) => c.iter().any(|&j| ray_hit(&self.sh.rt[j], f, d, self.sh.p.ray_eps)),
+                None => self.sh.ray_blocked(f, d),
+            };
+            if blocked {
                 hit -= 1.0;
             }
         }
@@ -1107,7 +1232,7 @@ impl Pair<'_> {
             return;
         }
         if self.small(a, b, fa, fb, 1.0) {
-            let hit = self.cast_rays(a, b, |rng, p| {
+            let hit = self.cast_rays(a, b, None, |rng, p| {
                 let u = rng.next();
                 let v = rng.next();
                 ([lin(u, &p[0]), lin(u, &p[1]), 0.0], u, v)
@@ -1134,7 +1259,24 @@ impl Pair<'_> {
             return;
         }
         if self.small(a, b, fa, fb, 1.0) {
-            let hit = self.cast_rays(a, b, |rng, p| {
+            // The shaft of the pair: the blockers it clips away and the
+            // only elements its rays can meet.
+            let shaft = self.shaft(a, b);
+            if let (true, Some(s)) = (self.sh.p.clip, &shaft) {
+                if !s.1.is_empty() && !self.small(a, b, fa, fb, 2.0) {
+                    return self.descend(a, b, la, lb, fa, fb);
+                }
+                if let Some(f) = self.clipped(s, &self.points(a)) {
+                    let f = f / self.sh.pi;
+                    if f > 0.0 {
+                        let fa = f / self.nodes[a].area;
+                        self.nodes[a].links.push(fa);
+                    }
+                    return;
+                }
+            }
+            let cand = if self.sh.cull { shaft.as_ref().map(|s| &s.1[..]) } else { None };
+            let hit = self.cast_rays(a, b, cand, |rng, p| {
                 let mut u = rng.next();
                 let mut v = rng.next();
                 while u + v > 1.0 {
@@ -1149,17 +1291,7 @@ impl Pair<'_> {
             let n_rays = self.sh.p.n_rays as f64;
             if hit == n_rays || self.small(a, b, fa, fb, 2.0) {
                 let hit = hit / n_rays;
-                let r = &self.sh.rules;
-                let pa = self.nodes[a].poly;
-                let mut f = 0.0;
-                for i in 0..r.ut.len() {
-                    let (u, v) = (r.ut[i], r.vt[i]);
-                    let x = [tri(u, v, &pa[0]), tri(u, v, &pa[1]), tri(u, v, &pa[2])];
-                    let d = [tri(u, v, &pa[3]), tri(u, v, &pa[4]), tri(u, v, &pa[5])];
-                    let df = self.ida(b, x, d);
-                    let ea = 2.0 * self.nodes[a].area;
-                    f += r.st[i] * ea * df;
-                }
+                let f = self.integrate(a, b);
                 let f = hit * f / self.sh.pi;
                 let fa = f / self.nodes[a].area;
                 self.nodes[a].links.push(fa);
@@ -1169,8 +1301,7 @@ impl Pair<'_> {
         self.descend(a, b, la, lb, fa, fb)
     }
 
-    /// `BiLinearComputeViewFactors` (GA != GB, no clipping, no closed
-    /// form).
+    /// `BiLinearComputeViewFactors` (GA != GB).
     fn compute_quad(&mut self, a: usize, b: usize, la: u32, lb: u32) {
         if la & 1 == 1 {
             return self.descend(a, b, la, lb, 0.0, 1.0);
@@ -1183,7 +1314,24 @@ impl Pair<'_> {
             return;
         }
         if self.small(a, b, fa, fb, 1.0) {
-            let hit = self.cast_rays(a, b, |rng, p| {
+            // The shaft of the pair: the blockers it clips away and the
+            // only elements its rays can meet.
+            let shaft = self.shaft(a, b);
+            if let (true, Some(s)) = (self.sh.p.clip, &shaft) {
+                if !s.1.is_empty() && !self.small(a, b, fa, fb, 2.0) {
+                    return self.descend(a, b, la, lb, fa, fb);
+                }
+                if let Some(f) = self.clipped(s, &self.points(a)) {
+                    let f = f / self.sh.pi;
+                    if f > 0.0 {
+                        let fa = f / self.nodes[a].area;
+                        self.nodes[a].links.push(fa);
+                    }
+                    return;
+                }
+            }
+            let cand = if self.sh.cull { shaft.as_ref().map(|s| &s.1[..]) } else { None };
+            let hit = self.cast_rays(a, b, cand, |rng, p| {
                 let u = rng.next();
                 let v = rng.next();
                 ([bilin(u, v, &p[0]), bilin(u, v, &p[1]), bilin(u, v, &p[2])], u, v)
@@ -1193,17 +1341,7 @@ impl Pair<'_> {
             }
             let n_rays = self.sh.p.n_rays as f64;
             if hit == n_rays || self.small(a, b, fa, fb, 2.0) {
-                let r = &self.sh.rules;
-                let pa = self.nodes[a].poly;
-                let mut f = 0.0;
-                for i in 0..r.uq.len() {
-                    let (u, v) = (r.uq[i], r.vq[i]);
-                    let x = [bilin(u, v, &pa[0]), bilin(u, v, &pa[1]), bilin(u, v, &pa[2])];
-                    let d = [bilin(u, v, &pa[3]), bilin(u, v, &pa[4]), bilin(u, v, &pa[5])];
-                    let df = self.ida(b, x, d);
-                    let ea = eofa_quad(u, v, &pa);
-                    f += r.sq[i] * ea * df;
-                }
+                let f = self.integrate(a, b);
                 let f = hit * f / (self.sh.pi * n_rays);
                 let fa = f / self.nodes[a].area;
                 self.nodes[a].links.push(fa);
@@ -1293,8 +1431,9 @@ fn combine_2d(topo: &[[usize; 2]], coord: &[[f64; 3]]) -> Vec<[usize; 2]> {
         .collect()
 }
 
-/// `InitStuff`: the shadowing elements (in 2D with `combine` the collinear
-/// runs of the surfaces, `Combine2DRaytraceElements`) and their box tree
+/// `InitStuff`: the shadowing elements (the `shadow` mesh when it has any,
+/// else in 2D with `combine` the collinear runs of the surfaces,
+/// `Combine2DRaytraceElements`, else the surfaces) and their box tree
 /// (`InitVolumeBounds(2, N, RTElements)`).
 fn shared(
     surfaces: &[CartSurface],
@@ -1303,8 +1442,11 @@ fn shared(
     rules: Rules,
     params: &RadiatorParams,
     combine: bool,
+    shadow: &[(Kind, Poly)],
 ) -> Shared {
-    let rt: Vec<(Kind, Poly)> = if combine && elements[0].0 == Kind::Line {
+    let rt: Vec<(Kind, Poly)> = if !shadow.is_empty() {
+        shadow.to_vec()
+    } else if combine && elements[0].0 == Kind::Line {
         let topo: Vec<[usize; 2]> = surfaces.iter().map(|s| [s.nodes[0], s.nodes[1]]).collect();
         combine_2d(&topo, coord)
             .into_iter()
@@ -1320,12 +1462,20 @@ fn shared(
         elements: all,
     }];
     volume_divide(&mut volumes, 0, 2, &rt, 0);
+    let rt_shaft = (0..rt.len())
+        .map(|j| (volume_bbox(&[j], &rt), Target::prepare(rt[j].0, &rt[j].1)))
+        .collect();
+    let cull = params
+        .shaft_cull
+        .unwrap_or(params.n_rays as f64 * (rt.len() as f64).sqrt() >= 70.0);
     Shared {
         rules,
         p: *params,
         pi: 2.0 * 0.0f64.acos(),
         rt,
         volumes,
+        cull,
+        rt_shaft,
     }
 }
 
@@ -1398,7 +1548,7 @@ pub fn radiator_factors_2d(
     if n == 0 {
         return Ok(out);
     }
-    let sh = shared(surfaces, coord, &elements, rules, params, combine);
+    let sh = shared(surfaces, coord, &elements, rules, params, combine, &[]);
     let areas: Vec<f64> = elements.iter().map(|e| area(Kind::Line, &e.1, &sh.rules)).collect();
     let mut rng = Pcg::init();
     for (i, src) in radiators.iter().enumerate() {
@@ -1424,6 +1574,19 @@ pub fn view_factors_3d(
     params: &RadiatorParams,
     combine: bool,
 ) -> Result<Vec<f64>, Error> {
+    view_factors_3d_shadowed(surfaces, coord, params, combine, &[])
+}
+
+/// [`view_factors_3d`] with the separate `shadow` mesh of a 3D geometry
+/// ([`crate::shadow_mesh`]) as the shadowing elements, each its three or four
+/// corners; an empty one leaves the surfaces to shadow each other.
+pub fn view_factors_3d_shadowed(
+    surfaces: &[CartSurface],
+    coord: &[[f64; 3]],
+    params: &RadiatorParams,
+    combine: bool,
+    shadow: &[Vec<[f64; 3]>],
+) -> Result<Vec<f64>, Error> {
     let n = surfaces.len();
     let rules = Rules::new(params)?;
     let mut elements = Vec::with_capacity(n);
@@ -1435,7 +1598,12 @@ pub fn view_factors_3d(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let sh = shared(surfaces, coord, &elements, rules, params, combine);
+    let mut blockers = Vec::with_capacity(shadow.len());
+    for x in shadow {
+        let kind = Kind::of(x.len())?;
+        blockers.push((kind, poly_of(kind, x, None)));
+    }
+    let sh = shared(surfaces, coord, &elements, rules, params, combine, &blockers);
     let roots: Vec<Node> = elements
         .iter()
         .map(|&(kind, poly)| Node {
@@ -1544,6 +1712,66 @@ mod tests {
         assert!((f[1] - 0.19982).abs() < 2e-3, "{}", f[1]);
         assert_eq!(f[0], 0.0);
         assert!((f[1] - f[2]).abs() < 1e-14);
+    }
+
+    /// A unit box of `2 x 2` quads a side around a turned cube of half
+    /// width 0.15, all facing the cavity: the surfaces and their coordinates.
+    fn cube_in_box() -> (Vec<CartSurface>, Vec<[f64; 3]>) {
+        let (mut s, mut x) = (Vec::new(), Vec::new());
+        for (h, m, sign) in [(0.5, 2, -1.0), (0.15, 1, 1.0)] {
+            let (c, d) = if m == 1 { (0.8, 0.6) } else { (1.0, 0.0) };
+            let turn = |p: [f64; 3]| [c * p[0] - d * p[1], d * p[0] + c * p[1], p[2]];
+            for axis in 0..3 {
+                for side in [-1.0, 1.0] {
+                    for k in 0..m * m {
+                        let at = |i: usize, j: usize| {
+                            let mut p = [0.0; 3];
+                            p[axis] = side * h;
+                            p[(axis + 1) % 3] = h * (2.0 * i as f64 / m as f64 - 1.0);
+                            p[(axis + 2) % 3] = h * (2.0 * j as f64 / m as f64 - 1.0);
+                            turn(p)
+                        };
+                        let (i, j) = (k % m, k / m);
+                        let n0 = x.len();
+                        x.extend([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+                        let mut n = [0.0; 3];
+                        n[axis] = sign * side;
+                        s.push(CartSurface { nodes: (n0..n0 + 4).collect(), normal: turn(n) });
+                    }
+                }
+            }
+        }
+        (s, x)
+    }
+
+    /// `Viewfactor Shaft Cull` does not change a bit of the factors, and the
+    /// four combinations of inner integral and shadowing agree without
+    /// being equal. The rows of the closed cavity sum to one, best in closed
+    /// form with clipping, worst with the quadrature and eight rays.
+    #[test]
+    fn methods_agree() {
+        let (s, x) = cube_in_box();
+        let base = RadiatorParams::from_keywords(Some(0.05), Some(0.02), Some(8), None, None, None);
+        let run = |p: RadiatorParams| view_factors_3d(&s, &x, &p, false).unwrap();
+        let rays = run(RadiatorParams { shaft_cull: Some(false), ..base });
+        assert_eq!(rays, run(RadiatorParams { shaft_cull: Some(true), ..base }));
+        let mut all = vec![rays];
+        for (closed_form, clip) in [(true, false), (true, true), (false, true)] {
+            all.push(run(RadiatorParams { closed_form, clip, ..base }));
+        }
+        let n = s.len();
+        for (a, f) in all.iter().enumerate() {
+            for (i, row) in f.chunks(n).enumerate() {
+                let sum: f64 = row.iter().sum();
+                assert!((sum - 1.0).abs() < [0.07, 0.04, 0.01, 0.04][a], "method {a} row {i}: {sum}");
+            }
+            for g in &all[..a] {
+                assert_ne!(f, g);
+                for (p, q) in f.iter().zip(g) {
+                    assert!((p - q).abs() < 0.03, "method {a}: {p} {q}");
+                }
+            }
+        }
     }
 
     /// The combined shadowing segments of a square split in eight lines.

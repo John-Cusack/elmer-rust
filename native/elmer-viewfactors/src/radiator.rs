@@ -138,6 +138,16 @@ pub struct RadiatorParams {
     /// `Viewfactor Line Integration Points`; also the 1D rule that measures
     /// the edges of a quad.
     pub line_points: usize,
+    /// `Viewfactor Closed Form Integration`: the inner integral of a pair of
+    /// surfaces by Lambert's contour formula (no effect on radiators).
+    pub closed_form: bool,
+    /// `Viewfactor Shadowing = clipping` instead of `ray casting` (no effect
+    /// on radiators).
+    pub clip: bool,
+    /// `Viewfactor Shaft Cull`: whether the rays of a pair see only the
+    /// candidates of its shaft; by the size of the shadow mesh when not
+    /// given.
+    pub shaft_cull: Option<bool>,
 }
 
 impl RadiatorParams {
@@ -145,7 +155,8 @@ impl RadiatorParams {
     /// Tolerance` (0.01), `Viewfactor Number Of Rays` (1) and the point
     /// counts, as `GetCartParameters` and the call of `RadiatorFactors3D`
     /// hand them over. The ray tolerance keyword is misspelt in the Fortran
-    /// and never found, so it is always 1e-5.
+    /// and never found, so it is always 1e-5. The quadrature and ray casting
+    /// are the defaults; the caller sets the other methods.
     pub fn from_keywords(
         area_tol: Option<f64>,
         factor_tol: Option<f64>,
@@ -164,6 +175,9 @@ impl RadiatorParams {
             quad_points: quad_points.unwrap_or(4),
             tri_points: tri_points.unwrap_or(3),
             line_points: line_points.unwrap_or(2),
+            closed_form: false,
+            clip: false,
+            shaft_cull: None,
         }
     }
 }
@@ -859,6 +873,18 @@ pub fn radiator_factors(
     radiators: &[Radiator],
     params: &RadiatorParams,
 ) -> Result<Vec<f64>, Error> {
+    radiator_factors_shadowed(surfaces, radiators, params, &[])
+}
+
+/// [`radiator_factors`] with the separate `shadow` mesh
+/// ([`crate::shadow_mesh`]) as the shadowing elements, each its three or four
+/// corners; an empty one leaves the surfaces to shadow each other.
+pub fn radiator_factors_shadowed(
+    surfaces: &[RadiatorSurface],
+    radiators: &[Radiator],
+    params: &RadiatorParams,
+    shadow: &[Vec<[f64; 3]>],
+) -> Result<Vec<f64>, Error> {
     let rules = Rules::new(params)?;
     let elements: Vec<(Kind, Poly)> = surfaces.iter().map(poly_of).collect::<Result<_, _>>()?;
     let roots: Vec<Node> = elements
@@ -869,11 +895,15 @@ pub fn radiator_factors(
             area: area_of(*k, p, &rules),
         })
         .collect();
+    let blockers: Vec<(Kind, Poly)> = shadow
+        .iter()
+        .map(|x| poly_of(&RadiatorSurface { nodes: x.clone(), normal: [0.0; 3] }))
+        .collect::<Result<_, _>>()?;
     let mut rng = Pcg::new();
     let mut ctx = Ctx {
         params: *params,
         rules: &rules,
-        elements: &elements,
+        elements: if blockers.is_empty() { &elements } else { &blockers },
         rng: &mut rng,
     };
     let n = surfaces.len();
