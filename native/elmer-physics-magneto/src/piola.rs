@@ -15,8 +15,8 @@
 //!
 //! `DefaultDirichletBCs` sets the nodal values (`P`) and, for `P {e}`, the
 //! DOFs of the boundary face's edges and of the face itself
-//! (`VectorElementEdgeDOFs` / `SolveLocalFaceDOFs`); only zero `{e}` values
-//! are ported, for which both give zero. `ConstrainUnused` follows.
+//! (`VectorElementEdgeDOFs` / `SolveLocalFaceDOFs`); nonzero `{e}` values
+//! are ported for the first-order basis. `ConstrainUnused` follows.
 //!
 //! `Fix Input Current Density` (by default, in steady state, whether a body
 //! force gives a `Current Density`): `LocalMatrix` adds `(L, grad v)` and
@@ -51,7 +51,7 @@
 
 use std::collections::HashMap;
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
-use elmer_fe_hp::edge::{edge_element_info_geometry, edge_element_info_nodal};
+use elmer_fe_hp::edge::{edge_element_info_geometry, edge_element_info_nodal, edge_element_info_trace};
 use elmer_fe_hp::face::{BRICK_FACE_MAP, TETRA_FACE_MAP};
 use elmer_solver::{SolverCtx, SolverError};
 
@@ -348,6 +348,80 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
         integral = -integral;
     }
     Ok(integral)
+}
+
+/// `SolveLocalFaceDOFs` (DefUtils.F90:7395-7471) of the first-order Piola
+/// basis on the square `nodes` (its corners in cyclic order): the two face
+/// DOFs that fit `u x n` to `g x n` in L2 once the edges' DOFs `edge_values`
+/// (edge `k` joins the nodes `k` and `k+1`) are given. Only the vector
+/// `<name> 1..3` counts here, not the scalar `<name>`.
+pub(crate) fn square_face_dof_values(
+    ctx: &SolverCtx<'_>,
+    list: &ParamMap,
+    name: &str,
+    nodes: &[u32; 4],
+    edge_values: &[f64; 4],
+) -> Result<[f64; 2], SolverError> {
+    let mut vload = [[0.0; 4]; 3];
+    for (c, v) in vload.iter_mut().enumerate() {
+        if let Some(x) = ctx.real_at_node_list(list, &format!("{name} {}", c + 1), nodes)? {
+            v.copy_from_slice(&x);
+        }
+    }
+    let gindex = nodes.map(|n| n as i64 + 1);
+    square_face_l2_fit(&nodes.map(|n| ctx.mesh.coord(n)), &gindex, &vload, edge_values)
+        .map_err(|m| SolverError::fatal("SolveLocalFaceDOFs", m))
+}
+
+/// The assembly and solve of [`square_face_dof_values`].
+fn square_face_l2_fit(xyz: &[[f64; 3]; 4], gindex: &[i64; 4], vload: &[[f64; 4]; 3], edge_values: &[f64; 4]) -> Result<[f64; 2], String> {
+    const EDOFS: usize = 4;
+    const FDOFS: usize = 2;
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut mass = [0.0; FDOFS * FDOFS];
+    let mut force = [0.0; FDOFS];
+    // EdgeElementGaussPoints(4, PReferenceElement = .TRUE.).
+    let ip = elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(|e| e.to_string())?;
+    for p in 0..ip.len() {
+        let (u, v) = (ip.u[p], ip.v[p]);
+        let (ev, basis) = edge_element_info_trace(ElementType(404), xyz, gindex, [u, v, ip.w[p]], 1)?;
+        let normal = square_normal(xyz, u, v);
+        let vl: [f64; 3] = std::array::from_fn(|c| (0..4).map(|q| vload[c][q] * basis[q]).sum());
+        let s = ip.s[p] * ev.det;
+        let gxn = [
+            vl[1] * normal[2] - vl[2] * normal[1],
+            vl[2] * normal[0] - vl[0] * normal[2],
+            vl[0] * normal[1] - vl[1] * normal[0],
+        ];
+        for i in 0..FDOFS {
+            let bi = &ev.edge[EDOFS + i];
+            for j in 0..FDOFS {
+                mass[i + j * FDOFS] += dot(bi, &ev.edge[EDOFS + j]) * s;
+            }
+            force[i] += dot(&gxn, bi) * s;
+            for (j, d) in edge_values.iter().enumerate() {
+                force[i] -= d * dot(&ev.edge[j], bi) * s;
+            }
+        }
+    }
+    let mut pivot = [0; FDOFS];
+    elmer_fe::lu_decomp(&mut mass, FDOFS, &mut pivot).ok_or("LUDecomp: Matrix is singular.")?;
+    elmer_fe::lu_solve_pivot(&mass, FDOFS, &mut force, &pivot);
+    Ok(force)
+}
+
+/// `NormalVector(Element, Nodes, u, v, .FALSE.)` (ElementGeometry.F90:634)
+/// of the 4-node square `xyz`.
+fn square_normal(xyz: &[[f64; 3]; 4], u: f64, v: f64) -> [f64; 3] {
+    let du = [-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0];
+    let dv = [-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0];
+    let d = |w: &[f64; 4], c: usize| (0..4).map(|q| w[q] * xyz[q][c]).sum::<f64>();
+    let (a, b): ([f64; 3], [f64; 3]) = (std::array::from_fn(|c| d(&du, c)), std::array::from_fn(|c| d(&dv, c)));
+    let auu = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    let auv = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let avv = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+    let det = 1.0 / (auu * avv - auv * auv).sqrt();
+    [(a[1] * b[2] - b[1] * a[2]) * det, (b[0] * a[2] - a[0] * b[2]) * det, (a[0] * b[1] - b[0] * a[1]) * det]
 }
 
 /// `InitCond` for `<var> {e}` (ElmerSolver.F90:2332-2347): each active bulk
@@ -895,19 +969,27 @@ pub(crate) fn edge_dirichlet(
         }
         // The square face's own DOFs (a tetrahedron's faces have none in
         // the first-order basis, nor a wedge's triangles, which come first).
-        if pel.etype.0 / 100 == 8 && degree > 0 {
+        let square = match pel.etype.0 {
+            808 | 827 if degree > 0 => Some(q),
+            706 if degree == 1 && q >= 2 => Some(q - 2),
+            _ => None,
+        };
+        if let Some(k) = square {
+            let first = np + edofs * emap.len() + fdofs * k;
+            let face = &slots[first..first + fdofs];
             if nonzero {
-                return Err(unsupported("a nonzero edge Dirichlet value on bricks (SolveLocalFaceDOFs)"));
-            }
-            let first = np + edofs * emap.len() + fdofs * q;
-            fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
-        } else if pel.etype.0 == 706 && degree == 1 {
-            if q >= 2 {
-                if nonzero {
-                    return Err(unsupported("a nonzero edge Dirichlet value on wedge squares (SolveLocalFaceDOFs)"));
+                // Both in the parent's face-map order, where
+                // SolveLocalFaceDOFs takes the mesh face's: the basis is
+                // oriented by the global node numbers.
+                let nodes: [u32; 4] = std::array::from_fn(|i| pnodes[faces[q][i]]);
+                let mut ev = [0.0; 4];
+                for (i, v) in ev.iter_mut().enumerate() {
+                    *v = edge_dof_value(ctx, bc, &prefix, nodes[i], nodes[(i + 1) % 4])?;
                 }
-                let first = np + edofs * emap.len() + fdofs * (q - 2);
-                fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+                let v = square_face_dof_values(ctx, bc, &prefix, &nodes, &ev)?;
+                fixed.extend(face.iter().copied().zip(v));
+            } else {
+                fixed.extend(face.iter().map(|&s| (s, 0.0)));
             }
         } else if degree == 2 {
             return Err(unsupported("second-order '{e}' conditions on tetrahedra"));
@@ -1381,4 +1463,43 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tangential field `c + w x r` of a plane parallelogram is in the
+    /// lowest-order space: the edge integrals and the fitted face DOFs
+    /// reproduce its trace `g x n`, whatever the nodes' numbers.
+    #[test]
+    fn square_face_dofs_reproduce_a_rotation() {
+        let (o, a, b) = ([0.3, -0.2, 0.5], [1.1, 0.4, -0.3], [-0.2, 0.9, 0.6]);
+        let at = |s: f64, t: f64| -> [f64; 3] { std::array::from_fn(|c| o[c] + s * a[c] + t * b[c]) };
+        let xyz = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)];
+        let cross = |p: &[f64; 3], q: &[f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let g = |r: &[f64; 3]| {
+            let wr = cross(&[0.7, -1.3, 0.4], r);
+            [wr[0] + 0.25, wr[1] - 0.5, wr[2] + 2.0]
+        };
+        let gv = xyz.map(|r| g(&r));
+        let vload: [[f64; 4]; 3] = std::array::from_fn(|c| std::array::from_fn(|q| gv[q][c]));
+        for gindex in [[1i64, 2, 3, 4], [9, 4, 7, 2], [3, 8, 1, 5]] {
+            let ev: [f64; 4] = std::array::from_fn(|k| {
+                let l = (k + 1) % 4;
+                let d: f64 = (0..3).map(|c| 0.5 * (gv[k][c] + gv[l][c]) * (xyz[l][c] - xyz[k][c])).sum();
+                if gindex[l] < gindex[k] { -d } else { d }
+            });
+            let f = square_face_l2_fit(&xyz, &gindex, &vload, &ev).unwrap();
+            for (u, v) in [(0.1, -0.7), (-0.4, 0.3), (0.8, 0.9)] {
+                let n = square_normal(&xyz, u, v);
+                let want = cross(&g(&at(0.5 * (1.0 + u), 0.5 * (1.0 + v))), &n);
+                let (b, _) = edge_element_info_trace(ElementType(404), &xyz, &gindex, [u, v, 0.0], 1).unwrap();
+                for c in 0..3 {
+                    let got: f64 = (0..4).map(|j| ev[j] * b.edge[j][c]).sum::<f64>() + f[0] * b.edge[4][c] + f[1] * b.edge[5][c];
+                    assert!((got - want[c]).abs() < 1e-12, "{gindex:?} {got} {}", want[c]);
+                }
+            }
+        }
+    }
 }

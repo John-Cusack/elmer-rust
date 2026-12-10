@@ -3533,6 +3533,47 @@ pub fn line_edge_element_info(nodes: &[[f64; 3]; 2], u: f64, reverse: bool) -> R
     Ok(LineEdgeEval { basis, dbasis, edge, det: det_j })
 }
 
+/// `EdgeElementInfo` of a surface element in the three-dimensional space with
+/// `ApplyPiolaTransform = .TRUE.` and `TangentialTrMapping = .TRUE.`
+/// (ElemInfo.F90:8316-8347): the reference functions turned by
+/// `b -> b x (0,0,1)`, then mapped by the div-conforming Piola transform
+/// `F (b x n) / sqrt(det G)`. `edge[j]` is then the tangential trace `B x n`
+/// of the edge function `j`; `curl` is left as the reference one. Returns
+/// the p-reference nodal `Basis` with it.
+pub fn edge_element_info_trace(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    degree: u8,
+) -> Result<(EdgeEval, Vec<f64>), String> {
+    let code = etype.0;
+    if !matches!(code, 303 | 404) {
+        return Err(format!("the tangential trace on element type {code} is not supported"));
+    }
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    let mut ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    // PiolaTransformationData's F, and ElementMetric's DetJ.
+    let mut lf = [[0.0f64; 2]; 3];
+    for (c, row) in lf.iter_mut().enumerate() {
+        let x: Vec<f64> = nodes[..n].iter().map(|p| p[c]).collect();
+        for (i, f) in row.iter_mut().enumerate() {
+            *f = sum_xd(&x, &dl, i, n);
+        }
+    }
+    let (_m, det_j, _lg) = element_metric(2, 3, &nodes[..n], n, &dl).ok_or_else(|| "degenerate element".to_string())?;
+    for b in ev.edge.iter_mut() {
+        let t = [b[1], -b[0]];
+        *b = std::array::from_fn(|k| (lf[k][0] * t[0] + lf[k][1] * t[1]) / det_j);
+    }
+    ev.det = det_j;
+    Ok((ev, basis))
+}
+
 /// Number of H(curl) basis functions of `EdgeElementInfo` (`DOFs`).
 pub fn edge_dofs(etype: ElementType, degree: u8) -> Result<usize, String> {
     let second = match degree {
