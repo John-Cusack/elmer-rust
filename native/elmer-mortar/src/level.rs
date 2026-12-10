@@ -1297,9 +1297,16 @@ mod tests {
 
     /// The strong projector of a rotational interface is refused.
     #[test]
-    fn strong_level_projector_refuses_a_rotational_interface() {
-        let b = InterfaceMesh::from_elements(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![0, 1], &[(202, vec![0, 1])]);
-        let b2 = InterfaceMesh::from_elements(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![2, 3], &[(202, vec![0, 1])]);
+    fn strong_level_projector_of_a_full_circle() {
+        // Angles in degrees: the slave nodes 170 and -170 lie in the master
+        // element from 160 to -160, over the jump at 180.
+        let at = |a: f64| [a, 0.0, 0.0];
+        let b = InterfaceMesh::from_elements(vec![at(170.0), at(-170.0), at(45.0)], vec![0, 1, 2], &[(202, vec![0, 1]), (202, vec![1, 2])]);
+        let b2 = InterfaceMesh::from_elements(
+            vec![at(0.0), at(90.0), at(160.0), at(-160.0), at(-90.0)],
+            vec![3, 4, 5, 6, 7],
+            &[(202, vec![0, 1]), (202, vec![1, 2]), (202, vec![2, 3]), (202, vec![3, 4]), (202, vec![4, 0])],
+        );
         let mut bc = ParamMap::new();
         bc.insert("galerkin projector", Value::Logical(false));
         bc.insert("rotational projector", Value::Logical(true));
@@ -1309,7 +1316,7 @@ mod tests {
             simulation: &sim,
             solver: None,
             mesh_dim: 2,
-            n_nodes: 4,
+            n_nodes: 8,
             coord_dim: 2,
             node_scale: 1.0,
             repeating: false,
@@ -1324,6 +1331,16 @@ mod tests {
             bc_index: 1,
             bc_values: None,
         };
-        assert!(matches!(level_projector(&b, &b2, &o, &NullLogger), Err(MortarError::Unsupported(_))));
+        let p = level_projector(&b, &b2, &o, &NullLogger).unwrap();
+        let want: [&[(u32, f64)]; 3] =
+            [&[(0, 1.0), (5, -0.75), (6, -0.25)], &[(1, 1.0), (5, -0.25), (6, -0.75)], &[(2, 1.0), (3, -0.5), (4, -0.5)]];
+        for (i, w) in want.iter().enumerate() {
+            let row: Vec<(u32, f64)> = p.row(i).collect();
+            assert_eq!(row.len(), w.len(), "row {i}: {row:?}");
+            for ((c, v), (wc, wv)) in row.iter().zip(w.iter()) {
+                assert_eq!(c, wc);
+                assert!((v - wv).abs() < 1e-13, "row {i}: {v} vs {wv}");
+            }
+        }
     }
 }
