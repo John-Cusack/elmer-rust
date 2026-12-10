@@ -76,9 +76,11 @@ fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
         let t = text(v).unwrap_or_default();
         match key.as_str() {
             // `Eigen Analysis` runs serially and partitioned (real,
-            // consistent mass); what is not ported refuses at run time.
+            // consistent mass); what is not ported refuses at run time. So
+            // does `Linear System Complex`: its partitioned solve is
+            // `elmer-mpi-run`'s (`complex.rs`), which refuses the splits and
+            // preconditioners it does not have.
             "harmonic analysis" if is_true(v) => feature("harmonic analysis"),
-            "linear system complex" if is_true(v) => feature("complex linear system"),
             "element" if elmer_run::case::native_element(p) => {}
             "element" if t.contains("p:") => feature("p-hierarchic elements"),
             "element" if t.contains("e:") => feature("edge elements"),
@@ -366,7 +368,11 @@ mod tests {
     fn features() {
         let model = Model {
             simulation: pm(&[("simulation type", st("scanning"))]),
-            solvers: vec![pm(&[("procedure", st("\"HeatSolve\" \"HeatSolver\"")), ("eigen analysis", Value::Logical(true))])],
+            solvers: vec![pm(&[
+                ("procedure", st("\"HeatSolve\" \"HeatSolver\"")),
+                ("eigen analysis", Value::Logical(true)),
+                ("linear system complex", Value::Logical(true)),
+            ])],
             boundary_conditions: vec![pm(&[("contact bc", Value::Integer(vec![1]))])],
             ..Model::default()
         };

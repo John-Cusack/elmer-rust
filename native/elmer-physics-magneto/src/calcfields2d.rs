@@ -863,6 +863,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             energy_known = false;
         }
         let nu_nodes = vec![nu.unwrap_or(0.0); n];
+        // `AIMAG(Nu)` of a complex target: `Reluctivity im`, constant over
+        // the element (GetReluctivityTensorC, Utils.F90:296).
+        let nu_im_el = match &material {
+            Some(mt) if !real && !has_function && hbc.is_none() => {
+                crate::material::complex_reluctivity(mt, ctx.constants())?.map(|(_, im)| im).filter(|im| im.iter().flatten().any(|v| *v != 0.0))
+            }
+            _ => None,
+        };
         // GetComplexVector('Magnetization'): the body force's, else the
         // material's; the real part enters H.
         let mut magnetization: Option<[Vec<f64>; 3]> = None;
@@ -1014,6 +1022,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
                 d
             };
+            let nu_im: [[f64; 3]; 3] = nu_im_el.map_or([[0.0; 3]; 3], |t| t.map(|r| r.map(|v| basis.iter().fold(0.0, |acc, b| acc + b * v))));
             // MATMUL(REAL(Nu), x)(k).
             let nub = |x: &[f64; 3], k: usize| {
                 let mut v = 0.0;
@@ -1165,11 +1174,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
                 if mfs.any() {
                     // MATMUL(REAL(Nu), B) - MATMUL(AIMAG(Nu), B_im) - REAL(MG_ip),
-                    // and the imaginary part, with Nu real and MG = 0.
+                    // and the imaginary part, with MG_im = 0.
                     let nmv = |re: bool, x: &[f64; 3], c: usize| {
                         let mut v = 0.0;
                         for (l, xl) in x[..fdim].iter().enumerate() {
-                            v += if re { nu_t[c][l] } else { 0.0 } * xl;
+                            v += if re { nu_t[c][l] } else { nu_im[c][l] } * xl;
                         }
                         v
                     };
@@ -1224,7 +1233,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     // (CalcFields.F90:2004-2014); the harmonic one takes
                     // REAL and AIMAG of 1_dp/Nu(1,1)/mu0.
                     use elmer_itermethods::IterScalar;
-                    let nu11 = num_complex::Complex64::new(nu_t[0][0], 0.0);
+                    let nu11 = num_complex::Complex64::new(nu_t[0][0], nu_im[0][0]);
                     if real {
                         let x = num_complex::Complex64::new(s, 0.0).fortran_div(nu11);
                         let x = num_complex::Complex64::new(x.re / MU0_CALCFIELDS, x.im / MU0_CALCFIELDS);

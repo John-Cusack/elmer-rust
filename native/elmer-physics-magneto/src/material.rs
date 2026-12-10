@@ -64,6 +64,48 @@ pub fn reluctivity(material: &ParamMap, constants: &ParamMap) -> Result<f64, Mag
     ))
 }
 
+/// The array of `keys[0]`, else `keys[1]` times `1/mu0`, as a 3x3 tensor
+/// (`GetRealArray` in `GetReluctivityTensorC`, Utils.F90:296): its declared
+/// size and the tensor, a scalar or a column on the diagonal.
+#[allow(clippy::type_complexity)]
+fn const_tensor(material: &ParamMap, constants: &ParamMap, keys: [&str; 2]) -> Result<Option<((usize, usize), [[f64; 3]; 3])>, MagnetoError> {
+    let (key, factor) = if material.get(keys[0]).is_some() {
+        (keys[0], None)
+    } else if material.get(keys[1]).is_some() {
+        (keys[1], Some(1.0 / mu_vacuum(constants)?))
+    } else {
+        return Ok(None);
+    };
+    let Some((rows, cols, d)) = const_array(material, key)? else { return Ok(None) };
+    let at = |k: usize| factor.map_or(d[k], |f| f * d[k]);
+    let mut t = [[0.0; 3]; 3];
+    match (rows, cols) {
+        (1, 1) => (0..3).for_each(|i| t[i][i] = at(0)),
+        (3, 1) => (0..3).for_each(|i| t[i][i] = at(i)),
+        (3, 3) => (0..9).for_each(|k| t[k / 3][k % 3] = at(k)),
+        (3, _) => return Err(MagnetoError::unsupported(format!("a 3x{cols} '{key}'"))),
+        _ => return Err(MagnetoError::Input("Reluctivity tensor should be of size 3x3".into())),
+    }
+    Ok(Some(((rows, cols), t)))
+}
+
+/// The complex reluctivity of `GetReluctivityTensorC` (Utils.F90:296) where
+/// a material gives an array `Reluctivity` or a `Reluctivity im` (or their
+/// `Relative` forms): its real and imaginary parts. `None` for a real
+/// scalar, or none, which [`reluctivity`] reads.
+#[allow(clippy::type_complexity)]
+pub fn complex_reluctivity(material: &ParamMap, constants: &ParamMap) -> Result<Option<([[f64; 3]; 3], [[f64; 3]; 3])>, MagnetoError> {
+    let re = const_tensor(material, constants, ["reluctivity", "relative reluctivity"])?;
+    let im = const_tensor(material, constants, ["reluctivity im", "relative reluctivity im"])?;
+    match (re, im) {
+        (None, None) | (Some(((1, 1), _)), None) => Ok(None),
+        (Some((a, _)), Some((b, _))) if a != b => {
+            Err(MagnetoError::Input("GetReluctivityTensorC: Reluctivity and Reluctivity im of different size".into()))
+        }
+        (re, im) => Ok(Some((re.map_or([[0.0; 3]; 3], |r| r.1), im.map_or([[0.0; 3]; 3], |i| i.1)))),
+    }
+}
+
 /// `GetElectricConductivityTensor(..., 're', ...)` (MagnetoDynamicsUtils.F90:37):
 /// a scalar fills the diagonal, a row or column vector the first three
 /// diagonal entries, a matrix the leading 3x3 block.
@@ -204,6 +246,24 @@ mod tests {
         let m = map(&[("Reluctivity", Value::real(2.0)), ("Relative Permeability", Value::real(3.0))]);
         assert_eq!(reluctivity(&m, &ParamMap::new()).unwrap(), 2.0);
         assert!(reluctivity(&ParamMap::new(), &ParamMap::new()).is_err());
+    }
+
+    #[test]
+    fn complex_reluctivity_takes_arrays_and_the_imaginary_part() {
+        let none = ParamMap::new();
+        let arr = |rows, cols, data: &[f64]| Value::Real { rows, cols, data: data.to_vec() };
+        // A real scalar is `reluctivity`'s.
+        assert!(complex_reluctivity(&map(&[("Reluctivity", Value::real(2.0))]), &none).unwrap().is_none());
+        let full = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let m = map(&[("Reluctivity", arr(3, 3, &full)), ("Reluctivity Im", arr(3, 3, &[0.5; 9]))]);
+        let (re, im) = complex_reluctivity(&m, &none).unwrap().unwrap();
+        assert_eq!(re, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]);
+        assert_eq!(im, [[0.5; 3]; 3]);
+        let m = map(&[("Reluctivity Im", Value::real(0.25))]);
+        let (re, im) = complex_reluctivity(&m, &none).unwrap().unwrap();
+        assert_eq!((re, im[0][0], im[0][1], im[2][2]), ([[0.0; 3]; 3], 0.25, 0.0, 0.25));
+        let m = map(&[("Reluctivity", arr(3, 3, &full)), ("Reluctivity Im", Value::real(0.0))]);
+        assert!(complex_reluctivity(&m, &none).is_err());
     }
 
     #[test]
