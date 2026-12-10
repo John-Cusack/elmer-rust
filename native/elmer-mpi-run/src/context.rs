@@ -25,6 +25,8 @@ struct Registered {
     /// The rows of the last Dirichlet conditions applied to it, after
     /// `CommunicateDirichletBCs` (every holder's constrained copies).
     dirichlet: Vec<u32>,
+    /// The conditions of its last `Total Feti` assembly: row and value.
+    feti: Vec<(u32, f64)>,
     /// The preconditioner of its last distributed solve (the split inside
     /// matrix's `ILUValues`), for `No Precondition Recompute`.
     kept: elmer_dist::KeptPrecond,
@@ -96,6 +98,7 @@ impl RankContext {
             layout: None,
             dofs,
             dirichlet: Vec::new(),
+            feti: Vec::new(),
             kept: None,
         });
     }
@@ -107,7 +110,7 @@ impl RankContext {
         // The dofs the matrix was created with stay.
         let dofs = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(1, |r| r.dofs);
         m.retain(|r| r.row_ptr != a.row_ptr || r.col_idx != a.col_idx);
-        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None });
+        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), feti: Vec::new(), kept: None });
     }
 
     /// Every holder's value of each shared mesh node summed into each copy,
@@ -153,6 +156,21 @@ impl RankContext {
         if let Some(r) = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
             r.dirichlet = rows;
         }
+    }
+
+    /// Records the Dirichlet conditions of a `Total Feti` solve of a
+    /// registered matrix; false when `a` is not registered.
+    pub fn set_feti_conditions(&self, a: &CsrMatrix<f64>, conditions: &[(u32, f64)]) -> bool {
+        let mut m = self.matrices.borrow_mut();
+        let found = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx);
+        found.map(|r| r.feti = conditions.to_vec()).is_some()
+    }
+
+    /// The conditions [`set_feti_conditions`](Self::set_feti_conditions)
+    /// recorded for `a`.
+    pub fn feti_conditions(&self, a: &CsrMatrix<f64>) -> Vec<(u32, f64)> {
+        let m = self.matrices.borrow();
+        m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map(|r| r.feti.clone()).unwrap_or_default()
     }
 
     /// Dofs per slot of a registered matrix (1 when it is not registered):

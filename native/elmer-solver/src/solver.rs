@@ -2657,6 +2657,9 @@ impl<'a> SolverCtx<'a> {
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
         self.default_finish_boundary_assembly()?;
+        if total_feti(self.params()) {
+            return self.total_feti_dirichlet(first);
+        }
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
         // before the boundary conditions.
@@ -2697,6 +2700,71 @@ impl<'a> SolverCtx<'a> {
         }
         // `A % ConstrainedDOF`, which source control reads.
         slot.asm.constrained = fixed;
+        Ok(())
+    }
+
+    /// `DefaultDirichletBCs` with `Total Feti` returns at once
+    /// (DefUtils.F90:6252): the conditions become Lagrange coefficients
+    /// (`FetiAddDtoB`, Feti.F90:612-669), gathered here for the backend over
+    /// the boundary elements in mesh order, where the first element that
+    /// sets a dof gives its value. Body force values are no part of that
+    /// scheme in Elmer, which drops them; they are refused.
+    fn total_feti_dirichlet(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
+        let refuse = |m: &str| Err(SolverError::Unsupported(format!("Total Feti with {m}")));
+        let v = self.primary().ok_or_else(|| SolverError::fatal("FetiAddDtoB", "solver has no variable"))?;
+        if v.dofs != 1 {
+            return refuse("more than one dof per node");
+        }
+        if !first.is_empty() {
+            return refuse("Dirichlet values set by the solver");
+        }
+        let name = self.variable_name().unwrap_or_default().to_string();
+        let model = &self.sim.model;
+        if model.body_forces.iter().any(|b| b.get(&name).is_some()) {
+            return refuse("a Dirichlet value in a Body Force");
+        }
+        for bc in &model.boundary_conditions {
+            for k in ["upper limit", "lower limit", "condition", "single node"] {
+                if bc.get(&format!("{name} {k}")).is_some() {
+                    return refuse(&format!("{name} {k}"));
+                }
+            }
+            if bc.get(&name).is_some() && self.target_nodes(bc).is_some() {
+                return refuse("point Dirichlet values (Target Nodes)");
+            }
+        }
+        let mut conditions: Vec<(u32, f64)> = Vec::new();
+        let mut done = std::collections::HashSet::new();
+        for e in self.boundary_elements().collect::<Vec<ElemId>>() {
+            let Some(bc) = self.bc_params(e) else { continue };
+            let nodes = self.mesh.element(e).nodes;
+            let slots: Vec<Option<usize>> = nodes
+                .iter()
+                .map(|&n| v.perm.map_or(Some(n), |p| p.get(n as usize).copied().filter(|&s| s != NO_DOF)).map(|s| s as usize))
+                .collect();
+            // ActiveBoundaryElement: every node has a dof.
+            if slots.iter().any(Option::is_none) {
+                continue;
+            }
+            let Some(vals) = self.real_at_nodes(bc, &name, e)? else { continue };
+            for (s, x) in slots.into_iter().flatten().zip(vals) {
+                if done.insert(s) {
+                    conditions.push((s as u32, x));
+                }
+            }
+        }
+        let backend = self
+            .sim
+            .backends
+            .assembly
+            .as_ref()
+            .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+        let sys = self.sim.slots[self.slot]
+            .system
+            .as_ref()
+            .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
+        backend.total_feti_conditions(&sys.matrix, &conditions)?;
+        self.sim.slots[self.slot].asm.constrained = Vec::new();
         Ok(())
     }
 
@@ -3931,6 +3999,11 @@ pub fn solve_other_matrix(
     }
     let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
+}
+
+/// `Linear System Solver = feti` with `Total Feti` (DefUtils.F90:6252).
+pub fn total_feti(p: &ParamMap) -> bool {
+    p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "feti") && p.logical("total feti") == Some(true)
 }
 
 #[allow(clippy::too_many_arguments)]

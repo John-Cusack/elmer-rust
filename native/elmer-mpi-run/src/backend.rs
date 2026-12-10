@@ -130,6 +130,14 @@ impl AssemblyBackend for ParAssembly {
         }
     }
 
+    fn total_feti_conditions(&self, a: &CsrMatrix<f64>, conditions: &[(u32, f64)]) -> Result<(), SolverError> {
+        let ctx = RankContext::current().ok_or_else(no_context)?;
+        if !ctx.set_feti_conditions(a, conditions) {
+            return Err(SolverError::fatal("FetiAddDtoB", "a matrix the parallel assembly did not create"));
+        }
+        Ok(())
+    }
+
     /// `EnforceDirichletConditions` (BoundaryConditionUtils.F90:3269) in
     /// parallel. Collective.
     fn try_apply_dirichlet(
@@ -139,6 +147,9 @@ impl AssemblyBackend for ParAssembly {
         fixed: &[(u32, f64)],
         params: &ParamMap,
     ) -> Result<(), SolverError> {
+        if elmer_solver::solver::total_feti(params) {
+            return Err(SolverError::Unsupported("Total Feti with Dirichlet conditions the solver applies itself".into()));
+        }
         let ctx = RankContext::current().ok_or_else(no_context)?;
         let layout = ctx.layout_of(a).map_err(dist_err)?;
         let ex = &*ctx.ex;
@@ -255,6 +266,7 @@ pub fn linear_registry() -> LinearSolverRegistry {
         r.register_precond(&format!("ilu{k}"), unused_precond);
     }
     r.set_complex_parallel(crate::complex::complex_solve);
+    r.register_solver("feti", crate::feti::solver);
     r
 }
 
@@ -295,7 +307,7 @@ struct DistIterative {
     diag: Option<(Vec<f64>, f64)>,
 }
 
-fn to_linalg(e: DistError) -> LinalgError {
+pub(crate) fn to_linalg(e: DistError) -> LinalgError {
     match e {
         DistError::Linalg(l) => l,
         other => LinalgError::Unsupported(other.to_string()),

@@ -13,6 +13,8 @@
 //!   (`IfMatrix`), and the [`DistOperator`] matvec (`SParMatrixVector`).
 //! * [`solve`]: [`dist_solve`], diagonal scaling, the block-local
 //!   preconditioner and the HUTI solve on owned dofs with global dot products.
+//! * [`feti`]: [`feti_solve`], the FETI solver on the unsummed local
+//!   matrices (Feti.F90).
 //! * [`linsys`]: reader for the per-rank `Linear System Save` files a parallel
 //!   ElmerSolver run writes (`linsys_a.dat.R`, `linsys_b.dat.R`).
 //!
@@ -21,16 +23,18 @@
 #![forbid(unsafe_code)]
 
 pub mod exchange;
+pub mod feti;
 pub mod layout;
 pub mod linsys;
 pub mod matrix;
 pub mod solve;
 
 pub use exchange::{Exchange, MpiExchange, ThreadComm};
+pub use feti::{feti_solve, FetiOptions, FetiSystem};
 pub use layout::{owners_by_lowest_rank, DofLayout};
 pub use linsys::{read_rank_system, RankSystem};
 pub use matrix::{DistCsr, DistOperator};
-pub use solve::{dist_solve, dist_solve_kept, rhs_round_trip, scaling_round_trip, DistPrecond, DistSolveOptions, KeptPrecond};
+pub use solve::{dist_solve, dist_solve_kept, rhs_round_trip, scale_diagonal, scaling_round_trip, DistPrecond, DistSolveOptions, KeptPrecond};
 
 /// Errors from distributed setup and solves. Setup is collective: when one
 /// rank fails, every rank returns an error rather than waiting forever.

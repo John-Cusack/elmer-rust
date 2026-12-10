@@ -394,7 +394,24 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     let start = Instant::now();
     let mut verdict: Option<Verdict> = None;
     let mut libs = Vec::new();
+    // The files `file(WRITE)` gives each run, just before it.
+    let mut writes: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
+    for s in &recipe.steps {
+        match s {
+            Step::Write(f, text) => writes.last_mut().expect("never empty").push((f, text)),
+            Step::Solve(_) => writes.push(Vec::new()),
+            _ => {}
+        }
+    }
     for (i, sif) in sifs.iter().enumerate() {
+        for (f, text) in &writes[i] {
+            if let Err(e) = stage::write_file(&dir, f, text) {
+                record.verdict = Verdict::Error;
+                record.detail = format!("stage: {e}");
+                record.blockers = blockers;
+                return record;
+            }
+        }
         let mut via_mpi = false;
         let r = match mpi_run {
             // The static screen first: a case it refuses is not run.
