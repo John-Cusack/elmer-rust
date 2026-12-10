@@ -261,7 +261,7 @@ fn arpack_eigen_solve(
     }
     let residuals = cfg
         .compute_residuals
-        .then(|| elmer_eigen::check_residuals(k, Mass::Consistent(mass), &values, &vectors));
+        .then(|| check_residuals(k, &mass.values, dofs, &values, &vectors));
     Ok(elmer_eigen::EigenResult {
         values,
         vectors,
@@ -270,6 +270,27 @@ fn arpack_eigen_solve(
         converged: iparam_out[4].max(0) as usize,
         residuals,
     })
+}
+
+/// `CheckResiduals` (EigenSolve.F90:774): the norm of `(K - Re(lambda) M)
+/// Re(x)` per mode. `K % Values` takes the mass off and gets it back for
+/// every mode, with the rounding that leaves, and the product is
+/// `CRS_MatrixVectorMultiply` of a matrix of `A % ndeg = dofs`.
+fn check_residuals(k: &mut CsrMatrix<f64>, mass: &[f64], dofs: usize, values: &[Complex64], vectors: &[Vec<Complex64>]) -> Vec<f64> {
+    let mut y = vec![0.0; k.nrows];
+    let mut norms = Vec::with_capacity(values.len());
+    for (lam, v) in values.iter().zip(vectors) {
+        for (kv, mv) in k.values.iter_mut().zip(mass) {
+            *kv -= lam.re * mv;
+        }
+        let x: Vec<f64> = v.iter().map(|z| z.re).collect();
+        crate::matvec::crs_matrix_vector_multiply(k, dofs, &x, &mut y);
+        for (kv, mv) in k.values.iter_mut().zip(mass) {
+            *kv += lam.re * mv;
+        }
+        norms.push(y.iter().map(|r| r * r).sum::<f64>().sqrt());
+    }
+    norms
 }
 
 /// `ArpackStabEigenSolve` (EigenSolve.F90:803), the eigen solve of a
