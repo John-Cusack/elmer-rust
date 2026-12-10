@@ -3573,9 +3573,8 @@ pub fn edge_basis_reference(
 
 /// [`edge_basis_reference`] with `GradientVersion` (`Gradient Basis
 /// Functions`): of degree 2 the alternate first-kind basis whose edges carry
-/// a Whitney-type function and a gradient (triangles, quadrilaterals and
-/// prisms; the tetrahedron's is not ported). Of degree 1 it changes
-/// nothing.
+/// a Whitney-type function and a gradient (triangles, quadrilaterals,
+/// tetrahedra and prisms). Of degree 1 it changes nothing.
 pub fn edge_basis_reference_v(
     etype: ElementType,
     degree: u8,
@@ -3597,7 +3596,7 @@ pub fn edge_basis_reference_v(
             3 => grad::tri(u, v, gindex, &mut eb, &mut cb),
             4 => grad::quad(u, v, gindex, &mut eb, &mut cb),
             7 => grad::prism(u, v, w, gindex, &mut eb, &mut cb),
-            5 => return Err("Gradient Basis Functions of the second-order tetrahedron are not ported".into()),
+            5 => grad::tetra(u, v, w, gindex, &mut eb, &mut cb),
             _ => return Err("Gradient Basis Functions = True is not supported for the given element shape".into()),
         }
         return Ok(EdgeEval { dofs, det: 1.0, edge: eb[..dofs].to_vec(), curl: cb[..dofs].to_vec() });
