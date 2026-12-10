@@ -142,7 +142,7 @@ pub(crate) fn default_variables(store: &elmer_solver::VariableStore, dim: usize)
 }
 
 /// `WriteFieldsAtElement` writes every eigenvector of a variable that has
-/// them, not its values (SaveLine.F90:281, `GotEigen` of
+/// them, not its values (SaveLine.F90:279, `GotEigen` of
 /// `EvaluateVariableAtGivenPoint`): refused.
 fn refuse_modes(ctx: &SolverCtx<'_>, name: &str) -> Result<(), SolverError> {
     use elmer_solver::VarHandle;

@@ -639,7 +639,7 @@ fn moving_mesh_searches_the_save_coordinates_again() {
 }
 
 /// `Simulation Timing` of the Simulation section adds the two elapsed times
-/// before the `res:` scalars (SaveScalars.F90:1215-1222).
+/// before the `res:` scalars (SaveScalars.F90:1203-1222).
 #[test]
 fn simulation_timing_adds_two_columns() {
     let out = tmp("an-timing");
@@ -655,7 +655,7 @@ fn simulation_timing_adds_two_columns() {
 }
 
 /// Elmer tabulates the eigenvectors of a variable that has them at the save
-/// points (SaveScalars.F90:1011), and crashes on `volume` without a variable.
+/// points (SaveScalars.F90:1019), and crashes on `volume` without a variable.
 #[test]
 fn eigenvectors_at_points_and_volume_without_a_variable_are_refused() {
     let mut c = Case::new(two_cell(), model());

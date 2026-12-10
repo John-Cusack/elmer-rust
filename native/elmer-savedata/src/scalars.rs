@@ -701,7 +701,7 @@ impl SaveScalars {
         self.eigen_values(ctx, list, &plan)?;
         self.point_values(ctx, list, &plan)?;
 
-        // `Simulation Timing`: the time since the start (SaveScalars.F90:1215).
+        // `Simulation Timing`: the time since the start (SaveScalars.F90:1203).
         if ctx.simulation_params().logical("simulation timing") == Some(true) {
             let (ct, rt) = crate::timing::since_start();
             list.add(&plan, ctx, "simulation: cpu time (s)", ct, false)?;
@@ -894,7 +894,7 @@ impl SaveScalars {
             self.closest_elements = None;
         }
         // Elmer tabulates the eigenvectors of a variable that has them, not
-        // its values (SaveScalars.F90:1011-1058).
+        // its values (SaveScalars.F90:1019).
         if let Some((_, v)) = ctx.sim.vars.iter().find(|(_, v)| v.output && v.kind != FieldKind::Global && !v.eigen_vectors.is_empty()) {
             return Err(SolverError::Unsupported(format!("SaveScalars: point values of the eigenvectors of '{}'", v.name)));
         }
