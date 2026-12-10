@@ -875,10 +875,10 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     sys.mass = Some(mass);
 
     // Norm = ComputeNorm(Solver, n, x) of the unchanged solution vector.
+    let owned = slot.owned_rows.clone();
+    let var = sim.vars.by_id(id);
+    let norm = crate::change::solver_norm(&p, var, n.min(var.values.len()), mesh.n_nodes(), owned.as_deref(), sim.node_owned(), comm, log);
     let var = sim.vars.by_id_mut(id);
-    let spec = crate::norm::NormSpec::from_params(&p, var.dofs);
-    let (vals, m) = crate::norm::select_norm_entries(&spec, &var.values, n.min(var.values.len()), var.perm.as_deref(), mesh.n_nodes(), log);
-    let norm = crate::norm::compute_norm(&spec, &vals, m, comm);
     var.conv.norm = norm;
     var.eigen_values = result.values;
     var.eigen_vectors = result.vectors;

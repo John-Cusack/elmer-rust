@@ -3334,7 +3334,9 @@ impl Simulation {
                         }) {
                             let id = self.slots[ix].variable.expect("found by its variable");
                             let n_nodes = new_mesh.n_nodes();
-                            let norm = crate::change::steady_norm(&params, self.vars.by_id(id), n_nodes, comm, log);
+                            let var = self.vars.by_id(id);
+                            let rows = self.slots[ix].owned_rows.as_deref();
+                            let norm = crate::change::solver_norm(&params, var, var.values.len(), n_nodes, rows, self.node_owned(), comm, log);
                             self.vars.by_id_mut(id).conv.norm = norm;
                         }
                     }
