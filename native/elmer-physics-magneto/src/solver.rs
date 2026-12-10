@@ -299,6 +299,9 @@ impl Solver for WhitneyAv {
             None => None,
         };
         let block_mode = ctx.block_mode();
+        if !self.harmonic && ctx.block_linear_solver() {
+            add_block_variables(ctx)?;
+        }
         if self.harmonic {
             if block_mode {
                 return Err(SolverError::Unsupported("Linear System Block Mode of the harmonic WhitneyAVSolver".into()));
@@ -881,6 +884,45 @@ fn body_force_current_im(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]>
     Ok(out)
 }
 
+/// `Linear System Solver = Block`: at its first call the solver adds
+/// `<variable> 1` and `<variable> 2`, copies of the nodal and of the edge
+/// values as they then stand, which nothing updates later
+/// (WhitneyAVSolver.F90:587-609).
+fn add_block_variables(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let parts = {
+        let v = ctx.primary().ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "the solver has no variable"))?;
+        let perm = v.perm.ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "the solver's variable has no Perm"))?;
+        let names = [format!("{} 1", v.name), format!("{} 2", v.name)];
+        if ctx.sim.vars.id(&names[0]).is_some() {
+            return Ok(());
+        }
+        let [nodal, edge] = block_parts(perm, v.values, ctx.mesh.n_nodes());
+        names.into_iter().zip([nodal, edge])
+    };
+    for (name, (perm, values)) in parts {
+        let v = elmer_solver::Variable::new(&name, elmer_core::FieldKind::Nodal, 1, Some(perm.into()), values);
+        ctx.sim.vars.add(v)?;
+    }
+    Ok(())
+}
+
+/// `Vperm, Vvals` and `Aperm, Avals` of WhitneyAVSolver.F90:589-602: the
+/// leading `n_n` values and the rest, numbered in turn from the first node
+/// and the first edge on.
+fn block_parts(perm: &[u32], values: &[f64], n_nodes: usize) -> [(Vec<u32>, Vec<f64>); 2] {
+    let n = n_nodes.min(perm.len());
+    let nodal = perm[..n].iter().filter(|&&s| s != elmer_core::NO_DOF).count();
+    let numbered = |first: usize, count: usize| -> Vec<u32> {
+        let mut p = vec![elmer_core::NO_DOF; perm.len()];
+        for (i, s) in p[first..first + count].iter_mut().enumerate() {
+            *s = i as u32;
+        }
+        p
+    };
+    let (v, a) = values.split_at(nodal);
+    [(numbered(0, nodal), v.to_vec()), (numbered(n, perm[n..].iter().filter(|&&s| s != elmer_core::NO_DOF).count()), a.to_vec())]
+}
+
 /// `VariableAddVector(..., name, 1, fixpot, Perm)` at the first solve,
 /// then its values.
 pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, values: Vec<f64>) -> Result<(), SolverError> {
@@ -902,6 +944,14 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    #[test]
+    fn the_block_variables_split_nodes_and_edges() {
+        let none = elmer_core::NO_DOF;
+        let [v, a] = block_parts(&[0, 1, 2, 3, 4], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
+        assert_eq!(v, (vec![0, 1, 2, none, none], vec![1.0, 2.0, 3.0]));
+        assert_eq!(a, (vec![none, none, none, 0, 1], vec![4.0, 5.0]));
+    }
 
     #[test]
     fn a_block_solver_keeps_the_initial_numbering() {
