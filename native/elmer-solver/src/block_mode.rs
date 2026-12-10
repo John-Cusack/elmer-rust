@@ -400,6 +400,7 @@ fn monolithic_solve(
         prec_values: None,
         limits: None,
         p_degrees: None,
+        vanka: None,
     };
     crate::solver::solve_linear(&sim.backends.linear, &env, &q, a, b, x, bnorm, nullify, log, comm)?;
     Ok(())

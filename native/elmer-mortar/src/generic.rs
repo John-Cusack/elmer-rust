@@ -13,7 +13,8 @@
 //! With a repeating (rotational) interface the master element is shifted by
 //! whole periods `ArcRange` until it meets the slave element, and an
 //! antisymmetric one changes sign on odd periods. Ported: nodal dofs, the
-//! edge dofs of the lowest-order Piola basis on triangles (`DoEdges`: row
+//! edge dofs of the lowest-order Piola basis on triangles and of the
+//! Whitney basis (`GetEdgeBasis`) on triangles and quadrilaterals (`DoEdges`: row
 //! of slave edge `j` gets `W_j . W_i w` on the slave edges and `-sgn
 //! EdgeScale W_j . M_k w` on the master edges, entries above 1e-12),
 //! `Projector Node Multiplier`, `Projector Edge Multiplier`, `Projector Max
@@ -99,6 +100,10 @@ pub(crate) struct GenericEdges<'a> {
     /// `EdgeScale` (= `NodeScale`).
     pub edge_scale: f64,
     pub basis: crate::projector::FaceEdgeBasis<'a>,
+    /// `PiolaVersion`: the basis at the p-reference triangle's point, with
+    /// its nodal basis; else `GetEdgeBasis` at the standard element's
+    /// point, the nodal basis `ElementInfo`'s.
+    pub piola: bool,
 }
 
 /// The geometry `LevelProjector` sets up for the integrator.
@@ -536,7 +541,23 @@ pub(crate) fn weak_generic(
                                     // With edges `ElementInfo( TrueElement, ..., EdgeBasis )`
                                     // on the p-reference triangle gives the nodal basis too.
                                     let (mut wb, mut wbm) = (Vec::new(), Vec::new());
-                                    if let Some(ed) = &s.edges {
+                                    if let Some(ed) = s.edges.as_ref().filter(|ed| !ed.piola) {
+                                        // ElementInfo( TrueElement, ..., dBasisdx ) and
+                                        // GetEdgeBasis at the standard element's point.
+                                        let gi: Vec<i64> = el.nodes.iter().map(|&k| i64::from(b1.inv_perm[k as usize])).collect();
+                                        element_info(def, &nodes, uvw, cd, &mut st, &mut bs).map_err(fe)?;
+                                        wb = (ed.basis)(code, &nodes[..n], &gi, uvw)
+                                            .map_err(|e| MortarError::Fatal(format!("{CALLER}: {e}")))?
+                                            .0;
+                                        let gim: Vec<i64> = elm.nodes.iter().map(|&k| i64::from(b2.inv_perm[k as usize])).collect();
+                                        if element_info(def_m, &nodes_m, uvw_m, cd, &mut st, &mut bm).is_err() {
+                                            continue;
+                                        }
+                                        let Ok((w, _)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, uvw_m) else {
+                                            continue;
+                                        };
+                                        wbm = w;
+                                    } else if let Some(ed) = &s.edges {
                                         let gi: Vec<i64> = el.nodes.iter().map(|&k| i64::from(b1.inv_perm[k as usize])).collect();
                                         let (w, nb) = (ed.basis)(code, &nodes[..n], &gi, p_reference_triangle(uvw))
                                             .map_err(|e| MortarError::Fatal(format!("{CALLER}: {e}")))?;

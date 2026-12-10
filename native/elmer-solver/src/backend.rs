@@ -51,6 +51,12 @@ pub trait SolverDofs: Send + Sync {
     /// the field a value that is not a procedure (the edge dofs of the
     /// parent's edge); empty when there are none.
     fn boundary_extra_slots(&self, e: ElemId, out: &mut Vec<u32>);
+    /// `Mesh % PeriodicFlip(Indexes(1:nd))` of element `e`'s dofs while
+    /// `Solver % PeriodicFlipActive` (`Apply Conforming BCs`, see
+    /// [`crate::conforming::ConformingDofs`]); empty otherwise, the default.
+    fn element_flips(&self, _e: ElemId, out: &mut Vec<bool>) {
+        out.clear();
+    }
     /// `ElementInfo` of element `e`.
     fn element_basis(&self, e: ElemId) -> Result<Box<dyn ElementBasis + Send + Sync>, String>;
     /// [`Self::element_basis`] evaluated as the scalar `ElementInfo` does,
@@ -100,6 +106,13 @@ pub trait SolverDofs: Send + Sync {
     fn n_edges(&self) -> usize {
         0
     }
+    /// Where the edge dofs sit in the full numbering of [`Self::perm`]:
+    /// `(MaxNDOFs * NumberOfNodes, MaxEdgeDOFs)`, edge `i`'s dof `j`
+    /// (0-based) at `offset + MaxEdgeDOFs * i + j`. `(0, 0)` without edge
+    /// dofs.
+    fn edge_layout(&self) -> (usize, usize) {
+        (0, 0)
+    }
     /// `Element % FaceIndexes` of element `e` (0-based global faces, in
     /// Elmer's face order) with each face's `NodeIndexes`; `None` when the
     /// mesh has no faces or the element none.
@@ -109,6 +122,25 @@ pub trait SolverDofs: Send + Sync {
     /// `Mesh % NumberOfFaces` (0 without faces).
     fn n_faces(&self) -> usize {
         0
+    }
+    /// Where the face dofs sit in the full numbering of [`Self::perm`]:
+    /// `(MaxNDOFs * NumberOfNodes + MaxEdgeDOFs * NumberOfEdges,
+    /// MaxFaceDOFs)`, face `i`'s dof `j` (0-based) at `offset +
+    /// MaxFaceDOFs * i + j`. `(0, 0)` without face dofs.
+    fn face_layout(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    /// `Faces(f) % BDOFs` of the 0-based face `f`.
+    fn face_bdofs(&self, f: usize) -> usize {
+        let _ = f;
+        0
+    }
+    /// With `Solver % GlobalBubbles`: where the bubble dofs sit in the full
+    /// numbering of [`Self::perm`] (after the node, edge and face dofs)
+    /// and `Mesh % MaxBDOFs`, bulk element `i`'s bubble `l` (0-based) at
+    /// `offset + MaxBDOFs * i + l`. `None` otherwise.
+    fn bubble_layout(&self) -> Option<(usize, usize)> {
+        None
     }
     /// `Find_Face(Mesh, Parent, Element)` of boundary element `e`, parent
     /// `Left` else `Right`: the mesh face's `NodeIndexes` and its 0-based
@@ -121,6 +153,11 @@ pub trait SolverDofs: Send + Sync {
     /// the mesh: `MaxBDOFs * NumberOfBulkElements`, and `MaxEDOFs *
     /// NumberOfEdges + MaxFDOFs * NumberOfFaces`.
     fn ndeg_parts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    /// `Mesh % MaxEdgeDOFs` and `Mesh % MaxFaceDOFs` of this layout's
+    /// mesh tables. `(0, 0)` by default.
+    fn max_edge_face_dofs(&self) -> (usize, usize) {
         (0, 0)
     }
     /// `GaussPoints(Face)` of the mesh edge between `nodes` when the
@@ -606,10 +643,15 @@ pub struct Backends {
     /// Non-nodal (p-element) dof numbering, consulted for every solver;
     /// `None` numbers every solver by nodes.
     pub dofs: Option<Box<dyn DofsBackend>>,
-    /// The `Conforming BC` node map (`Mesh % PeriodicPerm`), which a solver
+    /// The `Conforming BC` map (`Mesh % PeriodicPerm`), which a solver
     /// with `Apply Conforming BCs` numbers its dofs by; `elmer-mortar`
-    /// builds it.
+    /// builds it, the nodes at load and the edges through
+    /// [`Self::conforming_edges`] when a solver with edge dofs first needs
+    /// them.
     pub conforming: Option<Arc<crate::conforming::ConformingMap>>,
+    /// `ConformingEdgePerm` of the `Conforming BC` boundaries, which needs
+    /// the mesh edges of a [`SolverDofs`] layout; `elmer-run` installs it.
+    pub conforming_edges: Option<Arc<dyn ConformingEdges>>,
     /// Mortar contact for solvers with `Apply Contact BCs`
     /// (`elmer-mortar`'s `DetermineContact`).
     pub contact: Option<Arc<dyn ContactBackend>>,
@@ -628,6 +670,22 @@ pub struct Backends {
     /// The rows a partitioned run gives the collection system of linear
     /// constraints; `None` in a serial run.
     pub collection: Option<Box<dyn ParCollection>>,
+}
+
+/// The edge part of `GeneratePeriodicProjectors`' conforming maps
+/// (`PeriodicPermutation` -> `ConformingEdgePerm`, MortarUtils.F90), run on
+/// the mesh edges of the layout `dofs`.
+pub trait ConformingEdges: Send + Sync {
+    /// `map` (the node map) grown to Elmer's `Ndeg` dof indexes with the
+    /// edge entries of every `Conforming BC` boundary, chains resolved.
+    fn extend(
+        &self,
+        model: &Model,
+        mesh: &dyn MeshView,
+        dofs: &dyn SolverDofs,
+        map: &crate::conforming::ConformingMap,
+        log: &dyn Logger,
+    ) -> Result<crate::conforming::ConformingMap, SolverError>;
 }
 
 /// The parallel part of `InterpolateMeshToMesh` (InterpolateMeshToMesh.F90):
@@ -696,6 +754,17 @@ pub trait ParMatrixVector: Send + Sync {
     /// the others. `a` is a matrix registered for the partitioned solve, with
     /// the values to multiply by (`BulkValues` or `Values`). Collective.
     fn owned_residual(&self, a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError>;
+    /// `ParallelSumVector(A, v)`: each dof of `a`'s rows takes the sum of
+    /// its copies over the ranks holding it. Collective.
+    fn sum_shared(&self, a: &CsrMatrix<f64>, v: &mut [f64]) -> Result<(), SolverError> {
+        let _ = (a, v);
+        Err(SolverError::NotWired("ParallelSumVector of a matrix's dofs".into()))
+    }
+    /// `ParallelReduction(s)`: `s` summed over the ranks. Collective.
+    fn reduce_sum(&self, s: f64) -> Result<f64, SolverError> {
+        let _ = s;
+        Err(SolverError::NotWired("ParallelReduction".into()))
+    }
 }
 
 /// `SetupExtraDOFs` (ParallelUtils.F90) of a partitioned run: the parallel
@@ -709,6 +778,17 @@ pub trait ParCollection: Send + Sync {
     /// owner; the ranks that hold such a row sum their parts of it, as of
     /// any shared row. Collective.
     fn register(&self, base: &CsrMatrix<f64>, coll: &CsrMatrix<f64>, inv_perm: &[u32]) -> Result<(), SolverError>;
+
+    /// Makes `coll`, the collection matrix of `base` and an `AddMatrix`
+    /// whose rows past the base's are global unknowns (the circuit rows,
+    /// `ParallelDOFs`), solvable in parallel: every rank holds each such
+    /// row, owned by `owner[i]` (`CM % RowOwner`), and they are numbered
+    /// past the base's greatest global number (`SetupExtraDOFs`'
+    /// `Global_dof` rows). Collective.
+    fn register_global(&self, base: &CsrMatrix<f64>, coll: &CsrMatrix<f64>, owner: &[usize]) -> Result<(), SolverError> {
+        let _ = (base, coll, owner);
+        Err(SolverError::Unsupported("global (circuit) rows in a partitioned run".into()))
+    }
 }
 
 /// The three places the library calls into mortar contact during a
@@ -752,6 +832,7 @@ impl Default for Backends {
             fe: None,
             dofs: None,
             conforming: None,
+            conforming_edges: None,
             contact: None,
             nodes: None,
             eigen: None,

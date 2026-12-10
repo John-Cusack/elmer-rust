@@ -1,13 +1,16 @@
-//! The parallel numbering of a 2D mesh's edges (`SParEdgeNumbering`,
+//! The parallel numbering of a mesh's edges (`SParEdgeNumbering`,
 //! SParIterComm.F90:750-1409), for the order of `Mesh % Edges`.
 //!
 //! A partitioned `ElmerSolver_mpi` numbers the edges globally while loading
 //! the mesh and then sorts its edge table by those numbers, so a DG solver,
 //! which numbers its dofs over the edges (`InitialPermutation`) and
 //! assembles the jumps edge by edge, sees the edges in global order rather
-//! than in the order `FindMeshEdges2D` created them. An edge is an
+//! than in the order `FindMeshEdges2D` created them. In 2D an edge is an
 //! interface edge when both its nodes are shared and it lacks one of its
 //! two parents here; it belongs to the greatest partition both nodes list.
+//! In 3D every edge between two shared nodes is a candidate, its
+//! partitions are those of either node, and the greatest of them owns it
+//! first.
 //! Each rank numbers the edges it owns after the lower ranks' counts; the
 //! owners send the numbers of their interface edges to the other holders,
 //! who find them by the global ids of the edge nodes. An edge the owner
@@ -46,6 +49,25 @@ pub fn edge_numbers_with_holders(
     mesh: &ParMesh,
     edges: &[(ElemId, Option<ElemId>, Vec<u32>)],
 ) -> Result<(Vec<u64>, Vec<Vec<usize>>), String> {
+    let list: Vec<([u32; 2], bool)> = edges.iter().map(|(_, right, nodes)| ([nodes[0], nodes[1]], right.is_none())).collect();
+    number_edges(ex, mesh, &list, false)
+}
+
+/// [`edge_numbers_with_holders`] for the edges of a 3D mesh (`Mesh %
+/// MeshDim == 3`), `edges` their end nodes in `FindMeshEdges3D` order.
+/// Collective.
+#[allow(clippy::type_complexity)]
+pub fn edge_numbers_3d(ex: &dyn Exchange, mesh: &ParMesh, edges: &[[u32; 2]]) -> Result<(Vec<u64>, Vec<Vec<usize>>), String> {
+    let list: Vec<([u32; 2], bool)> = edges.iter().map(|&e| (e, true)).collect();
+    number_edges(ex, mesh, &list, true)
+}
+
+/// SParEdgeNumbering over `edges` (end nodes, and whether the edge may be
+/// an interface edge: in 2D only one lacking its right parent). In 3D
+/// (`dim3`) the partitions of an interface edge are those both end nodes
+/// list followed by the rest of either node's (SParIterComm.F90:823-836).
+#[allow(clippy::type_complexity)]
+fn number_edges(ex: &dyn Exchange, mesh: &ParMesh, edges: &[([u32; 2], bool)], dim3: bool) -> Result<(Vec<u64>, Vec<Vec<usize>>), String> {
     let me = ex.rank() as i64;
     let np = ex.size();
     let gid = mesh.node_gids();
@@ -53,15 +75,20 @@ pub fn edge_numbers_with_holders(
     let shared = |n: u32| parts[n as usize].len() > 1;
     let mut e: Vec<Edgen> = edges
         .iter()
-        .map(|(_, right, nodes)| {
-            let (p, q) = (nodes[0], nodes[1]);
+        .map(|&([p, q], may)| {
             let mut ed = Edgen { n: 0, interface: false, neighbours: vec![me], parent: [gid[p as usize], gid[q as usize]] };
-            if shared(p) && shared(q) && right.is_none() {
+            if shared(p) && shared(q) && may {
                 // The node of the greater global id lists first.
                 let (a, b) = if gid[p as usize] > gid[q as usize] { (p, q) } else { (q, p) };
-                let l2 = &parts[b as usize];
-                let mut common: Vec<i64> =
-                    parts[a as usize].iter().filter(|r| l2.contains(r)).map(|&r| r as i64).collect();
+                let (l1, l2) = (&parts[a as usize], &parts[b as usize]);
+                let mut common: Vec<i64> = l1.iter().filter(|r| l2.contains(r)).map(|&r| r as i64).collect();
+                if dim3 {
+                    for &r in l1.iter().chain(l2) {
+                        if !common.contains(&(r as i64)) {
+                            common.push(r as i64);
+                        }
+                    }
+                }
                 if common.len() >= 2 {
                     let q = *common.iter().max().expect("two entries");
                     let at = common.iter().position(|&r| r == q).expect("present");
@@ -259,5 +286,67 @@ mod tests {
         let on0 = out[0].iter().find(|x| x.0 == [2, 6]).expect("edge 2-6").1;
         let owned0 = out[0].len() as u64;
         assert!(on0 <= owned0, "{:?}", out[0]);
+    }
+
+    /// Two wedges (706) on a quad interface face 2-3-6-5, one per rank, no
+    /// halo: wedge 1-2-3/4-5-6 on rank 0, wedge 2-7-3/5-8-6 on rank 1.
+    fn wedge_mesh(rank: usize) -> ParMesh {
+        let (gids, elem): (Vec<u64>, [u64; 6]) = if rank == 0 {
+            (vec![1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6])
+        } else {
+            (vec![2, 3, 5, 6, 7, 8], [2, 7, 3, 5, 8, 6])
+        };
+        let parts = gids
+            .iter()
+            .map(|&g| match g {
+                2 | 5 => vec![0, 1],
+                3 | 6 => vec![1, 0],
+                _ => vec![rank],
+            })
+            .collect();
+        let local = |g: u64| gids.iter().position(|&x| x == g).expect("held") as u32;
+        let elems = vec![Elem { etype: ElementType(706), nodes: elem.iter().map(|&g| local(g)).collect(), tag: 1, parents: [None, None] }];
+        let nodes = Nodes { coords: vec![[0.0; 3]; gids.len()], gid: gids.clone(), parts };
+        ParMesh::new(rank, 2, 3, nodes, elems, 1)
+    }
+
+    #[test]
+    fn wedge_edges_on_a_quad_interface_face_share_their_numbers() {
+        let out = ThreadComm::run(2, |ex| {
+            let mesh = wedge_mesh(ex.rank());
+            let edges = elmer_run::elmer_pdofs::pmesh::first_visit_edges_3d(&mesh).expect("wedges");
+            let (n, holders) = edge_numbers_3d(ex, &mesh, &edges).expect("numbered");
+            let gid = mesh.node_gids();
+            edges
+                .iter()
+                .zip(n.iter().zip(holders))
+                .map(|(e, (&k, h))| {
+                    let mut g = [gid[e[0] as usize], gid[e[1] as usize]];
+                    g.sort_unstable();
+                    (g, k, h)
+                })
+                .collect::<Vec<_>>()
+        });
+        // Nine edges a wedge; the four of the shared quad face (not its
+        // diagonals) are one global edge each, numbered 1..=14 in all.
+        let mut all = std::collections::BTreeMap::new();
+        for named in &out {
+            assert_eq!(named.len(), 9);
+            for (g, k, h) in named {
+                assert!(*k > 0);
+                if let Some(prev) = all.insert(*g, *k) {
+                    assert_eq!(prev, *k, "{g:?}");
+                }
+                let shared = [[2, 3], [5, 6], [2, 5], [3, 6]].contains(g);
+                assert_eq!(h.len(), if shared { 2 } else { 1 }, "{g:?} {h:?}");
+            }
+        }
+        assert_eq!(all.len(), 14);
+        let mut k: Vec<u64> = all.values().copied().collect();
+        k.sort_unstable();
+        assert_eq!(k, (1..=14).collect::<Vec<u64>>());
+        // The owner is the greatest partition both end nodes list.
+        let h = &out[0].iter().find(|x| x.0 == [2, 3]).expect("edge 2-3").2;
+        assert_eq!(h[0], 1);
     }
 }

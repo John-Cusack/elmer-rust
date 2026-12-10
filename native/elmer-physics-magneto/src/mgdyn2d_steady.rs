@@ -23,9 +23,16 @@
 //! iteration, after `InitHysteresis`, and drive the hysteresis state at the
 //! end (`DriveHysteresis`, [`crate::zirka`]).
 //!
+//! `Handle Assembly` (steady state, Cartesian) assembles the bulk with
+//! `LocalMatrixHandles` instead: the reluctivity at each integration point,
+//! and a `Reluctivity Function` of `B` (a 2x2 tensor) with its Newton
+//! linearization after the first iteration.
+//!
 //! [`init_section`] is `MagnetoDynamics2D_Init` (one DOF, default variable
-//! `Potential`). Refused: H-B curves, reluctivity functions, London
-//! equations in a steady-state run, velocities, coils in a steady-state run, handle assembly, mortar BCs,
+//! `Potential`). Refused: H-B curves, reluctivity functions without `Handle
+//! Assembly`, London equations in a steady-state run, velocities, coils in
+//! a steady-state run, handle assembly in a transient run or with other
+//! integration rules (`GaussPointsAdapt`), mortar BCs,
 //! `Magnetic Flux Density` BCs, torque control and the lumped quantities of
 //! `CalculateLumpedTransient` (`R Inner`, `Rotor Radius`, `Calculate
 //! Potential`).
@@ -89,7 +96,6 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
     let p = ctx.params();
     for k in [
         "electrodynamics model",
-        "handle assembly",
         "skip degenerate elements",
         "constant mass matrix",
         "store basis functions",
@@ -102,11 +108,35 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
     if p.get("nonlinear system torque tolerance").is_some() {
         return Err(unsupported("'Nonlinear System Torque Tolerance'"));
     }
+    let handle = p.logical("handle assembly") == Some(true);
+    if handle {
+        if transient {
+            return Err(unsupported("solver option 'handle assembly' in a transient run"));
+        }
+        // GaussPointsAdapt (SolverBasics.F90): only its plain GaussPoints.
+        for k in [
+            "relative integration order",
+            "boundary relative integration order",
+            "bulk relative integration order",
+            "element relative integration order",
+            "number of integration points",
+            "element integration points",
+            "adaptive integration variable",
+        ] {
+            if p.get(k).is_some() {
+                return Err(unsupported(format!("'{k}' with Handle Assembly (GaussPointsAdapt)")));
+            }
+        }
+        if p.0.keys().any(|k| k.starts_with("bulk gauss:") || k.starts_with("bc gauss:")) {
+            return Err(unsupported("gauss: namespaces with Handle Assembly (GaussPointsAdapt)"));
+        }
+    }
     let m = &ctx.sim.model;
     for mat in &m.materials {
         for k in ["h-b curve", "london lambda", "reluctivity function"] {
-            // London Lambda is ported in a transient run only.
-            if mat.get(k).is_some() && !(transient && k == "london lambda") {
+            // London Lambda is ported in a transient run only, the
+            // reluctivity function with Handle Assembly only.
+            if mat.get(k).is_some() && !(transient && k == "london lambda") && !(handle && k == "reluctivity function") {
                 return Err(unsupported(format!("material '{k}'")));
             }
         }
@@ -314,8 +344,203 @@ pub(crate) fn outward_normal_line(xyz: &[[f64; 3]], parent: &[[f64; 3]]) -> [f64
     }
 }
 
+/// `MagnetoDynamics2D_Init`'s `HandleAsm` checks (MagnetoDynamics2D.F90:
+/// 70-92): the handle version is not available in axial symmetry, with
+/// Zirka materials or with `Lorentz velocity` or `Angular Velocity` body
+/// forces, and the solver reverts to the legacy assembly.
+fn handle_init(ctx: &mut SolverCtx<'_>) {
+    const INIT: &str = "MagnetoDynamics2D_Init";
+    if ctx.params().logical("handle assembly") != Some(true) {
+        return;
+    }
+    let axi = ctx
+        .simulation_params()
+        .string("coordinate system")
+        .map(elmer_core::normalize_key)
+        .is_some_and(|s| s == "axi symmetric" || s == "cylindric symmetric");
+    let m = &ctx.sim.model;
+    let zirka = m.materials.iter().any(|mt| mt.logical("zirka material") == Some(true));
+    let body_force = |k: &str| m.body_forces.iter().any(|b| has_prefix(b, k));
+    let (lorentz, angular) = (body_force("lorentz velocity"), body_force("angular velocity"));
+    let mut handle = true;
+    if axi {
+        ctx.warn(INIT, "Handle assembly not yet available in axisymmetric case!");
+        handle = false;
+    }
+    if zirka {
+        ctx.warn(INIT, "Handle assembly not yet available for Zirka material!");
+        handle = false;
+    }
+    if lorentz {
+        ctx.warn(INIT, "Handle assembly not yet available for \"Lorentz velocity\"!");
+        handle = false;
+    }
+    if angular {
+        ctx.warn(INIT, "Handle assembly not yet available for \"Angular Velocity\"!");
+        handle = false;
+    }
+    if !handle {
+        ctx.info(INIT, "Reverting to old bulk assembly routine!", 4);
+        let slot = slot_index(ctx);
+        ctx.sim.slots[slot].params.insert("Handle Assembly", Value::Logical(false));
+    }
+}
+
+/// `LocalMatrixHandles` (MagnetoDynamics2D.F90:1133-1412), steady state:
+/// at each integration point of `GaussPoints(Element)` the reluctivity of
+/// `Relative Permeability` (`1/(Nu0 Nu)`), `Permeability` (`1/Nu`) or
+/// `Reluctivity`, each interpolated to the point, or with a `Reluctivity
+/// Function` the 2x2 tensor of `B_ip` (from the current solution `pot`),
+/// with Newton the central difference of the tensor and its Jacobian (the
+/// tensor used is then the one of `(1-eps) B_ip`, as the handle leaves it);
+/// the current density and magnetisation loads.
+#[allow(clippy::too_many_arguments)]
+fn local_matrix_handles(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    material: &ParamMap,
+    body_force: Option<&ParamMap>,
+    nu0: f64,
+    pot: Option<&[f64]>,
+    newton: Option<f64>,
+) -> Result<LocalSystem, SolverError> {
+    let el = ctx.mesh.element(e);
+    let etype = el.etype;
+    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+    let n = xyz.len();
+    let at = |p: &ParamMap, k: &str| ctx.real_at_nodes(p, k, e);
+    let scalar = |k: &str| -> Result<Option<Vec<f64>>, SolverError> {
+        if matches!(material.get(k), Some(Value::Real { rows, cols, .. }) if rows * cols > 1) {
+            return Err(unsupported(format!("a tensor '{k}' with Handle Assembly")));
+        }
+        at(material, k)
+    };
+    let has_function = crate::reluct::has_function(material);
+    // The reluctivity keyword the handles find first, and how it gives mu.
+    let linear = if has_function {
+        None
+    } else if let Some(v) = scalar("relative permeability")? {
+        Some((v, 0))
+    } else if let Some(v) = scalar("permeability")? {
+        Some((v, 1))
+    } else if let Some(v) = scalar("reluctivity")? {
+        Some((v, 2))
+    } else {
+        let body = ctx.body_params(e).map_or(0, |b| b.body_id);
+        return Err(SolverError::fatal(CALLER, format!("Could not define reluctivity in any way in Body: {body}")));
+    };
+    let source = match body_force {
+        Some(bf) => at(bf, "current density")?,
+        None => None,
+    };
+    let m1 = at(material, "magnetization 1")?;
+    let m2 = at(material, "magnetization 2")?;
+    let mut stiff = vec![0.0; n * n];
+    let mut force = vec![0.0; n];
+    let mut jac = vec![0.0; n * n];
+    for (t, pt) in points(etype, &xyz, false)?.iter().enumerate() {
+        let (b, db) = (&pt.basis[..n], &pt.dbasis[..n]);
+        let weight = pt.s_detj;
+        let bt: Vec<[f64; 2]> = (0..n).map(|p| [db[p][1], -db[p][0]]).collect();
+        let ht: Vec<[f64; 2]> = if has_function {
+            let pot = pot.ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
+            let mut agrad = [0.0; 2];
+            for p in 0..n {
+                agrad[0] += pot[p] * db[p][0];
+                agrad[1] += pot[p] * db[p][1];
+            }
+            let b_ip = [agrad[1], -agrad[0]];
+            let babs = (b_ip[0] * b_ip[0] + b_ip[1] * b_ip[1]).sqrt().max(1.0e-8);
+            let eval = |x: [f64; 2]| -> Result<[[f64; 2]; 2], SolverError> {
+                let (rows, cols, v) = ctx
+                    .element_array_at_ip_dummies(material, "reluctivity function", e, b, t + 1, &x)?
+                    .ok_or_else(|| SolverError::fatal(CALLER, "no Reluctivity Function"))?;
+                if rows * cols == 1 {
+                    return Err(SolverError::fatal(CALLER, "Specify Reluctivity Function as a full (2x2)-tensor"));
+                }
+                // A row or column vector: its `Rdim` is not ported.
+                if rows < 2 || cols < 2 {
+                    return Err(unsupported(format!("a {rows}x{cols} Reluctivity Function")));
+                }
+                Ok([[v[0], v[1]], [v[cols], v[cols + 1]]])
+            };
+            let mut nu_t = eval(b_ip)?;
+            if let Some(eps) = newton {
+                let plus = eval(b_ip.map(|x| (1.0 + eps) * x))?;
+                let minus = eval(b_ip.map(|x| (1.0 - eps) * x))?;
+                let mut der = [[0.0; 2]; 2];
+                for i in 0..2 {
+                    for j in 0..2 {
+                        der[i][j] = (plus[i][j] - minus[i][j]) / (2.0 * eps * babs);
+                    }
+                }
+                nu_t = minus;
+                for p in 0..n {
+                    let bp = b_ip[0] * bt[p][0] + b_ip[1] * bt[p][1];
+                    for q in 0..n {
+                        for k in 0..2 {
+                            let s: f64 = (0..2).map(|j| der[k][j] * b_ip[k] * bt[q][j]).sum();
+                            jac[p * n + q] += pt.det_j * pt.s * s * bp / babs;
+                        }
+                    }
+                }
+            }
+            bt.iter().map(|v| [nu_t[0][0] * v[0] + nu_t[0][1] * v[1], nu_t[1][0] * v[0] + nu_t[1][1] * v[1]]).collect()
+        } else {
+            let (v, kind) = linear.as_ref().expect("a linear reluctivity");
+            let nu = interp(b, v);
+            let mu = match kind {
+                0 => 1.0 / (nu0 * nu),
+                1 => 1.0 / nu,
+                _ => nu,
+            };
+            bt.iter().map(|v| [mu * v[0], mu * v[1]]).collect()
+        };
+        for p in 0..n {
+            for q in 0..n {
+                stiff[p * n + q] += weight * (ht[p][0] * bt[q][0] + ht[p][1] * bt[q][1]);
+            }
+        }
+        if let Some(src) = &source {
+            let s = interp(b, src);
+            for p in 0..n {
+                force[p] += weight * s * b[p];
+            }
+        }
+        if let Some(m) = &m1 {
+            let s = interp(b, m);
+            for p in 0..n {
+                force[p] += weight * s * db[p][1];
+            }
+        }
+        if let Some(m) = &m2 {
+            let s = interp(b, m);
+            for p in 0..n {
+                force[p] -= weight * s * db[p][0];
+            }
+        }
+    }
+    if has_function && newton.is_some() {
+        let pot = pot.expect("checked above");
+        for p in 0..n {
+            for q in 0..n {
+                stiff[p * n + q] += jac[p * n + q];
+            }
+        }
+        for p in 0..n {
+            let mut v = 0.0;
+            for q in 0..n {
+                v += jac[p * n + q] * pot[q];
+            }
+            force[p] += v;
+        }
+    }
+    Ok(LocalSystem { n, stiff, mass: None, damp: None, force })
+}
+
 impl Solver for MagnetoDynamics2DSteady {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        handle_init(ctx);
         check_supported(ctx, transient)?;
         if transient && ctx.sim.slots[slot_index(ctx)].time_order != 1 {
             return Err(unsupported("a transient run of time order other than 1"));
@@ -353,9 +578,35 @@ impl Solver for MagnetoDynamics2DSteady {
             crate::zirka::init_hysteresis(ctx, &elems)?;
         }
         let mut dofs = Vec::new();
-        for _ in 0..max_iter {
+        let handle = ctx.params().logical("handle assembly") == Some(true);
+        if handle {
+            ctx.info(CALLER, "Performing handle version of bulk element assembly", 7);
+        } else {
+            ctx.info(CALLER, "Performing legacy version of bulk element assembly", 7);
+        }
+        let newton_eps = ctx.creal(&ctx.params().clone(), "newton epsilon")?.unwrap_or(1.0e-3);
+        let mut newton = ctx.params().logical("newton-raphson iteration") == Some(true)
+            || ctx.scalar("coupled iter").is_some_and(|c| c > 1.0);
+        for iter in 1..=max_iter {
+            if iter > 1 {
+                newton = true;
+            }
             ctx.default_initialize()?;
-            for &e in &elems {
+            if handle {
+                for &e in &elems {
+                    let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
+                    let material = bp.material.ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no material", e.0)))?;
+                    let pot = match (crate::reluct::has_function(material), pvar) {
+                        (true, Some(v)) => Some(crate::zirka::local_solution(ctx, v, e)),
+                        _ => None,
+                    };
+                    let ls = local_matrix_handles(ctx, e, material, bp.body_force, mu0, pot.as_deref(), newton.then_some(newton_eps))?;
+                    ctx.default_update(&ls, e)?;
+                }
+                // What the reluctivity functions wrote into variables.
+                ctx.apply_assignments()?;
+            }
+            for &e in elems.iter().filter(|_| !handle) {
                 let el = ctx.mesh.element(e);
                 let etype = el.etype;
                 let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();

@@ -587,8 +587,11 @@ impl NtSystem {
         }
     }
 
-    /// `BackRotateNTSystem(Solution, Perm, NDOFs)`.
-    pub(crate) fn back_rotate(&self, x: &mut [f64], perm: &[u32], ndofs: usize, dim: usize) {
+    /// `BackRotateNTSystem(Solution, Perm, NDOFs)`. With `Apply Conforming
+    /// BCs`, `conforming` is `Mesh % PeriodicPerm`: a node that takes its
+    /// partner's dof is skipped, so the shared dof turns back once, with
+    /// the partner's normal (SolverBasics.F90:3066-3086).
+    pub(crate) fn back_rotate(&self, x: &mut [f64], perm: &[u32], ndofs: usize, dim: usize, conforming: Option<&crate::conforming::ConformingMap>) {
         if ndofs < dim {
             return;
         }
@@ -598,6 +601,9 @@ impl NtSystem {
             }
             let Some(&j) = perm.get(i) else { continue };
             if j == elmer_core::NO_DOF {
+                continue;
+            }
+            if conforming.is_some_and(|m| m.is_mapped(i as u32)) {
                 continue;
             }
             let (k, j) = (k as usize - 1, j as usize);

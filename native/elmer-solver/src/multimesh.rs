@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use elmer_core::{FieldKind, Logger, MeshView, Params, Value};
+use elmer_core::{FieldKind, Logger, MeshView, ParamMap, Params, Value};
 use elmer_interp::field::FieldData;
 use elmer_interp::transfer::{build_projector, Extras, Projector};
 use elmer_interp::{InterpOptions, Locator};
@@ -110,6 +110,59 @@ impl MeshRef<'_> {
 impl Meshes {
     pub(crate) fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// The variable list of mesh `m` while another mesh is active.
+    pub(crate) fn parked_vars(&self, m: usize) -> Option<&VariableStore> {
+        self.parked.get(m)?.as_ref()
+    }
+
+    pub(crate) fn parked_vars_mut(&mut self, m: usize) -> Option<&mut VariableStore> {
+        self.parked.get_mut(m)?.as_mut()
+    }
+}
+
+/// The run's first mesh as a solver on a solver mesh sees it
+/// ([`crate::SolverCtx::main_mesh`]): its geometry, its variable list and
+/// the solvers on it, all read-only.
+pub struct MainMesh<'a> {
+    pub mesh: &'a dyn MeshView,
+    pub vars: &'a VariableStore,
+    pub(crate) slots: &'a [crate::sim::SolverSlot],
+}
+
+/// The solver a variable of the first mesh belongs to (`Var % Solver`).
+pub struct VariableOwner<'a> {
+    /// 1-based solver id.
+    pub id: usize,
+    /// `Solver % Values`.
+    pub params: &'a ParamMap,
+    /// The solver's non-nodal DOFs (`GetElementDOFs` and `Perm`), `None`
+    /// for a nodal solver.
+    pub dofs: Option<&'a dyn crate::SolverDofs>,
+}
+
+impl<'a> MainMesh<'a> {
+    /// `VariableGet( Mesh % Variables, name, ThisOnly = .TRUE. )`.
+    pub fn variable(&self, name: &str) -> Option<&'a Variable> {
+        self.vars.get(&elmer_core::normalize_key(name))
+    }
+
+    /// `Var % Solver` of variable `name`: the solver on the first mesh whose
+    /// primary variable or `Exported Variable n` it is.
+    pub fn owner(&self, name: &str) -> Option<VariableOwner<'a>> {
+        let name = elmer_core::normalize_key(name);
+        let slots: &'a [crate::sim::SolverSlot] = self.slots;
+        let vars: &'a VariableStore = self.vars;
+        let slot = slots.iter().filter(|s| s.mesh_ix == 0).find(|s| {
+            if s.variable.is_some_and(|id| vars.by_id(id).name == name) {
+                return true;
+            }
+            (1..).map_while(|l| s.params.string(&format!("exported variable {l}")).map(|t| (l, t))).any(|(l, t)| {
+                crate::sim::parse_variable_spec(t, s.params.integer(&format!("exported variable {l} dofs"))).is_ok_and(|spec| spec.name == name)
+            })
+        })?;
+        Some(VariableOwner { id: slot.id, params: &slot.params, dofs: slot.dofs.as_deref() })
     }
 }
 

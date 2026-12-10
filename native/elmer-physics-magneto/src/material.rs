@@ -144,11 +144,29 @@ impl HbCurve {
     }
 }
 
-/// The [`HbCurve`] of a material, `None` without `H-B Curve`. Only the
-/// historical real array of two columns is taken.
+/// The [`HbCurve`] of a material, `None` without `H-B Curve`: the
+/// historical real array of two columns (`ListRealArrayToDepReal` in
+/// WhitneyAVSolver_Init, with `Cubic spline for H-B curve`), or a scalar
+/// table of any variable (`Variable dummy; Real ... End`), which
+/// `ListGetFun` interpolates whatever it names (`ListAddDepReal`: cubic
+/// with `Real Cubic`).
 pub fn hb_curve(material: &ParamMap) -> Result<Option<HbCurve>, MagnetoError> {
-    if material.get("h-b curve").is_none() {
-        return Ok(None);
+    match material.get("h-b curve") {
+        None => return Ok(None),
+        Some(Value::Dependent(d)) => {
+            let elmer_core::DependentKind::Table { x, y, cubic, monotone } = &d.kind else {
+                return Err(MagnetoError::unsupported("an H-B Curve that is not a table"));
+            };
+            if d.rows * d.cols != 1 {
+                return Err(MagnetoError::unsupported("an H-B Curve table of array values"));
+            }
+            if !elmer_solver::elmer_expr::curve::is_strictly_increasing(x) {
+                return Err(MagnetoError::Input("ListAddDepReal: Values x in > h-b curve < not monotonically ordered!".into()));
+            }
+            let cubic = (x.len() > 3 && *cubic).then(|| elmer_solver::elmer_expr::curve::cubic_spline(x, y, *monotone));
+            return Ok(Some(HbCurve { tv: x.clone(), fv: y.clone(), cubic }));
+        }
+        Some(_) => {}
     }
     let Some((n, m, data)) = const_array(material, "h-b curve")? else {
         return Ok(None);

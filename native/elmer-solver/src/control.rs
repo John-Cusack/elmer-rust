@@ -317,7 +317,7 @@ pub(crate) fn solve_controlled(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverErr
                 schur: schur.as_ref(),
                 multigrid: None,
                 p_degrees: None,
-                precond: None, prec_values: None, limits: None,
+                precond: None, prec_values: None, limits: None, vanka: None,
             };
             solve_linear(&sim.backends.linear, &env, &slot.params, &mut sys.matrix, &mut b, &mut dx, bnorm, false, log, comm)?;
         }

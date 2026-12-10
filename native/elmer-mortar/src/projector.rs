@@ -129,8 +129,10 @@ pub type RotorKeys = (f64, Option<i32>);
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
 /// USolver )` of the Piola basis at a p-reference point: the edge basis
-/// and the nodal basis. Arguments: element code, nodes, global node
-/// numbers, point.
+/// and the nodal basis; without the Piola transform `GetEdgeBasis` after
+/// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, dBasisdx )` at a
+/// point of the standard element, the edge basis alone (the nodal one may
+/// be empty). Arguments: element code, nodes, global node numbers, point.
 pub type FaceEdgeBasis<'a> =
     &'a dyn Fn(u16, &[[f64; 3]], &[i64], [f64; 3]) -> Result<(Vec<[f64; 3]>, Vec<f64>), String>;
 

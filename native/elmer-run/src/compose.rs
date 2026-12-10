@@ -43,6 +43,8 @@ pub fn solver_registry() -> SolverRegistry {
     crate::elec_force::register(&mut reg);
     crate::fluidic_force::register(&mut reg);
     crate::saveprojection::register(&mut reg);
+    crate::scanned_field::register(&mut reg);
+    crate::distribute_source::register(&mut reg);
     crate::gmsh_reader::register(&mut reg);
     crate::openfoam::register(&mut reg);
     crate::energy_release::register(&mut reg);

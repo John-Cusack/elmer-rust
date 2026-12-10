@@ -117,6 +117,38 @@ pub fn function_at(
     Ok(a)
 }
 
+/// [`function_at`] as `MagnetoDynamicsCalcFields` reads it (CalcFields.F90:
+/// 1717-1727): `Fatal` only below a 2-dimensional tensor, and the tensor is
+/// only as large as declared (`Nu(k,l) = muTensor(k,l)` for `k, l <=
+/// MIN(3, SIZE)`), the rest of `Nu` staying zero.
+pub fn function_at_calcfields(
+    ctx: &SolverCtx<'_>,
+    material: &ParamMap,
+    e: ElemId,
+    basis: &[f64],
+    t: usize,
+    b: &[f64; 3],
+    caller: &str,
+) -> Result<[[f64; 3]; 3], SolverError> {
+    let (rows, cols, v) = ctx
+        .element_array_at_ip_dummies(material, "reluctivity function", e, basis, t, b)?
+        .ok_or_else(|| SolverError::fatal(caller, "no Reluctivity Function"))?;
+    if rows * cols == 1 {
+        return Err(SolverError::fatal(caller, "Specify Reluctivity Function as a tensor"));
+    }
+    // A row or column vector: its `Fdim` is not ported.
+    if rows < 2 || cols < 2 {
+        return Err(SolverError::Unsupported(format!("{caller}: a {rows}x{cols} Reluctivity Function")));
+    }
+    let mut a = [[0.0; 3]; 3];
+    for (i, ai) in a.iter_mut().enumerate().take(rows.min(3)) {
+        for (j, aij) in ai.iter_mut().enumerate().take(cols.min(3)) {
+            *aij = v[i * cols + j];
+        }
+    }
+    Ok(a)
+}
+
 /// The Newton derivative of a `Reluctivity Function` at one point.
 pub(crate) struct NewtonTerm {
     pub a_t_der: [[f64; 3]; 3],

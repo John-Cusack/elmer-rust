@@ -122,7 +122,9 @@ pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverEr
         *v -= w2 * m;
     }
     let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
+    // The solver's own matrix, with its `A % COMPLEX`.
+    let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &dp)?;
     Ok(())
 }
 
@@ -189,6 +191,13 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
         return Err(SolverError::Unsupported("Harmonic Mode of a block diagonal (undamped) system".into()));
     }
     let complex = p.logical("linear system complex").unwrap_or(!diagonal);
+    // `Aharm % COMPLEX` is set when the child matrix is created
+    // (SolveCore.F90:4930-4931), so EnforceDirichletConditions scales by
+    // the complex diagonal from the first solve on. `Linear System Skip
+    // Complex` would clear it in SolveLinearSystem for the next visit.
+    if p.logical("linear system skip complex") == Some(true) {
+        return Err(SolverError::Unsupported("Harmonic Mode with Linear System Skip Complex".into()));
+    }
     let w2 = omega * omega;
     let mut a = doubled_coupled(
         g,
@@ -208,7 +217,8 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
     }
     if !fixed2.is_empty() {
         let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-        backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, complex);
+        backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &dp)?;
     }
     // The harmonic variable's values are the initial guess: the real parts
     // from the variable, the imaginary ones from `<name> im`.
@@ -340,7 +350,11 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         // `RHS_im`: the solvers that get here assemble no imaginary load.
     }
     let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-    backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
+    // `A % COMPLEX = .TRUE.` when the harmonic matrix is created
+    // (SolveCore.F90:4693), before EnforceDirichletConditions (:4786) of
+    // its one frequency.
+    let dp = crate::assembly::with_matrix_complex(&slot.params, true);
+    backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &dp)?;
     let mut x = vec![0.0f64; 2 * n];
     // `A % COMPLEX = .TRUE.`: SolveLinearSystem solves it as the complex
     // system it interleaves.
