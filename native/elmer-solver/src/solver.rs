@@ -3900,11 +3900,31 @@ pub fn solve_other_matrix(
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
     x.iter_mut().for_each(|v| *v = 0.0);
+    solve_given_matrix(linear, simulation, p, matrix, b, x, precond, log, comm)
+}
+
+/// [`solve_other_matrix`] from the `x` given, as `SolveLinearSystem( A, b,
+/// x, ... )` starts an iterative solver from `x`: for a solver that
+/// assembles and solves a one-dof system itself. A zero right-hand side
+/// leaves `x = 0` (SolveCore.F90:1186).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_given_matrix(
+    linear: &crate::LinearSolverRegistry,
+    simulation: &ParamMap,
+    p: &ParamMap,
+    matrix: &mut elmer_core::CsrMatrix<f64>,
+    b: &mut [f64],
+    x: &mut [f64],
+    precond: Option<&PrecondCache>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
     let mut bb = [b.iter().fold(0.0, |s, b| s + b * b)];
     comm.sum_f64(&mut bb);
     let bnorm = bb[0].sqrt();
     if bnorm <= f64::MIN_POSITIVE && p.logical("skip zero rhs test") != Some(true) {
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
+        x.iter_mut().for_each(|v| *v = 0.0);
         return Ok(true);
     }
     let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None, vanka: None };
