@@ -267,7 +267,7 @@ pub(crate) fn summed_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: 
 pub(crate) fn summed_complex_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Result<Vec<f64>, SolverError> {
     let tiny = f64::MIN_POSITIVE;
     let n = a.nrows;
-    if n % 2 != 0 {
+    if !n.is_multiple_of(2) {
         return Err(SolverError::Unsupported(format!("complex diagonal scaling of a matrix with an odd number of rows ({n})")));
     }
     let mut d = vec![0.0; n];
