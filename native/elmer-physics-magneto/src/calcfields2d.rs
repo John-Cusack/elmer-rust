@@ -1384,6 +1384,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             }
         }
     }
+    // What a `Reluctivity Function` wrote into variables at the solution's
+    // own `B` (CalcFields.F90:1718), after Newton's perturbed calls.
+    ctx.apply_assignments()?;
     let surf_power = if vdofs == 2 && ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
         if dim == 3 {
             // FORCE(:,jh_k): the Joule heating column after the fields
