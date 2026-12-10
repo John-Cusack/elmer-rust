@@ -267,6 +267,29 @@ pub fn convert_to_ac_tetra(nodes: &mut [u32]) -> Result<i32, Error> {
     }
 }
 
+/// The node order `AssignLocalNumber` (MeshBasics.F90:5826) gives a first
+/// order boundary element: that of its p parent's edge or face
+/// (`getElementBoundaryMap`). A p tetrahedron has its [`convert_to_ac_tetra`]
+/// order, which tells its `TetraType`. `None` when no edge or face of the
+/// parent has the element's nodes.
+pub fn boundary_node_order(parent_code: u16, parent: &[u32], nodes: &[u32]) -> Option<Vec<u32>> {
+    let rows: Vec<Vec<usize>> = match parent_code / 100 {
+        3 | 4 => edge_map(parent_code)?.iter().take(n_edges(parent_code)).map(|e| e.to_vec()).collect(),
+        5..=8 => {
+            let map = if parent_code == 504 {
+                tetra_face_direction(if parent[1] < parent[2] { 1 } else { 2 })
+            } else {
+                face_map(parent_code)?
+            };
+            (0..n_faces(parent_code)).map(|k| map[k][..face_node_count(parent_code, k)].to_vec()).collect()
+        }
+        _ => return None,
+    };
+    rows.into_iter()
+        .map(|row| row.into_iter().map(|l| parent[l - 1]).collect::<Vec<u32>>())
+        .find(|row| row.len() == nodes.len() && row.iter().all(|g| nodes.contains(g)))
+}
+
 fn pd_tetra_type(el: &PElement) -> i32 {
     el.pdefs.as_ref().map_or(1, |pd| pd.tetra_type.max(1))
 }
@@ -1827,6 +1850,24 @@ mod tests {
         assert_eq!(pm.edges[0].bdofs, 1);
         assert_eq!(pm.max_edge_dofs, 3);
         assert_eq!(pm.elements[0].pdefs.as_ref().unwrap().gauss_points, 25);
+    }
+
+    /// The tetrahedron's faces by `getTetraFaceMap` of its type, a quad's
+    /// edges in its own direction, and no order for foreign nodes.
+    #[test]
+    fn a_boundary_element_takes_its_parents_order() {
+        let mut tet = [36, 152, 68, 9];
+        let t = convert_to_ac_tetra(&mut tet).unwrap();
+        let map = tetra_face_direction(t);
+        for row in map.iter().take(4) {
+            let want: Vec<u32> = row[..3].iter().map(|&l| tet[l - 1]).collect();
+            let mut given = want.clone();
+            given.rotate_left(1);
+            given.swap(0, 1);
+            assert_eq!(boundary_node_order(504, &tet, &given), Some(want));
+        }
+        assert_eq!(boundary_node_order(404, &[4, 7, 2, 9], &[7, 4]), Some(vec![4, 7]));
+        assert_eq!(boundary_node_order(404, &[4, 7, 2, 9], &[4, 2]), None);
     }
 
     #[test]
