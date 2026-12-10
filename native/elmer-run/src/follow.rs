@@ -534,9 +534,50 @@ pub fn ac_tetra(mesh: &mut LevelsMesh, model: &Model) -> Result<(), SolverError>
     Ok(())
 }
 
+/// Whether an `Element` definition gives p elements of degree above one,
+/// for which `PrepareMesh` creates edges (`NeedEdges`, MeshLoad.F90:1014).
+/// A degree that is not a number (`p:%...`) counts as one.
+fn needs_p_edges(def: &str) -> bool {
+    def.to_lowercase().split("p:").skip(1).any(|t| {
+        let digits: String = t.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().map_or(true, |p| p > 1)
+    })
+}
+
+/// `SetMeshEdgeFaceDofs` of PrepareMesh (MeshBasics.F90:2224-2248): a
+/// boundary element takes the node order its p parent, the left one first,
+/// has along that edge or face (`AssignLocalNumber`). The order fixes that
+/// of the elements the next split makes of it, and so which of two
+/// neighbours sets their edge's `Follow P Curvature` coordinates last.
+/// Called after [`ac_tetra`].
+pub fn p_boundary_order(mesh: &mut LevelsMesh, model: &Model) {
+    let p_solvers: Vec<usize> = model
+        .solvers
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.string("element").is_some_and(needs_p_edges))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if p_solvers.is_empty() {
+        return;
+    }
+    let (bulk, boundary) = mesh.elements.split_at_mut(mesh.n_bulk);
+    let first_order = |c: u16| matches!(c, 303 | 404 | 504 | 605 | 706 | 808);
+    for el in boundary {
+        let parent = el.parents.iter().flatten().filter_map(|p| bulk.get(p.0 as usize)).find(|p| {
+            first_order(p.etype.0)
+                && model.body_of_tag(p.tag).is_some_and(|b| p_solvers.iter().any(|&s| model.solver_active_on_body(s, b)))
+        });
+        if let Some(nodes) = parent.and_then(|p| elmer_pdofs::boundary_node_order(p.etype.0, &p.nodes, &el.nodes)) {
+            el.nodes = nodes;
+        }
+    }
+}
+
 /// The loaded mesh as a [`LevelsMesh`] followed onto its curved boundaries,
 /// then `Mesh Levels - 1` equal splits, each followed again. p tetrahedra
-/// are reordered on load and after each split ([`ac_tetra`]).
+/// and the boundary elements of p elements are reordered on load and after
+/// each split ([`ac_tetra`], [`p_boundary_order`]).
 pub(crate) fn follow_levels(mesh: &dyn MeshView, model: &mut Model) -> Result<LevelsMesh, SolverError> {
     let err = |e: elmer_mesh_levels::MeshLevelsError| match e {
         elmer_mesh_levels::MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
@@ -544,6 +585,7 @@ pub(crate) fn follow_levels(mesh: &dyn MeshView, model: &mut Model) -> Result<Le
     };
     let mut cur = LevelsMesh::from_view(mesh);
     ac_tetra(&mut cur, model)?;
+    p_boundary_order(&mut cur, model);
     follow_curved_boundary(&mut cur, model)?;
     let levels = model.simulation.integer("mesh levels").unwrap_or(1);
     if levels > 1 {
@@ -559,6 +601,7 @@ pub(crate) fn follow_levels(mesh: &dyn MeshView, model: &mut Model) -> Result<Le
         for _ in 1..levels {
             cur = elmer_mesh_levels::mesh_levels(&cur, &sim, &bcs).map_err(err)?.ok_or_else(|| fatal("no split"))?;
             ac_tetra(&mut cur, model)?;
+            p_boundary_order(&mut cur, model);
             follow_curved_boundary(&mut cur, model)?;
         }
     }
@@ -691,6 +734,31 @@ mod tests {
         assert_ne!(want, vec![5, 2, 9, 1]);
         assert_eq!(mesh.elements[0].nodes, want);
         assert_eq!(mesh.elements[1].nodes, vec![5, 2, 9, 1]);
+    }
+
+    #[test]
+    fn boundary_elements_of_p_parents_take_the_parents_order() {
+        let mut quad = el(404, &[0, 1, 2, 3], 1);
+        quad.tag = 1;
+        let edge = |nodes: &[u32]| elmer_mesh_levels::Element { parents: [Some(elmer_core::ElemId(0)), None], ..el(202, nodes, 1) };
+        let mesh0 = LevelsMesh { dim: 2, coords: vec![[0.0; 3]; 4], elements: vec![quad, edge(&[1, 0]), edge(&[2, 3])], n_bulk: 1 };
+        let section = |k: &str, v: Value| {
+            let mut p = ParamMap::default();
+            p.insert(k, v);
+            p
+        };
+        for (def, want) in [("p:2", [0, 1]), ("p:1", [1, 0]), ("n:1 e:1", [1, 0])] {
+            let model = Model {
+                solvers: vec![section("Element", Value::Str(def.into()))],
+                equations: vec![section("Active Solvers", Value::Integer(vec![1]))],
+                bodies: vec![section("Equation", Value::Integer(vec![1]))],
+                ..Default::default()
+            };
+            let mut mesh = mesh0.clone();
+            p_boundary_order(&mut mesh, &model);
+            assert_eq!(mesh.elements[1].nodes, want, "{def}");
+            assert_eq!(mesh.elements[2].nodes, [2, 3], "{def}");
+        }
     }
 
 }
