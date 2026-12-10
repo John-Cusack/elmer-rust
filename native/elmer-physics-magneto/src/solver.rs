@@ -525,6 +525,12 @@ fn flux_density_loads(ctx: &SolverCtx<'_>) -> Result<Option<crate::fluxbc::FluxL
     if ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited > 0) {
         return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' at a later visit of the solver")));
     }
+    // So does the second DoSolve of the nonlinear iteration, which a linear
+    // material reaches too (WhitneyAVSolver.F90:687-707): its tree edges are
+    // left free, where one solve is all this path does.
+    if ctx.params().integer("nonlinear system max iterations").unwrap_or(1) > 1 {
+        return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' with Nonlinear System Max Iterations > 1")));
+    }
     let nb = ctx.mesh.n_bulk() as u32;
     let mut map = crate::fluxbc::FluxLoads::new();
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
@@ -966,6 +972,30 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    #[test]
+    fn lumped_parameters_are_refused_where_they_would_be_computed() {
+        let section = |k: &str, v: Value| {
+            let mut p = ParamMap::new();
+            p.insert(k, v);
+            vec![p]
+        };
+        let yes = || Value::Logical(true);
+        let model = elmer_solver::Model::default;
+        assert!(refuse_lumped(&model(), false).is_ok());
+        let torque = elmer_solver::Model { bodies: section("R Inner", Value::real(1.0)), ..model() };
+        let pot = elmer_solver::Model { body_forces: section("Calculate Potential", yes()), ..model() };
+        for h in [false, true] {
+            assert!(refuse_lumped(&torque, h).is_err());
+            assert!(refuse_lumped(&pot, h).is_err());
+        }
+        // CalcInert = CalcTorque .AND. .NOT. Visited.
+        let mut inert = elmer_solver::Model { bodies: section("Calculate Inertial Moment", yes()), ..model() };
+        assert!(refuse_lumped(&inert, true).is_err());
+        assert!(refuse_lumped(&inert, false).is_ok());
+        inert.simulation.insert("Rotor Radius", Value::real(1.0));
+        assert!(refuse_lumped(&inert, false).is_err());
+    }
 
     #[test]
     fn the_block_variables_split_nodes_and_edges() {

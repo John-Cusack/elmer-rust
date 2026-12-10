@@ -339,10 +339,10 @@ pub(crate) fn postprocess(
         }
 
         // Physical scaling of the solution, if requested.
-        let p = ctx.params();
-        let mut factor = p.real(spec.control_total).map(|t| (t / total).sqrt());
+        // `GetCReal`: the target may depend on time.
+        let mut factor = ctx.creal(ctx.params(), spec.control_total)?.map(|t| (t / total).sqrt());
         if factor.is_none() {
-            if let Some(q) = p.real(spec.control_flux) {
+            if let Some(q) = ctx.creal(ctx.params(), spec.control_flux)? {
                 if pot_diff < f64::MIN_POSITIVE {
                     return Err(SolverError::fatal(
                         caller,
