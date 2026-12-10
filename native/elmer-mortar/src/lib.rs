@@ -42,8 +42,8 @@
 //! rotational, cylindrical, radial, axial, sliding, flat, plane and normal
 //! projector families, discontinuous boundaries, Galerkin projectors with
 //! edge DOFs or axisymmetric weighting, `Conforming BC`, `Periodic BC Rotate
-//! Automatic`, explicit and Lagrange coefficient periodic conditions,
-//! `Periodic BC Coefficient` jumps; for the constraints, vector fields,
+//! Automatic`, Lagrange coefficient periodic conditions, `Periodic BC
+//! Coefficient` jumps; for the constraints, vector fields,
 //! `Mortar Diag` and mortar jumps, contact and
 //! integral BCs, and eliminated, scaled or residual-mode restricted
 //! systems. Parallel halo handling is out of scope.
