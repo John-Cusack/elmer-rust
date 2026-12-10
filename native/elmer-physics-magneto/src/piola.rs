@@ -129,7 +129,15 @@ fn jfix_on(ctx: &SolverCtx<'_>, sp: &ParamMap) -> bool {
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     for k in crate::steady::REFUSED_SOLVER_KEYS {
-        if matches!(*k, "use piola transform" | "quadratic approximation" | "constant system") {
+        if matches!(
+            *k,
+            "use piola transform"
+                | "quadratic approximation"
+                | "constant system"
+                | "current density name"
+                | "use nodal coilcurrent"
+                | "use elemental coilcurrent"
+        ) {
             continue;
         }
         match sp.get(k) {
@@ -519,7 +527,7 @@ fn local_matrix(
     let mut found_mag = false;
     // `GetRealVector( BodyForce, Load(1:3,1:n), 'Current Density' )`
     // (WhitneyAVSolver.F90:872).
-    let mut current: Option<Vec<[f64; 3]>> = None;
+    let current: Option<Vec<[f64; 3]>>;
     let mut motion: Option<crate::local::Motion> = None;
     if let Some(bf) = bp.body_force {
         // HasAngularVelocity / HasLorentzVelocity (WhitneyAVSolver.F90:
@@ -531,7 +539,10 @@ fn local_matrix(
             let at_nodes = |v: [f64; 3]| [vec![v[0]; n], vec![v[1]; n], vec![v[2]; n]];
             motion = Some(crate::local::Motion { omega: omega.map(at_nodes), lorentz: lorentz.map(at_nodes) });
         }
-        current = nodal_vector(ctx, bf, "current density", e)?;
+        current = match coil_current(ctx, e, true)? {
+            Some(j) => Some(j),
+            None => nodal_vector(ctx, bf, "current density", e)?,
+        };
         if let Some(m) = const_vector(bf, "magnetization").map_err(magneto)? {
             load[3..6].copy_from_slice(&m);
             found_mag = true;
@@ -539,6 +550,8 @@ fn local_matrix(
         if let Some(v) = const_real(bf, "electric potential").map_err(magneto)? {
             load[6] = v;
         }
+    } else {
+        current = coil_current(ctx, e, false)?;
     }
     let mut loads = vec![load; n];
     if let Some(j) = current {
@@ -890,6 +903,74 @@ fn face_dof_values(ctx: &SolverCtx<'_>, bc: &ParamMap, name: &str, b: ElemId) ->
     let xyz = face.map(|n| ctx.mesh.coord(n));
     let gindex = face.map(|n| ctx.node_gid(n) as i64);
     solve_local_face_dofs(&xyz, &gindex, &vload, &edge).map_err(|m| SolverError::fatal("SolveLocalFaceDOFs", m))
+}
+
+/// `GetVectorLocalSolution( Load, UVariable=CoilCurrentVar )`
+/// (WhitneyAVSolver.F90:453-478, 857-866): the source current from the
+/// field `Current Density Name`, or `CoilCurrent` / `CoilCurrent e` of `Use
+/// Nodal / Elemental CoilCurrent`. An elemental field counts in every
+/// element that has it, a nodal one only under a body force. `None` without
+/// such a field or where the element has no value of it.
+fn coil_current(ctx: &SolverCtx<'_>, e: ElemId, has_body_force: bool) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    let sp = ctx.params();
+    let name = match sp.string("current density name") {
+        Some(n) => n,
+        None if sp.logical("use nodal coilcurrent") == Some(true) => "CoilCurrent",
+        None if sp.logical("use elemental coilcurrent") == Some(true) => "CoilCurrent e",
+        None => return Ok(None),
+    };
+    let id = ctx
+        .sim
+        .vars
+        .id(name)
+        .ok_or_else(|| SolverError::fatal(CALLER, format!("Elemental current requested but not found:{name}")))?;
+    if !has_body_force && ctx.sim.vars.by_id(id).kind != elmer_core::FieldKind::Dg {
+        return Ok(None);
+    }
+    crate::wsolve::local_vector_of(ctx, id, e)
+}
+
+/// `ReleaseDir` (DefUtils.F90:6662-6726): the edge DOFs of the boundary
+/// faces with `release <var> {e}`, which no Dirichlet condition then sets.
+/// The face's own DOFs are not released. The parent is the left one, where
+/// there is one, as Fortran takes it.
+fn released_edges(
+    ctx: &SolverCtx<'_>,
+    var: &str,
+    degree: u8,
+    n_parent_nodal: &dyn Fn(ElemId) -> usize,
+) -> Result<std::collections::HashSet<u32>, SolverError> {
+    let edofs = if degree == 2 { 2 } else { 1 };
+    let key = format!("release {var} {{e}}");
+    let mut out = std::collections::HashSet::new();
+    if !ctx.sim.model.boundary_conditions.iter().any(|bc| has_prefix(bc, &key)) {
+        return Ok(out);
+    }
+    let nb = ctx.mesh.n_bulk();
+    let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
+    let mut slots = Vec::new();
+    for b in ctx.boundary_elements() {
+        if ctx.bc_params(b).and_then(|bc| bc.logical(&key)) != Some(true) {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        if !matches!(el.etype.0 / 100, 3 | 4) {
+            continue;
+        }
+        let Some(parent) = el.parents.iter().flatten().copied().next() else { continue };
+        if parent.0 as usize >= nb || !active.contains(&parent.0) {
+            continue;
+        }
+        let pel = ctx.mesh.element(parent);
+        let np = n_parent_nodal(parent);
+        ctx.element_slots(parent, &mut slots);
+        for (l, &[i, j]) in edge_map(pel.etype.0 / 100).iter().enumerate() {
+            if el.nodes.contains(&pel.nodes[i]) && el.nodes.contains(&pel.nodes[j]) {
+                out.extend(slots[np + edofs * l..np + edofs * (l + 1)].iter().copied().filter(|&s| s != NO_DOF));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
@@ -1480,7 +1561,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
         ctx.default_finish_boundary_assembly()?;
         let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
-        ctx.default_dirichlet_after(&fixed)?;
+        let released = released_edges(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
+        ctx.default_dirichlet_released(&fixed, &released)?;
         constrain_unused(ctx)?;
         ctx.default_solve()?;
         if ctx.default_converged() && i >= min_iter {

@@ -2648,8 +2648,9 @@ impl<'a> SolverCtx<'a> {
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
         // DefUtils.F90:6326 and 6662-6726: `release <var> {e}` takes the
-        // edge DOFs of a BC's faces out of every Dirichlet condition. Not
-        // ported.
+        // edge DOFs of a BC's faces out of every Dirichlet condition. Only
+        // for a solver that gathers them itself
+        // ([`default_dirichlet_released`](Self::default_dirichlet_released)).
         if let Some(var) = self.variable_name() {
             let key = format!("release {} {{e}}", var.to_ascii_lowercase());
             let released = self.sim.model.boundary_conditions.iter().any(|bc| {
@@ -2661,6 +2662,17 @@ impl<'a> SolverCtx<'a> {
                 )));
             }
         }
+        self.default_dirichlet_released(first, &std::collections::HashSet::new())
+    }
+
+    /// [`default_dirichlet_after`](Self::default_dirichlet_after) with the
+    /// dofs `released` (`ReleaseDir`) taken out of every condition once all
+    /// are known (DefUtils.F90:7106-7121).
+    pub fn default_dirichlet_released(
+        &mut self,
+        first: &[(u32, f64)],
+        released: &std::collections::HashSet<u32>,
+    ) -> Result<(), SolverError> {
         self.default_finish_boundary_assembly()?;
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
@@ -2679,6 +2691,7 @@ impl<'a> SolverCtx<'a> {
         fixed.extend(self.explicit_periodic_values()?);
         fixed.extend(values);
         self.passive_values(&mut fixed)?;
+        fixed.retain(|s, _| !released.contains(s));
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
         self.plane_rows()?;
