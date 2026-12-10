@@ -1403,7 +1403,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     } else {
         None
     };
-    // CalcFields.F90:2699-2706: `ParallelReduction(x) / NoSlices`.
+    // CalcFields.F90:2699-2729: `ParallelReduction(x) / NoSlices`.
     if parallel {
         let slices = ctx.simulation_params().integer("number of slices").unwrap_or(1).max(1) as f64;
         let reduce = |v: f64| {
@@ -1415,6 +1415,16 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         energy[0] = reduce(energy[0]);
         energy[1] = reduce(energy[1]);
         energy[2] = reduce(energy[2]);
+        if loss_estimation {
+            for l in &mut body_loss[1..] {
+                *l = reduce(*l);
+            }
+        }
+        if flux_linkage {
+            for fl in &mut comp_flux[1..] {
+                *fl = fl.map(&reduce);
+            }
+        }
     }
     if hb_integ_problem {
         ctx.warn(CALLER, "Could not integrate over H-B curve for magnetic energy!");
@@ -2856,6 +2866,13 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
             }
             total += a_ip * c_ip * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) * s;
         }
+    }
+    // `ParallelReduction(ThinLinePower) / NoSlices`.
+    if ctx.comm.size() > 1 {
+        let slices = ctx.simulation_params().integer("number of slices").unwrap_or(1).max(1) as f64;
+        let mut x = [total];
+        ctx.comm.sum_f64(&mut x);
+        total = x[0] / slices;
     }
     // WRITE(Message,*): list-directed.
     let msg = format!(" Total thin line power (the Joule effect): {}", elmer_solver::elmer_saveio::fortran::list_real(total));
