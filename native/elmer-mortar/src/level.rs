@@ -1232,6 +1232,9 @@ mod tests {
             do_nodes: true,
             edges: None,
             halo: None,
+            naxial: 0,
+            bc_index: 1,
+            bc_values: None,
         };
         let p = level_projector(&b1, &b2, &o, &NullLogger).unwrap();
         assert_eq!(p.inv_perm, vec![0, 1, 2]);
@@ -1272,6 +1275,9 @@ mod tests {
             do_nodes: true,
             edges: None,
             halo: None,
+            naxial: 0,
+            bc_index: 1,
+            bc_values: None,
         };
         assert!(matches!(level_projector(&b, &b2, &o, &NullLogger), Err(MortarError::Unsupported(_))));
     }
