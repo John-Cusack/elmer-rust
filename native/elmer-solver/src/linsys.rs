@@ -291,7 +291,7 @@ pub fn direct_solver(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, 
 /// `Linear System Direct Method`, default `banded` (DirectSolve.F90).
 /// `umfpack` / `big umfpack` run the bit-exact UMFPACK 4.4 port
 /// (`elmer-umfpack`), the other sparse LU methods faer's LU.
-fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
+pub(crate) fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
     let method = p.string("linear system direct method").unwrap_or("banded");
     if elmer_umfpack::is_umfpack_method(method) {
         return Ok(Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new()))));
@@ -884,11 +884,11 @@ pub(crate) fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
-fn complex_precond(
+pub(crate) fn complex_precond(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     log: &dyn elmer_core::Logger,
-) -> Result<Box<dyn Preconditioner<Complex64>>, SolverError> {
+) -> Result<Box<dyn Preconditioner<Complex64> + Send>, SolverError> {
     if p.logical("no precondition recompute") == Some(true)
         || p.integer("linear system precondition recompute").is_some_and(|n| n > 1)
         || p.logical("linear system refactorize") == Some(false)
