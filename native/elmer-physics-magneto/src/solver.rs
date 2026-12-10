@@ -253,6 +253,55 @@ impl Solver for WhitneyAv {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        refuse_lumped(&ctx.sim.model, self.harmonic)?;
+        self.do_solve(ctx, transient)?;
+        // A rotational projector sets `Rotor Radius` during the solve.
+        if !self.harmonic && ctx.sim.model.simulation.get("rotor radius").is_some() {
+            ctx.warn(
+                "WhitneyAVSolver",
+                "the air gap torque of 'Rotor Radius' (CalculateLumpedParameters) is not computed: no 'res: air gap torque', 'res: Axial Force(vol)', 'res: inertial volume' or 'res: inertial moment'",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `CalculateLumpedParameters` (WhitneyAVSolver.F90:713, 1493-1892) and
+/// `CalculateLumped` (WhitneyAVHarmonicSolver.F90:401, 845-964), which store
+/// the air gap torque, axial force, mean potential and inertial moment as
+/// `res:` scalars, are not ported: the keywords asking for them are refused.
+/// Without a torque the real solver computes neither the inertial moment nor
+/// the axial force.
+fn refuse_lumped(model: &elmer_solver::Model, harmonic: bool) -> Result<(), SolverError> {
+    let refuse = |what: &str| {
+        let (caller, routine) = if harmonic {
+            ("WhitneyAVHarmonicSolver", "CalculateLumped")
+        } else {
+            ("WhitneyAVSolver", "CalculateLumpedParameters")
+        };
+        Err(SolverError::Unsupported(format!("{caller}: {what} ({routine})")))
+    };
+    if model.bodies.iter().any(|b| b.get("r inner").is_some()) {
+        return refuse("body 'R Inner', the air gap torque");
+    }
+    if model.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true)) {
+        return refuse("body force 'Calculate Potential'");
+    }
+    if harmonic || model.simulation.get("rotor radius").is_some() {
+        if model.bodies.iter().any(|b| b.logical("calculate inertial moment") == Some(true)) {
+            return refuse("body 'Calculate Inertial Moment'");
+        }
+        // The harmonic solver returns before the axial force without one of
+        // the keywords above (:862).
+        if !harmonic && model.boundary_conditions.iter().any(|b| b.logical("calculate axial force") == Some(true)) {
+            return refuse("boundary condition 'Calculate Axial Force'");
+        }
+    }
+    Ok(())
+}
+
+impl WhitneyAv {
+    fn do_solve(&mut self, ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
         // Coil components: the framework-assembled DoSolve, which takes the
         // circuit matrix.
         if self.harmonic && crate::avharmonic::applies(ctx) {
@@ -955,6 +1004,30 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    #[test]
+    fn lumped_parameters_are_refused_where_they_would_be_computed() {
+        let section = |k: &str, v: Value| {
+            let mut p = ParamMap::new();
+            p.insert(k, v);
+            vec![p]
+        };
+        let yes = || Value::Logical(true);
+        let model = elmer_solver::Model::default;
+        assert!(refuse_lumped(&model(), false).is_ok());
+        let torque = elmer_solver::Model { bodies: section("R Inner", Value::real(1.0)), ..model() };
+        let pot = elmer_solver::Model { body_forces: section("Calculate Potential", yes()), ..model() };
+        for h in [false, true] {
+            assert!(refuse_lumped(&torque, h).is_err());
+            assert!(refuse_lumped(&pot, h).is_err());
+        }
+        // CalcInert = CalcTorque .AND. .NOT. Visited.
+        let mut inert = elmer_solver::Model { bodies: section("Calculate Inertial Moment", yes()), ..model() };
+        assert!(refuse_lumped(&inert, true).is_err());
+        assert!(refuse_lumped(&inert, false).is_ok());
+        inert.simulation.insert("Rotor Radius", Value::real(1.0));
+        assert!(refuse_lumped(&inert, false).is_err());
+    }
 
     #[test]
     fn the_block_variables_split_nodes_and_edges() {
