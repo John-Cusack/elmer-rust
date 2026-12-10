@@ -29,7 +29,7 @@ use elmer_solver::{SolverCtx, SolverError, Variable};
 
 use crate::constraint::{generate_constraint_matrix, ConstraintTarget};
 use crate::interface::{create_interface_meshes, map_interface_coordinate};
-use crate::projector::{generate_mortar_projectors, Projector, ProjectorEnv};
+use crate::projector::{generate_mortar_projectors, projector_section, Projector, ProjectorEnv};
 
 const CALLER: &str = "DetermineContact";
 
@@ -326,14 +326,16 @@ impl MortarContact {
     /// the boundary condition for the later generations.
     fn generate(&self, ctx: &SolverCtx<'_>, view: &DisplacedMesh<'_>, nonlinear: bool) -> Result<Generated, SolverError> {
         let model = &ctx.sim.model;
-        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+        let resolved = model.boundary_conditions.iter().map(|b| projector_section(ctx, b)).collect::<Result<Vec<_>, _>>()?;
+        let (simulation, solver) = (projector_section(ctx, &model.simulation)?, projector_section(ctx, ctx.params())?);
+        let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
         let bc_of = |tag: i32| model.bc_of_tag(tag);
         let env = ProjectorEnv {
             mesh: view,
             bcs: &bcs,
             bc_of: &bc_of,
-            simulation: &model.simulation,
-            solver: Some(ctx.params()),
+            simulation: &*simulation,
+            solver: Some(&*solver),
             coord_dim: self.coord_dim,
             log: ctx.log,
             discont_perm: None,

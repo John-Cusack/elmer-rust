@@ -1312,7 +1312,12 @@ fn periodic_assembly(
     if !model.boundary_conditions.iter().any(|bc| bc.get("periodic bc").is_some()) {
         return Ok(None);
     }
-    let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+    let resolved = model
+        .boundary_conditions
+        .iter()
+        .map(|b| elmer_mortar::constant_projector_section(b, &SifMatc))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
     let bc_of = |tag: i32| model.bc_of_tag(tag);
     let env = ProjectorEnv {
         mesh,
