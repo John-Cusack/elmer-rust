@@ -261,13 +261,6 @@ impl<'a> SolverCtx<'a> {
         self.sim.stab_free_surface(m, self.mesh);
     }
 
-    /// `MeshStabParams( Solver % Mesh )` after the caller moved the nodes
-    /// ([`crate::stab`]).
-    pub fn stab_recompute(&mut self) -> Result<(), SolverError> {
-        let m = self.sim.slots[self.slot].mesh_ix;
-        self.sim.stab_recompute(m, self.mesh)
-    }
-
     pub fn primary(&self) -> Option<FieldRef<'_>> {
         let id = self.sim.slots[self.slot].variable?;
         Some(self.sim.vars.by_id(id).field_ref())
