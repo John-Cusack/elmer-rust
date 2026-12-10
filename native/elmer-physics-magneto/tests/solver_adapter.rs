@@ -216,3 +216,33 @@ fn nodal_forces_take_the_energy_of_the_hb_curve() {
     });
     assert_virial(&mesh, &sim);
 }
+
+/// The error of a run of `mgdyn_airgap` with CalcFields after `tweak`.
+fn airgap_error(tweak: impl Fn(&mut Model)) -> String {
+    let run = try_simulate("mgdyn_airgap", "airgap.sif", 2, |m| {
+        tweak(m);
+        airgap_fields(m, &[]);
+    });
+    match run {
+        Ok(_) => panic!("the run was not refused"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn a_component_beyond_the_list_is_an_error() {
+    let err = airgap_error(|m| {
+        m.components = vec![ParamMap::new()];
+        m.bodies[0].insert("Component", Value::Integer(vec![3]));
+        m.solvers[1].insert("Calculate Flux Linkage", Value::Logical(true));
+    });
+    assert!(err.contains("Component = 3"), "{err}");
+}
+
+#[test]
+fn a_precomputed_electric_potential_is_refused() {
+    let err = airgap_error(|m| {
+        m.solvers[1].insert("Precomputed Electric Potential", Value::Str("phi".into()));
+    });
+    assert!(err.to_lowercase().contains("precomputed electric potential"), "{err}");
+}

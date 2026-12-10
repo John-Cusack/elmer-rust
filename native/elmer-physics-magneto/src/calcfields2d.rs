@@ -448,11 +448,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         "average within materials",
         "discontinuous galerkin",
         "impose circuit current",
-        "precomputed electric potential",
     ] {
         if logical(&sp, k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
         }
+    }
+    // A variable name (CalcFields.F90:756), not a logical.
+    if sp.get("precomputed electric potential").is_some() {
+        return Err(unsupported("'Precomputed Electric Potential'"));
     }
     if sp.integer("calculate elemental mode").is_some_and(|m| m != 0) {
         return Err(unsupported("'Calculate Elemental Mode'"));
@@ -769,6 +772,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let eq_n = n;
         let bp = ctx.body_params(e);
+        // `GetComponentParams`: `Components(i)` of the body's `Component`,
+        // which Elmer indexes unchecked.
+        if let Some(c) = bp.as_ref().and_then(|b| b.body.integer("component")) {
+            let nc = ctx.sim.model.components.len();
+            if usize::try_from(c).map_or(true, |c| c == 0 || c > nc) {
+                return Err(SolverError::fatal(CALLER, format!("a body has Component = {c}, but the case has {nc} components")));
+            }
+        }
         let material = bp.as_ref().and_then(|b| b.material).cloned();
         let body_force = bp.as_ref().and_then(|b| b.body_force).cloned();
         omega = angular_frequency(ctx, &psp, e)?.unwrap_or(0.0);
@@ -1257,7 +1268,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 // The flux linkage of the element's component
                 // (CalcFields.F90:2180-2220).
                 if flux_linkage {
-                    if let Some(cid) = bp.as_ref().and_then(|b| b.body.integer("component")).filter(|&c| c >= 1) {
+                    if let Some(cid) = bp.as_ref().and_then(|b| b.body.integer("component")) {
                         let fl = &mut comp_flux[cid as usize];
                         let im = num_complex::Complex64::new(0.0, 1.0);
                         let curdens: [num_complex::Complex64; 3] = std::array::from_fn(|l| jat[0][l] + im * jat[1][l]);
