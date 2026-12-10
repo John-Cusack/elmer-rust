@@ -279,7 +279,7 @@ impl elmer_solver::ParCollection for ParCollect {
             gid.push(g_beg + j as u64 + 1);
             owner.push(o);
         }
-        ctx.register_rows(gid, owner, coll);
+        ctx.register_global_rows(gid, owner, coll, row_owner.len());
         ctx.set_dirichlet_rows(coll, dirichlet);
         Ok(())
     }
