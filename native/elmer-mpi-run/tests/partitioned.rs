@@ -240,7 +240,8 @@ fn single_mesh_writes_partition_pieces() {
 /// returns there, the others solving over `ParEnv % ActiveComm`) must not
 /// leave the others waiting. Two rows of two elements, the lower one on
 /// rank 1; the level surface at y = 2 gains 0.5 per step, which `Maximum
-/// Displacement` cuts to 0.1, so it is at 2.3 after three steps.
+/// Displacement` cuts to 0.1. The norm is the solve's, before the cut
+/// (FreeSurfaceSolver.F90:862 and 930): 2.2 + 0.5 in the third step.
 #[test]
 fn a_partition_without_the_free_surface() {
     let dir = std::env::temp_dir().join(format!("elmer-mpi-run-freesurface-{}", std::process::id()));
@@ -313,7 +314,7 @@ Boundary Condition 1
   Target Boundaries = 1
   Body Id = 2
 End
-Solver 1 :: Reference Norm = Real 2.3
+Solver 1 :: Reference Norm = Real 2.7
 Solver 1 :: Reference Norm Tolerance = Real 1.0e-10
 "#;
     std::fs::write(dir.join("case.sif"), sif).unwrap();
