@@ -1160,10 +1160,12 @@ pub struct ExtrudedSlice {
 
 /// [`ExtrudedSlice`] of `mesh` for rank `rank` of `np`. Refused alongside:
 /// `Extruded Mesh Slices Separate`, `Extruded BCs Internal`, `Parallel
-/// Mesh Modulo`, `Coordinate Scaling`, the mesh transformations that
+/// Mesh Modulo`, the mesh transformations that
 /// come before the extrusion (discontinuous boundaries, `Mesh Levels`,
 /// `Follow * Boundary`), radiation, `Extruded Mesh Name` and `Extruded
-/// Child BC Zero`. Sets every body's `Extruded Child BCs`.
+/// Child BC Zero`. `mesh` comes with its `Coordinate Scaling`
+/// (MapCoordinates, MeshLoad.F90:624-636); the division is not scaled.
+/// Sets every body's `Extruded Child BCs`.
 pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: usize) -> Result<ExtrudedSlice, SolverError> {
     const CALLER: &str = "MeshExtrudeSlices";
     let sim = &model.simulation;
@@ -1172,7 +1174,7 @@ pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: us
             return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
         }
     }
-    for k in ["parallel mesh modulo", "coordinate scaling", "extruded mesh name"] {
+    for k in ["parallel mesh modulo", "extruded mesh name"] {
         if sim.get(k).is_some() {
             return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
         }
