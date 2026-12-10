@@ -209,8 +209,9 @@ impl LineMesh {
         }
         let body = p.integer("1d body id").unwrap_or(1).max(1);
         let name = p.string("1d mesh name").unwrap_or("1d_mesh").trim().to_string();
-        // UnitSegmentDivision's non-uniform divisions.
-        for key in ["1d element ratio", "1d element expansion", "1d element ratios"] {
+        // UnitSegmentDivision's non-uniform divisions (MeshBasics.F90:
+        // 9118-9135).
+        for key in ["extruded mesh density", "1d mesh density", "extruded mesh ratio", "1d mesh ratio"] {
             if p.get(key).is_some() {
                 return Err(unsupported(&format!("CreateLineMesh with {key}")));
             }
@@ -887,6 +888,18 @@ fn cell_voltage(ctx: &mut SolverCtx<'_>, st: &mut State) -> Result<f64, SolverEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keywords of UnitSegmentDivision that grade the nodes.
+    #[test]
+    fn graded_line_mesh_is_refused() {
+        for key in ["1D Mesh Ratio", "1D Mesh Density", "Extruded Mesh Ratio", "Extruded Mesh Density"] {
+            let mut p = ParamMap::new();
+            p.insert("1D Element Order", Value::Integer(vec![1]));
+            p.insert("1D Number Of Elements", Value::Integer(vec![3]));
+            p.insert(key, Value::real(2.0));
+            assert!(LineMesh::create(&p, &elmer_core::NullLogger).is_err(), "{key}");
+        }
+    }
 
     #[test]
     fn line_mesh_numbers_its_midnodes_last() {
