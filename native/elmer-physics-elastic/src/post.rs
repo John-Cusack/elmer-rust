@@ -716,8 +716,8 @@ pub enum Projector {
         simulation: elmer_core::ParamMap,
         params: elmer_core::ParamMap,
         matrix: elmer_core::CsrMatrix<f64>,
-        /// The first solve's preconditioner, kept for the other components
-        /// under `Linear System Precondition Recompute` (and friends).
+        /// The first component's preconditioner, kept for the other
+        /// components (NodalProjectorBegin's `Linear System Refactorize`).
         kept: Option<elmer_solver::PrecondCache>,
     },
 }
@@ -726,12 +726,20 @@ impl Projector {
     /// The projector of `mass` for the running solver.
     pub fn new(ctx: &elmer_solver::SolverCtx<'_>, mass: &MassSystem) -> Result<Self, elmer_solver::SolverError> {
         let a = mass.to_csr();
-        // `NodalProjectorSolve` keeps the projection matrix and its
-        // preconditioner over the solver's visits: its first visit computes it
-        // (the solves of the components share the matrix), later ones would
-        // reuse it.
-        let reuse = elmer_solver::linsys::precond_reuse(ctx.params()) && ctx.times_visited() <= 1;
-        let params = if reuse { elmer_solver::linsys::without_precond_reuse(ctx.params()) } else { ctx.params().clone() };
+        // NodalProjectorBegin (Stress.F90) sets `Linear System Refactorize`
+        // False for the bracket, so the first component's solve computes the
+        // preconditioner and every later component keeps it (IterSolve.F90:
+        // 1108-1118), whatever the section says. The matrix and its
+        // preconditioner also outlive the visit (NodalProjectorSetup rebuilds
+        // them only with the mesh), so a later visit's components keep the
+        // first visit's; here a later visit computes its own at its first
+        // component, and one whose section asks for reuse is refused.
+        // Known divergence: a stress-only gap after a transient's first step starts here.
+        let params = if ctx.times_visited() <= 1 {
+            elmer_solver::linsys::without_precond_reuse(ctx.params())
+        } else {
+            ctx.params().clone()
+        };
         Ok(match ctx.sim.backends.linear.select_for(&params, &a, ctx.log)? {
             elmer_solver::backend::LinearSolverChoice::Direct(mut d) => {
                 d.factor(&a).map_err(|e| elmer_solver::SolverError::fatal("NodalProjectorSolve", e.to_string()))?;
@@ -742,7 +750,7 @@ impl Projector {
                 simulation: ctx.simulation_params().clone(),
                 params,
                 matrix: a,
-                kept: reuse.then(Default::default),
+                kept: Some(Default::default()),
             },
         })
     }

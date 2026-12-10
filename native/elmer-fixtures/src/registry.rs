@@ -45,6 +45,7 @@ use crate::poisson_solver;
 use crate::compute_error;
 use crate::face_fe_interpolation;
 use crate::count_solver;
+use crate::linear_forms_assembly;
 use crate::keyword_compare;
 use crate::sun_angle;
 use crate::mesh_colour;
@@ -80,6 +81,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircX", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_x))),
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircY", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_y))),
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
+    // `OptimizeSimplexFourHeatersInt/CostFunction.f90`: the Run Control cost.
+    ("OptimizeSimplexFourHeatersInt", "CostFunction", "CostFunction", |m| {
+        Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
+    }),
     ("1sttime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::First).into_fn())),
     ("2ndtime", "Source", "Source", |m| Udf::Node(time_integrate::Source::new(m, time_integrate::Order::Second).into_fn())),
     // `KeywordCompare2/RealFunctionTests.F90` and `KeywordCompare3/
@@ -119,6 +124,7 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("1dtests_MeshLevels", "Source", "Source", |m| {
         Udf::Node(OneDSource::new(m, OneDTolerances::MESH_LEVELS).into_fn())
     }),
+    ("MeshSolverCubeToSphere", "SphereDistance", "SphereDistance", |m| Udf::Node(crate::udf::sphere_distance_fn(m))),
     // `FsiStuff.f90`: the beam's Young's modulus and the ramped inflow.
     ("fsi_beam", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
     ("fsi_beam", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
@@ -160,6 +166,12 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens1", |_| crate::currents::currdens(500.0, crate::currents::Component::X)),
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens2", |_| crate::currents::currdens(500.0, crate::currents::Component::Y)),
     ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens3", |_| crate::currents::currdens(500.0, crate::currents::Component::Z)),
+    // `HydrostaticNSVec-ISMIP-HOM-C/ismip_c.F90`: the shallow-ice initial
+    // velocity and pressure and the basal sliding coefficient.
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "uSIAB", |m| Udf::Node(crate::ismip_c::u_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "wSIAB", |m| Udf::Node(crate::ismip_c::w_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "pSIAB", |m| Udf::Node(crate::ismip_c::p_siab_fn(m))),
+    ("HydrostaticNSVec-ISMIP-HOM-C", "ismip_c", "Sliding", |m| Udf::Node(crate::ismip_c::sliding_fn(m, stdout_sink()))),
     // `mhd/exmag.f90`: the applied vertical field `B0 sin(w t)` and
     // `-dB/dt = -B0 w cos(w t)` (`B0 = 1e-4`, `f = 3`, `w = 2 PI f`) of
     // their argument (`Time`).
@@ -216,6 +228,12 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
     ("RigidMeshMapperCatenary", "CatenaryCurve", "CatenaryCurve", |m, r| {
         Udf::Node(catenary::function(m, Arc::new(catenary::read(r))))
     }),
+    // `ModelPDEipadapt/Capacity.F90`: `ListGetConstReal(Simulation,
+    // 'Bandwidth Parameter')`.
+    ("ModelPDEipadapt", "Capacity", "Capacity", |_, r| {
+        let width = r("bandwidth parameter").ok().flatten().unwrap_or(0.0);
+        Udf::Node(crate::udf::capacity_fn(width, stdout_sink()))
+    }),
     // `ParticleAdvectorZalesak/Zalesak.f90`: `Zalesak Lx` / `Zalesak Ly`.
     ("ParticleAdvectorZalesak", "Zalesak", "InitZalesak", |m, r| {
         let size = Arc::new(levelset::zalesak_size(&*m, r));
@@ -228,6 +246,20 @@ const SIM_FIXTURES: &[(&str, &str, &str, SimBuild)] = &[
     ("ParticleAdvectorZalesak", "Zalesak", "RotateVeloY", |m, r| {
         let size = Arc::new(levelset::zalesak_size(&*m, r));
         Udf::Node(levelset::rotate_velo_fn(m, size, false))
+    }),
+];
+
+/// Fixtures that read the Simulation section's other keywords at their
+/// first call (`ListGetLogical(Model % Simulation, ...)`): `(case,
+/// library, entry, builder)`, the builder given the section.
+type SectionBuild = fn(Arc<dyn ModelView>, &ParamMap) -> Udf;
+
+const SECTION_FIXTURES: &[(&str, &str, &str, SectionBuild)] = &[
+    ("fsi_beam_optimize", "WallProfiles", "LeftWall", |m, s| {
+        Udf::Node(crate::udf::wall_profile_fn(m, s.logical("fixed area") == Some(true), true))
+    }),
+    ("fsi_beam_optimize", "WallProfiles", "RightWall", |m, s| {
+        Udf::Node(crate::udf::wall_profile_fn(m, s.logical("fixed area") == Some(true), false))
     }),
 ];
 
@@ -244,6 +276,10 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // `mgdyn_bh_relfun/reluctivity.F90`: the reluctivity of its material's
     // `my h-b curve`, stored in the IP variable `nu`.
     ("mgdyn_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb),
+    // `CompressIdealGas2/DensityFun.F90`: the ideal gas density and its
+    // pressure derivative, with the material's reference state.
+    ("CompressIdealGas2", "DensityFun", "GasDensity", |_, s, m| crate::density_fun::gas_density(s, m)),
+    ("CompressIdealGas2", "DensityFun", "GasDrhodp", |_, s, m| crate::density_fun::gas_drhodp(s, m)),
     // `mgdyn2D_bh_relfun/reluctivity.F90`: the 2x2 one, `diag(nu, 1.5 nu)`.
     ("mgdyn2D_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb_2d),
 ];
@@ -283,6 +319,7 @@ pub fn procedures(case: &str) -> Vec<(&'static str, &'static str)> {
     plain
         .chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .chain(MODEL_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
+        .chain(SECTION_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .collect()
 }
 
@@ -334,6 +371,11 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
             n += 1;
         }
     }
+    for (_, lib, entry, build) in SECTION_FIXTURES.iter().filter(|f| f.0 == c) {
+        let udf = build(Arc::clone(&model), &sim.model.simulation);
+        sim.backends.udfs.register_fortran(lib, entry, udf);
+        n += 1;
+    }
     for (_, lib, entry, build) in MODEL_FIXTURES.iter().filter(|f| f.0 == c) {
         let udf = build(Arc::clone(&model), sim, mesh);
         sim.backends.udfs.register_fortran(lib, entry, udf);
@@ -382,6 +424,11 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("ElementUnitTest_p1", "SingleElements", "SingleElements", Hook::Solver(single_elements::factory)),
     ("SD_ElementUnitTest_p1", "SingleElements", "SingleElements", Hook::Solver(single_elements::factory)),
     ("ModelPDEhandle", "ModelPDEhandle", "AdvDiffSolver", Hook::Solver(model_pde_handle::factory)),
+    // `src/ModelPDEhandle.F90`, the library's.
+    ("ModelPDEipadapt", "ModelPDEhandle", "AdvDiffSolver", Hook::Solver(model_pde_handle::library_factory)),
+    ("ModelPDEipsplit", "ModelPDEhandle", "AdvDiffSolver", Hook::Solver(model_pde_handle::library_factory)),
+    ("LinearFormsAssembly", "LinearFormsAssembly", "LinearFormsAssembly", Hook::Solver(linear_forms_assembly::factory)),
+    ("SD_LinearFormsAssembly", "LinearFormsAssembly", "LinearFormsAssembly", Hook::Solver(linear_forms_assembly::sd_factory)),
     // No `AdvDiffSolver` in the library: Elmer runs `_bulk` and `_boundary` in steps.
     ("ModelPDEsplitted", "ModelPDEsplitted", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
     ("SD_ModelPDEsplitted", "ModelPDEsplitted", "AdvDiffSolver", Hook::Solver(model_pde_splitted::factory)),
@@ -463,6 +510,10 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // The same `Poisson.f90` as SD_PoissonPFEM's, on solver-specific meshes.
     ("SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("SD_SolverSpecificMeshes", "Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    // `pmultg/Poisson.f90` (also `SD_pmultg`): the same plugin, `LocalMatrix`
+    // on `nd + nb` functions and `LCondensate` of the non-global bubbles.
+    ("pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    ("SD_pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("1sttime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::first_factory)),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::second_factory)),
 ];

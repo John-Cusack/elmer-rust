@@ -1052,7 +1052,10 @@ impl Solver for StressSolver {
                 // displacement now, and with `Incompressible` the pressure now
                 // and at the previous timestep.
                 let incompressible = flag(Some(ctx.params()), "incompressible");
-                let (cur_u, cur_p, prev_p) = if maxwell_lag.is_some() {
+                // `LocalDisplacement` (ElasticSolve.F90:2301-2308): the current
+                // iterate unless `Elasticity Solver Linear`.
+                let linear_model = flag(Some(ctx.params()), "elasticity solver linear");
+                let (cur_u, cur_p, prev_p) = if maxwell_lag.is_some() || !linear_model {
                     let name = ctx.variable_name().ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
                     let v = ctx.sim.vars.get(name).ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
                     let slots: Vec<Option<usize>> = match ctx.solver_dofs() {
@@ -1122,6 +1125,7 @@ impl Solver for StressSolver {
                         disp: &cur_u,
                         pressure: incompressible.then_some((&cur_p[..], &prev_p[..])),
                     }),
+                    displacement: (!linear_model).then_some(&cur_u[..]),
                 };
                 let mut local = LocalSystem::zeros(0);
                 let fe = self.fe();
@@ -1295,6 +1299,10 @@ impl Solver for StressSolver {
                     parent_center: center,
                     np: None,
                     stride: ctx.primary().map_or(0, |f| f.dofs),
+                    // ElasticSolve.F90:1560, :2536-2537.
+                    pseudo_traction: bc
+                        .logical("pseudo-traction")
+                        .unwrap_or_else(|| ctx.params().logical("pseudo-traction") == Some(true)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match ctx.solver_dofs() {

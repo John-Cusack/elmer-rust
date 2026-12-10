@@ -91,6 +91,12 @@ pub trait SolverDofs: Send + Sync {
     fn element_bdofs(&self, _e: ElemId) -> usize {
         0
     }
+    /// `ElementBasisDegree(Element, Deg)`: the polynomial degree of each of
+    /// element `e`'s basis functions, in the order of
+    /// [`Self::element_slots`]. The default refuses.
+    fn element_basis_degree(&self, e: ElemId) -> Result<Vec<u32>, String> {
+        Err(format!("ElementBasisDegree of element {} is not provided", e.0))
+    }
     /// `Element % EdgeIndexes` of element `e` (0-based global edges) with
     /// each edge's `NodeIndexes`; `None` when the mesh has no edges.
     fn element_edges(&self, _e: ElemId) -> Option<Vec<(u32, [u32; 2])>> {

@@ -46,6 +46,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::poisson_bem::register(registry);
     crate::vectorhelmholtz::register(registry);
     crate::vhnodal::register(registry);
+    crate::dcrcomplex::register(registry);
 }
 
 pub fn calc_fields_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {

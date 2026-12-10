@@ -251,11 +251,11 @@ pub(crate) fn quad_edge(
 
 /// `Phi(i, x) = varPhi(i, x) (1 - x**2) / 4` (PElementBase.F90:8329) and
 /// `dPhi` (:8380), cases 2-9.
-fn phi(i: usize, x: f64) -> Option<f64> {
+pub(crate) fn phi(i: usize, x: f64) -> Option<f64> {
     Some(var_phi(i, x)? * (1.0 - x * x) / 4.0)
 }
 
-fn d_phi(i: usize, x: f64) -> Option<f64> {
+pub(crate) fn d_phi(i: usize, x: f64) -> Option<f64> {
     let (x2, x4, x6, x8) = (pow(x, 2), pow(x, 4), pow(x, 6), pow(x, 8));
     Some(match i {
         2 => 6f64.sqrt() * x / 2.0,

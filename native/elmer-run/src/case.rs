@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{normalize_key, Communicator, DependentKind, Logger, MeshView, ParamMap, Params, SerialComm, Value};
+use elmer_core::{normalize_key, Communicator, DependentKind, Logger, MeshView, ParamMap, Params, Value};
 use elmer_fe::{CoordinateKind, CoordinateSystem};
 use elmer_solver::{
     coupled::solver_for_mode, finalize_reference, solver::procedure_of, Model, RunReport, Simulation, Solver, SolverCtx,
@@ -20,7 +20,7 @@ use elmer_pdofs::PDofsBackend;
 use crate::motion::MovableMesh;
 use crate::output::{is_result_output, prepare_vtu_output, MappedTags};
 use elmer_mortar::{generate_conforming_map, generate_periodic_projectors, PeriodicAssembly, ProjectorEnv};
-use elmer_mesh_levels::{extrude, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
+use elmer_mesh_levels::{extrude, extrude_reduced, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
 use elmer_mesh_ops::{create_discont_mesh_halo, increase_element_order, read_target_names, MeshOpsError};
 
 /// A parsed case and its mesh.
@@ -312,6 +312,16 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         });
         if ns {
             elmer_physics_incompressible::solver_defaults_with(params, cdim, transient, serendipity);
+        }
+        // `HydrostaticNSSolver_Init0` / `_init` (HydrostaticNS.F90:1546-1626):
+        // the `p:1` element and the horizontal velocity.
+        let hydro = procedure_of(params).is_some_and(|(lib, entry)| {
+            elmer_physics_incompressible::HYDROSTATIC_ENTRIES
+                .iter()
+                .any(|(l, e)| lib.eq_ignore_ascii_case(l) && entry.eq_ignore_ascii_case(e))
+        });
+        if hydro {
+            elmer_physics_incompressible::hydrostatic_defaults(params);
         }
         // `FilmFlowSolver_Init0` / `_Init`: the MINI element and the `Flow`
         // variable of the `Model Dimension`.
@@ -897,7 +907,7 @@ fn check_mesh_and_elements(model: &Model) -> Result<(), SolverError> {
 /// bubbles in the global system and its norm as Elmer does (#228); and
 /// any definition for the solvers that read their DOFs from `elmer-pdofs`
 /// (`ctx.solver_dofs()`) and refuse what they do not port: StressSolve
-/// (#206), StatElecSolve (#208), IncompressibleNS (Taylor-Hood), HeatSolve
+/// (#206), StatElecSolve (#208), IncompressibleNS (Taylor-Hood), HydrostaticNS (`p:1`), HeatSolve
 /// (its residual-free bubble; nothing beyond `p:1`), ModelPDE's
 /// AdvDiffSolver and the test-local `Poisson` / `PoissonML`
 /// `PoissonSolver`, `ModelPDEsplitted`, `SingleElements`, `BenchmarkShell`, `ShellSolver`,
@@ -915,7 +925,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 38] = [
+    const P_DOFS: [(&str, &str); 40] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -936,6 +946,9 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("heatsolve", "heatsolver"),
         ("incompressiblens", "incompressiblenssolver"),
         ("incompressiblensvec", "incompressiblenssolver"),
+        // The `p:1` of `HydrostaticNSSolver_Init0`.
+        ("hydrostaticns", "hydrostaticnssolver"),
+        ("hydrostaticnsvec", "hydrostaticnssolver"),
         ("statelecsolve", "statelecsolver"),
         ("statelecsolvevec", "statelecsolver"),
         ("stresssolve", "stresssolver"),
@@ -1087,6 +1100,165 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
     Ok(Some(extruded))
 }
 
+/// `MeshExtrude` (MeshExtrusion.F90:425-1121) of one partition, `None`
+/// without `Extruded Mesh` keywords: the serial extrusion of the rank's
+/// piece with the parallel maxima of `max` ([`extrude_reduced`]). Refused alongside: `Preserve Baseline` (the
+/// baseline copies get no `GElementIndex`), `Extruded Mesh Name` (a mesh
+/// written per partition), `Coordinate Scaling` and `Extruded Mesh Slices`
+/// (see [`extrude_slice`]).
+pub fn extrude_partition(model: &mut Model, mesh: &dyn MeshView, max: &mut dyn FnMut(i32) -> i32) -> Result<Option<ExtrudedPartition>, SolverError> {
+    const CALLER: &str = "MeshExtrude";
+    let sim = &model.simulation;
+    if !sim.0.keys().any(|k| k.starts_with("extruded mesh")) {
+        return Ok(None);
+    }
+    for k in ["preserve baseline", "extruded mesh slices"] {
+        if sim.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("{k} of a partitioned mesh")));
+        }
+    }
+    for k in ["extruded mesh name", "coordinate scaling"] {
+        if sim.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("{k} with an extruded partitioned mesh")));
+        }
+    }
+    let err = |e: MeshLevelsError| match e {
+        MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
+        MeshLevelsError::Invalid(m) => SolverError::fatal(CALLER, m),
+    };
+    let mut density = |t: f64| mesh_density(&model.simulation, t);
+    let Some(opts) = ExtrudeOptions::from_params(&model.simulation, mesh.dim(), Some(&mut density)).map_err(err)? else {
+        return Ok(None);
+    };
+    let mapped = MappedTags::new(mesh, model);
+    let out = extrude_reduced(&mapped, &opts, max).map_err(err)?;
+    let nb = mesh.n_bulk();
+    let kept: Vec<usize> = (0..mesh.n_boundary()).filter(|&b| mapped.element(elmer_core::ElemId((nb + b) as u32)).tag != 0).collect();
+    for (i, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Target Bodies", Value::Integer(vec![i as i32 + 1]));
+    }
+    for (i, bc) in model.boundary_conditions.iter_mut().enumerate() {
+        bc.insert("Target Boundaries", Value::Integer(vec![i as i32 + 1]));
+    }
+    Ok(Some(ExtrudedPartition { mesh: out, layers: opts.layers(), kept }))
+}
+
+/// [`extrude_partition`]'s mesh, its number of element layers and the old
+/// boundary elements it extrudes (those with a BC), in order.
+pub struct ExtrudedPartition {
+    pub mesh: LevelsMesh,
+    pub layers: usize,
+    pub kept: Vec<usize>,
+}
+
+/// One rank's share of `MeshExtrudeSlices` (MeshExtrusion.F90:1122) in a
+/// `Single Mesh` job of `np` ranks: the element layers are divided evenly,
+/// rank `rank` extrudes layers `first_layer..first_layer + layers` of the
+/// division, and only the first rank has the bottom plane, only the last
+/// the top. The mesh is that of the serial extrusion (bulk elements layer
+/// by layer, the side boundaries, the planes) with tags that are body and
+/// BC indices.
+pub struct ExtrudedSlice {
+    pub mesh: LevelsMesh,
+    pub first_layer: usize,
+    pub layers: usize,
+    /// Nodes and bulk elements of the extruded 2D mesh.
+    pub base_nodes: usize,
+    pub base_bulk: usize,
+}
+
+/// [`ExtrudedSlice`] of `mesh` for rank `rank` of `np`. Refused alongside:
+/// `Extruded Mesh Slices Separate`, `Extruded BCs Internal`, `Parallel
+/// Mesh Modulo`, `Coordinate Scaling`, the mesh transformations that
+/// come before the extrusion (discontinuous boundaries, `Mesh Levels`,
+/// `Follow * Boundary`), radiation, `Extruded Mesh Name` and `Extruded
+/// Child BC Zero`. Sets every body's `Extruded Child BCs`.
+pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: usize) -> Result<ExtrudedSlice, SolverError> {
+    const CALLER: &str = "MeshExtrudeSlices";
+    let sim = &model.simulation;
+    for k in ["extruded mesh slices separate", "extruded bcs internal"] {
+        if sim.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
+        }
+    }
+    for k in ["parallel mesh modulo", "coordinate scaling", "extruded mesh name"] {
+        if sim.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
+        }
+    }
+    if sim.integer("mesh levels").unwrap_or(1) > 1
+        || crate::follow::any_follow(&model.boundary_conditions)
+        || model.boundary_conditions.iter().any(|bc| bc.logical("discontinuous boundary") == Some(true))
+    {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices of a transformed mesh in parallel".into()));
+    }
+    // `SetDirichletBoundaries` zeroing the planes (BoundaryConditionUtils.F90:663-700).
+    if model.solvers.iter().any(|p| p.logical("extruded child bc zero") == Some(true)) {
+        return Err(SolverError::Unsupported("Extruded Child BC Zero".into()));
+    }
+    // The boundary elements of the slices have no `GElementIndex`, by which
+    // the radiation solvers order them.
+    if model.boundary_conditions.iter().any(|bc| bc.get("radiation").is_some()) {
+        return Err(SolverError::Unsupported("radiation on Extruded Mesh Slices in parallel".into()));
+    }
+    let err = |e: MeshLevelsError| match e {
+        MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
+        MeshLevelsError::Invalid(m) => SolverError::fatal(CALLER, m),
+    };
+    let mut density = |t: f64| mesh_density(&model.simulation, t);
+    let Some(mut opts) = ExtrudeOptions::from_params(&model.simulation, mesh.dim(), Some(&mut density)).map_err(err)? else {
+        return Err(SolverError::fatal(CALLER, "no Extruded Mesh keywords"));
+    };
+    // Each rank its own share of the division (nParExt = #np, nParMesh = 1).
+    let total = opts.layers();
+    if total % np != 0 {
+        return Err(SolverError::fatal(CALLER, format!("Number of element layers {total} not divisible by {np}")));
+    }
+    let layers = total / np;
+    if layers < 2 {
+        return Err(SolverError::fatal(CALLER, "At least two element layers needed in each partition!"));
+    }
+    let first_layer = rank * layers;
+    opts.w = opts.w[first_layer..=first_layer + layers].to_vec();
+    opts.bc_layers = vec![0, layers];
+    let mut out = extrude(&MappedTags::new(mesh, model), &opts).map_err(err)?;
+    // The bottom plane on the first rank, the top on the last: the planes
+    // are the last two blocks of one element per base bulk element.
+    let nb = mesh.n_bulk();
+    let len = out.elements.len();
+    // `Extruded Child BCs` (MeshExtrusion.F90:1504-1579, 1628-1658): each
+    // body's bottom and top plane BCs, -1 for a body without elements; the
+    // MAX over the ranks is what every rank's base mesh gives.
+    let max_body = out.elements[..nb].iter().map(|e| e.tag).max().unwrap_or(0).max(0) as usize;
+    if model.bodies.len() > max_body {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices with a Body past the mesh's largest body index".into()));
+    }
+    let mut child = vec![-1; 2 * max_body];
+    for (i, el) in out.elements[..nb].iter().enumerate() {
+        if el.tag > 0 {
+            let b = el.tag as usize - 1;
+            child[2 * b] = out.elements[len - 2 * nb + i].tag;
+            child[2 * b + 1] = out.elements[len - nb + i].tag;
+        }
+    }
+    for (b, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Extruded Child BCs", Value::Integer(child[2 * b..2 * b + 2].to_vec()));
+    }
+    if rank + 1 < np {
+        out.elements.truncate(len - nb);
+    }
+    if rank > 0 {
+        out.elements.drain(len - 2 * nb..len - nb);
+    }
+    for (i, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Target Bodies", Value::Integer(vec![i as i32 + 1]));
+    }
+    for (i, bc) in model.boundary_conditions.iter_mut().enumerate() {
+        bc.insert("Target Boundaries", Value::Integer(vec![i as i32 + 1]));
+    }
+    Ok(ExtrudedSlice { mesh: out, first_layer, layers, base_nodes: mesh.n_nodes(), base_bulk: nb })
+}
+
 /// A geometric multigrid solver's mesh hierarchy: with `Linear System
 /// Solver = Multigrid` and `MG Equal Split`, `AddEquationBasics`
 /// (MainUtils.F90) splits the solver's mesh `MG Levels - 1` times and moves
@@ -1153,6 +1325,7 @@ fn periodic_assembly(
         discont_perm,
         edges: None,
         halo: None,
+        rotor: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -1183,6 +1356,7 @@ pub fn conforming_map(
         discont_perm: None,
         edges: None,
         halo: None,
+        rotor: None,
     };
     Ok(generate_conforming_map(&env)?)
 }
@@ -1258,6 +1432,7 @@ impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
             discont_perm: None,
             edges: None,
             halo: None,
+            rotor: None,
         };
         Ok(elmer_mortar::extend_conforming_map(&env, &edges, map)?)
     }
@@ -1373,6 +1548,35 @@ pub struct RunEnv<'a> {
     pub globals: Vec<(String, f64)>,
 }
 
+/// `IsosurfaceSolver_init` of every IsosurfaceSolver section (its global
+/// variable), in a serial or a partitioned run.
+pub fn isosurface_init_sections(model: &mut Model) {
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_isosurface::is_section(p)) {
+        elmer_physics_isosurface::init_section(p);
+    }
+}
+
+/// The communicator of one rank of a `Single Mesh` job: serial, as Elmer's
+/// `Mesh % SingleMesh` makes the run, with the job itself behind
+/// [`Communicator::single_mesh_job`] for what Elmer still does over
+/// `ParEnv` (time-parallel cyclic systems).
+struct SingleMeshComm<'a>(&'a dyn Communicator);
+
+impl Communicator for SingleMeshComm<'_> {
+    fn rank(&self) -> usize {
+        0
+    }
+    fn size(&self) -> usize {
+        1
+    }
+    fn sum_f64(&self, _buf: &mut [f64]) {}
+    fn max_f64(&self, _buf: &mut [f64]) {}
+    fn barrier(&self) {}
+    fn single_mesh_job(&self) -> Option<&dyn Communicator> {
+        Some(self.0)
+    }
+}
+
 /// `ExecSimulation`'s run-time globals: `Partition` (ElmerSolver.F90:1774;
 /// only in a parallel job here, so serial cases keep their variable set)
 /// and, when `Parallel Slices` is given, one slice per rank: `slice`,
@@ -1383,8 +1587,17 @@ fn job_globals(simulation: &mut ParamMap, rank: usize, size: usize) -> Result<Ve
     if size > 1 {
         out.push(("partition".to_string(), rank as f64));
     }
+    // ElmerSolver.F90:1784-1786, 2887-2893: `time sector` whenever the
+    // keyword is given, one time sector per rank of a time-parallel job.
     if simulation.get("parallel timestepping").is_some() {
-        return Err(SolverError::Unsupported("Simulation: Parallel Timestepping".into()));
+        let ptime = simulation.logical("parallel timestepping") == Some(true) && size > 1;
+        if ptime && simulation.logical("single mesh") != Some(true) {
+            return Err(SolverError::fatal("ExecSimulation", "Parallel time and slices only available with \"Single Mesh\""));
+        }
+        if ptime && simulation.logical("parallel slices") == Some(true) {
+            return Err(SolverError::Unsupported("Parallel Timestepping with Parallel Slices".into()));
+        }
+        out.push(("time sector".to_string(), if ptime { rank as f64 } else { 0.0 }));
     }
     if simulation.get("parallel slices").is_none() {
         return Ok(out);
@@ -1498,7 +1711,8 @@ fn run_case_meshes(
     env: &RunEnv<'_>,
 ) -> Result<Outcome, SolverError> {
     let (rank, size) = (env.job.rank(), env.job.size());
-    let comm: &dyn Communicator = if size == 1 { env.job } else { &SerialComm };
+    let single = SingleMeshComm(env.job);
+    let comm: &dyn Communicator = if size == 1 { env.job } else { &single };
     let Case { mut model, reloads, mesh, case_dir, mesh_dir } = case;
     let globals = job_globals(&mut model.simulation, rank, size)?;
     let fixture_case = fixture_case(&case_dir);
@@ -1600,9 +1814,7 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_advdiff::model_pde_cutfem::is_section(p)) {
         elmer_physics_advdiff::model_pde_cutfem::init_section(p);
     }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_isosurface::is_section(p)) {
-        elmer_physics_isosurface::init_section(p);
-    }
+    isosurface_init_sections(&mut model);
     whitney_init_sections(&mut model);
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
         elmer_physics_magneto::mgdyn2d_steady::init_section(p);
@@ -1865,6 +2077,16 @@ mod job_globals_tests {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         let g = job_globals(&mut p, 0, 1).unwrap();
         assert_eq!(g, vec![("slice".into(), 0.0), ("slice ratio".into(), 0.0), ("slice weight".into(), 1.0)]);
+    }
+
+    #[test]
+    fn one_time_sector_per_rank_of_a_single_mesh_job() {
+        let mut p = sim(&[("Parallel Timestepping", Value::Logical(true)), ("Single Mesh", Value::Logical(true))]);
+        let g = job_globals(&mut p, 1, 2).unwrap();
+        assert_eq!(g, vec![("partition".into(), 1.0), ("time sector".into(), 1.0)]);
+        let mut p = sim(&[("Parallel Timestepping", Value::Logical(true))]);
+        assert_eq!(job_globals(&mut p, 0, 1).unwrap(), vec![("time sector".into(), 0.0)]);
+        assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
     }
 
     #[test]

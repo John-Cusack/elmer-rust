@@ -4,7 +4,9 @@
 //! time discretisation to the assembled system (`Default1stOrderTimeGlobal`
 //! -> `Add1stOrderTime_CRS`, SolverBasics.F90:417) with `BDF_CRS`,
 //! `VBDF_CRS` or `NewmarkBeta_CRS` (TimeIntegrate.F90), in their arithmetic
-//! order. MATRIX_CRS only, consistent (not lumped) mass.
+//! order. MATRIX_CRS only, consistent (not lumped) mass. With `Nonlinear
+//! Timestepping` NewmarkBeta_CRS takes the previous step's residual
+//! (`A % BulkResidual`) in place of `A x_prev`.
 
 use elmer_core::CsrMatrix;
 use elmer_timeint::Scheme;
@@ -16,6 +18,9 @@ use crate::error::SolverError;
 pub(crate) struct History<'a> {
     pub prev: &'a [Vec<f64>],
     pub dts: &'a [f64],
+    /// `Matrix % BulkResidual`, `A_prev x_prev - b_prev` of the previous
+    /// step (`Nonlinear Timestepping`, from its second step on).
+    pub residual: Option<&'a [f64]>,
 }
 
 /// `Add1stOrderTime_CRS(Matrix, Force, dt, Solver)` for `order =
@@ -58,7 +63,10 @@ pub(crate) fn add_1st_order_time_crs(
             }
         }
         Scheme::NewmarkBeta(beta) => {
-            newmark_beta_crs(dt, a, mass, force, &h.prev[0], beta);
+            match h.residual {
+                Some(r) => newmark_beta_crs_residual(dt, a, mass, force, &h.prev[0], r, beta),
+                None => newmark_beta_crs(dt, a, mass, force, &h.prev[0], beta),
+            }
             Ok(())
         }
         other => Err(SolverError::Unsupported(format!(
@@ -199,6 +207,31 @@ fn newmark_beta_crs(
     }
 }
 
+/// `NewmarkBeta_CRS` with `Matrix % BulkResidual` (TimeIntegrate.F90:855),
+/// consistent mass: the old matrix and right-hand side enter through the
+/// residual, for the true second order of Crank-Nicolson on a nonlinear
+/// problem.
+fn newmark_beta_crs_residual(
+    dt: f64,
+    a: &mut CsrMatrix<f64>,
+    mass: &CsrMatrix<f64>,
+    force: &mut [f64],
+    prev: &[f64],
+    residual: &[f64],
+    beta: f64,
+) {
+    for i in 0..a.nrows {
+        let mut mu = 0.0;
+        for j in a.row_ptr[i]..a.row_ptr[i + 1] {
+            mu += mass.values[j] * prev[a.col_idx[j] as usize];
+        }
+        force[i] = beta * force[i] - (1.0 - beta) * residual[i] + (1.0 / dt) * mu;
+    }
+    for (s, m) in a.values.iter_mut().zip(&mass.values) {
+        *s = beta * *s + (1.0 / dt) * m;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,10 +258,32 @@ mod tests {
         for scheme in [Scheme::Bdf(1), Scheme::NewmarkBeta(1.0)] {
             let (mut a, m) = system();
             let mut f = vec![0.5, 0.5];
-            let h = History { prev: &prev, dts: &[] };
+            let h = History { prev: &prev, dts: &[], residual: None };
             add_1st_order_time_crs(&mut a, &m, &mut f, 0.5, scheme, 1, &h).unwrap();
             assert_eq!(a.values, vec![6.0, 1.0, 1.0, 6.0]);
             assert_eq!(f, vec![0.5 + (2.0 + 3.0) / 0.5, 0.5 + (1.0 + 6.0) / 0.5]);
+        }
+    }
+
+    /// Crank-Nicolson with the previous residual `A x_prev - b` of an
+    /// unchanged system is the plain Newmark update.
+    #[test]
+    fn newmark_residual_of_an_unchanged_system_is_plain_newmark() {
+        let prev = vec![vec![1.0, 3.0]];
+        let (a0, m) = system();
+        let b = vec![0.5, -0.25];
+        let r: Vec<f64> = (0..2).map(|i| a0.values[2 * i] * 1.0 + a0.values[2 * i + 1] * 3.0 - b[i]).collect();
+        let (mut a1, _) = system();
+        let mut f1 = b.clone();
+        let h = History { prev: &prev, dts: &[], residual: None };
+        add_1st_order_time_crs(&mut a1, &m, &mut f1, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
+        let (mut a2, _) = system();
+        let mut f2 = b.clone();
+        let h = History { prev: &prev, dts: &[], residual: Some(&r) };
+        add_1st_order_time_crs(&mut a2, &m, &mut f2, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
+        assert_eq!(a1.values, a2.values);
+        for (x, y) in f1.iter().zip(&f2) {
+            assert!((x - y).abs() < 1e-14, "{x} vs {y}");
         }
     }
 

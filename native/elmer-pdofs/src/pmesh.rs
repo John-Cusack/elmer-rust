@@ -1713,10 +1713,15 @@ mod tests {
     }
 
     fn prepare(def: &str, f: &mut MatcDegree<'_>) -> (PMesh, ElementDefs) {
-        prepare_mapped(def, f, &|t| t)
+        prepare_mapped(def, f, &|t| t, &|_| 0)
     }
 
-    fn prepare_mapped(def: &str, f: &mut MatcDegree<'_>, bulk_body: &dyn Fn(i32) -> i32) -> (PMesh, ElementDefs) {
+    fn prepare_mapped(
+        def: &str,
+        f: &mut MatcDegree<'_>,
+        bulk_body: &dyn Fn(i32) -> i32,
+        boundary_body: &dyn Fn(usize) -> i32,
+    ) -> (PMesh, ElementDefs) {
         let mesh = TwoQuads::new();
         let mut max = initial_max_defs();
         let mut defs = ElementDefs::from_solver_element(Some(def), 2, false, &mut max).unwrap();
@@ -1741,7 +1746,7 @@ mod tests {
                     body_equation: &|_| Some(1),
                     equation_element: &|_| None,
                     matc_degree: f,
-                    boundary_body: &|_| 0,
+                    boundary_body,
                     bulk_body,
                 },
             )
@@ -1753,8 +1758,17 @@ mod tests {
     #[test]
     fn bulk_bodies_are_the_mapped_body_sections() {
         // `Target Bodies` mapping mesh tag 1 to Body 2 and tag 2 to Body 1.
-        let (pm, _) = prepare_mapped("p:2", &mut |_, _| unreachable!(), &|t| 3 - t);
+        let (pm, _) = prepare_mapped("p:2", &mut |_, _| unreachable!(), &|t| 3 - t, &|_| 0);
         assert_eq!((pm.elements[0].body, pm.elements[1].body), (2, 1));
+    }
+
+    #[test]
+    fn a_bc_body_id_is_its_boundary_elements_body() {
+        // MapBodiesAndBCs: `Body Id = 3` on the BC of the second boundary
+        // element only.
+        let (pm, _) = prepare_mapped("p:2", &mut |_, _| unreachable!(), &|t| t, &|i| if i == 1 { 3 } else { 0 });
+        let bodies: Vec<i32> = pm.elements.iter().map(|e| e.body).collect();
+        assert_eq!(bodies, vec![1, 2, 0, 3, 0]);
     }
 
     #[test]

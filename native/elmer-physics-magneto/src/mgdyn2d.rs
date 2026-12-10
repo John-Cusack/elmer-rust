@@ -21,7 +21,9 @@
 //! omega sigma` term; the circuit couplings come from
 //! `crate::circuits` as the slot's `AddMatrix`); the London term
 //! `(a/LondonLambda, a')`; the stranded homogenization model (the
-//! component's complex `nu 11`, `nu 22`). Refused: H-B curves, velocities,
+//! component's complex `nu 11`, `nu 22`); the body-force Dirichlet
+//! values; `CalculateLumpedHarmonic` (potentials, air gap torque, inertial
+//! moment as `res:` values). Refused: H-B curves, velocities,
 //! electrodynamics, foil in-plane proximity, full reluctivity
 //! tensors, imaginary material values and transient restarts.
 
@@ -47,10 +49,17 @@ pub fn register(registry: &mut SolverRegistry) {
 }
 
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(MagnetoDynamics2DHarmonic))
+    Ok(Box::new(MagnetoDynamics2DHarmonic::default()))
 }
 
-pub struct MagnetoDynamics2DHarmonic;
+#[derive(Default)]
+pub struct MagnetoDynamics2DHarmonic {
+    /// `CalculateLumpedHarmonic`'s `SAVE`d state: `Visited`, the elements
+    /// of the torque integral and the air gap correction `Ctorq`.
+    visited: bool,
+    torque_elem: Vec<bool>,
+    ctorq: f64,
+}
 
 fn unsupported(what: impl Into<String>) -> SolverError {
     SolverError::Unsupported(format!("{CALLER}: {}", what.into()))
@@ -725,7 +734,216 @@ impl Solver for MagnetoDynamics2DHarmonic {
                 break;
             }
         }
+        // MagnetoDynamics2D.F90:1853-1855.
+        if !axi {
+            self.calculate_lumped(ctx)?;
+        }
+        // The `Coordinates` exported variable, if any (:1856-1864).
+        if let Some(id) = ctx.sim.vars.id("coordinates") {
+            let coords: Vec<[f64; 3]> = (0..ctx.mesh.n_nodes() as u32).map(|k| ctx.mesh.coord(k)).collect();
+            let v = ctx.sim.vars.by_id_mut(id);
+            if v.dofs == 3 {
+                if let Some(perm) = v.perm.clone() {
+                    for (i, c) in coords.iter().enumerate() {
+                        let s = perm[i];
+                        if s != NO_DOF {
+                            v.values[3 * s as usize..3 * s as usize + 3].copy_from_slice(c);
+                        }
+                    }
+                    v.values_changed = true;
+                }
+            }
+        }
         ctx.default_finish()?;
+        Ok(())
+    }
+}
+
+impl MagnetoDynamics2DHarmonic {
+    /// `CalculateLumpedHarmonic()` (MagnetoDynamics2D.F90:1906-2224),
+    /// serially (a complex system is refused in parallel): per body force
+    /// with `Calculate Potential` its area and mean `i omega A`, the air gap
+    /// torque (`R Inner`/`R Outer` of a body, or the Simulation's `Rotor
+    /// Radius`, which a rotational projector sets) of the time-averaged
+    /// field, and, on the first call with a torque, the inertial volume and
+    /// moment of the bodies with `Calculate Inertial Moment` inside the
+    /// rotor radius; stored as `res:` values of the simulation.
+    fn calculate_lumped(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+        use std::f64::consts::PI;
+        ctx.info(CALLER, "Calculating lumped parameters", 8);
+        let m = &ctx.sim.model;
+        let slice_average = m.simulation.get("number of slices").is_some();
+        if m.simulation.integer("number of times").unwrap_or(0) > 1 {
+            return Err(unsupported("'Number Of Times' (ParallelSlicesComm)"));
+        }
+        let any_body = |k: &str| m.bodies.iter().find_map(|b| b.real(k));
+        let (rinner, router, rmean, rdiff, have_range, calc_torque) = match any_body("r inner") {
+            Some(ri) => {
+                let ro = any_body("r outer")
+                    .ok_or_else(|| SolverError::fatal(CALLER, "Requested property > r outer < not found in any body"))?;
+                (ri, ro, (ri + ro) / 2.0, ro - ri, true, true)
+            }
+            None => match m.simulation.real("rotor radius") {
+                Some(rm) => {
+                    let rd = m.simulation.real("rotor air gap width").unwrap_or(1.0e-3 * rm);
+                    (0.0, 0.0, rm, rd, false, true)
+                }
+                None => (0.0, 0.0, 0.0, 0.0, false, false),
+            },
+        };
+        let calc_pot = m.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true));
+        let calc_inert = calc_torque && !self.visited;
+        if !(calc_torque || calc_pot || calc_inert) {
+            return Ok(());
+        }
+        let nbf = m.body_forces.len();
+        let nb = ctx.mesh.n_bulk();
+        let elems: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nb).collect();
+        let xyz_of = |ctx: &SolverCtx<'_>, e: ElemId| -> Vec<[f64; 3]> {
+            ctx.mesh.element(e).nodes.iter().map(|&k| ctx.mesh.coord(k)).collect()
+        };
+        if !self.visited && calc_torque {
+            let mut sel = vec![false; elems.len()];
+            for (i, &e) in elems.iter().enumerate() {
+                let xyz = xyz_of(ctx, e);
+                let n = xyz.len() as f64;
+                if have_range {
+                    // The element centre within the range (Arkkio).
+                    let x = xyz.iter().map(|c| c[0]).sum::<f64>() / n;
+                    let y = xyz.iter().map(|c| c[1]).sum::<f64>() / n;
+                    let r = (x * x + y * y).sqrt();
+                    sel[i] = r >= rinner && r <= router;
+                } else {
+                    // Any node at the rotor radius.
+                    sel[i] = xyz.iter().any(|c| ((c[0] * c[0] + c[1] * c[1]).sqrt() - rmean).abs() < rdiff / 2.0);
+                }
+            }
+            let count = sel.iter().filter(|&&b| b).count();
+            ctx.info(CALLER, &format!("Number of elements to compute torque: {count}"), 4);
+            self.torque_elem = sel;
+        }
+        let (mut torq, mut torq_area) = (0.0f64, 0.0f64);
+        let (mut ia, mut imoment) = (0.0f64, 0.0f64);
+        let mut a = vec![0.0f64; nbf];
+        let mut u = vec![Complex64::new(0.0, 0.0); nbf];
+        let pot = {
+            let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
+            let perm = f.perm.ok_or_else(|| SolverError::fatal(CALLER, "the solver variable has no permutation"))?.to_vec();
+            (perm, f.values.to_vec())
+        };
+        let im = Complex64::new(0.0, 1.0);
+        for (i, &e) in elems.iter().enumerate() {
+            let el = ctx.mesh.element(e);
+            let bp = ctx.body_params(e);
+            let mut bfid = None;
+            if calc_pot {
+                if let Some(b) = bp.as_ref().filter(|b| b.body_force.is_some_and(|bf| bf.logical("calculate potential") == Some(true))) {
+                    // GetBodyForceId(Element).
+                    bfid = b.body.integer("body force").map(|i| i as usize - 1);
+                }
+            }
+            let mut this_inert = false;
+            let mut density = Vec::new();
+            if calc_inert {
+                this_inert = bp.as_ref().and_then(|b| b.body.logical("calculate inertial moment")) == Some(true);
+                // Density(1:n) = GetReal(GetMaterial(), 'Density', Found):
+                // zero when not found.
+                density = match bp.as_ref().and_then(|b| b.material) {
+                    Some(mat) => ctx.real_at_nodes(mat, "density", e)?.unwrap_or_else(|| vec![0.0; el.nodes.len()]),
+                    None => vec![0.0; el.nodes.len()],
+                };
+            }
+            let this_torque = calc_torque && self.torque_elem.get(i).copied().unwrap_or(false);
+            if bfid.is_none() && !this_inert && !this_torque {
+                continue;
+            }
+            let xyz = xyz_of(ctx, e);
+            let n = xyz.len();
+            // POTC = POT(1,:) + im POT(2,:) by GetLocalSolution.
+            let potc: Vec<Complex64> = el
+                .nodes
+                .iter()
+                .map(|&k| match pot.0.get(k as usize).filter(|&&s| s != NO_DOF) {
+                    Some(&s) => Complex64::new(pot.1[2 * s as usize], pot.1[2 * s as usize + 1]),
+                    None => Complex64::new(0.0, 0.0),
+                })
+                .collect();
+            let omega = if bfid.is_some() { angular_frequency(ctx, e)? } else { 0.0 };
+            for pt in points(el.etype, &xyz, false)? {
+                let weight = pt.s_detj;
+                let basis = &pt.basis[..n];
+                let x: f64 = (0..n).map(|k| xyz[k][0] * basis[k]).sum();
+                let y: f64 = (0..n).map(|k| xyz[k][1] * basis[k]).sum();
+                let r = (x * x + y * y).sqrt();
+                if let Some(b) = bfid {
+                    a[b] += weight;
+                    let v: Complex64 = (0..n).map(|k| potc[k] * basis[k]).sum();
+                    u[b] += weight * im * omega * v;
+                }
+                if this_torque {
+                    let bx: Complex64 = (0..n).map(|k| potc[k] * pt.dbasis[k][1]).sum();
+                    let by: Complex64 = -(0..n).map(|k| potc[k] * pt.dbasis[k][0]).sum::<Complex64>();
+                    let br = x / r * bx + y / r * by;
+                    let bpp = -y / r * bx + x / r * by;
+                    torq += weight * r * (br.re * bpp.re + br.im * bpp.im) / (2.0 * PI * 4.0e-7 * rdiff);
+                    torq_area += weight;
+                }
+                if this_inert && r < rmean {
+                    let rho: f64 = (0..n).map(|k| density[k] * basis[k]).sum();
+                    if rho > f64::EPSILON {
+                        ia += weight;
+                        imoment += weight * r * rho;
+                    }
+                }
+            }
+        }
+        if calc_pot {
+            for i in 0..nbf {
+                if a[i] > 0.0 {
+                    let sim = &mut ctx.sim.model.simulation;
+                    elmer_solver::results::add_result(sim, &format!("res: Potential re / bodyforce {}", i + 1), u[i].re / a[i]);
+                    elmer_solver::results::add_result(sim, &format!("res: Potential im / bodyforce {}", i + 1), u[i].im / a[i]);
+                    elmer_solver::results::add_result(sim, &format!("res: area / bodyforce {}", i + 1), a[i]);
+                }
+            }
+        }
+        let es = |v: f64| elmer_solver::fortran_fmt::es(v, 15, 4);
+        if calc_torque {
+            // Arkkio's formula assumes the range is aligned with the
+            // elements: the first time, a geometric correction.
+            if !self.visited {
+                ctx.info(CALLER, &format!("Air gap initial torque:{}", es(torq)), 6);
+                let mut ctorq = 1.0;
+                if torq_area > f64::EPSILON {
+                    ctorq = 2.0 * PI * rmean * rdiff / torq_area;
+                    ctx.info(CALLER, &format!("Air gap correction initial:{ctorq:8.4}"), 4);
+                    let periods = ctx.sim.model.simulation.integer("rotor periods").unwrap_or(0);
+                    if periods > 1 {
+                        ctx.info(CALLER, &format!("Air gap correction rotor periods: {periods}"), 4);
+                        ctorq /= periods as f64;
+                    }
+                }
+                ctx.info(CALLER, &format!("Air gap correction:{ctorq:8.4}"), 4);
+                self.ctorq = ctorq;
+            }
+            torq *= self.ctorq;
+            if slice_average {
+                ctx.info(CALLER, &format!("Air gap torque for slice0:{}", es(torq)), 5);
+                elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: air gap torque for slice", torq);
+            }
+            ctx.info(CALLER, &format!("Air gap torque:{}", es(torq)), 5);
+            elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: air gap torque", torq);
+        }
+        if calc_inert {
+            if imoment > f64::EPSILON {
+                ctx.info(CALLER, &format!("Inertial volume:{}", es(ia)), 7);
+                ctx.info(CALLER, &format!("Inertial moment:{}", es(imoment)), 7);
+            }
+            let sim = &mut ctx.sim.model.simulation;
+            elmer_solver::results::add_result(sim, "res: inertial volume", ia);
+            elmer_solver::results::add_result(sim, "res: inertial moment", imoment);
+        }
+        self.visited = true;
         Ok(())
     }
 }
@@ -767,7 +985,7 @@ fn set_magnetic_flux_density_bc(
 
 /// `DefaultDirichletBCs` for the two components by their names
 /// (`ComponentName(name, DOF)`): `Potential re` on the even rows,
-/// `Potential im` on the odd ones.
+/// `Potential im` on the odd ones, then the body-force values.
 fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let ix = slot_index(ctx);
     let var = ctx.sim.slots[ix].variable.ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
@@ -810,6 +1028,9 @@ fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
             }
         }
     }
+    // SetDirichletBoundaries' body-force pass, after the boundaries so its
+    // values win (with its `<name> Condition` mask).
+    fixed.extend(ctx.body_force_dirichlet()?);
     let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
     if ctx.sim.slots[ix].add_matrix.is_some() {
         // The same application, recording `A % ConstrainedDOF`, which the

@@ -78,6 +78,7 @@ struct Opt<'a> {
     want_mass: bool,
     geometric: Option<Geometric<'a>>,
     gpa: Option<&'a [f64]>,
+    displacement: Option<&'a [[f64; 3]]>,
 }
 
 fn bulk(m: &Mesh, e: usize, s: &Setup, o: &Opt<'_>) -> LocalSystem {
@@ -107,10 +108,40 @@ fn bulk(m: &Mesh, e: usize, s: &Setup, o: &Opt<'_>) -> LocalSystem {
         geometric: o.geometric,
         incompressible: false,
         maxwell: None,
+        displacement: o.displacement,
     };
     let mut out = LocalSystem::zeros(0);
     stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
     out
+}
+
+/// ElasticSolve's residual-form force (`- dphi:(C:eps(u) + offset) +
+/// dphi:C:eps(u)`): with the current iterate given, the stiffness is
+/// unchanged and the force is the offset-only one up to rounding; a zero
+/// iterate gives it bit for bit.
+#[test]
+fn residual_force_of_the_iterate_is_the_offset_force() {
+    for (m, cdim) in [(patch2d(false), 2), (patch2d(true), 2), (patch3d(), 3)] {
+        for e in 0..m.elems.len() {
+            let n = m.elems[e].len();
+            let s = Setup { law: iso(210.0, 0.3, n), cdim, coord: CoordSystem::Cartesian, plane_stress: false };
+            let t: Vec<f64> = (0..n).map(|k| 10.0 + k as f64).collect();
+            let b = vec![[1.2e-3; 3]; n];
+            let load = vec![[0.3, -0.7, 0.2]; n];
+            let u: Vec<[f64; 3]> = (0..n).map(|k| [1e-3 * k as f64, -2e-3, 5e-4 * (k * k) as f64]).collect();
+            let zero = vec![[0.0; 3]; n];
+            let base = Opt { load: Some(&load), temperature: Some(&t), heat_expansion: Some(&b), ..Default::default() };
+            let plain = bulk(&m, e, &s, &base);
+            let at_zero = bulk(&m, e, &s, &Opt { displacement: Some(&zero), ..base });
+            let base = Opt { load: Some(&load), temperature: Some(&t), heat_expansion: Some(&b), ..Default::default() };
+            let at_u = bulk(&m, e, &s, &Opt { displacement: Some(&u), ..base });
+            assert_eq!(plain.force, at_zero.force);
+            assert_eq!(plain.stiff, at_u.stiff);
+            for (a, b) in plain.force.iter().zip(&at_u.force) {
+                assert!((a - b).abs() <= TOL * a.abs().max(1.0), "element {e}: {a} vs {b}");
+            }
+        }
+    }
 }
 
 /// The cartesian stiffness without `GPA Coeff` (a row at a time) is the
@@ -447,6 +478,7 @@ fn edge_bc(p: [[f64; 3]; 2], center: [f64; 3], o: EdgeOpt<'_>) -> LocalSystem {
         parent_center: center,
         np: None,
         stride: 0,
+        pseudo_traction: false,
     };
     let mut out = LocalSystem::zeros(0);
     stress_boundary_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
@@ -539,6 +571,7 @@ fn unsupported_shapes_are_refused() {
         geometric: None,
         incompressible: false,
         maxwell: None,
+        displacement: None,
     };
     let mut out = LocalSystem::zeros(0);
     assert!(matches!(
@@ -588,6 +621,7 @@ fn incompressible_maxwell_relaxes_shear_and_carries_the_lag_stress() {
             geometric: None,
             incompressible: true,
             maxwell,
+            displacement: None,
         };
         let mut out = LocalSystem::zeros(0);
         stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
@@ -664,6 +698,7 @@ fn incompressible_mass_is_on_the_displacements_only() {
         geometric: None,
         incompressible: true,
         maxwell: None,
+        displacement: None,
     };
     let mut out = LocalSystem::zeros(0);
     stress_bulk_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();

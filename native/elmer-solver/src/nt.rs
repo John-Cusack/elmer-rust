@@ -71,6 +71,12 @@ pub fn tangent_directions(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// parent with the larger body id of two, the only one otherwise; turned
 /// when the vector from the point to the parent's centre has a positive
 /// component along it. `None`: no unit normal.
+///
+/// The derivatives of the 203 line and the 408 quadrilateral are closed
+/// forms here, which can round apart from Elmer's monomial sums
+/// (`NodalFirstDerivatives`, ElementBasis.F90:2253); a caller that needs
+/// Elmer's bits passes those derivatives to
+/// [`boundary_normal_from_derivatives`].
 pub fn boundary_normal(
     mesh: &dyn MeshView,
     model: &Model,
@@ -78,57 +84,86 @@ pub fn boundary_normal(
     uv: [f64; 2],
 ) -> Result<[f64; 3], SolverError> {
     let el = mesh.element(e);
-    let x: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
     let (u, v) = (uv[0], uv[1]);
-    // NodalFirstDerivatives of the linear element maps, summed in node order
-    // (DOT_PRODUCT).
-    let dot = |d: &[f64], a: usize| d.iter().zip(&x).fold(0.0, |s, (di, xi)| s + di * xi[a]);
-    let mut n = match el.etype.0 {
-        202 | 203 => {
-            // NodalFirstDerivatives of the line: (u^2 -+ u)/2 and 1 - u^2.
-            let d: Vec<f64> = if el.etype.0 == 202 { vec![-0.5, 0.5] } else { vec![u - 0.5, u + 0.5, -2.0 * u] };
-            let (dxdu, dydu) = (dot(&d, 0), dot(&d, 1));
-            let det = dxdu * dxdu + dydu * dydu;
-            if det <= 0.0 {
-                return Ok([0.0; 3]);
-            }
-            let det = 1.0 / det.sqrt();
-            [-dydu * det, dxdu * det, 0.0]
-        }
-        303 | 404 | 408 => {
-            let (du, dv): (Vec<f64>, Vec<f64>) = match el.etype.0 {
-                303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
-                404 => (
-                    vec![-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0],
-                    vec![-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0],
-                ),
-                // The serendipity quadrilateral: corners
-                // (1 + u ui)(1 + v vi)(u ui + v vi - 1)/4, midsides
-                // (1 - u^2)(1 + v vi)/2 and (1 + u ui)(1 - v^2)/2.
-                _ => {
-                    let corner = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-                    let mut du: Vec<f64> = corner
-                        .iter()
-                        .map(|&[a, b]| a * (1.0 + v * b) * (2.0 * u * a + v * b) / 4.0)
-                        .collect();
-                    let mut dv: Vec<f64> = corner
-                        .iter()
-                        .map(|&[a, b]| b * (1.0 + u * a) * (u * a + 2.0 * v * b) / 4.0)
-                        .collect();
-                    du.extend([-u * (1.0 - v), (1.0 - v * v) / 2.0, -u * (1.0 + v), -(1.0 - v * v) / 2.0]);
-                    dv.extend([-(1.0 - u * u) / 2.0, -v * (1.0 + u), (1.0 - u * u) / 2.0, -v * (1.0 - u)]);
-                    (du, dv)
-                }
-            };
-            let (xu, yu, zu) = (dot(&du, 0), dot(&du, 1), dot(&du, 2));
-            let (xv, yv, zv) = (dot(&dv, 0), dot(&dv, 1), dot(&dv, 2));
-            let auu = xu * xu + yu * yu + zu * zu;
-            let auv = xu * xv + yu * yv + zu * zv;
-            let avv = xv * xv + yv * yv + zv * zv;
-            let det = 1.0 / (auu * avv - auv * auv).sqrt();
-            [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det]
+    let (du, dv): (Vec<f64>, Vec<f64>) = match el.etype.0 {
+        // NodalFirstDerivatives of the line: (u^2 -+ u)/2 and 1 - u^2.
+        202 => (vec![-0.5, 0.5], Vec::new()),
+        203 => (vec![u - 0.5, u + 0.5, -2.0 * u], Vec::new()),
+        303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
+        404 => (
+            vec![-(1.0 - v) / 4.0, (1.0 - v) / 4.0, (1.0 + v) / 4.0, -(1.0 + v) / 4.0],
+            vec![-(1.0 - u) / 4.0, -(1.0 + u) / 4.0, (1.0 + u) / 4.0, (1.0 - u) / 4.0],
+        ),
+        // The serendipity quadrilateral: corners
+        // (1 + u ui)(1 + v vi)(u ui + v vi - 1)/4, midsides
+        // (1 - u^2)(1 + v vi)/2 and (1 + u ui)(1 - v^2)/2.
+        408 => {
+            let corner = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            let mut du: Vec<f64> = corner
+                .iter()
+                .map(|&[a, b]| a * (1.0 + v * b) * (2.0 * u * a + v * b) / 4.0)
+                .collect();
+            let mut dv: Vec<f64> = corner
+                .iter()
+                .map(|&[a, b]| b * (1.0 + u * a) * (u * a + 2.0 * v * b) / 4.0)
+                .collect();
+            du.extend([-u * (1.0 - v), (1.0 - v * v) / 2.0, -u * (1.0 + v), -(1.0 - v * v) / 2.0]);
+            dv.extend([-(1.0 - u * u) / 2.0, -v * (1.0 + u), (1.0 - u * u) / 2.0, -v * (1.0 - u)]);
+            (du, dv)
         }
         t => return Err(unsupported(format!("normal-tangential boundaries on boundary elements of type {t}"))),
+    };
+    normal_from(mesh, model, e, &du, &dv)
+}
+
+/// `NormalVector(Element, Nodes, u, v, .TRUE.)` (ElementGeometry.F90:634)
+/// from the element's `NodalFirstDerivatives` at the point, `dlbasis[i]`
+/// the reference gradient of basis function `i` (`dLBasisdx(i,:)`): the
+/// line of a 2D mesh (:739) and the surface of a 3D one (:744-775), turned
+/// as [`boundary_normal`] turns it. A line of a 3D mesh, which Elmer
+/// crosses with its parent's normal, is refused.
+pub fn boundary_normal_from_derivatives(
+    mesh: &dyn MeshView,
+    model: &Model,
+    e: ElemId,
+    dlbasis: &[[f64; 3]],
+) -> Result<[f64; 3], SolverError> {
+    let el = mesh.element(e);
+    let family = el.etype.family();
+    if dlbasis.len() != el.nodes.len() || !(2..=4).contains(&family) {
+        return Err(unsupported(format!("a normal vector of a boundary element of type {}", el.etype.0)));
+    }
+    if family == 2 && mesh.dim() == 3 {
+        return Err(unsupported("a normal vector of a line boundary element in a 3D mesh"));
+    }
+    let du: Vec<f64> = dlbasis.iter().map(|d| d[0]).collect();
+    let dv: Vec<f64> = if family == 2 { Vec::new() } else { dlbasis.iter().map(|d| d[1]).collect() };
+    normal_from(mesh, model, e, &du, &dv)
+}
+
+/// The unit normal of boundary element `e` from its nodal derivatives
+/// `du` (and `dv` for a surface), summed in node order (DOT_PRODUCT), then
+/// `CheckNormalDirection`.
+fn normal_from(mesh: &dyn MeshView, model: &Model, e: ElemId, du: &[f64], dv: &[f64]) -> Result<[f64; 3], SolverError> {
+    let el = mesh.element(e);
+    let x: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
+    let dot = |d: &[f64], a: usize| d.iter().zip(&x).fold(0.0, |s, (di, xi)| s + di * xi[a]);
+    let mut n = if el.etype.family() == 2 {
+        let (dxdu, dydu) = (dot(du, 0), dot(du, 1));
+        let det = dxdu * dxdu + dydu * dydu;
+        if det <= 0.0 {
+            return Ok([0.0; 3]);
+        }
+        let det = 1.0 / det.sqrt();
+        [-dydu * det, dxdu * det, 0.0]
+    } else {
+        let (xu, yu, zu) = (dot(du, 0), dot(du, 1), dot(du, 2));
+        let (xv, yv, zv) = (dot(dv, 0), dot(dv, 1), dot(dv, 2));
+        let auu = xu * xu + yu * yu + zu * zu;
+        let auv = xu * xv + yu * yv + zu * zv;
+        let avv = xv * xv + yv * yv + zv * zv;
+        let det = 1.0 / (auu * avv - auv * auv).sqrt();
+        [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det]
     };
     // CheckNormalDirection from the element's centre.
     let nn = x.len() as f64;

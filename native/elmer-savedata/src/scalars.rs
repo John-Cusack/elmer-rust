@@ -582,8 +582,24 @@ impl SaveScalars {
                         ));
                     }
                     let totals = {
+                        // ComponentVar (SaveScalars.F90:472): `<name> 1` is the
+                        // variable, `<name> 2` and `<name> 3` its Var2 and Var3.
+                        let mut others = Vec::new();
                         let view = match resolve(&ctx.sim.vars, &variable)? {
                             Some(Resolved::Field(v)) => Some(v),
+                            Some(Resolved::Components { first, count }) if op.oper == "convective flux" => {
+                                for k in 2..=count {
+                                    match resolve(&ctx.sim.vars, &format!("{variable} {k}"))? {
+                                        Some(Resolved::Field(v)) => others.push(v),
+                                        _ => {
+                                            return Err(SolverError::Unsupported(format!(
+                                                "SaveScalars: component {k} of '{variable}' is not a nodal field"
+                                            )))
+                                        }
+                                    }
+                                }
+                                Some(first)
+                            }
                             Some(Resolved::Components { .. }) => {
                                 return Err(SolverError::Unsupported(format!(
                                     "SaveScalars: {} of a component variable",
@@ -592,7 +608,16 @@ impl SaveScalars {
                             }
                             _ => None,
                         };
-                        boundary_integrals(ctx, self.fe()?, view.as_ref(), &op.oper, &mask_name, passive, coeff.as_deref())?
+                        boundary_integrals(
+                            ctx,
+                            self.fe()?,
+                            view.as_ref(),
+                            &others,
+                            &op.oper,
+                            &mask_name,
+                            passive,
+                            coeff.as_deref(),
+                        )?
                     };
                     for (j, _) in active.iter().enumerate().filter(|(_, &a)| a) {
                         let mut val = totals.fluxes[j];

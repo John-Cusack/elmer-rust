@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use elmer_core::{CsrMatrix, ParamMap, Preconditioner};
 
-use crate::{BlockError, BlockSystem, InnerSolver};
+use crate::{BlockError, BlockSystem, InnerSolver, LiveBlocks};
 
 /// A tailored preconditioning matrix solved in place of a diagonal block
 /// (`SubMatrix(i,i) % PrecMat`, here the `Block Matrix Schur Variable`
@@ -31,6 +31,12 @@ pub struct PrecSettings<'a> {
     /// The section as each block's inner solve sees it (`block:` then `block
     /// NN:` pushed, with BlockMatrixPrec's own `ListAddLogical` settings).
     pub inner: Vec<ParamMap>,
+    /// [`inner`](Self::inner) from the second sweep on: BlockMatrixPrec
+    /// ends with `Linear System Refactorize = False` in the section of the
+    /// block solve (BlockSolve.F90:4207), which BlockKrylovIter sets back to
+    /// true after the iteration (:4625). A block of another solver reads
+    /// that solver's section and is the same in both.
+    pub later: Vec<ParamMap>,
     /// `passive[k][i]`: `Block Gauss-Seidel Passive ki`, the update of block
     /// `k` from block `i` is skipped.
     pub passive: Vec<Vec<bool>>,
@@ -57,6 +63,7 @@ pub struct InnerRecord {
 pub struct BlockPreconditioner<'a> {
     sys: &'a BlockSystem,
     settings: PrecSettings<'a>,
+    live: Option<&'a LiveBlocks>,
     state: Mutex<State<'a>>,
 }
 
@@ -72,6 +79,7 @@ impl<'a> BlockPreconditioner<'a> {
         BlockPreconditioner {
             sys,
             settings,
+            live: None,
             state: Mutex::new(State {
                 inner,
                 records: Vec::new(),
@@ -79,6 +87,13 @@ impl<'a> BlockPreconditioner<'a> {
                 error: None,
             }),
         }
+    }
+
+    /// The blocks with a [`LiveBlocks`] matrix are solved on it, in place
+    /// ([`InnerSolver::solve_live`]).
+    pub fn with_live(mut self, live: &'a LiveBlocks) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// The first inner failure, if any.
@@ -103,6 +118,8 @@ impl<'a> BlockPreconditioner<'a> {
     fn sweep(&self, st: &mut State<'a>, v: &[f64], u: &mut [f64]) -> Result<(), BlockError> {
         let sys = self.sys;
         let s = &self.settings;
+        // `apply` counted this sweep already.
+        let views = if st.applications > 1 { &s.later } else { &s.inner };
         let n = sys.size();
         u[..n].fill(0.0);
         let mut vtmp = if s.gauss_seidel { Some(v[..n].to_vec()) } else { None };
@@ -136,19 +153,22 @@ impl<'a> BlockPreconditioner<'a> {
                         *xk = *xk * dk * rhs;
                     }
                     let bt: Vec<f64> = b.iter().zip(d).map(|(bk, dk)| bk / dk * rhs).collect();
-                    let stats = st.inner.solve(i, &s.inner[i], matrix, &bt, x)?;
+                    let stats = st.inner.solve(i, &views[i], matrix, &bt, x)?;
                     for (xk, dk) in x.iter_mut().zip(d) {
                         *xk /= dk * rhs;
                     }
                     stats
                 }
                 Some(PrecBlock { matrix, unscale: None }) => {
-                    st.inner.solve(i, &s.inner[i], matrix, b, &mut u[ri.clone()])?
+                    st.inner.solve(i, &views[i], matrix, b, &mut u[ri.clone()])?
                 }
-                None => {
-                    let Some(a) = sys.block(i, i) else { continue };
-                    st.inner.solve(i, &s.inner[i], a, b, &mut u[ri.clone()])?
-                }
+                None => match self.live.and_then(|l| l.get(i)) {
+                    Some(mut a) => st.inner.solve_live(i, &views[i], &mut a, b, &mut u[ri.clone()])?,
+                    None => {
+                        let Some(a) = sys.block(i, i) else { continue };
+                        st.inner.solve(i, &views[i], a, b, &mut u[ri.clone()])?
+                    }
+                },
             };
             st.records.push(InnerRecord {
                 block: i,

@@ -49,6 +49,48 @@ const LOAD: &str = "LoadRestartFile";
 /// Dirichlet initialisation when [`Simulation::restart_follows`] deferred
 /// it (`mesh` is the run's first mesh).
 pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &Path, log: &dyn Logger) -> Result<(), SolverError> {
+    restart_in(sim, mesh, dir, case_dir, log, None)
+}
+
+/// [`restart`] of a partitioned run (`par` its communicator): each rank
+/// reads `<file>.<rank>`, a `-single` mesh's file without the suffix
+/// unless `Restart Parallel` (ElmerSolver.F90:2582-2587, 2643-2647). The
+/// ranks count the files they could open (`ParallelReduction`,
+/// ModelDescription.F90:4465-4486): none is fatal; some, with `Restart
+/// Error Continue`, leaves the ranks without one unrestarted.
+pub fn restart_partitioned(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &Path, log: &dyn Logger, par: &dyn elmer_core::Communicator) -> Result<(), SolverError> {
+    restart_in(sim, mesh, dir, case_dir, log, Some(par))
+}
+
+/// The file `LoadRestartFile` opens for mesh `m` with the restart keywords
+/// `res`, `None` for a rank that goes on without one. Collective in
+/// parallel.
+fn restart_path(sim: &Simulation, m: usize, path: std::path::PathBuf, res: &ParamMap, par: Option<&dyn elmer_core::Communicator>) -> Result<Option<std::path::PathBuf>, SolverError> {
+    let Some(comm) = par.filter(|c| c.size() > 1) else { return Ok(Some(path)) };
+    let single = m > 0 && sim.solver_meshes()[m - 1].single;
+    let path = if single && res.logical("restart parallel") != Some(true) {
+        path
+    } else {
+        let mut s = path.into_os_string();
+        s.push(format!(".{}", comm.rank()));
+        std::path::PathBuf::from(s)
+    };
+    let opened = path.is_file();
+    let mut count = [f64::from(u8::from(opened))];
+    comm.sum_f64(&mut count);
+    if count[0] == 0.0 {
+        return Err(SolverError::fatal(LOAD, format!("Could not open file \"{}\"", path.display())));
+    }
+    if !opened && (count[0] as usize) < comm.size() {
+        if res.logical("restart error continue") == Some(true) {
+            return Ok(None);
+        }
+        return Err(SolverError::fatal(LOAD, format!("Could not open parallel restart file \"{}\"", path.display())));
+    }
+    Ok(Some(path))
+}
+
+fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &Path, log: &dyn Logger, par: Option<&dyn elmer_core::Communicator>) -> Result<(), SolverError> {
     let mut done = vec![false; sim.solver_meshes().len() + 1];
     for i in 0..sim.model.solvers.len() {
         let p = sim.model.solvers[i].clone();
@@ -68,11 +110,17 @@ pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: 
         if k < 0 {
             return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
         }
-        let path = base.join(file.trim());
-        let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
-        log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
+        let path = restart_path(sim, m, base.join(file.trim()), &p, par)?;
+        let rf = match &path {
+            Some(path) => {
+                let rf = read_result(path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
+                log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
+                Some(rf)
+            }
+            None => None,
+        };
         sim.enter_mesh(m);
-        let r = load_restart(sim, &rf, k, &p, log);
+        let r = rf.as_ref().map_or(Ok(()), |rf| load_restart(sim, rf, k, &p, log));
         if r.is_ok() {
             if let Some(t) = p.real("restart time") {
                 sim.vars.set_scalar("time", t);
@@ -80,7 +128,9 @@ pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: 
         }
         sim.enter_mesh(0);
         r?;
-        sim.invalidate_copies_of_mesh(m);
+        if rf.is_some() {
+            sim.invalidate_copies_of_mesh(m);
+        }
     }
     let simp = sim.model.simulation.clone();
     if let Some(file) = simp.string("restart file").filter(|_| !done[0]) {
@@ -96,14 +146,15 @@ pub fn restart(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: 
         if k < 0 {
             return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
         }
-        let path = dir.join(file.trim());
-        let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
-        log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
-        load_restart(sim, &rf, k, &simp, log)?;
+        if let Some(path) = restart_path(sim, 0, dir.join(file.trim()), &simp, par)? {
+            let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
+            log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
+            load_restart(sim, &rf, k, &simp, log)?;
+            sim.invalidate_copies_of_mesh(0);
+        }
         if let Some(t) = simp.real("restart time") {
             sim.vars.set_scalar("time", t);
         }
-        sim.invalidate_copies_of_mesh(0);
     }
     if simp.logical("restart before initial conditions") == Some(true) {
         sim.initial_conditions_after_restart(mesh, log)?;

@@ -379,9 +379,6 @@ impl Solver for CoilSolver {
                 return Err(unsupported("Coil Closed in a Component section"));
             }
         }
-        if p.logical("calculate nodal fields") == Some(false) {
-            return Err(unsupported("Calculate Nodal Fields = False"));
-        }
         let cs = ctx
             .simulation_params()
             .string("coordinate system")
@@ -709,6 +706,8 @@ impl Solver for CoilSolver {
                 None
             };
             let elemental = ctx.variable("coilcurrent e").is_some();
+            // Without `Calculate Nodal Fields` only the elemental field.
+            let nodal_field = ctx.variable("coilcurrent").is_some();
             let mut min_curr = [0.0f64; 3];
             let mut max_curr = [0.0f64; 3];
             // The Fortran repeats the components for each part; the
@@ -720,7 +719,7 @@ impl Solver for CoilSolver {
                     &format!("Computing current component: {}", dimi + 1),
                     6,
                 );
-                if ctx.variable("coilcurrent").is_none() {
+                if !nodal_field && !elemental {
                     return Err(SolverError::fatal(CALLER, "CoilCurrent not associated!"));
                 }
                 ctx.default_initialize()?;
@@ -753,6 +752,14 @@ impl Solver for CoilSolver {
                             f.values[dim * r + dimi] = *v;
                         }
                     }
+                }
+                // CoilSolver.F90:591-604.
+                if !nodal_field {
+                    let f = ctx.variable("coilcurrent e").expect("checked").values;
+                    let comp = || f.iter().skip(dimi).step_by(dim).copied();
+                    min_curr[dimi] = comp().fold(f64::INFINITY, f64::min);
+                    max_curr[dimi] = comp().fold(f64::NEG_INFINITY, f64::max);
+                    continue;
                 }
                 ctx.set_param("Skip Compute Nonlinear Change", Value::Logical(true));
                 ctx.default_solve()?;
@@ -1076,7 +1083,8 @@ fn scale_potential(
     Ok(())
 }
 
-/// `NormalizeCurrentDensity` for the nodal `CoilCurrent`: in each coil
+/// `NormalizeCurrentDensity` for the nodal `CoilCurrent` and the elemental
+/// `CoilCurrent e`, whichever exist: in each coil
 /// that asks for it, each node's current is scaled to the desired density,
 /// or to the coil's average density when only the current is given.
 fn normalize_current_density(
@@ -1092,15 +1100,17 @@ fn normalize_current_density(
         5,
     );
     let multi = coils.len() > 1;
-    let cperm = {
-        let f = ctx.variable("coilcurrent").ok_or_else(|| {
-            SolverError::fatal(CALLER, "CoilCurrent (nodal and elemental) not associated!")
-        })?;
-        f.perm
-            .ok_or_else(|| SolverError::fatal(CALLER, "CoilCurrent without Perm"))?
-            .to_vec()
-    };
+    let n_nodes = ctx.mesh.n_nodes();
     let elemental = ctx.variable("coilcurrent e").is_some();
+    let cperm = match ctx.variable("coilcurrent") {
+        Some(f) => f
+            .perm
+            .ok_or_else(|| SolverError::fatal(CALLER, "CoilCurrent without Perm"))?
+            .to_vec(),
+        // `Calculate Nodal Fields = False`: no nodal field to scale.
+        None if elemental => Vec::new(),
+        None => return Err(SolverError::fatal(CALLER, "CoilCurrent (nodal and elemental) not associated!")),
+    };
     for (c, coil) in coils.iter().enumerate() {
         let no = c + 1;
         if !coil.normalize {
@@ -1148,17 +1158,15 @@ fn normalize_current_density(
         } else {
             coil.desired_dens
         };
-        let n_nodes = ctx.mesh.n_nodes();
-        let f = ctx.variable_mut("coilcurrent").expect("checked");
-        for i in 0..n_nodes {
+        for (i, &j) in cperm.iter().enumerate().take(n_nodes) {
             if multi && coil_index[i] != no {
                 continue;
             }
-            let j = cperm[i];
             if j == NO_DOF {
                 continue;
             }
             let j = j as usize;
+            let f = ctx.variable_mut("coilcurrent").expect("checked");
             let local: Vec<f64> = f.values[dim * j..dim * j + dim].to_vec();
             let abs = norm(&local);
             if abs > f64::MIN_POSITIVE {

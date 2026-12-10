@@ -823,7 +823,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
                     let mut a2 = a.clone();
                     let mut bb = b.to_vec();
                     let bnorm = bb.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    let env = BlockEnv { dofs, ndeg: dofs, simulation, schur: None, multigrid: None, alias: None, precond: Some(&kept), prec_values: None, limits: None, vanka: None };
+                    let env = BlockEnv { dofs, ndeg: dofs, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond: Some(&kept), prec_values: None, limits: None, vanka: None };
                     solve_linear(linear, &env, &q, &mut a2, &mut bb, x, bnorm, false, log, comm).map(|_| ())
                 }
             }
@@ -975,7 +975,7 @@ pub(crate) fn solve_matrix_pair(
                     let mut bb = b.to_vec();
                     let bnorm = bb.iter().map(|v| v * v).sum::<f64>().sqrt();
                     // CollMat: ndeg from AllocateMatrix.
-                    let env = BlockEnv { dofs: 1, ndeg: 0, simulation, schur: None, multigrid: None, alias: None, precond: Some(&kept), prec_values: None, limits: None, vanka: None };
+                    let env = BlockEnv { dofs: 1, ndeg: 0, simulation, schur: None, multigrid: None, alias: None, precond: Some(&kept), prec_values: None, limits: None, vanka: None, p_degrees: None };
                     solve_linear(linear, &env, &q, &mut a2, &mut bb, x, bnorm, false, log, comm).map(|_| ())
                 }
             }

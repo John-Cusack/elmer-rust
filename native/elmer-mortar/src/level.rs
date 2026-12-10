@@ -269,103 +269,6 @@ pub fn radial_interface_meshes(b1: &mut InterfaceMesh, b2: &mut InterfaceMesh, l
     }
 }
 
-/// `AxialInterfaceMeshes` (MortarUtils.F90:7628-7783), after
-/// `FlatInterfaceMeshes`: the number of periods of an axial interface.
-/// The coordinates are not changed. Each mesh's angle range is taken over
-/// its nodes at least half its largest radius from the axis (`Axial
-/// Projector Center X..Z`, in the frame of `Axial Projector Normal X..Z`
-/// when given), with the 180 degree cut moved to 0 when that gives the
-/// smaller range; nodes in all four quadrants make a full circle (one
-/// period) and end the scan. Returns `Axial Projector Periods` when given,
-/// else `NINT(360 / min(dfii1, dfii2))`, which the Fortran adds to the
-/// boundary condition (its `FullCircle` is local: the interface stays
-/// repeating).
-pub fn axial_interface_meshes(b1: &InterfaceMesh, b2: &InterfaceMesh, bc: &dyn Params, log: &dyn Logger) -> i32 {
-    const CALLER: &str = "AxialInterfaceMeshes";
-    let rad2deg = 180.0 / std::f64::consts::PI;
-    let comp = |k: &str| bc.real(k);
-    let cx = [comp("axial projector center x"), comp("axial projector center y"), comp("axial projector center z")];
-    let got_center = cx.iter().any(Option::is_some);
-    let x0 = cx.map(|v| v.unwrap_or(0.0));
-    let nx = [comp("axial projector normal x"), comp("axial projector normal y"), comp("axial projector normal z")];
-    let got_normal = nx.iter().any(Option::is_some);
-    let normal = nx.map(|v| v.unwrap_or(0.0));
-    let (t1, t2) = if got_normal {
-        elmer_solver::tangent_directions(normal)
-    } else {
-        log.info(CALLER, "Assuming axial interface to have z-axis the normal!", 8);
-        ([0.0; 3], [0.0; 3])
-    };
-    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let es = |v: f64| elmer_solver::fortran_fmt::es(v, 12, 3);
-    let mut full_circle = false;
-    let mut dfii = [0.0f64; 2];
-    for (k, m) in [b1, b2].into_iter().enumerate() {
-        let local = |c: &[f64; 3]| {
-            let mut x = *c;
-            if got_center {
-                for i in 0..3 {
-                    x[i] -= x0[i];
-                }
-            }
-            if got_normal {
-                x = [dot(&t1, &x), dot(&t2, &x), dot(&normal, &x)];
-            }
-            x
-        };
-        let maxrad = m.coords.iter().map(|c| {
-            let x = local(c);
-            (x[0] * x[0] + x[1] * x[1]).sqrt()
-        })
-        .fold(0.0f64, f64::max);
-        let mut hit = [false; 4];
-        let (mut minalpha, mut maxalpha) = (f64::MAX, -f64::MAX);
-        let (mut minalpha2, mut maxalpha2) = (f64::MAX, -f64::MAX);
-        for c in &m.coords {
-            let x = local(c);
-            let rad = (x[0] * x[0] + x[1] * x[1]).sqrt();
-            if rad < 0.5 * maxrad {
-                continue;
-            }
-            hit[0] |= x[0] > 0.0 && x[1].abs() < x[0].abs();
-            hit[1] |= x[1] > 0.0 && x[0].abs() < x[1].abs();
-            hit[2] |= x[0] < 0.0 && x[1].abs() < x[0].abs();
-            hit[3] |= x[1] < 0.0 && x[0].abs() < x[1].abs();
-            let mut alpha = rad2deg * x[1].atan2(x[0]);
-            minalpha = minalpha.min(alpha);
-            maxalpha = maxalpha.max(alpha);
-            if alpha < 0.0 {
-                alpha += 360.0;
-            }
-            minalpha2 = minalpha2.min(alpha);
-            maxalpha2 = maxalpha2.max(alpha);
-        }
-        full_circle = hit.iter().all(|&h| h);
-        if full_circle {
-            log.info(CALLER, "Axial interface seems to be a full circle", 6);
-            break;
-        }
-        dfii[k] = (maxalpha2 - minalpha2).min(maxalpha - minalpha);
-        let what = if k == 0 { "This boundary dfii: " } else { "Target boundary dfii: " };
-        log.info(CALLER, &format!("{what}{}", es(dfii[k])), 8);
-    }
-    let nsymmetry = if full_circle {
-        1.0
-    } else {
-        let err1 = 2.0 * (dfii[0] - dfii[1]).abs() / (dfii[0] + dfii[1]);
-        log.info(CALLER, &format!("Discrepancy in dfii:{}", es(err1)), 8);
-        360.0 / dfii[0].min(dfii[1])
-    };
-    log.info(CALLER, &format!("Suggested number of periods:{}", es(nsymmetry)), 8);
-    match bc.integer("axial projector periods") {
-        Some(i) => {
-            log.info(CALLER, &format!("Using enforced number of periods: {i}"), 8);
-            i
-        }
-        None => nsymmetry.round() as i32,
-    }
-}
-
 /// `RotationalInterfaceMeshes` (MortarUtils.F90:7272), not cylindrical:
 /// each mesh to `(phi, z, r)` with `phi` in degrees, relative to `Cylinder
 /// Center` and in the frame of `Cylinder Normal` when given, the slave one
@@ -549,6 +452,102 @@ pub fn rotational_interface_meshes(
     Ok((radius, false, Some(periods)))
 }
 
+/// `AxialInterfaceMeshes` (MortarUtils.F90:7631-7781), after
+/// `FlatInterfaceMeshes`: the number of periods of an axial interface.
+/// The angle about `Axial Projector Center` (in the frame of `Axial
+/// Projector Normal` when given, else about z) of the nodes past half the
+/// largest radius gives each mesh its angular extent `dfii` (the smaller of
+/// the extents in `[-180, 180]` and in `[0, 360]`); a mesh hitting all four
+/// quadrants is a full circle, one period. Otherwise `360 / min(dfii1,
+/// dfii2)`, rounded. `Axial Projector Periods` overrides it; the Fortran
+/// stores the computed value there, which a later call then finds, and the
+/// width of a rigidly rotating interface does not change. The meshes are
+/// not moved.
+pub fn axial_interface_meshes(b1: &InterfaceMesh, b2: &InterfaceMesh, bc: &dyn Params, log: &dyn Logger) -> i32 {
+    const CALLER: &str = "AxialInterfaceMeshes";
+    let rad2deg = 180.0 / std::f64::consts::PI;
+    let comp = |k: &str| bc.real(k);
+    let cx = [comp("axial projector center x"), comp("axial projector center y"), comp("axial projector center z")];
+    let got_center = cx.iter().any(Option::is_some);
+    let x0 = cx.map(|v| v.unwrap_or(0.0));
+    let nx = [comp("axial projector normal x"), comp("axial projector normal y"), comp("axial projector normal z")];
+    let got_normal = nx.iter().any(Option::is_some);
+    let normal = nx.map(|v| v.unwrap_or(0.0));
+    let (t1, t2) = if got_normal {
+        elmer_solver::tangent_directions(normal)
+    } else {
+        log.info(CALLER, "Assuming axial interface to have z-axis the normal!", 8);
+        ([0.0; 3], [0.0; 3])
+    };
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let es = |v: f64| elmer_solver::fortran_fmt::es(v, 12, 3);
+    let mut full_circle = false;
+    let mut dfii = [0.0f64; 2];
+    for (k, m) in [b1, b2].into_iter().enumerate() {
+        let (mut hit0, mut hit90, mut hit180, mut hit270) = (false, false, false, false);
+        let mut maxrad = 0.0f64;
+        let (mut minalpha, mut maxalpha) = (f64::MAX, -f64::MAX);
+        let (mut minalpha2, mut maxalpha2) = (f64::MAX, -f64::MAX);
+        for sweep in 1..=2 {
+            for c in &m.coords {
+                let mut x = *c;
+                if got_center {
+                    for a in 0..3 {
+                        x[a] -= x0[a];
+                    }
+                }
+                if got_normal {
+                    let t = x;
+                    x = [dot(&t1, &t), dot(&t2, &t), dot(&normal, &t)];
+                }
+                let rad = (x[0] * x[0] + x[1] * x[1]).sqrt();
+                if sweep == 1 {
+                    maxrad = maxrad.max(rad);
+                    continue;
+                }
+                if rad < 0.5 * maxrad {
+                    continue;
+                }
+                hit0 |= x[0] > 0.0 && x[1].abs() < x[0].abs();
+                hit90 |= x[1] > 0.0 && x[0].abs() < x[1].abs();
+                hit180 |= x[0] < 0.0 && x[1].abs() < x[0].abs();
+                hit270 |= x[1] < 0.0 && x[0].abs() < x[1].abs();
+                let mut alpha = rad2deg * x[1].atan2(x[0]);
+                minalpha = minalpha.min(alpha);
+                maxalpha = maxalpha.max(alpha);
+                if alpha < 0.0 {
+                    alpha += 360.0;
+                }
+                minalpha2 = minalpha2.min(alpha);
+                maxalpha2 = maxalpha2.max(alpha);
+            }
+        }
+        full_circle = hit0 && hit90 && hit180 && hit270;
+        if full_circle {
+            log.info(CALLER, "Axial interface seems to be a full circle", 6);
+            break;
+        }
+        dfii[k] = (maxalpha2 - minalpha2).min(maxalpha - minalpha);
+        let which = if k == 0 { "This boundary dfii: " } else { "Target boundary dfii: " };
+        log.info(CALLER, &format!("{which}{}", es(dfii[k])), 8);
+    }
+    let nsym = if full_circle {
+        1.0
+    } else {
+        let err1 = 2.0 * (dfii[0] - dfii[1]).abs() / (dfii[0] + dfii[1]);
+        log.info(CALLER, &format!("Discrepancy in dfii:{}", es(err1)), 8);
+        360.0 / dfii[0].min(dfii[1])
+    };
+    log.info(CALLER, &format!("Suggested number of periods:{}", es(nsym)), 8);
+    match bc.integer("axial projector periods") {
+        Some(i) => {
+            log.info(CALLER, &format!("Using enforced number of periods: {i}"), 8);
+            i
+        }
+        None => nsym.round() as i32,
+    }
+}
+
 /// What `LevelProjector` reads besides the meshes.
 pub struct LevelOptions<'a> {
     pub bc: &'a dyn Params,
@@ -572,9 +571,9 @@ pub struct LevelOptions<'a> {
     pub full_circle: bool,
     pub radius: f64,
     pub periods: Option<i32>,
-    /// An axial interface's `Axial Projector Periods` (`Naxial`), given or
-    /// set by [`axial_interface_meshes`].
-    pub axial_periods: Option<i32>,
+    /// `Naxial`: the BC's `Axial Projector Periods`, which
+    /// [`axial_interface_meshes`] sets for an axial projector; 0 without.
+    pub naxial: i32,
     /// `DoNodes`.
     pub do_nodes: bool,
     /// `DoEdges`: the solver's edge dofs, when they are projected.
@@ -651,13 +650,6 @@ pub fn level_projector(
     if mesh_dim != 2 && mesh_dim != 3 {
         return Err(MortarError::Unsupported(format!("the level projector of a {mesh_dim}D mesh")));
     }
-    // `Naxial = ListGetInteger(BC,'Axial Projector Periods')`: set by
-    // `AxialInterfaceMeshes` on an axial interface. Above 1 on another
-    // projector it would turn that one's master about the z axis: refused.
-    let naxial = o.axial_periods.or_else(|| bc.integer("axial projector periods")).unwrap_or(0);
-    if mesh_dim == 3 && o.axial_periods.is_none() && naxial > 1 {
-        return Err(MortarError::Unsupported("Axial Projector Periods on other than an axial projector".into()));
-    }
     if mesh_dim == 3 && (flag(bc, "projector symmetry x") || flag(bc, "projector symmetry y")) {
         return Err(MortarError::Unsupported("Projector Symmetry".into()));
     }
@@ -717,7 +709,7 @@ pub fn level_projector(
         if mesh_dim != 3 {
             return Err(MortarError::Unsupported("edge level projectors of a 2D mesh".into()));
         }
-        if naxial > 1 {
+        if o.naxial > 1 {
             return Err(MortarError::Unsupported("edge level projectors of an axial interface with periods".into()));
         }
         // The lowest-order Piola basis and `GetEdgeBasis` (the Whitney
@@ -811,7 +803,7 @@ pub fn level_projector(
         if !o.do_nodes {
             return Err(MortarError::Unsupported("Projector Skip Nodes in a 2D level projector".into()));
         }
-        if naxial > 0 {
+        if o.naxial > 0 {
             return Err(MortarError::Fatal("AddProjectorWeak1D: Not implemented yet for axial systems!".into()));
         }
         if biorth.is_some() {
@@ -839,12 +831,12 @@ pub fn level_projector(
             xtol,
             ytol,
             xrange,
-            rel_tol_y,
             rel_tol_x,
-            naxial,
+            rel_tol_y,
             repeating: o.repeating,
             anti_repeating: o.anti_repeating,
             full_circle: o.full_circle,
+            naxial: o.naxial,
             gauss_points: bc.integer("mortar bc gauss points").map(|n| n.max(1) as usize),
             coord_dim: o.coord_dim,
             edges: o.edges.map(|ed| crate::generic::GenericEdges {
