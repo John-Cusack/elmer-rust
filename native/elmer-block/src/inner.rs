@@ -36,15 +36,19 @@ pub trait InnerSolver: Send {
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError>;
 
-    /// [`solve`](Self::solve) on the block's own matrix, which the solve
-    /// may change in place as `SolveLinearSystem` does ([`crate::LiveBlocks`]).
-    /// The default leaves it as it is.
-    fn solve_live(
+    /// [`solve`](Self::solve) on the block's own matrix and right-hand side,
+    /// which the solve may leave changed as `SolveLinearSystem` leaves them:
+    /// scaled in place (MatrixScaling.F90:255, `a*(d_i*d_j)`) and scaled
+    /// back in place (:737, `a/(d_i*d_j)`), which moves some entries by an
+    /// ulp. Those values stay: the next sweep scales them again and the
+    /// outer iteration's `BlockMatrixVectorProd` (BlockSolve.F90:2979)
+    /// multiplies with them. By default the solve of copies.
+    fn solve_in_place(
         &mut self,
         block: usize,
         params: &ParamMap,
         a: &mut CsrMatrix<f64>,
-        b: &[f64],
+        b: &mut [f64],
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError> {
         self.solve(block, params, a, b, x)
@@ -272,7 +276,7 @@ impl<'a> ElmerInner<'a> {
         // ScaleLinearSystem / BackScaleLinearSystem (SolveCore.F90:1540,
         // :1714): the block's own matrix is scaled and scaled back in place
         // (MatrixScaling.F90:255, :737), which leaves some entries an ulp
-        // off ([`crate::LiveBlocks`]); any other matrix and the caller's
+        // off ([`InnerSolver::solve_in_place`]); any other matrix and the caller's
         // right-hand side are scaled on copies.
         let method = if p.logical("linear system row equilibration") == Some(true) {
             elmer_sparse::ScalingMethod::RowEquilibration
@@ -312,12 +316,12 @@ impl InnerSolver for ElmerInner<'_> {
         self.solve_block(block, p, BlockMatrix::Shared(a), b, x)
     }
 
-    fn solve_live(
+    fn solve_in_place(
         &mut self,
         block: usize,
         p: &ParamMap,
         a: &mut CsrMatrix<f64>,
-        b: &[f64],
+        b: &mut [f64],
         x: &mut [f64],
     ) -> Result<InnerStats, BlockError> {
         self.solve_block(block, p, BlockMatrix::InPlace(a), b, x)

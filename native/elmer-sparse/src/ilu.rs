@@ -657,6 +657,46 @@ impl<T: ElmerScalar> Preconditioner<T> for Ilu<T> {
     }
 }
 
+/// The `PrecMat` of IterSolve.F90:1244-1258 (`NullEdges`, no
+/// `ConstraintMatrix`): rows from last to first, the diagonal 1 on the
+/// first `n - extra` rows (an index only on the others), then the row's
+/// entries in an extra row or column, as the list matrix accumulates them.
+/// ILU(n) of a system with `Edge Basis = True` is taken of this matrix.
+pub fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
+    let n = a.nrows;
+    let k = n.saturating_sub(extra);
+    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
+    for i in (0..n).rev() {
+        if i >= k {
+            rows[i].entry(i as u32).or_insert(0.0);
+        } else {
+            *rows[i].entry(i as u32).or_insert(0.0) += 1.0;
+        }
+        for j in (a.row_ptr[i]..a.row_ptr[i + 1]).rev() {
+            let c = a.col_idx[j] as usize;
+            if i >= k || c >= k {
+                *rows[i].entry(c as u32).or_insert(0.0) += a.values[j];
+            }
+        }
+    }
+    let mut out = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    let mut diag = Vec::with_capacity(n);
+    for (i, r) in rows.into_iter().enumerate() {
+        let mut d = None;
+        for (c, v) in r {
+            if c as usize == i {
+                d = Some(out.values.len());
+            }
+            out.col_idx.push(c);
+            out.values.push(v);
+        }
+        diag.push(d);
+        out.row_ptr.push(out.values.len());
+    }
+    out.diag = diag.into_iter().collect();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ilu1_pattern, ilu_n_pattern, pattern, row_minus, Ilu, AEPS};
@@ -971,5 +1011,26 @@ mod tests {
                 assert_eq!(bits(&got_t), bits(&want_t), "n {n} factor {k} transpose");
             }
         }
+    }
+
+    /// Without extra rows the preconditioner matrix of an `Edge Basis`
+    /// system is the identity; with one it keeps that row and column.
+    #[test]
+    fn null_edges_keep_only_the_extra_rows_and_columns() {
+        let a = CsrMatrix {
+            nrows: 3,
+            ncols: 3,
+            row_ptr: vec![0, 3, 5, 8],
+            col_idx: vec![0, 1, 2, 0, 1, 0, 1, 2],
+            values: vec![4.0, 1.0, 2.0, 1.0, 5.0, 2.0, 3.0, 6.0],
+            diag: None,
+        };
+        let id = super::null_edges_matrix(&a, 0);
+        assert_eq!((id.col_idx, id.values), (vec![0, 1, 2], vec![1.0; 3]));
+        let m = super::null_edges_matrix(&a, 1);
+        assert_eq!(m.row_ptr, vec![0, 2, 3, 6]);
+        assert_eq!(m.col_idx, vec![0, 2, 1, 0, 1, 2]);
+        assert_eq!(m.values, vec![1.0, 2.0, 1.0, 2.0, 3.0, 6.0]);
+        assert_eq!(m.diag, Some(vec![0, 2, 5]));
     }
 }

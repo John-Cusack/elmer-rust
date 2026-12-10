@@ -728,7 +728,8 @@ impl CoupledSystem {
                 .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
             let slot = &mut sim.slots[ctx.slot];
             let sys = slot.system.as_mut().expect("pattern built");
-            backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &all, &slot.params)?;
+            let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+            backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &all, &dp)?;
         }
         Ok(())
     }

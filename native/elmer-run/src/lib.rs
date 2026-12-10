@@ -54,6 +54,8 @@ mod gmsh_reader;
 mod openfoam;
 mod openfoam_fit;
 mod saveprojection;
+mod scanned_field;
+mod distribute_source;
 pub mod follow;
 mod energy_release;
 mod battery;

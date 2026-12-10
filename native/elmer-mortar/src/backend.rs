@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use elmer_assembly::{
-    bandwidth, bandwidth_reordered, initial_permutation, list_matrix, rcm_order, ListMatrix,
+    bandwidth, bandwidth_reordered, initial_permutation_ndeg, list_matrix, rcm_order, ListMatrix,
     Perm as AsmPerm,
 };
 use elmer_core::{CsrMatrix, ElemId, LocalSystem, MeshView, ParamMap, Params, NO_DOF};
@@ -30,7 +30,8 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{AssemblyBackend, ElmerAssembly, Perm, SolverError};
 
 use crate::constrain::{
-    add_projector_topology, periodic_active, set_periodic_boundaries, PeriodicTarget,
+    add_projector_topology, explicit_periodic_values, periodic_active, set_periodic_boundaries,
+    PeriodicTarget,
 };
 use crate::projector::Projector;
 use crate::MortarError;
@@ -116,17 +117,27 @@ impl AssemblyBackend for PeriodicAssembly {
             .expect("build_perm without Optimize Bandwidth Use Always cannot fail")
     }
 
-    /// `CreateMatrix`'s permutation (`OptimizeBandwidth` over the graph
-    /// including the projector couplings).
     fn build_perm_for(
         &self,
         mesh: &dyn MeshView,
         active: &[ElemId],
         params: &ParamMap,
     ) -> Result<Perm, SolverError> {
+        self.build_perm_ndeg(mesh, active, params, mesh.n_nodes())
+    }
+
+    /// `CreateMatrix`'s permutation (`OptimizeBandwidth` over the graph
+    /// including the projector couplings) with `SIZE(Perm) = ndeg`.
+    fn build_perm_ndeg(
+        &self,
+        mesh: &dyn MeshView,
+        active: &[ElemId],
+        params: &ParamMap,
+        ndeg: usize,
+    ) -> Result<Perm, SolverError> {
         let m = active_mask(mesh, active);
         let act = |e: ElemId| m[e.0 as usize];
-        let init = initial_permutation(mesh, &act);
+        let init = initial_permutation_ndeg(mesh, &act, ndeg);
         let list = self.graph(mesh, &act, &init);
         let opts = perm_options(params);
         let mut perm = init.perm;
@@ -267,6 +278,29 @@ impl AssemblyBackend for PeriodicAssembly {
         self.inner.try_apply_dirichlet(a, rhs, fixed, params)
     }
 
+    /// `Periodic BC Explicit` slave values from the field's current values.
+    fn explicit_periodic_values(&self, params: &ParamMap, values: &[f64]) -> Result<Vec<(u32, f64)>, SolverError> {
+        let Some(var) = params.string("variable") else { return Ok(Vec::new()) };
+        let spec = parse_variable_spec(var, params.integer("variable dofs"))?;
+        let names = if spec.components.is_empty() { vec![spec.name.clone()] } else { spec.components };
+        let bcs = self.bc_views();
+        let explicit = |n: &str| bcs.iter().any(|bc| periodic_active(*bc, n) && bc.logical("periodic bc explicit") == Some(true));
+        if !names.iter().any(|n| explicit(n)) {
+            return Ok(Vec::new());
+        }
+        // `Var % Values(NDOFs*(Perm-1)+DOF)` of the component variable,
+        // which strides past it for a vector field: refused.
+        if names.len() != 1 {
+            return Err(SolverError::Unsupported(format!("Periodic BC Explicit on the multi-component field {var}")));
+        }
+        let perms = self.perms.lock().unwrap();
+        let perm = perms
+            .get(var)
+            .ok_or_else(|| SolverError::fatal("SetPeriodicBoundariesPass1", format!("no permutation recorded for {var}")))?;
+        let t = PeriodicTarget { name: &names[0], dof: 0, ndofs: 1, perm, jump_weights: None };
+        Ok(explicit_periodic_values(&bcs, &self.projectors, &t, values))
+    }
+
     /// `MakeListMatrix`'s projector couplings in a p solver's graph.
     fn add_topology(&self, list: &mut ListMatrix, reorder: &[u32]) {
         add_projector_topology(list, reorder, &self.bc_views(), &self.projectors);
@@ -299,5 +333,49 @@ impl AssemblyBackend for PeriodicAssembly {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two bulk segments on three nodes, numbered against the node order.
+    struct Line([[u32; 2]; 2]);
+
+    impl MeshView for Line {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_nodes(&self) -> usize {
+            3
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [f64::from(node), 0.0, 0.0]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            0
+        }
+        fn element(&self, e: ElemId) -> elmer_core::ElementRef<'_> {
+            elmer_core::ElementRef { etype: elmer_core::ElementType(202), nodes: &self.0[e.0 as usize], tag: 1, parents: [None, None] }
+        }
+    }
+
+    /// CreateMatrix (ElementUtils.F90:2178): the identity replaces the
+    /// element order only when the slots fill `SIZE(Perm)`, which other
+    /// solvers' edge and p dofs on the mesh enlarge.
+    #[test]
+    fn perm_keeps_the_element_order_below_ndeg() {
+        let mesh = Line([[2, 1], [1, 0]]);
+        let active = [ElemId(0), ElemId(1)];
+        let mut p = ParamMap::new();
+        p.insert("Optimize Bandwidth", elmer_core::Value::Logical(false));
+        let b = PeriodicAssembly::new(Vec::new(), Vec::new(), 3);
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 3).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_for(&mesh, &active, &p).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 5).unwrap().perm, [2, 1, 0]);
     }
 }

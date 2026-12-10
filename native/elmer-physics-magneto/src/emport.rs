@@ -35,7 +35,9 @@
 //! Ported: first-order Piola triangles and quadrilaterals (with their two
 //! bubbles), in 2D without port indices, in 3D without the potential, the
 //! impedance BCs or a parallel run; `Calculate Nodal Field` (on triangles
-//! in 3D). Refused otherwise.
+//! in 3D); in 2D without the potential also the second-order basis
+//! (`Quadratic Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles
+//! with its two DOFs per boundary edge. Refused otherwise.
 
 // Index loops mirror the Fortran's.
 #![allow(clippy::needless_range_loop)]
@@ -180,13 +182,15 @@ fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
 }
 
-/// `EdgeElementGaussPoints` of the first-order Piola basis:
-/// `GaussPointsTriangle(3, PReferenceElement=.TRUE.)`, `GaussPointsQuad(9)`.
-fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
-    if code == 404 {
+/// `EdgeElementGaussPoints` of the Piola basis of `degree` 1 or 2:
+/// `GaussPointsTriangle(3 or 6, PReferenceElement=.TRUE.)`,
+/// `GaussPointsQuad(9)`.
+fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+    if code / 100 == 4 {
         return elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(|e| SolverError::fatal(CALLER, e.to_string()));
     }
-    let mut p = elmer_fe::quadrature::gauss_points(ElementType(303), Some(3)).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
+    let np = if degree == 2 { 6 } else { 3 };
+    let mut p = elmer_fe::quadrature::gauss_points(ElementType(303), Some(np)).map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
     let sqrt3 = 3.0f64.sqrt();
     for i in 0..p.len() {
         let (u, v, s) = (p.u[i], p.v[i], p.s[i]);
@@ -274,14 +278,25 @@ struct Pt {
     curl: Vec<[f64; 3]>,
 }
 
+/// `EdgeBasisDegree` of `EdgeElementStyle`: 2 with `Quadratic
+/// Approximation` (the second kind basis is refused).
+fn degree(ctx: &SolverCtx<'_>) -> u8 {
+    if ctx.params().logical("quadratic approximation") == Some(true) {
+        2
+    } else {
+        1
+    }
+}
+
 fn points(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Vec<Pt>, SolverError> {
     let el = ctx.mesh.element(e);
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
-    let r = rule(el.etype.0)?;
+    let degree = degree(ctx);
+    let r = rule(el.etype.0, degree)?;
     let mut out = Vec::with_capacity(r.len());
     for t in 0..r.len() {
-        let (ev, basis, db) = crate::piola::edge_info_cdim(el.etype, &xyz, &gindex, [r.u[t], r.v[t], r.w[t]], 1, ctx.mesh.dim())?;
+        let (ev, basis, db) = crate::piola::edge_info_cdim(el.etype, &xyz, &gindex, [r.u[t], r.v[t], r.w[t]], degree, ctx.mesh.dim())?;
         out.push(Pt { weight: r.s[t] * ev.det, basis, db, w: ev.edge, curl: ev.curl });
     }
     Ok(out)
@@ -654,8 +669,18 @@ impl Solver for EmPort {
         if dim == 3 && use_v {
             return Err(unsupported("Use Potential on a 3D mesh"));
         }
-        if sp.logical("quadratic approximation") == Some(true) || sp.logical("second kind basis") == Some(true) || sp.logical("use piola transform") != Some(true) {
-            return Err(unsupported("other than the first-order Piola basis"));
+        // The first-order Piola basis, and the second-order one (`Quadratic
+        // Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles without
+        // the potential.
+        let quadratic = sp.logical("quadratic approximation") == Some(true);
+        if sp.logical("second kind basis") == Some(true) || (!quadratic && sp.logical("use piola transform") != Some(true)) {
+            return Err(unsupported("other than the first- or second-order Piola basis of the first kind"));
+        }
+        if quadratic && use_v {
+            return Err(unsupported("Quadratic Approximation with Use Potential"));
+        }
+        if quadratic && dim == 3 {
+            return Err(unsupported("Quadratic Approximation on a 3D mesh"));
         }
         for bc in &ctx.sim.model.boundary_conditions {
             if has_prefix(bc, "calculate impedance") {
@@ -729,7 +754,10 @@ impl Solver for EmPort {
                     mode = ctx.bc_params(e).and_then(|bc| bc.integer("eigenfunction index")).unwrap_or(1);
                 }
                 let el = ctx.mesh.element(e);
-                if !matches!(el.etype.0, 303 | 404) {
+                // The second-order basis on the 6-node triangle only (the
+                // one its tests reach).
+                let ok = if quadratic { el.etype.0 == 306 } else { matches!(el.etype.0, 303 | 404) };
+                if !ok {
                     return Err(unsupported(format!("element type {}", el.etype.0)));
                 }
                 ctx.element_slots(e, &mut slots);
@@ -913,7 +941,9 @@ impl EmPort {
         let mut bslots = Vec::new();
         let mut pslots = Vec::new();
         let nb = ctx.mesh.n_bulk();
-        // {e}: the parent's edge DOF (VectorElementEdgeDOFs of a zero load).
+        // The DOFs of an edge: two for the second-order basis.
+        let edofs = degree(ctx) as usize;
+        // {e}: the parent's edge DOFs (VectorElementEdgeDOFs of a zero load).
         for (dof, comp) in ["eport re", "eport im"].iter().enumerate() {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
@@ -927,7 +957,7 @@ impl EmPort {
                     }
                 }
                 let el = ctx.mesh.element(b);
-                if el.etype.0 != 202 {
+                if el.etype.0 / 100 != 2 {
                     continue;
                 }
                 let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else { continue };
@@ -936,9 +966,11 @@ impl EmPort {
                 let Some(l) = emap.iter().position(|&[i, j]| el.nodes.contains(&pel.nodes[i]) && el.nodes.contains(&pel.nodes[j])) else { continue };
                 ctx.element_slots(parent, &mut pslots);
                 let np = ndofs * pel.nodes.len();
-                let s = pslots[np + l];
-                if s != NO_DOF {
-                    fixed.push((2 * s + dof as u32, 0.0));
+                for k in 0..edofs {
+                    let s = pslots[np + edofs * l + k];
+                    if s != NO_DOF {
+                        fixed.push((2 * s + dof as u32, 0.0));
+                    }
                 }
             }
         }

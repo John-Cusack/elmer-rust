@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// Port of Elmer FEM (fem/tests/mgdyn_anisotropic_rel*, mgdyn_bh_relfun), LGPL-2.1-or-later.
+// Port of Elmer FEM (fem/tests/mgdyn_anisotropic_rel*, mgdyn_bh_relfun, mgdyn2D_bh_relfun), LGPL-2.1-or-later.
 //! The `reluctivity.F90` tensor functions of the anisotropic magnetostatic
 //! tests, each returning a 3x3 reluctivity row-major:
 //!
@@ -11,7 +11,10 @@
 //! - `mgdyn_bh_relfun`'s `reluctfun`, of `Reluctivity Function(3,3) =
 //!   Variable B1_dummy, B2_dummy, B3_dummy`: `nu = H(|B|)/|B|` on the
 //!   diagonal, `H` the material's `my h-b curve` (`ListGetFun`), the value
-//!   also stored in the integration-point variable `nu`.
+//!   also stored in the integration-point variable `nu`;
+//! - `mgdyn2D_bh_relfun`'s `reluctfun`, of `Reluctivity Function(2,2) =
+//!   Variable B1_dummy, B2_dummy`: the same of the two `B` values, returning
+//!   `diag(nu, 1.5 nu)` (2x2).
 
 use std::sync::{Arc, OnceLock};
 
@@ -62,6 +65,17 @@ impl MatcEngine for NoMatc {
 /// `my h-b curve` `ListGetFun` gives zero. `n < 0` (an integration point)
 /// is required: `nuVar % Values(nuVar % Perm(el) + |n|) = nu`.
 pub fn reluctfun_hb(model: Arc<dyn ModelView>, sim: &Simulation, mesh: &dyn MeshView) -> Udf {
+    reluctfun_hb_dim(model, sim, mesh, 3)
+}
+
+/// `SUBROUTINE reluctfun(Model, n, X, Y)` (mgdyn2D_bh_relfun): `B(1:2) =
+/// X(1:2)`, `Y(1,1) = nu`, `Y(2,2) = 1.5*nu`; otherwise as
+/// [`reluctfun_hb`].
+pub fn reluctfun_hb_2d(model: Arc<dyn ModelView>, sim: &Simulation, mesh: &dyn MeshView) -> Udf {
+    reluctfun_hb_dim(model, sim, mesh, 2)
+}
+
+fn reluctfun_hb_dim(model: Arc<dyn ModelView>, sim: &Simulation, mesh: &dyn MeshView, dim: usize) -> Udf {
     let m = &sim.model;
     let curves: Vec<Option<Compiled>> = m
         .materials
@@ -81,9 +95,9 @@ pub fn reluctfun_hb(model: Arc<dyn ModelView>, sim: &Simulation, mesh: &dyn Mesh
     Udf::Array(Arc::new(move |node, x, y| {
         let ce = elmer_expr::current_element();
         let mat = *material.get_or_init(|| ce.as_ref().and_then(|c| element_material.get(c.index as usize).copied().flatten()));
-        let b = [x[0], x[1], x[2]];
-        // `1.0e-8` is a default-kind real.
-        let babs = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt().max(1.0e-8_f32 as f64);
+        // `SQRT(SUM(B**2))`; `1.0e-8` is a default-kind real.
+        let babs = if dim == 2 { (x[0] * x[0] + x[1] * x[1]).sqrt() } else { (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt() };
+        let babs = babs.max(1.0e-8_f32 as f64);
         let habs = match mat.and_then(|k| curves.get(k)).and_then(|c| c.as_ref()) {
             Some(c) => {
                 let mut h = [0.0];
@@ -100,8 +114,13 @@ pub fn reluctfun_hb(model: Arc<dyn ModelView>, sim: &Simulation, mesh: &dyn Mesh
             _ => panic!("relucfun: Expecting negative n for gauss point!"),
         }
         y.fill(0.0);
-        y[0] = nu;
-        y[4] = nu;
-        y[8] = nu;
+        if dim == 2 {
+            y[0] = nu;
+            y[3] = 1.5 * nu;
+        } else {
+            y[0] = nu;
+            y[4] = nu;
+            y[8] = nu;
+        }
     }))
 }

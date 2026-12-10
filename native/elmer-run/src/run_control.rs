@@ -16,11 +16,13 @@
 //! whose values changed to `Simulation::reload`, as a later `RUN` block is.
 //!
 //! Ported: no parameters (a plain repetition, `run` = 1, 2, ...), and the
-//! `secant` and `simplex` methods. Refused: the tabulated parameters
+//! `secant` and `simplex` methods. `Constraint Modes Analysis` makes the
+//! runs the constraint modes of the solvers that ask for it (the loop in
+//! `crate::case`, the modes in `elmer_solver`). Refused: the tabulated parameters
 //! (`SetTabulatedParameters`), the other methods (random, scanning, genetic,
 //! bisect, the external hybrd/newuoa/bobyqa), `Optimal Restart` /
-//! `Parameter Restart File`, `-rpar` keyword coefficients, constraint mode
-//! analysis, `Reset Adaptive Mesh`, `Reset Initial Conditions`, the mesh
+//! `Parameter Restart File`, `-rpar` keyword coefficients, `Reset Adaptive
+//! Mesh`, `Reset Initial Conditions`, the mesh
 //! resets of `ControlResetMesh`, and `Control Procedure`.
 
 use std::io::Write;
@@ -62,10 +64,9 @@ pub struct RunControl {
 }
 
 /// Keywords of the section that ask for what is not ported.
-const REFUSED_KEYS: [&str; 7] = [
+const REFUSED_KEYS: [&str; 6] = [
     "optimal restart",
     "parameter restart file",
-    "constraint modes analysis",
     "reset adaptive mesh",
     "reset initial conditions",
     "reset mesh",

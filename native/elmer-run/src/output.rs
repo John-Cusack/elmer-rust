@@ -1474,13 +1474,16 @@ fn ip_fields_as_dg(
     ctx: &SolverCtx<'_>,
     opts: &VtuOptions,
 ) -> Result<Vec<DgField>, SolverError> {
-    if opts.discontinuous_bodies {
-        if ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
-            return Err(SolverError::Unsupported(
-                "VTU output: integration-point fields with Discontinuous Bodies (CalculateBodyAverage)".into(),
-            ));
-        }
-        return Ok(Vec::new());
+    // With `Discontinuous Bodies` CalculateBodyAverage follows the swap
+    // (VtuOutputSolver.F90:979-980), but `TmpSolDg` keeps its DgAveraged from
+    // the first call on (MeshBasics.F90:7560). Appended data is written in a
+    // second pass (:2127), after another swap and no averaging, so the plain
+    // projection is what the file gets. ASCII data is written in the first
+    // pass, where the first field alone is averaged.
+    if opts.discontinuous_bodies && opts.ascii && ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
+        return Err(SolverError::Unsupported(
+            "VTU output: integration-point fields with Discontinuous Bodies and Ascii Output (CalculateBodyAverage)".into(),
+        ));
     }
     let Some(layout) = opts.dg_layout.as_ref() else { return Ok(Vec::new()) };
     let fe = ctx

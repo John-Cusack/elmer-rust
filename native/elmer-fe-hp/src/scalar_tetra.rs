@@ -173,7 +173,7 @@ pub(crate) type TetraBasis = (Vec<f64>, Vec<[f64; 3]>, Vec<[[f64; 3]; 3]>);
 
 /// `TetraEdgePBasis`, `dTetraEdgePBasis` and (with `dd`)
 /// `ddTetraEdgePBasis` (PElementBase.F90:4158, :4241, :4347).
-fn edge(edge: usize, i: usize, u: f64, v: f64, w: f64, t: i32, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
+pub(crate) fn edge(edge: usize, i: usize, u: f64, v: f64, w: f64, t: i32, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
     let (a, b) = edge_nodes(edge, t);
     let (la, lb) = (l(a, u, v, w), l(b, u, v, w));
     // The Fortran multiplies in node order (L2*L3*varPhi(i, L3-L2) for
@@ -223,7 +223,7 @@ fn face_nodes(face: usize, t: i32) -> (usize, usize, usize) {
 
 /// `TetraFacePBasis`, `dTetraFacePBasis` and (with `dd`)
 /// `ddTetraFacePBasis` (PElementBase.F90:4493, :4579, :4696).
-fn face(face: usize, i: usize, j: usize, u: f64, v: f64, w: f64, t: i32, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
+pub(crate) fn face(face: usize, i: usize, j: usize, u: f64, v: f64, w: f64, t: i32, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
     let (a, b, c) = face_nodes(face, t);
     let (la, lb, lc) = (l(a, u, v, w), l(b, u, v, w), l(c, u, v, w));
     // The value multiplies in node order (`L1*L2*L3`, `L2*L3*L4`, ...).
@@ -292,7 +292,7 @@ fn face(face: usize, i: usize, j: usize, u: f64, v: f64, w: f64, t: i32, dd: boo
 
 /// `TetraBubblePBasis`, `dTetraBubblePBasis` and (with `dd`)
 /// `ddTetraBubblePBasis` (PElementBase.F90:4936, :4971, :5024).
-fn bubble(i: usize, j: usize, k: usize, u: f64, v: f64, w: f64, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
+pub(crate) fn bubble(i: usize, j: usize, k: usize, u: f64, v: f64, w: f64, dd: bool) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
     let (l1, l2, l3, l4) = (l(1, u, v, w), l(2, u, v, w), l(3, u, v, w), l(4, u, v, w));
     let value = l1 * l2 * l3 * l4 * legendre_p(i, l2 - l1)? * legendre_p(j, 2.0 * l3 - 1.0)? * legendre_p(k, 2.0 * l4 - 1.0)?;
     let (dl1, dl2, dl3, dl4) = (dl(1), dl(2), dl(3), dl(4));
