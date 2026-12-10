@@ -857,7 +857,7 @@ fn polyline_face_rows(
     let faces = elmer_solver::dg_edges(ctx.mesh)?;
     let mut rows = Vec::new();
     let mut count = 0usize;
-    let mut basis = vec![0.0; 4];
+    let mut basis = [0.0; 4];
     for (li, &(l0, l1)) in plan.polylines.iter().enumerate() {
         let line = li + 1;
         let mut tag = vec![false; ctx.mesh.n_nodes() + 1];
