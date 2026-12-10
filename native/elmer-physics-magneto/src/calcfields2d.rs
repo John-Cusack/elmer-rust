@@ -908,7 +908,13 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 .iter()
                 .map(|&nd| pv.slot(nd).map_or(0.0, |s| (pv.values[s] - prev[s]) / dt))
                 .collect();
-            let c11 = if matches!(coil_kind(&coil), Some("foil winding")) { vec![0.0; n] } else { c_re.clone() };
+            // CMat_ip(1,1), of the array when the conductivity is one
+            // (GetElectricConductivityTensor, MagnetoDynamicsUtils.F90:37-90).
+            let c11 = match &c_tensor {
+                _ if matches!(coil_kind(&coil), Some("foil winding")) => vec![0.0; n],
+                Some(t) => vec![t[0][0]; n],
+                None => c_re.clone(),
+            };
             Some(RealE { psol, coil, c11, depth: model_depth })
         } else {
             None
@@ -1163,6 +1169,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                     0.5 * (t1 + t2)
                 };
+                // `w_dens = IntegrateCurve(...)` of an H-B curve
+                // (CalcFields.F90:1711, used at :1813).
+                let w_dens = hb_w.unwrap_or(w_dens);
                 for (k, nfk) in nf_ip.iter_mut().enumerate() {
                     let d = ip.db[k];
                     for l in 0..3 {

@@ -75,6 +75,14 @@ pub trait SolverDofs: Send + Sync {
         let _ = e;
         Err(format!("GaussPoints with {np} points on non-nodal elements is not provided"))
     }
+    /// `GaussPoints(Element, RelOrder = rel)` of element `e`. The default
+    /// serves `rel = 0` only.
+    fn element_rule_rel(&self, e: ElemId, rel: i32) -> Result<Vec<QuadPoint>, String> {
+        if rel == 0 {
+            return self.element_rule(e);
+        }
+        Err(format!("GaussPoints with the relative order {rel} on non-nodal elements is not provided"))
+    }
     /// The node order the basis of `e` expects (Elmer reorders p boundary
     /// elements to their parent edge, `AssignLocalNumber`).
     fn element_nodes(&self, e: ElemId) -> Vec<u32>;

@@ -27,7 +27,7 @@ pub fn crs_matrix_vector_multiply(a: &CsrMatrix<f64>, ndeg: usize, u: &[f64], v:
 
 /// `A` with Elmer's product. `ndeg` is the matrix's `A % ndeg` (0 when it
 /// has none).
-pub(crate) struct ElmerMatvec<'a> {
+pub struct ElmerMatvec<'a> {
     a: &'a CsrMatrix<f64>,
     /// The `ndeg` the product uses: 1 (the unrolled-by-four default) unless
     /// the matrix holds whole blocks.
@@ -35,7 +35,8 @@ pub(crate) struct ElmerMatvec<'a> {
 }
 
 impl<'a> ElmerMatvec<'a> {
-    pub(crate) fn new(a: &'a CsrMatrix<f64>, ndeg: usize) -> Self {
+    /// `a` with the product its `ndeg` selects.
+    pub fn new(a: &'a CsrMatrix<f64>, ndeg: usize) -> Self {
         let step = match ndeg {
             5 | 10 => 5,
             4 | 8 => 4,

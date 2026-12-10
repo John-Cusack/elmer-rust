@@ -2715,7 +2715,7 @@ impl<'a> SolverCtx<'a> {
         let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
         backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, &rows, &fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
-            crate::eigen::dirichlet_mass(m, &fixed, &slot.params)?;
+            crate::eigen::dirichlet_mass(m, &fixed, &slot.params, slot.nof_eigen)?;
         }
         // `A % ConstrainedDOF`, which source control reads.
         slot.asm.constrained = fixed;
@@ -2764,7 +2764,7 @@ impl<'a> SolverCtx<'a> {
     pub fn dirichlet_mass(&mut self, fixed: &[(u32, f64)]) -> Result<(), SolverError> {
         let slot = &mut self.sim.slots[self.slot];
         if let Some(m) = slot.system.as_mut().and_then(|s| s.mass.as_mut()) {
-            crate::eigen::dirichlet_mass(m, fixed, &slot.params)?;
+            crate::eigen::dirichlet_mass(m, fixed, &slot.params, slot.nof_eigen)?;
         }
         Ok(())
     }
@@ -2786,7 +2786,7 @@ impl<'a> SolverCtx<'a> {
         let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
         backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
-            crate::eigen::dirichlet_mass(m, fixed, &slot.params)?;
+            crate::eigen::dirichlet_mass(m, fixed, &slot.params, slot.nof_eigen)?;
         }
         slot.asm.constrained = fixed.to_vec();
         Ok(())

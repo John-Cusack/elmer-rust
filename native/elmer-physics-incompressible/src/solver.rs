@@ -638,6 +638,11 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             if !set_arrhenius && m.get("relative temperature").is_none() {
                 return Err(SolverError::fatal(CALLER, ">Relative Temperature< not given for viscosity model \"glen\""));
             }
+            // `ViscDerVec = NewtonRelax * ViscDerVec` (IncompressibleNS.F90:1290, 1569),
+            // read with the glen model only.
+            if ctx.params().get("viscosity newton relaxation factor").is_some() {
+                return Err(unsupported("Viscosity Newton Relaxation Factor"));
+            }
             ViscosityModel::Glen(GlenParams {
                 exponent: or("glen exponent", 3.0)?,
                 critical: match m.get("critical shear rate") {
