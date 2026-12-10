@@ -563,6 +563,12 @@ fn flux_density_loads(ctx: &SolverCtx<'_>) -> Result<Option<crate::fluxbc::FluxL
     if ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited > 0) {
         return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' at a later visit of the solver")));
     }
+    // So does the second DoSolve of the nonlinear iteration, which a linear
+    // material reaches too (WhitneyAVSolver.F90:687-707): its tree edges are
+    // left free, where one solve is all this path does.
+    if ctx.params().integer("nonlinear system max iterations").unwrap_or(1) > 1 {
+        return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' with Nonlinear System Max Iterations > 1")));
+    }
     let nb = ctx.mesh.n_bulk() as u32;
     let mut map = crate::fluxbc::FluxLoads::new();
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
