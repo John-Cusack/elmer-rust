@@ -217,3 +217,36 @@ fn rigid2_relaxed_rotation_matches_pristine() {
     let norm = sim.vars.get("temperature").unwrap().conv.norm;
     assert!(((norm - 4.41553009e-2) / norm).abs() < 1e-6, "{norm}");
 }
+
+/// `Calculate Mesh Velocity`: the displacement over the time step at the
+/// mapped nodes, in a new `Mesh Velocity`.
+#[test]
+fn rigid_mesh_velocity_is_the_displacement_over_dt() {
+    let mesh = SimMesh::new(read_elmer_mesh(&data("rigid1"), 2));
+    let mut m = mapper1_model(false);
+    m.equations = vec![sec(&[("Active Solvers", ints(&[1]))])];
+    m.solvers[0].insert("Exec Solver", st("Always"));
+    m.solvers[0].insert("Calculate Mesh Velocity", lg(true));
+    m.simulation = sec(&[
+        ("Coordinate System", st("Cartesian")),
+        ("Simulation Type", st("Transient")),
+        ("Timestepping Method", st("BDF")),
+        ("BDF Order", ints(&[1])),
+        ("Timestep Intervals", ints(&[1])),
+        ("Timestep Sizes", Value::real(0.25)),
+        ("Steady State Max Iterations", ints(&[1])),
+    ]);
+    let sim = run(m, &mesh).unwrap();
+    let v = sim.vars.get("mesh velocity").unwrap();
+    assert_eq!(v.dofs, 2);
+    let new = mesh.coords.snapshot();
+    let mut largest = 0.0f64;
+    for (i, (a, b)) in mesh.mesh.coords.iter().zip(&new).enumerate() {
+        for d in 0..2 {
+            let want = (b[d] - a[d]) / 0.25;
+            assert!((v.values[2 * i + d] - want).abs() < 1e-14);
+            largest = largest.max(want.abs());
+        }
+    }
+    assert!(largest > 0.1, "{largest}");
+}
