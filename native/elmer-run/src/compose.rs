@@ -42,16 +42,19 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_savedata::register(&mut reg);
     crate::elec_force::register(&mut reg);
     crate::fluidic_force::register(&mut reg);
+    crate::compressibility_scale::register(&mut reg);
     crate::saveprojection::register(&mut reg);
     crate::scanned_field::register(&mut reg);
     crate::distribute_source::register(&mut reg);
     crate::gmsh_reader::register(&mut reg);
     crate::openfoam::register(&mut reg);
+    crate::openfoam_fit::register(&mut reg);
     crate::energy_release::register(&mut reg);
     elmer_pdofs::mixed_poisson::register(&mut reg);
     crate::find_optimum::register(&mut reg);
     elmer_solver::mesh2mesh::register(&mut reg);
     crate::nonphysical_mesh::register(&mut reg);
+    elmer_solver::craig_bampton::register(&mut reg);
     reg
 }
 

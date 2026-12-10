@@ -1,5 +1,5 @@
-//! The shell geometry of ShellSolver.F90 for quadrilateral background
-//! elements: the curved edges (`HermiteForm`), the blending surface
+//! The shell geometry of ShellSolver.F90 for triangular (303) and
+//! quadrilateral (404) background elements: the curved edges (`HermiteForm`), the blending surface
 //! (`BlendingSurfaceInfo`), the lines-of-curvature frame and its Taylor
 //! polynomial (`LinesOfCurvatureFrame`), the reparametrised patch
 //! (`LinesOfCurvaturePatch`) and the surface basis of the patch
@@ -89,6 +89,17 @@ pub(crate) fn quad_p_basis(u: f64, v: f64) -> ([f64; 4], [[f64; 2]; 4]) {
     )
 }
 
+/// `TriangleNodalPBasis( q, u, v )` and `dTriangleNodalPBasis( q, u, v )`
+/// (PElementBase.F90:1493-1595) on the p reference triangle with vertices
+/// `(-1,0)`, `(1,0)`, `(0,sqrt(3))`.
+pub(crate) fn tri_p_basis(u: f64, v: f64) -> ([f64; 3], [[f64; 2]; 3]) {
+    let s3 = 3.0f64.sqrt();
+    (
+        [(1.0 - u - v / s3) / 2.0, (1.0 + u - v / s3) / 2.0, v / s3],
+        [[-1.0 / 2.0, -s3 / 6.0], [1.0 / 2.0, -s3 / 6.0], [0.0, s3 / 3.0]],
+    )
+}
+
 /// `HermiteForm( X1, X2, d1, d2, cpars )`: the end tangents of the cubic
 /// Hermite curve of an edge, normal to the end directors.
 pub(crate) fn hermite_form(x1: V3, x2: V3, d1: V3, d2: V3) -> [f64; 6] {
@@ -146,15 +157,263 @@ pub(crate) struct SurfacePoint {
     pub b: [[f64; 2]; 2],
 }
 
-/// `BlendingSurfaceInfo( Element, Nodes, u, v, ... )` of a four-node
-/// quadrilateral: the bilinear map corrected by the Hermite curves of its
-/// edges (`edge`, the six parameters of each of the four edges).
-pub(crate) fn blending_surface_info(
-    nodes: &[V3; 4],
-    edge: &[[f64; 6]; 4],
-    u: f64,
-    v: f64,
-) -> SurfacePoint {
+/// `BlendingSurfaceInfo( Element, Nodes, u, v, ... )` of a three-node
+/// triangle or a four-node quadrilateral (`nodes`), with the six
+/// parameters of each edge's Hermite curve (`edge`).
+pub(crate) fn blending_surface_info(nodes: &[V3], edge: &[[f64; 6]], u: f64, v: f64) -> SurfacePoint {
+    let (x, a1, a2, d1a1, d2a1, d2a2) = if nodes.len() == 3 {
+        blending_triangle(nodes, edge, u, v)
+    } else {
+        blending_quad(nodes, edge, u, v)
+    };
+    fundamental_forms(x, a1, a2, d1a1, d2a1, d2a2)
+}
+
+type Blend = (V3, V3, V3, V3, V3, V3);
+
+/// The triangle part of `BlendingSurfaceInfo` (ShellSolver.F90:1799-2085):
+/// the linear map corrected by `h12 = h1/(L1 L2)` times each edge's
+/// deviation from its chord, `s` the edge's parameter.
+fn blending_triangle(nodes: &[V3], edge: &[[f64; 6]], u: f64, v: f64) -> Blend {
+    let (basis, dbasis) = tri_p_basis(u, v);
+    let mut x = [0.0f64; 3];
+    let mut a1 = [0.0f64; 3];
+    let mut a2 = [0.0f64; 3];
+    for k in 0..3 {
+        let (mut s, mut s1, mut s2) = (0.0, 0.0, 0.0);
+        for q in 0..3 {
+            s += nodes[q][k] * basis[q];
+        }
+        for q in 0..3 {
+            s1 += dbasis[q][0] * nodes[q][k];
+        }
+        for q in 0..3 {
+            s2 += dbasis[q][1] * nodes[q][k];
+        }
+        x[k] = s;
+        a1[k] = s1;
+        a2[k] = s2;
+    }
+    let mut d1a1 = [0.0f64; 3];
+    let mut d2a1 = [0.0f64; 3];
+    let mut d2a2 = [0.0f64; 3];
+    let h = 2.0;
+    let s3 = 3.0f64.sqrt();
+    for e in 0..3 {
+        let d = edge[e];
+        let (s, h1, r1, r2) = match e {
+            0 => (basis[1] - basis[0], basis[1] * basis[0], nodes[0], nodes[1]),
+            1 => (basis[2] - basis[1], basis[2] * basis[1], nodes[1], nodes[2]),
+            _ => (basis[0] - basis[2], basis[0] * basis[2], nodes[2], nodes[0]),
+        };
+        let (hb, dhb, ddhb) = hermite_basis(s, h);
+        let l1 = 0.5 * (1.0 - s);
+        let l2 = 0.5 * (1.0 + s);
+        let (dl1, dl2) = (-0.5, 0.5);
+        let h12 = h1 / (l1 * l2);
+        let mut c = [0.0f64; 3];
+        let mut dc = [0.0f64; 3];
+        let mut ddc = [0.0f64; 3];
+        for k in 0..3 {
+            c[k] = r1[k] * hb[0] + r2[k] * hb[1] + d[k] * 0.5 * hb[2] + d[3 + k] * 0.5 * hb[3];
+            dc[k] = r1[k] * dhb[0] + r2[k] * dhb[1] + d[k] * 0.5 * dhb[2] + d[3 + k] * 0.5 * dhb[3];
+            ddc[k] =
+                r1[k] * ddhb[0] + r2[k] * ddhb[1] + d[k] * 0.5 * ddhb[2] + d[3 + k] * 0.5 * ddhb[3];
+        }
+        let mut b12 = [0.0f64; 3];
+        let mut db12 = [0.0f64; 3];
+        for k in 0..3 {
+            b12[k] = c[k] - l1 * r1[k] - l2 * r2[k];
+            db12[k] = dc[k] - dl1 * r1[k] - dl2 * r2[k];
+        }
+        match e {
+            0 => {
+                // (d/du), (d/dv), (d/du)^2, (d/dv)^2 and (d^2/dudv) of h12.
+                let d1h12 = 2.0 / 9.0 * s3 * u * v * (s3 * v - 6.0)
+                    / ((-1.0 + u).powi(2) * (1.0 + u).powi(2));
+                let d2h12 = -2.0 / 9.0 * s3 * (s3 * v - 3.0) / (u.powi(2) - 1.0);
+                let dd11 = -2.0 / 9.0 * s3 * v * (s3 * v - 6.0) * (3.0 * u.powi(2) + 1.0)
+                    / ((-1.0 + u).powi(3) * (1.0 + u).powi(3));
+                let dd22 = -2.0 / (3.0 * (u.powi(2) - 1.0));
+                let dd12 = 4.0 / 9.0 * s3 * (s3 * v - 3.0) * u
+                    / ((-1.0 + u).powi(2) * (1.0 + u).powi(2));
+                for k in 0..3 {
+                    x[k] += h12 * b12[k];
+                    a1[k] = a1[k] + h12 * db12[k] + d1h12 * b12[k];
+                    a2[k] += d2h12 * b12[k];
+                    d1a1[k] = d1a1[k] + h12 * ddc[k] + 2.0 * d1h12 * db12[k] + dd11 * b12[k];
+                    d2a2[k] += dd22 * b12[k];
+                    d2a1[k] = d2a1[k] + d2h12 * db12[k] + dd12 * b12[k];
+                }
+            }
+            1 => {
+                let den2 = (s3 * v - u - 3.0).powi(2) * (s3 * v - u + 1.0).powi(2);
+                let den3 = (s3 * v - u - 3.0).powi(3) * (s3 * v - u + 1.0).powi(3);
+                let d1h12 = -8.0 / 9.0
+                    * s3
+                    * v
+                    * (3.0 * v.powi(2) + 2.0 * s3 * u * v + 2.0 * s3 * v
+                        - 3.0 * u.powi(2)
+                        - 6.0 * u
+                        - 15.0)
+                    / den2;
+                let d2h12 = -8.0 / 3.0
+                    * (s3 * u.powi(3) - s3 * u * v.powi(2) + 3.0 * s3 * u.powi(2)
+                        - s3 * v.powi(2)
+                        - 2.0 * u.powi(2) * v
+                        - s3 * u
+                        - 4.0 * u * v
+                        - 3.0 * s3
+                        + 6.0 * v)
+                    / den2;
+                let (dsdu, dsdv) = (-0.5, s3 / 2.0);
+                let dd11 = 16.0 / 9.0
+                    * s3
+                    * v
+                    * (3.0 * s3 * u.powi(2) * v - 9.0 * s3 * v.powi(3) + 6.0 * s3 * u * v
+                        - 3.0 * u.powi(3)
+                        + 9.0 * u * v.powi(2)
+                        + 31.0 * s3 * v
+                        - 9.0 * u.powi(2)
+                        + 9.0 * v.powi(2)
+                        - 45.0 * u
+                        - 39.0)
+                    / den3;
+                let dd22 = 16.0 / 3.0
+                    * (9.0 * s3 * u.powi(3) * v - 3.0 * s3 * u * v.powi(3)
+                        + 27.0 * s3 * u.powi(2) * v
+                        - 3.0 * s3 * v.powi(3)
+                        - 5.0 * u.powi(4)
+                        - 9.0 * u.powi(2) * v.powi(2)
+                        - 9.0 * s3 * u * v
+                        - 20.0 * u.powi(3)
+                        - 18.0 * u * v.powi(2)
+                        - 27.0 * s3 * v
+                        - 14.0 * u.powi(2)
+                        + 27.0 * v.powi(2)
+                        + 12.0 * u
+                        + 27.0)
+                    / den3;
+                let dd12 = 8.0 / 3.0
+                    * (s3 * u.powi(4) - 12.0 * s3 * u.powi(2) * v.powi(2)
+                        + 3.0 * s3 * v.powi(4)
+                        + 4.0 * s3 * u.powi(3)
+                        - 24.0 * s3 * u * v.powi(2)
+                        + 2.0 * u.powi(3) * v
+                        + 18.0 * u * v.powi(3)
+                        + 6.0 * s3 * u.powi(2)
+                        - 36.0 * s3 * v.powi(2)
+                        + 6.0 * u.powi(2) * v
+                        + 18.0 * v.powi(3)
+                        + 4.0 * s3 * u
+                        + 46.0 * u * v
+                        - 15.0 * s3
+                        + 42.0 * v)
+                    / den3;
+                edge_terms(
+                    [&mut x, &mut a1, &mut a2, &mut d1a1, &mut d2a2, &mut d2a1],
+                    (h12, d1h12, d2h12, dd11, dd22, dd12, dsdu, dsdv),
+                    (&b12, &db12, &ddc),
+                );
+            }
+            _ => {
+                let den2 = (s3 * v + u + 1.0).powi(2) * (s3 * v + u - 3.0).powi(2);
+                let den3 = (s3 * v + u + 1.0).powi(3) * (s3 * v + u - 3.0).powi(3);
+                let d1h12 = -8.0 / 9.0
+                    * s3
+                    * v
+                    * (2.0 * s3 * u * v - 2.0 * s3 * v + 3.0 * u.powi(2) - 3.0 * v.powi(2) - 6.0 * u
+                        + 15.0)
+                    / den2;
+                let d2h12 = 8.0 / 3.0
+                    * (s3 * u.powi(3) - s3 * u * v.powi(2) - 3.0 * s3 * u.powi(2)
+                        + s3 * v.powi(2)
+                        + 2.0 * u.powi(2) * v
+                        - s3 * u
+                        - 4.0 * u * v
+                        + 3.0 * s3
+                        - 6.0 * v)
+                    / den2;
+                let (dsdu, dsdv) = (-0.5, -s3 / 2.0);
+                let dd11 = 16.0 / 9.0
+                    * s3
+                    * v
+                    * (3.0 * s3 * u.powi(2) * v - 9.0 * s3 * v.powi(3) - 6.0 * s3 * u * v
+                        + 3.0 * u.powi(3)
+                        - 9.0 * u * v.powi(2)
+                        + 31.0 * s3 * v
+                        - 9.0 * u.powi(2)
+                        + 9.0 * v.powi(2)
+                        + 45.0 * u
+                        - 39.0)
+                    / den3;
+                let dd22 = -16.0 / 3.0
+                    * (9.0 * s3 * u.powi(3) * v - 3.0 * s3 * u * v.powi(3)
+                        - 27.0 * s3 * u.powi(2) * v
+                        + 3.0 * s3 * v.powi(3)
+                        + 5.0 * u.powi(4)
+                        + 9.0 * u.powi(2) * v.powi(2)
+                        - 9.0 * s3 * u * v
+                        - 20.0 * u.powi(3)
+                        - 18.0 * u * v.powi(2)
+                        + 27.0 * s3 * v
+                        + 14.0 * u.powi(2)
+                        - 27.0 * v.powi(2)
+                        + 12.0 * u
+                        - 27.0)
+                    / den3;
+                let dd12 = -8.0 / 3.0
+                    * (s3 * u.powi(4) - 12.0 * s3 * u.powi(2) * v.powi(2)
+                        + 3.0 * s3 * v.powi(4)
+                        - 4.0 * s3 * u.powi(3)
+                        + 24.0 * s3 * u * v.powi(2)
+                        - 2.0 * u.powi(3) * v
+                        - 18.0 * u * v.powi(3)
+                        + 6.0 * s3 * u.powi(2)
+                        - 36.0 * s3 * v.powi(2)
+                        + 6.0 * u.powi(2) * v
+                        + 18.0 * v.powi(3)
+                        - 4.0 * s3 * u
+                        - 46.0 * u * v
+                        - 15.0 * s3
+                        + 42.0 * v)
+                    / den3;
+                edge_terms(
+                    [&mut x, &mut a1, &mut a2, &mut d1a1, &mut d2a2, &mut d2a1],
+                    (h12, d1h12, d2h12, dd11, dd22, dd12, dsdu, dsdv),
+                    (&b12, &db12, &ddc),
+                );
+            }
+        }
+    }
+    (x, a1, a2, d1a1, d2a1, d2a2)
+}
+
+/// The contributions of edges 2 and 3 of a triangle (ShellSolver.F90:
+/// 1981-2018 and 2034-2079), whose parameter `s` depends on both `u` and
+/// `v` (`dsdu`, `dsdv`).
+#[allow(clippy::type_complexity)]
+fn edge_terms(
+    [x, a1, a2, d1a1, d2a2, d2a1]: [&mut V3; 6],
+    (h12, d1h12, d2h12, dd11, dd22, dd12, dsdu, dsdv): (f64, f64, f64, f64, f64, f64, f64, f64),
+    (b12, db12, ddc): (&V3, &V3, &V3),
+) {
+    for k in 0..3 {
+        x[k] += h12 * b12[k];
+        a1[k] = a1[k] + h12 * db12[k] * dsdu + d1h12 * b12[k];
+        a2[k] = a2[k] + h12 * db12[k] * dsdv + d2h12 * b12[k];
+        d1a1[k] = d1a1[k] + h12 * ddc[k] * dsdu.powi(2) + dd11 * b12[k] + 2.0 * d1h12 * db12[k] * dsdu;
+        d2a2[k] = d2a2[k] + h12 * ddc[k] * dsdv.powi(2) + dd22 * b12[k] + 2.0 * d2h12 * db12[k] * dsdv;
+        d2a1[k] = d2a1[k]
+            + (d1h12 * dsdv + d2h12 * dsdu) * db12[k]
+            + dd12 * b12[k]
+            + h12 * ddc[k] * dsdv * dsdu;
+    }
+}
+
+/// The quadrilateral part of `BlendingSurfaceInfo`: the bilinear map
+/// corrected by the Hermite curves of its four edges.
+fn blending_quad(nodes: &[V3], edge: &[[f64; 6]], u: f64, v: f64) -> Blend {
     let (basis, dbasis) = quad_p_basis(u, v);
     let mut x = [0.0f64; 3];
     let mut a1 = [0.0f64; 3];
@@ -244,6 +503,12 @@ pub(crate) fn blending_surface_info(
             }
         }
     }
+    (x, a1, a2, d1a1, d2a1, d2a2)
+}
+
+/// The metric, the unit normal and the second fundamental form at the end
+/// of `BlendingSurfaceInfo` (ShellSolver.F90:2282-2309).
+fn fundamental_forms(x: V3, a1: V3, a2: V3, d1a1: V3, d2a1: V3, d2a2: V3) -> SurfacePoint {
     let a11 = dot(&a1, &a1);
     let a12 = dot(&a1, &a2);
     let a22 = dot(&a2, &a2);
@@ -278,8 +543,12 @@ pub(crate) struct Frame {
     pub taylor: [f64; 6],
     pub planar: bool,
     pub umbilical: bool,
-    /// The 16 patch nodes `(y1, y2)` of the 416 geometry element.
+    /// The patch nodes `(y1, y2)` of the geometry element: 16 of the 416
+    /// element of a quadrilateral, the first 10 (the 310 element) of a
+    /// triangle.
     pub patch: [[f64; 2]; MAX_PATCH_NODES],
+    /// `GetElementFamily( BGElement )`: 3 or 4.
+    pub family: usize,
 }
 
 /// The node coordinates of the 416 geometry element as
@@ -300,6 +569,37 @@ pub(crate) fn geometry_nodes() -> Result<([f64; 16], [f64; 16]), ShellError> {
     Ok((nu, nv))
 }
 
+/// The node coordinates of the 310 geometry element of a triangle as
+/// `LinesOfCurvatureFrame` sets them (`NodeU(4:10)`, `NodeV(4:10)`,
+/// ShellSolver.F90:2753-2760), on the reference triangle `(0,0)`, `(1,0)`,
+/// `(0,1)`.
+pub(crate) fn tri_geometry_nodes() -> Result<([f64; 10], [f64; 10]), ShellError> {
+    let def = element_type(310).map_err(|e| ShellError::Fatal(e.to_string()))?;
+    let mut nu = [0.0f64; 10];
+    let mut nv = [0.0f64; 10];
+    for i in 0..3 {
+        nu[i] = def.node_u[i];
+        nv[i] = def.node_v[i];
+    }
+    let (t, t2) = (1.0 / 3.0, 2.0 / 3.0);
+    nu[3..].copy_from_slice(&[t, t2, t2, t, 0.0, 0.0, t]);
+    nv[3..].copy_from_slice(&[0.0, 0.0, t, t2, t2, t, t]);
+    Ok((nu, nv))
+}
+
+/// `NodalBasisFunctions2D( GBasis, GElement, u, v )` of the geometry
+/// element of the family: the 310 element of a triangle (10 values, the
+/// rest zero), the 416 element of a quadrilateral.
+pub(crate) fn family_geometry_basis(family: usize, u: f64, v: f64) -> Result<[f64; 16], ShellError> {
+    if family == 4 {
+        return geometry_basis(u, v);
+    }
+    let def = element_type(310).map_err(|e| ShellError::Fatal(e.to_string()))?;
+    let mut b = [0.0f64; 16];
+    nodal_basis(def, u, v, 0.0, &mut b[..10]);
+    Ok(b)
+}
+
 /// `NodalBasisFunctions2D( GBasis, GElement, u, v )` of the 416 element.
 pub(crate) fn geometry_basis(u: f64, v: f64) -> Result<[f64; 16], ShellError> {
     let def = element_type(416).map_err(|e| ShellError::Fatal(e.to_string()))?;
@@ -313,13 +613,16 @@ pub(crate) fn geometry_basis(u: f64, v: f64) -> Result<[f64; 16], ShellError> {
 /// at the element centre, then `LinesOfCurvaturePatch`. `spherical` is the
 /// body's `Spherical Body`.
 pub(crate) fn element_frame(
-    nodes: &[V3; 4],
-    edge: &[[f64; 6]; 4],
+    nodes: &[V3],
+    edge: &[[f64; 6]],
     d: V3,
     plate: bool,
     spherical: bool,
 ) -> Result<Frame, ShellError> {
-    let (u, v) = (0.0, 0.0);
+    let family = nodes.len();
+    let s3 = 3.0f64.sqrt();
+    // The element centre (ShellSolver.F90:2490-2502).
+    let (u, v) = if family == 3 { (0.0, s3 / 3.0) } else { (0.0, 0.0) };
     let sp = blending_surface_info(nodes, edge, u, v);
     let (a1, a2, x0, a, b, deta) = (sp.a1, sp.a2, sp.x, sp.a, sp.b, sp.deta);
     let ca = [
@@ -362,7 +665,8 @@ pub(crate) fn element_frame(
     }
     if !planar && !umbilical {
         let mut rk = 0.0f64;
-        for (i, j) in [(2usize, 0usize), (3, 1)] {
+        let pairs: &[(usize, usize)] = if family == 3 { &[(1, 0), (2, 1), (2, 0)] } else { &[(2, 0), (3, 1)] };
+        for &(i, j) in pairs {
             let s = ((nodes[i][0] - nodes[j][0]).powi(2)
                 + (nodes[i][1] - nodes[j][1]).powi(2)
                 + (nodes[i][2] - nodes[j][2]).powi(2))
@@ -409,11 +713,25 @@ pub(crate) fn element_frame(
     }
     let g3 = cross(g1, g2);
 
-    // The Lagrange nodes of the geometry element in the frame.
-    let (gu, gv) = geometry_nodes()?;
+    // The Lagrange nodes of the geometry element in the frame. Those of a
+    // triangle's 310 element map to the p reference triangle
+    // (ShellSolver.F90:2776-2780).
+    let (gu, gv, ng) = if family == 3 {
+        let (tu, tv) = tri_geometry_nodes()?;
+        let mut gu = [0.0f64; 16];
+        let mut gv = [0.0f64; 16];
+        for j in 0..10 {
+            gu[j] = -1.0 + 2.0 * tu[j] + tv[j];
+            gv[j] = s3 * tv[j];
+        }
+        (gu, gv, 10)
+    } else {
+        let (gu, gv) = geometry_nodes()?;
+        (gu, gv, MAX_PATCH_NODES)
+    };
     let mut ln = [[0.0f64; 3]; MAX_PATCH_NODES];
-    for j in 0..MAX_PATCH_NODES {
-        let mut p = if j >= 4 {
+    for j in 0..ng {
+        let mut p = if j >= family {
             blending_surface_info(nodes, edge, gu[j], gv[j]).x
         } else {
             nodes[j]
@@ -426,16 +744,25 @@ pub(crate) fn element_frame(
 
     // The Taylor polynomial from a 4x4 subgrid.
     let mut rk = f64::MAX;
-    for (xi, eta) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-        let gb = geometry_basis(xi, eta)?;
-        let (mut p0, mut p1) = (0.0, 0.0);
-        for j in 0..16 {
-            p0 += ln[j][0] * gb[j];
+    if family == 3 {
+        // Half the shortest edge of the projected triangle.
+        for (i, j) in [(1usize, 0usize), (2, 1), (2, 0)] {
+            let p0 = [ln[i][0] - ln[j][0], ln[i][1] - ln[j][1]];
+            rk = rk.min(norm(&p0));
         }
-        for j in 0..16 {
-            p1 += ln[j][1] * gb[j];
+        rk *= 0.5;
+    } else {
+        for (xi, eta) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+            let gb = geometry_basis(xi, eta)?;
+            let (mut p0, mut p1) = (0.0, 0.0);
+            for j in 0..16 {
+                p0 += ln[j][0] * gb[j];
+            }
+            for j in 0..16 {
+                p1 += ln[j][1] * gb[j];
+            }
+            rk = rk.min(norm(&[p0, p1]));
         }
-        rk = rk.min(norm(&[p0, p1]));
     }
     let hk = rk / 4.0;
     let mut x1 = [0.0f64; 4];
@@ -447,11 +774,11 @@ pub(crate) fn element_frame(
     let mut z = [0.0f64; 16];
     let mut grid = 0;
     for j in 0..4 {
-        let mut vk = -1.0 / 6.0 + j as f64 / 9.0;
+        let mut vk = if family == 3 { s3 / 3.0 } else { -1.0 / 6.0 + j as f64 / 9.0 };
         for i in 0..4 {
             let target = [x1[i], x1[j]];
             // `vk` carries over from the previous point of the row.
-            let mut uk = -1.0 / 6.0 + i as f64 / 9.0;
+            let mut uk = if family == 3 { 0.0 } else { -1.0 / 6.0 + i as f64 / 9.0 };
             let mut converged = false;
             let mut pk = [0.0f64; 3];
             for _ in 0..GEOMETRY_MAX_ITERS {
@@ -478,7 +805,12 @@ pub(crate) fn element_frame(
                     "LinesOfCurvatureFrame: Cannot create a subgrid: elements may not be shape-regular".into(),
                 ));
             }
-            if uk.abs() > 1.0 + 1.0e-3 || vk.abs() > 1.0 + 1.0e-3 {
+            let outside = if family == 3 {
+                uk.abs() > 1.0 + 1.0e-3 || vk > s3 + 1.0e-3 || vk < -1.0e-3
+            } else {
+                uk.abs() > 1.0 + 1.0e-3 || vk.abs() > 1.0 + 1.0e-3
+            };
+            if outside {
                 return Err(ShellError::Fatal(
                     "LinesOfCurvatureFrame: Cannot create a subgrid: a subgrid point outside element".into(),
                 ));
@@ -496,7 +828,7 @@ pub(crate) fn element_frame(
             patch[j] = [ln[j][0], ln[j][1]];
         }
     } else {
-        patch = curvature_patch(&ln, &taylor, umbilical_point)?;
+        patch = curvature_patch(&ln, &taylor, umbilical_point, family)?;
     }
     Ok(Frame {
         e1: g1,
@@ -507,6 +839,7 @@ pub(crate) fn element_frame(
         planar,
         umbilical: umbilical_point,
         patch,
+        family,
     })
 }
 
@@ -617,13 +950,17 @@ fn curvature_patch(
     ln: &[[f64; 3]; MAX_PATCH_NODES],
     taylor: &[f64; 6],
     umbilical: bool,
+    family: usize,
 ) -> Result<[[f64; 2]; MAX_PATCH_NODES], ShellError> {
     let [c1, c2, c4, c5, c6, c7, b5, b7] = patch_constants(taylor, umbilical);
-    let hk = ((ln[2][0] - ln[0][0]).powi(2) + (ln[2][1] - ln[0][1]).powi(2))
-        .sqrt()
-        .max(((ln[1][0] - ln[3][0]).powi(2) + (ln[1][1] - ln[3][1]).powi(2)).sqrt());
+    let edge = |i: usize, j: usize| ((ln[i][0] - ln[j][0]).powi(2) + (ln[i][1] - ln[j][1]).powi(2)).sqrt();
+    let (n, hk) = if family == 3 {
+        (10, edge(1, 0).max(edge(2, 1)).max(edge(2, 0)))
+    } else {
+        (MAX_PATCH_NODES, edge(2, 0).max(edge(1, 3)))
+    };
     let mut patch = [[0.0f64; 2]; MAX_PATCH_NODES];
-    for i in 0..MAX_PATCH_NODES {
+    for i in 0..n {
         let (mut y1, mut y2) = (ln[i][0], ln[i][1]);
         let mut converged = false;
         for _ in 0..GEOMETRY_MAX_ITERS {
@@ -814,6 +1151,57 @@ mod tests {
             assert!((s.deta - 0.25).abs() < 1e-15, "{}", s.deta);
             assert_eq!(s.b, [[0.0, 0.0], [0.0, 0.0]]);
         }
+    }
+
+    const TRIANGLE: [V3; 3] = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+    fn flat_triangle_edges() -> [[f64; 6]; 3] {
+        let d = [0.0, 0.0, 1.0];
+        let pairs = [(0usize, 1usize), (1, 2), (2, 0)];
+        std::array::from_fn(|k| hermite_form(TRIANGLE[pairs[k].0], TRIANGLE[pairs[k].1], d, d))
+    }
+
+    /// `TriangleNodalPBasis`: a partition of unity, one at its vertex.
+    #[test]
+    fn triangle_p_basis_is_nodal() {
+        let s3 = 3.0f64.sqrt();
+        for (q, (u, v)) in [(-1.0, 0.0), (1.0, 0.0), (0.0, s3)].into_iter().enumerate() {
+            let (b, db) = tri_p_basis(u, v);
+            for k in 0..3 {
+                assert!((b[k] - if k == q { 1.0 } else { 0.0 }).abs() < 1e-15);
+            }
+            assert!((db[0][0] + db[1][0] + db[2][0]).abs() < 1e-15);
+            assert!((db[0][1] + db[1][1] + db[2][1]).abs() < 1e-15);
+        }
+    }
+
+    /// With straight edges the blending terms vanish: the triangle's
+    /// surface is its linear map, flat, interior points included.
+    #[test]
+    fn the_blending_surface_of_a_flat_triangle_is_linear() {
+        let edges = flat_triangle_edges();
+        let s3 = 3.0f64.sqrt();
+        for (u, v) in [(0.0, s3 / 3.0), (0.2, 0.4), (-0.3, 0.2)] {
+            let s = blending_surface_info(&TRIANGLE, &edges, u, v);
+            let (b, _) = tri_p_basis(u, v);
+            let x = 2.0 * b[1];
+            let y = b[2];
+            assert!((s.x[0] - x).abs() < 1e-14 && (s.x[1] - y).abs() < 1e-14 && s.x[2] == 0.0);
+            assert!(s.b.iter().flatten().all(|v| v.abs() < 1e-14), "{:?}", s.b);
+        }
+    }
+
+    /// The frame of a flat triangle sits at its centroid, its patch nodes
+    /// are the 310 nodes in the plane.
+    #[test]
+    fn a_flat_triangle_frame_is_planar() {
+        let f = element_frame(&TRIANGLE, &flat_triangle_edges(), [0.0, 0.0, 1.0], true, false).unwrap();
+        assert!(f.planar && f.family == 3);
+        assert_eq!(f.e3, [0.0, 0.0, 1.0]);
+        assert!((f.o[0] - 2.0 / 3.0).abs() < 1e-15 && (f.o[1] - 1.0 / 3.0).abs() < 1e-15);
+        // Node 10 is the centroid, the frame origin.
+        assert!(f.patch[9][0].abs() < 1e-14 && f.patch[9][1].abs() < 1e-14);
+        assert_eq!(f.patch[10], [0.0, 0.0]);
     }
 
     #[test]
