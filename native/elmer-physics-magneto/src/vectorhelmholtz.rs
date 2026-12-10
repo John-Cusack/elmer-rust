@@ -378,8 +378,8 @@ fn complex3_at(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, 
 /// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., degree)`
 /// (Integration.F90:3358): on the p-reference elements the 3-point
 /// triangle (6 points of degree 2), the 9-point quadrilateral, the 4-point
-/// tetrahedron and `GaussPointsWedge2(6, 3)` for the prism. The
-/// second-order tetrahedron is refused.
+/// tetrahedron (11 points of degree 2) and `GaussPointsWedge2(6, 3)` for
+/// the prism.
 fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     match code {
@@ -411,8 +411,9 @@ fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, Solver
             Ok(w)
         }
         404 => elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(fatal),
-        504 if degree == 1 => {
-            let mut p = elmer_fe::quadrature::gauss_points_tetra(4).map_err(fatal)?;
+        504 => {
+            let np = if degree == 2 { 11 } else { 4 };
+            let mut p = elmer_fe::quadrature::gauss_points_tetra(np).map_err(fatal)?;
             for i in 0..p.len() {
                 let (uq, vq, wq, sq) = (p.u[i], p.v[i], p.w[i], p.s[i]);
                 p.u[i] = -1.0 + 2.0 * uq + vq + wq;
