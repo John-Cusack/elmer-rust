@@ -3875,7 +3875,7 @@ pub(crate) fn solve_linear(
             // Elmer (HAVE_UMFPACK), not `banded`.
             let p_dm = crate::linsys::serial_direct_default(p, comm);
             let p = p_dm.as_ref().unwrap_or(p);
-            match linear.select_for(p, matrix, log) {
+            match linear.select_for_ndeg(p, matrix, block.ndeg, log) {
             Err(e) => Err(e),
             Ok(LinearSolverChoice::Direct(mut d)) => d
                 .factor(matrix)
