@@ -107,10 +107,10 @@ pub struct FlowBulkInput<'a> {
     pub pseudo: Option<PseudoCompressible<'a>>,
 }
 
-/// `PseudoCompressible` of `NavierStokesCompose`: continuity gains `rho c (p
-/// - p0)`, `p0` the nodal pressure the iteration started from and `c` the
-/// nodal `Artificial Compressibility` with its scaling
-/// (NavierStokes.F90:440-443, 960-969, 1223-1225).
+/// `PseudoCompressible` of `NavierStokesCompose` (NavierStokes.F90:440-443,
+/// 960-969, 1223-1225): continuity gains `rho c (p - p0)`, with `p0` the
+/// nodal pressure the solve started from and `c` the nodal `Artificial
+/// Compressibility` times its scaling.
 #[derive(Clone, Copy)]
 pub struct PseudoCompressible<'a> {
     pub pressure: &'a [f64],
