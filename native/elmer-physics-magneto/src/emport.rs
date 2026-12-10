@@ -571,6 +571,13 @@ fn mark_ports(ctx: &mut SolverCtx<'_>) -> usize {
     max_port as usize
 }
 
+/// `ParallelReduction` of a complex sum.
+fn reduce(ctx: &SolverCtx<'_>, z: C) -> C {
+    let mut s = [z.re, z.im];
+    ctx.comm.sum_f64(&mut s);
+    C::new(s[0], s[1])
+}
+
 /// `CreateMatrix(..., "Port Label <k>", BcMode = .TRUE.)` without bandwidth
 /// optimization: the port's own numbering of the global slots, in
 /// `InitialPermutation`'s first-visit order over the port's elements, and
@@ -802,7 +809,10 @@ impl Solver for EmPort {
                 ctx.apply_dirichlet_values(&fixed)?;
             }
             if sp.logical("eigen system shift automatic") == Some(true) {
-                let betalim = omega * (maxeps * maxmu).sqrt();
+                // ParallelReduction( ., 2 ) (EMPort.F90:392-393).
+                let mut m = [maxeps, maxmu];
+                ctx.comm.max_f64(&mut m);
+                let betalim = omega * (m[0] * m[1]).sqrt();
                 let shift = -(betalim * betalim);
                 ctx.sim.slots[ix].params.insert("Eigen System Shift", Value::real(shift));
                 info(ctx, &format!("Eigen System Shift set to {}", elmer_solver::fortran_fmt::es(shift, 15, 6)), 7);
@@ -838,6 +848,8 @@ impl Solver for EmPort {
                 info(ctx, &format!("Scaling by (average) port power: {}", es(0.5 * power.re)), 5);
                 let d = C::new((power.re / 2.0).sqrt(), 0.0);
                 let v = &mut ctx.sim.vars.by_id_mut(id).eigen_vectors[mode];
+                // ParallelReduction(Power) (EMPort.F90:456).
+                power = reduce(ctx, power);
                 for x in v.iter_mut() {
                     *x = div(*x, d);
                 }
@@ -893,6 +905,8 @@ impl Solver for EmPort {
                 let z = div(C::new(1.0, 0.0), power.conj());
                 let s = &mut ctx.sim.model.simulation;
                 elmer_solver::results::add_result(s, "res: Port Power 1", 0.5 * power.re);
+                // ParallelReduction(Power) (EMPort.F90:555).
+                power = reduce(ctx, power);
                 elmer_solver::results::add_result(s, "res: Port Power Im 1", 0.5 * power.im);
                 elmer_solver::results::add_result(s, "res: Port Impedance 1", z.re);
                 elmer_solver::results::add_result(s, "res: Port Impedance Im 1", z.im);
