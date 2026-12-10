@@ -15,20 +15,15 @@ pub(crate) fn dot<T: IterScalar>(comm: &dyn Communicator, x: &[T], y: &[T]) -> T
     T::from_parts(buf[0], buf[1])
 }
 
-/// Euclidean norm (`dnrm2` / `dznrm2`). In parallel `SParNorm` /
-/// `SParCNorm`: the local sum of the squared components, then the global
-/// sum.
+/// Euclidean norm (`dnrm2` / `dznrm2`; in parallel `SParNorm` / `SParCNorm`,
+/// the local sum then the global one). The squares of the real and the
+/// imaginary parts are added one after the other, as reference BLAS
+/// `dznrm2.f90` accumulates `amed`, not as `|z|^2` through a rounded modulus;
+/// its scaling only matters where a square over- or underflows.
 pub(crate) fn nrm2<T: IterScalar>(comm: &dyn Communicator, x: &[T]) -> f64 {
     let mut s = 0.0;
-    if comm.size() > 1 {
-        for v in x {
-            s = s + v.re() * v.re() + v.im() * v.im();
-        }
-    } else {
-        for v in x {
-            let a = v.abs();
-            s += a * a;
-        }
+    for v in x {
+        s = s + v.re() * v.re() + v.im() * v.im();
     }
     let mut buf = [s];
     comm.sum_f64(&mut buf);
@@ -84,4 +79,22 @@ pub(crate) fn pcond<T: Scalar>(m: &dyn Preconditioner<T>, r: &[T], z: &mut [T]) 
 /// Elmer's divergence test: over the limit or NaN.
 pub(crate) fn diverged(res: f64, max_tol: f64) -> bool {
     res > max_tol || res.is_nan()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nrm2;
+    use elmer_core::SerialComm;
+    use num_complex::Complex64;
+
+    /// `dznrm2`'s order `((re1^2 + im1^2) + re2^2) + im2^2`, bit for bit.
+    #[test]
+    fn complex_norm_adds_the_parts_in_turn() {
+        let z = [Complex64::new(0.1, 0.7), Complex64::new(1.3, -0.3), Complex64::new(0.9, 1.0 / 3.0)];
+        let mut s = 0.0f64;
+        for p in z.iter().flat_map(|v| [v.re, v.im]) {
+            s += p * p;
+        }
+        assert_eq!(nrm2(&SerialComm, &z).to_bits(), s.sqrt().to_bits());
+    }
 }

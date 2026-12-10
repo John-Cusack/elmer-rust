@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! The auxiliary-space preconditioner of a complex system
-//! (`Linear System Preconditioning = auxiliary space solver`, IterSolve's
-//! `SlavePrecComplex`, VankaCreate.F90:1327-1499): the solvers of the
+//! The auxiliary-space preconditioner (`Linear System Preconditioning =
+//! auxiliary space solver`, IterSolve's `SlavePrec`, VankaCreate.F90:
+//! 1099-1325, and `SlavePrecComplex`, :1327-1499): the solvers of the
 //! master's `Prec Solvers` run as slaves inside each preconditioning step,
 //! on the residual the master exports under `Preconditioning Residual` and
 //! returning the correction under `Preconditioning Update`, followed by
 //! `MGSmooth` (Smoothers.F90:51) on the master's own system.
 //!
-//! [`solve`] is SolveLinearSystem's serial complex iterative solve with
-//! it: the system scaled as `ScaleLinearSystem` does, the complex Krylov
-//! method (GCR, through [`elmer_core::PreconditionerMut`]) on it, and the
-//! back-scaling. Each step ([`SlavePrecComplex`]) writes the residual into
+//! [`solve`] is SolveLinearSystem's serial iterative solve with it: the
+//! system scaled as `ScaleLinearSystem` does, the Krylov method (GCR,
+//! through [`elmer_core::PreconditionerMut`]) on it, and the back-scaling.
+//! Each step ([`SlavePrec`], the same for both) writes the residual into
 //! the `Preconditioning Residual` field (back-scaled,
 //! `ScaleLinearSystemVectors`), runs the `j`th `Prec Solvers` slave
 //! (`DefaultSlaveSolvers(..., SlaveInd = j)`), reads its correction from
@@ -25,10 +25,10 @@
 //! slave index with it): `MultiGridTotal` is zero for a solver without a
 //! multigrid, so `InvLevel = Level`.
 //!
-//! Refused: a real system (`SlavePrec`), parallel runs, preconditioner
-//! reuse, `MG Smoother Normalize Guess`, smoothers other than `csgs` /
-//! `icsgs`, a variable longer than its system, and the DefaultSolve options
-//! of [`refuse_with`].
+//! Refused: parallel runs, preconditioner reuse, `MG Smoother Normalize
+//! Guess`, masked smoothing, smoothers other than `wjacobi` (real) and
+//! `csgs` / `icsgs` (complex), a variable longer than its system, and the
+//! DefaultSolve options of [`refuse_with`].
 
 use elmer_core::{Communicator, CsrMatrix, Logger, MeshView, ParamMap, Params, Value};
 use num_complex::Complex64 as C;
@@ -81,9 +81,6 @@ pub(crate) fn solve(
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
     let complex = p.logical("linear system complex") == Some(true) && p.logical("linear system skip complex") != Some(true);
-    if !complex {
-        return Err(SolverError::Unsupported("SlavePrec, the auxiliary space preconditioner of a real system".into()));
-    }
     if comm.size() > 1 {
         return Err(SolverError::Unsupported("the auxiliary space preconditioner in parallel".into()));
     }
@@ -93,28 +90,17 @@ pub(crate) fn solve(
     if p.logical("linear system block crs") == Some(false) {
         return Err(SolverError::Unsupported("the auxiliary space preconditioner without Linear System Block CRS".into()));
     }
+    if !complex {
+        return solve_real(sim, master, p, a, b, x, nullify, mesh, log, comm);
+    }
     crate::linsys::complex_backward_error(p)?;
     log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
-    // SlavePrecComplex's `ScaleRHS` and SolveLinearSystem's own scaling:
-    // with the first and without the second, ScaleLinearSystemVectors has
-    // no scaling method (fatal in Elmer).
-    let scale_rhs = p.logical("linear system scaling").unwrap_or(true);
-    let scale = p.logical("linear system skip scaling") != Some(true) && scale_rhs;
-    if scale_rhs && !scale {
-        return Err(SolverError::fatal("ScaleLinearSystemVectors", "Unknown method for back-scaling"));
-    }
-    let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();
+    let scale = scaled(p)?;
     let mut ac = crate::linsys::to_complex(a)?;
     let mut bc = crate::linsys::pair_up(b);
     let mut xc = crate::linsys::pair_up(x);
     let scaling = if scale {
-        let method = if p.logical("linear system row equilibration") == Some(true) {
-            elmer_sparse::ScalingMethod::RowEquilibration
-        } else {
-            elmer_sparse::ScalingMethod::from_keyword(p.string("linear system scaling method").unwrap_or("diagonal"))?
-        };
-        let opts = elmer_sparse::ScaleOptions { method, apply: true, rhs_scaling: bnorm != 0.0 };
-        Some(elmer_sparse::scale_system(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]), &opts))
+        Some(elmer_sparse::scale_system(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]), &scale_options(p, b)?))
     } else {
         None
     };
@@ -122,7 +108,8 @@ pub(crate) fn solve(
         xc.iter_mut().for_each(|v| *v = C::new(0.0, 0.0));
     }
     let r = {
-        let mut prec = SlavePrecComplex::new(sim, master, &ac, scaling.as_ref(), scale_rhs, mesh, log, comm)?;
+        let ar = crate::linsys::to_interleaved(&ac);
+        let mut prec = SlavePrec::new(sim, master, Some(&ac), &ar, scaling.as_ref(), mesh, log, comm)?;
         let mut solver = crate::linsys::complex_method(p, log)?;
         let op = crate::matvec::ElmerComplexMatvec(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
@@ -140,43 +127,114 @@ pub(crate) fn solve(
     r
 }
 
+/// The real half of [`solve`]: the section's Krylov method on the scaled
+/// system with `SlavePrec` as its preconditioner.
+#[allow(clippy::too_many_arguments)]
+fn solve_real(
+    sim: &mut Simulation,
+    master: usize,
+    p: &ParamMap,
+    a: &mut CsrMatrix<f64>,
+    b: &[f64],
+    x: &mut [f64],
+    nullify: bool,
+    mesh: &dyn MeshView,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
+    let scale = scaled(p)?;
+    let mut b = b.to_vec();
+    let scaling = if scale {
+        let opts = scale_options(p, &b)?;
+        Some(elmer_sparse::scale_system(a, Some(&mut b[..]), Some(&mut *x), &opts))
+    } else {
+        None
+    };
+    if nullify {
+        x.iter_mut().for_each(|v| *v = 0.0);
+    }
+    let r = (|| {
+        // The registry's method of the section, its preconditioner aside.
+        let mut q = p.clone();
+        q.insert("Linear System Preconditioning", Value::Str("none".into()));
+        let crate::backend::LinearSolverChoice::Iterative { mut solver, .. } = sim.backends.linear.select_for(&q, a, log)? else {
+            return Err(SolverError::fatal("SlavePrec", "the linear solver is not iterative"));
+        };
+        let dofs = sim.slots[master].variable.map_or(1, |v| sim.vars.by_id(v).dofs);
+        let mut prec = SlavePrec::new(sim, master, None, a, scaling.as_ref(), mesh, log, comm)?;
+        let op = crate::matvec::ElmerMatvec::new(a, dofs);
+        match solver.solve_mut(&op, &mut prec, &b, x, comm) {
+            Ok(s) => Ok(matches!(s.status, elmer_core::SolveStatus::Converged)),
+            Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
+        }
+    })();
+    if let Some(rs) = scaling {
+        rs.unscale(a, Some(&mut b[..]), Some(x));
+    }
+    r
+}
+
+/// Whether the system is scaled: SlavePrec's `ScaleRHS` and
+/// SolveLinearSystem's own scaling, which must agree (with the first and
+/// without the second, ScaleLinearSystemVectors has no scaling method,
+/// fatal in Elmer).
+fn scaled(p: &ParamMap) -> Result<bool, SolverError> {
+    let scale_rhs = p.logical("linear system scaling").unwrap_or(true);
+    if scale_rhs && p.logical("linear system skip scaling") == Some(true) {
+        return Err(SolverError::fatal("ScaleLinearSystemVectors", "Unknown method for back-scaling"));
+    }
+    Ok(scale_rhs)
+}
+
+fn scale_options(p: &ParamMap, b: &[f64]) -> Result<elmer_sparse::ScaleOptions, SolverError> {
+    let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();
+    let method = if p.logical("linear system row equilibration") == Some(true) {
+        elmer_sparse::ScalingMethod::RowEquilibration
+    } else {
+        elmer_sparse::ScalingMethod::from_keyword(p.string("linear system scaling method").unwrap_or("diagonal"))?
+    };
+    Ok(elmer_sparse::ScaleOptions { method, apply: true, rhs_scaling: bnorm != 0.0 })
+}
+
 /// `ScaleLinearSystemVectors(Amat, b, n, x, BackScaling)` (MatrixScaling.F90)
-/// on interleaved vectors, the factors those of the complex rows.
+/// on real or interleaved vectors, the factors those of the real or complex
+/// rows: entry `i` takes factor `i / w`, `w` the vector's entries per row.
 fn scale_vectors(scaling: Option<&elmer_sparse::RowScaling>, b: &mut [f64], x: Option<&mut [f64]>, back: bool) -> Result<(), SolverError> {
     use elmer_sparse::ScalingMethod as M;
     let rs = scaling.ok_or_else(|| SolverError::fatal("ScaleLinearSystemVectors", "Unknown method for scaling"))?;
 
     let d = rs.diag();
+    let w = (b.len() / d.len().max(1)).max(1);
     let (rhs, ave) = (rs.rhs_scaling(), rs.ave_scaling());
     match (rs.method(), back) {
         (M::Diagonal, true) => {
             for (i, v) in b.iter_mut().enumerate() {
-                *v = *v / d[i / 2] * rhs;
+                *v = *v / d[i / w] * rhs;
             }
             if let Some(x) = x {
                 for (i, v) in x.iter_mut().enumerate() {
-                    *v = *v * d[i / 2] * rhs;
+                    *v = *v * d[i / w] * rhs;
                 }
             }
         }
         (M::Diagonal, false) => {
             for (i, v) in b.iter_mut().enumerate() {
-                *v = d[i / 2] * *v / rhs;
+                *v = d[i / w] * *v / rhs;
             }
             if let Some(x) = x {
                 for (i, v) in x.iter_mut().enumerate() {
-                    *v /= d[i / 2] * rhs;
+                    *v /= d[i / w] * rhs;
                 }
             }
         }
         (M::RowEquilibration, true) => {
             for (i, v) in b.iter_mut().enumerate() {
-                *v /= d[i / 2];
+                *v /= d[i / w];
             }
         }
         (M::RowEquilibration, false) => {
             for (i, v) in b.iter_mut().enumerate() {
-                *v *= d[i / 2];
+                *v *= d[i / w];
             }
         }
         (M::Constant, true) => {
@@ -204,19 +262,19 @@ fn scale_vectors(scaling: Option<&elmer_sparse::RowScaling>, b: &mut [f64], x: O
     Ok(())
 }
 
-/// `SlavePrecComplex(u, v, ipar)` (VankaCreate.F90:1327-1499): the
-/// preconditioner of the master slot's complex system, run between the
-/// Krylov steps with the whole simulation at hand.
-pub(crate) struct SlavePrecComplex<'a> {
+/// `SlavePrec(u, v, ipar)` (VankaCreate.F90:1099-1325) and
+/// `SlavePrecComplex` (:1327-1499): the preconditioner of the master slot's
+/// system, run between the Krylov steps with the whole simulation at hand.
+pub(crate) struct SlavePrec<'a> {
     sim: &'a mut Simulation,
     master: usize,
     /// `Amat`, the scaled system the Krylov method iterates on, in its
-    /// complex form (for the smoother) and its interleaved real one (for
-    /// `MatrixVectorMultiply`).
-    ac: &'a CsrMatrix<C>,
-    ar: CsrMatrix<f64>,
+    /// complex form (for the smoother of a complex system) and its real one
+    /// (for `MatrixVectorMultiply`), interleaved if complex.
+    ac: Option<&'a CsrMatrix<C>>,
+    ar: &'a CsrMatrix<f64>,
+    /// `ScaleRHS`: present when the system is scaled.
     scaling: Option<&'a elmer_sparse::RowScaling>,
-    scale_rhs: bool,
     additive: bool,
     res: crate::VarId,
     upd: crate::VarId,
@@ -227,14 +285,14 @@ pub(crate) struct SlavePrecComplex<'a> {
     pub(crate) err: Option<SolverError>,
 }
 
-impl<'a> SlavePrecComplex<'a> {
+impl<'a> SlavePrec<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         sim: &'a mut Simulation,
         master: usize,
-        ac: &'a CsrMatrix<C>,
+        ac: Option<&'a CsrMatrix<C>>,
+        ar: &'a CsrMatrix<f64>,
         scaling: Option<&'a elmer_sparse::RowScaling>,
-        scale_rhs: bool,
         mesh: &'a dyn MeshView,
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
@@ -245,42 +303,46 @@ impl<'a> SlavePrecComplex<'a> {
         }
         let additive = p.logical("additive smoother") == Some(true);
         // The keywords MGSmooth reads, checked before the first step.
-        ComplexSmooth::from_params(p, 1)?;
-        let var = sim.slots[master].variable.ok_or_else(|| SolverError::fatal("SlavePrecComplex", "the solver has no variable"))?;
+        Smooth::from_params(p, 1, ac.is_some())?;
+        let var = sim.slots[master].variable.ok_or_else(|| SolverError::fatal("SlavePrec", "the solver has no variable"))?;
         // `SIZE(Solver % Variable % Values)`: the variable's values are out
         // for the solve, so its size is the system's (a variable longer
         // than its system is refused here).
-        let (dofs, n) = (sim.vars.by_id(var).dofs, 2 * ac.nrows);
+        let (dofs, n) = (sim.vars.by_id(var).dofs, ar.nrows);
         let field = |key: &str, what: &str| -> Result<crate::VarId, SolverError> {
             let name = p.string(key).ok_or_else(|| SolverError::fatal("ListGetString", format!("Requested property: [{key}], not found")))?;
             let id = sim.vars.id(name).ok_or_else(|| SolverError::fatal("VariableGet", format!("Could not find variable: {name}")))?;
             let v = sim.vars.by_id(id);
             if v.dofs != dofs {
-                return Err(SolverError::fatal("SlavePrecComplex", format!("{what} should have the same count of DOFs as primary variable!")));
+                return Err(SolverError::fatal("SlavePrec", format!("{what} should have the same count of DOFs as primary variable!")));
             }
             if v.values.len() != n {
-                return Err(SolverError::fatal("SlavePrecComplex", format!("{what} should have same size as primary variable!")));
+                return Err(SolverError::fatal("SlavePrec", format!("{what} should have same size as primary variable!")));
             }
             Ok(id)
         };
         let res = field("preconditioning residual", "Residual")?;
         let upd = field("preconditioning update", "Update")?;
-        let ar = crate::linsys::to_interleaved(ac);
-        Ok(SlavePrecComplex { sim, master, ac, ar, scaling, scale_rhs, additive, res, upd, mesh, log, comm, err: None })
+        Ok(SlavePrec { sim, master, ac, ar, scaling, additive, res, upd, mesh, log, comm, err: None })
     }
 
-    fn scale_vectors(&self, b: &mut [f64], x: Option<&mut [f64]>, back: bool) -> Result<(), SolverError> {
-        scale_vectors(self.scaling, b, x, back)
-    }
-
-    /// One preconditioning step `u = M^-1 v` (VankaCreate.F90:1352-1465).
-    fn step(&mut self, v: &[C], u: &mut [C]) -> Result<(), SolverError> {
-        let n = 2 * v.len();
-        let mut res = vec![0.0; n];
-        for (k, z) in v.iter().enumerate() {
-            res[2 * k] = z.re;
-            res[2 * k + 1] = z.im;
+    /// `TailoredSmooth(dx, res, Level)` without a mask.
+    fn smooth(&self, dx: &mut [f64], res: &[f64], level: usize) -> Result<(), SolverError> {
+        let s = Smooth::from_params(&self.sim.slots[self.master].params, level, self.ac.is_some())?;
+        match self.ac {
+            Some(ac) => s.apply(ac, dx, res, self.log),
+            None => {
+                s.apply_real(self.ar, dx, res, self.log);
+                Ok(())
+            }
         }
+    }
+
+    /// One preconditioning step `u = M^-1 v` (VankaCreate.F90:1148-1266,
+    /// 1352-1465), on interleaved vectors if complex.
+    fn step(&mut self, v: &[f64], u: &mut [f64]) -> Result<(), SolverError> {
+        let n = v.len();
+        let mut res = v.to_vec();
         let mut dx = vec![0.0; n];
         let mut z: Option<Vec<f64>> = None;
         let mut r = vec![0.0; n];
@@ -288,19 +350,16 @@ impl<'a> SlavePrecComplex<'a> {
         for slave_ind in 1..=10 {
             if slave_ind > 1 {
                 // The residual left by the corrections so far: v - Amat z.
-                let zz = z.as_deref().ok_or_else(|| SolverError::fatal("SlavePrecComplex", "no cumulative correction"))?;
+                let zz = z.as_deref().ok_or_else(|| SolverError::fatal("SlavePrec", "no cumulative correction"))?;
                 r.iter_mut().for_each(|x| *x = 0.0);
-                elmer_sparse::spmv(&self.ar, zz, &mut r);
-                for (k, c) in v.iter().enumerate() {
-                    res[2 * k] = c.re;
-                    res[2 * k + 1] = c.im;
-                }
+                elmer_sparse::spmv(self.ar, zz, &mut r);
+                res.copy_from_slice(v);
                 for (a, b) in res.iter_mut().zip(&r) {
                     *a -= b;
                 }
             }
-            if self.scale_rhs {
-                self.scale_vectors(&mut res, None, true)?;
+            if self.scaling.is_some() {
+                scale_vectors(self.scaling, &mut res, None, true)?;
             }
             dx.iter_mut().for_each(|x| *x = 0.0);
             // The slaves read the residual and write the update by name.
@@ -309,11 +368,11 @@ impl<'a> SlavePrecComplex<'a> {
             let cnt = self.sim.run_slave_solvers_at(self.master, key, Some(slave_ind), self.mesh, self.log, self.comm)?;
             res.copy_from_slice(&self.sim.vars.by_id(self.res).values);
             dx.copy_from_slice(&self.sim.vars.by_id(self.upd).values);
-            if self.scale_rhs {
-                self.scale_vectors(&mut res, Some(&mut dx), false)?;
+            if self.scaling.is_some() {
+                scale_vectors(self.scaling, &mut res, Some(&mut dx), false)?;
             }
             if self.additive {
-                ComplexSmooth::from_params(&self.sim.slots[self.master].params, slave_ind)?.apply(self.ac, &mut dx, &res, self.log)?;
+                self.smooth(&mut dx, &res, slave_ind)?;
             }
             if cnt == 1 {
                 break;
@@ -330,40 +389,50 @@ impl<'a> SlavePrecComplex<'a> {
                 if let Some(zz) = z.as_deref() {
                     dx.copy_from_slice(zz);
                 }
-                for (k, c) in v.iter().enumerate() {
-                    res[2 * k] = c.re;
-                    res[2 * k + 1] = c.im;
-                }
+                res.copy_from_slice(v);
                 break;
             }
         }
         if !self.additive {
-            ComplexSmooth::from_params(&self.sim.slots[self.master].params, 1)?.apply(self.ac, &mut dx, &res, self.log)?;
+            self.smooth(&mut dx, &res, 1)?;
         }
         // The variables keep what Elmer's do at the end of the step.
         self.sim.vars.by_id_mut(self.res).values.copy_from_slice(&res);
         self.sim.vars.by_id_mut(self.upd).values.copy_from_slice(&dx);
-        for (k, c) in u.iter_mut().enumerate() {
-            *c = C::new(dx[2 * k], dx[2 * k + 1]);
+        u.copy_from_slice(&dx);
+        Ok(())
+    }
+
+    /// Keeps a failed step's error for [`solve`].
+    fn keep(&mut self, e: SolverError, method: &'static str) -> elmer_core::LinalgError {
+        let detail = e.to_string();
+        self.err = Some(e);
+        elmer_core::LinalgError::Breakdown { method, detail }
+    }
+}
+
+impl elmer_core::PreconditionerMut<C> for SlavePrec<'_> {
+    fn apply_mut(&mut self, r: &[C], z: &mut [C]) -> Result<(), elmer_core::LinalgError> {
+        let v: Vec<f64> = r.iter().flat_map(|c| [c.re, c.im]).collect();
+        let mut u = vec![0.0; v.len()];
+        self.step(&v, &mut u).map_err(|e| self.keep(e, "SlavePrecComplex"))?;
+        for (c, p) in z.iter_mut().zip(u.as_chunks::<2>().0) {
+            *c = C::new(p[0], p[1]);
         }
         Ok(())
     }
 }
 
-impl elmer_core::PreconditionerMut<C> for SlavePrecComplex<'_> {
-    fn apply_mut(&mut self, r: &[C], z: &mut [C]) -> Result<(), elmer_core::LinalgError> {
-        self.step(r, z).map_err(|e| {
-            let detail = e.to_string();
-            self.err = Some(e);
-            elmer_core::LinalgError::Breakdown { method: "SlavePrecComplex", detail }
-        })
+impl elmer_core::PreconditionerMut<f64> for SlavePrec<'_> {
+    fn apply_mut(&mut self, r: &[f64], z: &mut [f64]) -> Result<(), elmer_core::LinalgError> {
+        self.step(r, z).map_err(|e| self.keep(e, "SlavePrec"))
     }
 }
 
 /// `MGSmooth`'s keywords for a post-smoothing step (`PreSmooth` and
 /// `LowestSmooth` absent) at `InvLevel = level`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ComplexSmooth {
+pub(crate) struct Smooth {
     /// `MG Smoother`, else `Linear System Iterative Method`.
     smoother: String,
     /// `MG Post Smoothing Iterations(MIN(InvLevel, SIZE))`, 1 by default.
@@ -372,9 +441,9 @@ pub(crate) struct ComplexSmooth {
     omega: f64,
 }
 
-impl ComplexSmooth {
-    /// Smoothers.F90:142-224 for a serial run of a complex system.
-    pub(crate) fn from_params(p: &ParamMap, level: usize) -> Result<Self, SolverError> {
+impl Smooth {
+    /// Smoothers.F90:142-224 for a serial run of a real or `complex` system.
+    pub(crate) fn from_params(p: &ParamMap, level: usize, complex: bool) -> Result<Self, SolverError> {
         let inv_level = level.max(1);
         let rounds = match p.get("mg post smoothing iterations") {
             Some(Value::Integer(v)) if !v.is_empty() => v[inv_level.min(v.len()) - 1],
@@ -382,20 +451,21 @@ impl ComplexSmooth {
         };
         // Smoothers.F90:177-195: the 'MG Smoother', else the iterative
         // method; with neither MGSmooth picks 'sgs' or 'bsgs', real
-        // smoothers of the interleaved system, not ported here.
+        // smoothers, not ported here.
         let smoother = p
             .string("mg smoother")
             .or_else(|| p.string("linear system iterative method"))
             .map(elmer_core::normalize_key)
-            .ok_or_else(|| SolverError::Unsupported("MGSmooth's default real smoother of a complex system".into()))?;
+            .ok_or_else(|| SolverError::Unsupported("MGSmooth's default smoother (sgs or bsgs)".into()))?;
         let omega = match p.get("mg smoother relaxation factor") {
             None => 1.0,
             Some(Value::Real { data, rows, cols: 1 }) if *rows > 0 => data[inv_level.min(*rows) - 1],
             Some(_) => return Err(SolverError::Unsupported("an MG Smoother Relaxation Factor that is not a column".into())),
         };
-        if rounds > 0 && !["csgs", "icsgs"].contains(&smoother.as_str()) {
-            // Smoothers.F90:438: an unknown name is fatal; the known real
-            // smoothers and 'cjacobi' are not ported on this path.
+        let ported: &[&str] = if complex { &["csgs", "icsgs"] } else { &["wjacobi"] };
+        if rounds > 0 && !ported.contains(&smoother.as_str()) {
+            // Smoothers.F90:438: an unknown name is fatal; the other known
+            // smoothers are not ported on this path.
             return Err(SolverError::Unsupported(format!("MG Smoother = {smoother} in the auxiliary space preconditioner")));
         }
         for k in ["mg smoother reduction tol", "mg smoother normalize guess"] {
@@ -403,7 +473,36 @@ impl ComplexSmooth {
                 return Err(SolverError::Unsupported(format!("'{k}' in the auxiliary space preconditioner")));
             }
         }
-        Ok(ComplexSmooth { smoother, rounds, omega })
+        // TailoredSmooth's mask (`Amat % SkipMask`).
+        if p.logical("linear system skip mask") == Some(true) {
+            return Err(SolverError::Unsupported("'Linear System Skip Mask' in the auxiliary space preconditioner".into()));
+        }
+        Ok(Smooth { smoother, rounds, omega })
+    }
+
+    /// `MGSmooth` with 'wjacobi', `SmoothedJacobi` (Smoothers.F90:597) with
+    /// `InvDiag` (:113-117): `rounds` sweeps `x = x + w (b - A x) InvDiag`.
+    pub(crate) fn apply_real(&self, a: &CsrMatrix<f64>, x: &mut [f64], b: &[f64], log: &dyn elmer_core::Logger) {
+        if self.rounds <= 0 {
+            log.info("MGSmooth", "Zero smoothing rounds given, doing nothing.", 4);
+            return;
+        }
+        log.info("MGSmooth", &format!("Applying post-smoother: {}", self.smoother), 10);
+        let inv_diag: Vec<f64> = (0..a.nrows)
+            .map(|i| {
+                let d = (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i).map_or(0.0, |k| a.values[k]);
+                if d != 0.0 { 1.0 / d } else { 0.0 }
+            })
+            .collect();
+        let mut r = vec![0.0; x.len()];
+        for _ in 0..self.rounds {
+            elmer_sparse::spmv(a, x, &mut r);
+            for j in 0..x.len() {
+                r[j] = b[j] - r[j];
+                x[j] += self.omega * r[j] * inv_diag[j];
+            }
+        }
+        log.info("MGSmooth", "Smoothing finished", 12);
     }
 
     /// `MGSmooth(Solver, A, Mesh, x, b, r, Level, DOFs)` of a serial run:
@@ -470,13 +569,13 @@ mod tests {
             ("MG Post Smoothing Iterations", Value::Integer(vec![3, 5])),
             ("MG Smoother Relaxation Factor", Value::Real { data: vec![1.0, 0.5], rows: 2, cols: 1 }),
         ]);
-        let s = ComplexSmooth::from_params(&p, 1).unwrap();
+        let s = Smooth::from_params(&p, 1, true).unwrap();
         assert_eq!((s.rounds, s.omega), (3, 1.0));
-        let s = ComplexSmooth::from_params(&p, 7).unwrap();
+        let s = Smooth::from_params(&p, 7, true).unwrap();
         assert_eq!((s.rounds, s.omega), (5, 0.5));
         let q = params(&[("MG Smoother", Value::Str("cjacobi".into()))]);
-        assert!(ComplexSmooth::from_params(&q, 1).is_err());
-        assert!(ComplexSmooth::from_params(&ParamMap::default(), 1).is_err());
+        assert!(Smooth::from_params(&q, 1, true).is_err());
+        assert!(Smooth::from_params(&ParamMap::default(), 1, true).is_err());
     }
 
     #[test]
@@ -501,12 +600,47 @@ mod tests {
         for i in [0, 1, 1, 0] {
             sweep(&mut x, i);
         }
-        let s = ComplexSmooth { smoother: "csgs".into(), rounds: 1, omega: 1.0 };
+        let s = Smooth { smoother: "csgs".into(), rounds: 1, omega: 1.0 };
         let mut xr = vec![0.0; 4];
         let br: Vec<f64> = b.iter().flat_map(|c| [c.re, c.im]).collect();
         s.apply(&ac, &mut xr, &br, &elmer_core::NullLogger).unwrap();
         for k in 0..2 {
             assert!((xr[2 * k] - x[k].re).abs() < 1e-15 && (xr[2 * k + 1] - x[k].im).abs() < 1e-15);
         }
+    }
+
+    /// Two damped Jacobi sweeps on a 2x2 system, by hand; a zero diagonal
+    /// row is left alone, and a real system's vectors scale row by row.
+    #[test]
+    fn real_smoothing_is_damped_jacobi() {
+        let p = params(&[
+            ("MG Smoother", Value::Str("wjacobi".into())),
+            ("MG Post Smoothing Iterations", Value::Integer(vec![2])),
+            ("MG Smoother Relaxation Factor", Value::Real { data: vec![0.5], rows: 1, cols: 1 }),
+        ]);
+        assert!(Smooth::from_params(&p, 1, true).is_err());
+        let s = Smooth::from_params(&p, 1, false).unwrap();
+        let mut a = CsrMatrix {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 4],
+            col_idx: vec![0, 1, 0, 1],
+            values: vec![2.0, 1.0, 1.0, 4.0],
+            diag: Some(vec![0, 3]),
+        };
+        let mut x = vec![0.0, 0.0];
+        s.apply_real(&a, &mut x, &[2.0, 8.0], &elmer_core::NullLogger);
+        // Sweep 1: (0.5, 1); sweep 2: r = (0, 3.5).
+        assert_eq!(x, vec![0.5, 1.0 + 0.5 * 3.5 * 0.25]);
+        a.values[3] = 0.0;
+        let mut x = vec![0.0, 3.0];
+        s.apply_real(&a, &mut x, &[2.0, 8.0], &elmer_core::NullLogger);
+        assert_eq!(x[1], 3.0);
+        a.values = vec![4.0, 0.0, 0.0, 16.0];
+        let opts = elmer_sparse::ScaleOptions { method: elmer_sparse::ScalingMethod::Diagonal, apply: true, rhs_scaling: false };
+        let rs = elmer_sparse::scale_system(&mut a, None, None, &opts);
+        let mut b = vec![1.0, 1.0];
+        scale_vectors(Some(&rs), &mut b, None, true).unwrap();
+        assert_eq!(b, vec![1.0 / rs.diag()[0], 1.0 / rs.diag()[1]]);
     }
 }

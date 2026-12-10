@@ -56,15 +56,30 @@ fn check_solver_mesh(i: usize, s: &ParamMap) -> Result<(), SolverError> {
 }
 
 /// DefaultSolve's BlockSolveExt (`Linear System Block Mode`): ported for
-/// the blocks of `Block Solvers`, the other solvers' matrices
-/// (`elmer_solver`'s block mode, which refuses what it does not reach at
-/// run time). Without `Block Solvers` the solver's own matrix would be
-/// split: not implemented.
+/// the blocks of `Block Solvers`, the other solvers' matrices, and for the
+/// split of the solver's own matrix by component, by node and edge dofs
+/// (`Block A-V System`), by horizontal and
+/// vertical edges, by edge order, and as the (1,1) block with the
+/// constraint rows (`elmer_solver`'s block mode, which refuses what it does
+/// not reach at run time). The other splittings of the own matrix are not
+/// implemented.
 fn check_block_mode(i: usize, s: &ParamMap) -> Result<(), SolverError> {
-    if s.logical("linear system block mode") == Some(true) && s.get("block solvers").is_none() {
-        return Err(SolverError::Unsupported(format!(
-            "Solver {i}: Linear System Block Mode: a block split of the solver's own matrix (BlockSolveExt without Block Solvers) is not implemented"
-        )));
+    if s.logical("linear system block mode") != Some(true) || s.get("block solvers").is_some() {
+        return Ok(());
+    }
+    for (k, what) in [
+        ("block hdiv system", "Block Hdiv System"),
+        ("block re-im system", "Block Re-Im System"),
+        ("block nodal system", "Block Nodal System"),
+        ("block cartesian system", "Block Cartesian System"),
+        ("block domain system", "Block Domain System"),
+        ("block complex system", "Block Complex System"),
+    ] {
+        if s.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!(
+                "Solver {i}: Linear System Block Mode: the {what} split of the solver's own matrix is not implemented"
+            )));
+        }
     }
     Ok(())
 }
@@ -232,9 +247,14 @@ mod tests {
     }
 
     #[test]
-    fn block_mode_without_block_solvers_is_refused() {
+    fn block_mode_own_split_refusals() {
+        // The own matrix's split is elmer-solver's; only the unported
+        // splittings are refused here.
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(true))])], ..Model::default() };
-        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("BlockSolveExt")));
+        assert!(check(&model).is_ok());
+        let hdiv = [("linear system block mode", Value::Logical(true)), ("block hdiv system", Value::Logical(true))];
+        let model = Model { solvers: vec![heat(&hdiv)], ..Model::default() };
+        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("Block Hdiv System")));
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(false))])], ..Model::default() };
         assert!(check(&model).is_ok());
         let with_slaves = [("linear system block mode", Value::Logical(true)), ("block solvers", Value::Integer(vec![1, 2]))];

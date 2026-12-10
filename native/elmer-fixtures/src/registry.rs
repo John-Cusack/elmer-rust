@@ -501,6 +501,8 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
     ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory_plain)),
+    ("H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory)),
+    ("SD_H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory_sd)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
     ("StokesProj", "Pressure", "PressureSolver", Hook::Solver(stokes_proj::pressure_factory)),
     ("StokesProj", "Velocity", "VelocitySolver", Hook::Solver(stokes_proj::velocity_factory)),

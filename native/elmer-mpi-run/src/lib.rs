@@ -32,6 +32,7 @@ pub mod eigen;
 pub mod faces;
 pub mod levels;
 pub mod mesh;
+mod pmg;
 pub mod run;
 pub mod transport;
 
