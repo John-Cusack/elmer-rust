@@ -19,6 +19,7 @@ use elmer_core::{CsrMatrix, DirectSolver, ElemId, ElementType, LinearOperator, L
 use elmer_sparse::Ilu;
 
 use crate::error::SolverError;
+use crate::matvec::ElmerMatvec;
 use crate::sim::Simulation;
 
 const CALLER: &str = "GMGSolve";
@@ -68,6 +69,8 @@ pub(crate) struct Hierarchy {
     pub kind: Kind,
     /// Components per node, for the `bsgs` smoother.
     pub dofs: usize,
+    /// `A % ndeg` of the finest matrix (the dofs of its variable).
+    pub ndeg: usize,
 }
 
 /// `B = I^T A I`: the coarse operator of `ProjectMatrix` as a Galerkin
@@ -113,7 +116,7 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
-fn residual(a: &CsrMatrix<f64>, x: &[f64], b: &[f64], r: &mut [f64]) {
+fn residual(a: &ElmerMatvec<'_>, x: &[f64], b: &[f64], r: &mut [f64]) {
     a.apply(x, r);
     for (ri, bi) in r.iter_mut().zip(b) {
         *ri = bi - *ri;
@@ -148,7 +151,16 @@ impl Hierarchy {
             };
             out.push(Level { a, interp, ilu });
         }
-        Ok(Self { levels: out, kind: Kind::Geometric, dofs: 1 })
+        Ok(Self { levels: out, kind: Kind::Geometric, dofs: 1, ndeg: 1 })
+    }
+
+    /// The `MGmv` of the level's matrix: `CRS_MatrixVectorMultiply`
+    /// (Multigrid.F90:853, 1456, 1928; Smoothers.F90:533). The finest
+    /// matrix is the solver's, with the `ndeg` of its variable; the coarse
+    /// ones come from AllocateMatrix (Multigrid.F90:1163, 4866), `ndeg` -1.
+    pub(crate) fn matvec(&self, level: usize) -> ElmerMatvec<'_> {
+        let ndeg = if level == self.total() { self.ndeg } else { 0 };
+        ElmerMatvec::new(&self.levels[level - 1].a, ndeg)
     }
 
     fn total(&self) -> usize {
@@ -189,7 +201,7 @@ impl Hierarchy {
                 (opts.level_max_iter, opts.level_tolerance)
             };
             let mut r = vec![0.0; n];
-            residual(&lv.a, x, b, &mut r);
+            residual(&self.matvec(level), x, b, &mut r);
             for iter in 1..=max_iter {
                 let rnorm = self.sweep(level, x, b, &mut r, opts, coarse, log)?;
                 let done = if geometric {
@@ -280,6 +292,7 @@ impl Hierarchy {
     pub(crate) fn smooth(&self, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], opts: &MgOptions, pre: bool) -> Result<f64, SolverError> {
         let lv = &self.levels[level - 1];
         let a = &lv.a;
+        let av = self.matvec(level);
         let n = a.nrows;
         let inv_level = (1 + self.total()).saturating_sub(level).max(1);
         let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
@@ -298,7 +311,7 @@ impl Hierarchy {
             _ if rounds == 0 => {}
             "jacobi" => {
                 for _ in 0..rounds {
-                    a.apply(x, r);
+                    av.apply(x, r);
                     for j in 0..n {
                         r[j] = b[j] - r[j];
                         x[j] += r[j] * inv_diag[j];
@@ -335,7 +348,7 @@ impl Hierarchy {
             }
             "bicgstab" => {
                 let m = lv.ilu.as_ref().ok_or_else(|| SolverError::fatal("MGSmooth", "no ILU factors for the BiCGStab smoother"))?;
-                residual(a, x, b, r);
+                residual(&av, x, b, r);
                 let ri = r.to_vec();
                 let (mut pr, mut v, mut t) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
                 let (mut t1, mut t2, mut s) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
@@ -347,13 +360,13 @@ impl Hierarchy {
                         pr[j] = r[j] + beta * (pr[j] - omega * v[j]);
                     }
                     m.apply(&pr, &mut t1);
-                    a.apply(&t1, &mut v);
+                    av.apply(&t1, &mut v);
                     alpha = rho / dot(&ri, &v);
                     for j in 0..n {
                         s[j] = r[j] - alpha * v[j];
                     }
                     m.apply(&s, &mut t2);
-                    a.apply(&t2, &mut t);
+                    av.apply(&t2, &mut t);
                     omega = dot(&t, &s) / dot(&t, &t);
                     oldrho = rho;
                     for j in 0..n {
@@ -364,7 +377,7 @@ impl Hierarchy {
             }
             other => return Err(SolverError::Unsupported(format!("MG Smoother = {other}"))),
         }
-        residual(a, x, b, r);
+        residual(&av, x, b, r);
         Ok(norm(r))
     }
 }
@@ -731,6 +744,30 @@ mod tests {
                 assert!((xi - t * (1.0 - t) / 2.0).abs() < 1e-8, "{smoother} node {i}: {xi}");
             }
         }
+    }
+
+    /// The finest matrix is summed with its variable's `ndeg` (here 2: one
+    /// partial sum per block column), a coarse one by the default loop.
+    #[test]
+    fn the_finest_level_is_summed_by_dof_blocks() {
+        let row = CsrMatrix {
+            nrows: 1,
+            ncols: 4,
+            row_ptr: vec![0, 4],
+            col_idx: vec![0, 1, 2, 3],
+            values: vec![1.0e16, -1.0e16, 1.0, 1.0],
+            diag: None,
+        };
+        let mut h = Hierarchy::new(vec![(row.clone(), None), (row, None)], None).unwrap();
+        h.ndeg = 2;
+        let apply = |level: usize| {
+            let mut y = [0.0];
+            h.matvec(level).apply(&[1.0; 4], &mut y);
+            y[0]
+        };
+        // (1e16 + 1) + (-1e16 + 1), and ((1e16 - 1e16) + 1) + 1.
+        assert_eq!(apply(2), 0.0);
+        assert_eq!(apply(1), 2.0);
     }
 
     #[test]
