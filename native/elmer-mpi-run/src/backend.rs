@@ -308,6 +308,9 @@ impl DistIterative {
     }
 }
 
+/// The diagonal scaling a solve applied and its rhs scaling.
+type Scaling = (Vec<f64>, f64);
+
 /// One distributed solve of the matrix it was built from: HUTI through
 /// `elmer_dist::dist_solve_kept`, or an IterativeMethods.F90 method.
 struct DistIterative {
@@ -320,7 +323,7 @@ struct DistIterative {
     collection: bool,
     /// The diagonal and rhs scaling the HUTI solve applied, for
     /// [`after_solve`](IterativeSolver::after_solve).
-    diag: Option<(Vec<f64>, f64)>,
+    diag: Option<Scaling>,
 }
 
 fn to_linalg(e: DistError) -> LinalgError {
@@ -396,7 +399,7 @@ pub(crate) fn itermethod_solve(
     cfg: &IterMethodsConfig,
     kept: &mut elmer_dist::KeptPrecond,
     reuse: bool,
-) -> Result<(SolveStats, Option<(Vec<f64>, f64)>), LinalgError> {
+) -> Result<(SolveStats, Option<Scaling>), LinalgError> {
     let n = layout.n_local();
     if b.len() != n || x.len() != n || a.nrows != n {
         return Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)));
