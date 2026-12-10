@@ -231,8 +231,8 @@ impl Shaft {
         s.try_plane(b.v[0], b.v[1], b.v[2]);
         for (p, q) in [(a, b), (b, a)] {
             for i in 0..p.nv {
-                for k in 0..q.nv {
-                    s.try_plane(p.v[i], p.v[(i + 1) % p.nv], q.v[k]);
+                for &c in q.corners() {
+                    s.try_plane(p.v[i], p.v[(i + 1) % p.nv], c);
                 }
             }
         }
