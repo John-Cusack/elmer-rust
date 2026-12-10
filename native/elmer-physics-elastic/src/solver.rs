@@ -204,6 +204,23 @@ fn post_flags(ctx: &SolverCtx<'_>) -> PostFlags {
     }
 }
 
+/// `STRESS_OUTPUT_FIELDS` (Stress.F90:64): every field an elasticity solver
+/// may recover from the displacement.
+const STRESS_OUTPUT_FIELDS: [&str; 7] =
+    ["stress", "vonmises", "principal stress", "strain", "principal strain", "principal angle", "tresca"];
+
+/// `ElasticityStoreEigenmode(Solver, Mesh, Mode, .FALSE.)` (Stress.F90:1696-1745)
+/// for the real modes of an eigen analysis: each declared output field keeps
+/// its values as its eigenvector `mode`.
+fn store_eigenmode(ctx: &mut SolverCtx<'_>, primary: &str, mode: usize, nomodes: usize) {
+    let eigen_values = ctx.sim.vars.get(primary).map(|v| v.eigen_values.clone()).unwrap_or_default();
+    for name in STRESS_OUTPUT_FIELDS {
+        if let Some(var) = ctx.sim.vars.get_mut(name) {
+            var.store_real_eigenmode(mode, nomodes, &eigen_values);
+        }
+    }
+}
+
 /// The postprocessing fields `ElasticSolver_Init` exports
 /// (`Stress.F90:1656` `StressFieldDefinition`): name, dofs and component names.
 fn field_specs(cdim: usize, f: PostFlags) -> Vec<VarSpec> {
@@ -601,6 +618,48 @@ impl StressSolver {
         Ok(())
     }
 
+    /// The postprocessing of an eigen analysis (ElasticSolve.F90:2731-2762,
+    /// which StressSolve delegates to; StressSolve.F90:1032-1048): mode by
+    /// mode, the displacement takes the real part of the mode
+    /// (`Displacement = REAL(EigenVectors(i,:))`), `ComputeStressAndStrain`
+    /// runs on it, and `ElasticityStoreEigenmode` keeps the fields with the
+    /// mode. The displacement and the nodal fields are left holding the last
+    /// mode, as in the Fortran.
+    fn postprocess_eigenmodes(
+        &self,
+        ctx: &mut SolverCtx<'_>,
+        flags: PostFlags,
+        cdim: usize,
+        axi: bool,
+        temp_ref: &Option<FieldRef<'_>>,
+    ) -> Result<(), SolverError> {
+        let name = ctx.variable_name().unwrap_or_default().to_string();
+        let modes = {
+            let v = ctx
+                .sim
+                .vars
+                .get(&name)
+                .ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+            v.eigen_vectors.iter().map(|m| m.iter().map(|z| z.re).collect::<Vec<f64>>()).collect::<Vec<_>>()
+        };
+        let nomodes = modes.len();
+        for (i, mode) in modes.iter().enumerate() {
+            ctx.info(CALLER, &format!("Computing stresses for eigenmode: {}", i + 1), 5);
+            {
+                let f = ctx
+                    .primary_mut()
+                    .ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+                if f.values.len() != mode.len() {
+                    return Err(SolverError::fatal(CALLER, "eigenmode and displacement differ in size"));
+                }
+                f.values.copy_from_slice(mode);
+            }
+            self.postprocess(ctx, flags, cdim, axi, temp_ref)?;
+            store_eigenmode(ctx, &name, i, nomodes);
+        }
+        Ok(())
+    }
+
     /// `ComputeStressAndStrain`: L2 projection of the elastic strain and stress
     /// onto the displacement's nodes, then von Mises and the principal values.
     fn postprocess(
@@ -854,8 +913,11 @@ impl Solver for StressSolver {
         let quasi = flag(Some(ctx.params()), "quasi stationary");
         let cdim = ctx.mesh.dim();
         let coord_name = elmer_core::normalize_key(ctx.simulation_params().string("coordinate system").unwrap_or("cartesian"));
+        // `CSymmetry = AxisSymmetric .OR. CylindricSymmetric` (StressSolve.F90:314,
+        // ElasticSolve.F90:616-617): cylindric symmetric is the axisymmetric
+        // solve, there being no swirl dof.
         let axi = match coord_name.as_str() {
-            "axi symmetric" => true,
+            "axi symmetric" | "cylindric symmetric" => true,
             s if s.starts_with("cartesian") => false,
             other => return Err(unsupported(&format!("coordinate system '{other}'"))),
         };
@@ -888,8 +950,8 @@ impl Solver for StressSolver {
             && ctx.params().logical("harmonic analysis") == Some(true)
             && ctx.params().logical("eigen analysis") != Some(true);
         let eigen = ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) || harmonic;
-        if eigen && (flags.any() || transient) {
-            return Err(unsupported("eigen or harmonic analysis with stress postprocessing or in a transient run"));
+        if eigen && (transient || harmonic && flags.any()) {
+            return Err(unsupported("harmonic analysis with stress postprocessing, or an eigen or harmonic analysis in a transient run"));
         }
         if harmonic {
             // StressSolve.F90:1339: `LOAD_im` from `Stress Bodyforce i im` and
@@ -1382,7 +1444,11 @@ impl Solver for StressSolver {
         }
 
         if flags.any() {
-            self.postprocess(ctx, flags, cdim, axi, &temp_ref)?;
+            if ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) {
+                self.postprocess_eigenmodes(ctx, flags, cdim, axi, &temp_ref)?;
+            } else {
+                self.postprocess(ctx, flags, cdim, axi, &temp_ref)?;
+            }
         }
         // StressSolve.F90:1094: RefineMesh with the small-strain estimators.
         let p = ctx.params();

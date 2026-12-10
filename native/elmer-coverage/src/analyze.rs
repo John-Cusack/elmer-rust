@@ -19,7 +19,7 @@
 //! | `fatal` | the solver stopped on a fatal error (a bug or an unlisted gap) |
 //! | `crash` | the process panicked or timed out, with the panic site |
 
-use elmer_core::{normalize_key, DependentKind, ParamMap, Value};
+use elmer_core::{normalize_key, DependentKind, ParamMap, Params, Value};
 use elmer_solver::solver::procedure_of;
 use elmer_solver::Model;
 
@@ -68,8 +68,10 @@ fn is_true(v: &Value) -> bool {
     matches!(v, Value::Logical(true))
 }
 
-/// Features named by one section's keywords.
-fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
+/// Features named by one section's keywords. `contact`: a solver applies
+/// contact BCs (`Apply Contact BCs`), whose keywords elmer-mortar's
+/// DetermineContact serves, refusing its unported variants at run time.
+fn section_features(kind: &str, p: &ParamMap, contact: bool, out: &mut Vec<String>) {
     let mut feature = |name: &str| out.push(format!("feature: {name}"));
     for (key, v) in &p.0 {
         let key = normalize_key(key);
@@ -91,7 +93,7 @@ fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
         // refuses its unported variants at run time.
         let mortar = key.starts_with("mortar bc");
         if kind == "boundary condition"
-            && ((key.contains("mortar") && !mortar) || (key.contains("periodic") && !periodic) || key.contains("contact"))
+            && ((key.contains("mortar") && !mortar) || (key.contains("periodic") && !periodic) || (key.contains("contact") && !contact))
         {
             feature("mortar / periodic / contact BC");
         }
@@ -168,9 +170,10 @@ pub fn blockers(model: &Model, registry: &elmer_solver::SolverRegistry, local_mo
         ("initial condition", model.initial_conditions.iter().collect()),
         ("boundary condition", model.boundary_conditions.iter().collect()),
     ];
+    let contact = model.solvers.iter().any(|p| p.logical("apply contact bcs") == Some(true));
     for (kind, maps) in sections {
         for p in maps {
-            section_features(kind, p, &mut out);
+            section_features(kind, p, contact, &mut out);
             for (key, v) in &p.0 {
                 if kind == "solver" && key == "procedure" {
                     continue; // judged above
@@ -375,6 +378,12 @@ mod tests {
             b,
             vec!["feature: mortar / periodic / contact BC"]
         );
+        // With `Apply Contact BCs` the contact keywords are served.
+        let mut model = model;
+        model.solvers[0].insert("Apply Contact BCs", Value::Logical(true));
+        model.boundary_conditions = vec![pm(&[("contact type", st("slide")), ("contact depth offset initial", Value::real(1e-3))])];
+        let b = blockers(&model, &elmer_run::solver_registry(), &[], "");
+        assert!(b.iter().all(|x| !x.contains("contact")), "{b:?}");
     }
 
     #[test]

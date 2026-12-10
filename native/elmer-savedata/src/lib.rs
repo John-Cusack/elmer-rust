@@ -71,6 +71,7 @@
 #![forbid(unsafe_code)]
 
 mod dependence;
+mod filter_time_series;
 mod integrals;
 mod line;
 mod materials;
@@ -140,6 +141,11 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(SAVE_LINE.0, SAVE_LINE.1, line_factory);
     registry.register(SAVE_MATERIALS.0, SAVE_MATERIALS.1, materials_factory);
     registry.register(SAVE_DEPENDENCE.0, SAVE_DEPENDENCE.1, dependence_factory);
+    registry.register(
+        filter_time_series::FILTER_TIME_SERIES.0,
+        filter_time_series::FILTER_TIME_SERIES.1,
+        filter_time_series::filter_time_series_factory,
+    );
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`SaveScalars`]: reads

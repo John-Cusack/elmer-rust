@@ -219,6 +219,9 @@ pub struct SolverSlot {
     /// The harmonic system a disabled `Harmonic Mode` solver leaves in place
     /// of its real one, for the block solve of another solver.
     pub(crate) harmonic: Option<crate::harmonic::HarmonicSystem>,
+    /// `A % BulkMassValues`: the mass matrix of the same snapshot
+    /// (`CopyBulkMatrix( A, BulkMass = ... )`, MatrixAssembly.F90:645-660).
+    pub(crate) saved_bulk_mass: Option<Vec<f64>>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -334,6 +337,7 @@ impl SolverSlot {
             nlts_bulk: None,
             bulk_residual: None,
             harmonic: None,
+            saved_bulk_mass: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
