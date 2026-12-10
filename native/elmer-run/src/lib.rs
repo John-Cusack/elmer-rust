@@ -63,6 +63,7 @@ pub mod unported;
 
 pub use case::{conforming_map, fixture_case, lumped_matrix_inits, run_case, run_case_with, Case, Outcome, RunEnv};
 /// The test-local plugin ports, for runners built on this crate.
+pub use elmer_physics_datatofield;
 pub use elmer_fixtures;
 /// `PartitionMeshSerial`, for a run that partitions its mesh itself.
 pub use elmer_physics_meshtools::partition as mesh_partition;

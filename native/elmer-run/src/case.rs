@@ -1550,6 +1550,12 @@ pub struct RunEnv<'a> {
     pub globals: Vec<(String, f64)>,
 }
 
+/// `ScannedFieldSolver_Init` of every section running it: the per-scan and
+/// summed copies of its fields, in a serial or a partitioned run.
+pub fn scanned_field_init_sections(model: &mut Model) -> Result<(), SolverError> {
+    crate::scanned_field::init_sections(&mut model.solvers)
+}
+
 /// `IsosurfaceSolver_init` of every IsosurfaceSolver section (its global
 /// variable), in a serial or a partitioned run.
 pub fn isosurface_init_sections(model: &mut Model) {
@@ -1866,8 +1872,7 @@ fn run_case_meshes(
     }
     isosurface_init_sections(&mut model);
     magneto_init_sections(&mut model, coords.dim, log)?;
-    // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
-    crate::scanned_field::init_sections(&mut model.solvers)?;
+    scanned_field_init_sections(&mut model)?;
     let mut sim = Simulation::new(model);
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
     for (name, m) in solver_meshes {
