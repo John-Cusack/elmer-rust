@@ -290,8 +290,8 @@ fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> 
             return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} has an odd number of entries")));
         }
         let mut tmp = 0.0f64;
-        for z in row.chunks_exact(2) {
-            tmp += z[0].hypot(z[1]);
+        for j in (0..row.len()).step_by(2) {
+            tmp += row[j].hypot(row[j + 1]);
         }
         if tmp > f64::MIN_POSITIVE {
             d[i] = 1.0 / tmp;
