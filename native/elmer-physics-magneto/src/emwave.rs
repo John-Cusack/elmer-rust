@@ -281,6 +281,9 @@ impl Solver for EmWave {
         let (eps0, mu0) = consts(ctx)?;
         let var = ctx.variable_name().unwrap_or("e").to_ascii_lowercase();
         let max_iter = sp.integer("nonlinear system max iterations").unwrap_or(1).max(1);
+        crate::piola::refuse_edge_condition(&ctx.sim.model.boundary_conditions, &var)?;
+        // EMWaveSolver.F90:200.
+        ctx.default_start()?;
         for _ in 0..max_iter {
             // DoBulkAssembly.
             ctx.default_initialize()?;

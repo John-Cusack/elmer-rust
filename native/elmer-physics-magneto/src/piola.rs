@@ -816,6 +816,20 @@ fn triangle6_p_basis(u: f64, v: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
     (b, d)
 }
 
+/// The `{e}` and `{f}` values of a boundary condition whose `<Variable>
+/// Condition` is positive are left out (DefUtils.F90:6759): refused, for
+/// the wave solvers' variable `var` (its name without components).
+pub(crate) fn refuse_edge_condition(bcs: &[ParamMap], var: &str) -> Result<(), SolverError> {
+    let key = format!("{var} condition");
+    for bc in bcs {
+        let edge = |k: &String| k.starts_with(var) && (k.contains(" {e}") || k.contains(" {f}"));
+        if bc.get(&key).is_some() && bc.0.keys().any(edge) {
+            return Err(SolverError::Unsupported(format!("boundary condition '{key}' of edge or face values")));
+        }
+    }
+    Ok(())
+}
+
 /// `DefaultDirichletBCs` for `<var> {e}`: the slots of the boundary face's
 /// edges and face DOFs in the parent, all zero.
 pub(crate) fn edge_dirichlet(
@@ -1418,4 +1432,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `E Condition` is refused beside edge values only.
+    #[test]
+    fn a_condition_of_edge_values_is_refused() {
+        let mut bc = ParamMap::new();
+        bc.insert("E Condition", Value::real(1.0));
+        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_ok());
+        bc.insert("E re {e}", Value::real(0.0));
+        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_err());
+        assert!(refuse_edge_condition(&[bc], "eport").is_ok());
+    }
 }

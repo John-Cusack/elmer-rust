@@ -711,6 +711,9 @@ impl Solver for EmPort {
             }
         }
         let info = |ctx: &SolverCtx<'_>, m: &str, l: u8| ctx.info(CALLER, m, l);
+        crate::piola::refuse_edge_condition(&ctx.sim.model.boundary_conditions, "eport")?;
+        // EMPort.F90:299.
+        ctx.default_start()?;
         info(ctx, "", 6);
         info(ctx, "-----------------------------------------------------", 6);
         info(ctx, "Solving electromagnetic port equations over a surface", 4);
