@@ -23,6 +23,24 @@ fn numbered(v: &[elmer_sif::model::Section]) -> Vec<ParamMap> {
 /// returns the last kept solver's variable norm, that variable's value
 /// count and the reference tally.
 fn run_n(case: &str, sif: &str, keep: usize, tweak: impl Fn(&mut Model)) -> (f64, usize, usize) {
+    let (_, sim) = simulate(case, sif, keep, tweak);
+    let id = sim.slot(keep).unwrap().variable.unwrap();
+    let var = sim.vars.by_id(id);
+    (var.conv.norm, var.values.len(), sim.reference.pass_count)
+}
+
+/// Runs the first `keep` solvers of `case/sif`: the mesh and the simulation
+/// after the run.
+fn simulate(case: &str, sif: &str, keep: usize, tweak: impl Fn(&mut Model)) -> (elmer_mesh::Mesh, Simulation) {
+    try_simulate(case, sif, keep, tweak).unwrap()
+}
+
+fn try_simulate(
+    case: &str,
+    sif: &str,
+    keep: usize,
+    tweak: impl Fn(&mut Model),
+) -> Result<(elmer_mesh::Mesh, Simulation), elmer_solver::SolverError> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(case);
     let parsed = {
         let _guard = CWD.lock().unwrap_or_else(|e| e.into_inner());
@@ -56,11 +74,9 @@ fn run_n(case: &str, sif: &str, keep: usize, tweak: impl Fn(&mut Model)) -> (f64
     let mut registry = SolverRegistry::new();
     elmer_physics_magneto::register(&mut registry);
     let mut sim = Simulation::new(model);
-    sim.setup(&mesh, &registry, &NullLogger, &SerialComm).unwrap();
-    sim.run(&mesh, &NullLogger, &SerialComm).unwrap();
-    let id = sim.slot(keep).unwrap().variable.unwrap();
-    let var = sim.vars.by_id(id);
-    (var.conv.norm, var.values.len(), sim.reference.pass_count)
+    sim.setup(&mesh, &registry, &NullLogger, &SerialComm)?;
+    sim.run(&mesh, &NullLogger, &SerialComm)?;
+    Ok((mesh, sim))
 }
 
 fn run(case: &str, sif: &str, tweak: impl Fn(&mut Model)) -> (f64, usize, usize) {
@@ -154,4 +170,49 @@ fn mgdyn2d_harmonic_induction_heating4_surface_current() {
     eprintln!("InductionHeating4: norm {norm:.9e}, rel err {:.3e}", (norm - reference).abs() / reference);
     assert!((norm - reference).abs() / reference < 1e-5, "norm {norm}");
     assert_eq!(passed, 1, "CompareToReferenceSolution for Solver 1");
+}
+
+/// `mgdyn_airgap` without its air gap, and with the fields `calc` of
+/// CalcFields.
+fn airgap_fields(m: &mut Model, calc: &[&str]) {
+    for bc in &mut m.boundary_conditions {
+        bc.0.remove("air gap length");
+        bc.0.remove("air gap relative permeability");
+    }
+    for k in calc {
+        m.solvers[1].insert(k, Value::Logical(true));
+    }
+    elmer_physics_magneto::calcfields2d::init_section(m, 1, 3);
+}
+
+/// `SUM(x . NF)` over the nodes: `SUM_k x_k(l) dN_k/dx_m = delta_lm` makes
+/// it `INT 2 H.B - 3 w = 2 coenergy - energy`, whatever the mesh.
+fn assert_virial(mesh: &elmer_mesh::Mesh, sim: &Simulation) {
+    use elmer_core::{MeshView, Params};
+    let nf = sim.vars.get("nodal force").unwrap();
+    let mut virial = 0.0;
+    for n in 0..mesh.n_nodes() as u32 {
+        let x = mesh.coord(n);
+        let s = nf.slot(n).unwrap();
+        virial += (0..3).map(|c| x[c] * nf.values[3 * s + c]).sum::<f64>();
+    }
+    let res = |k: &str| sim.model.simulation.real(k).unwrap();
+    let (w, co) = (res("res: magnetic field energy"), res("res: magnetic coenergy"));
+    let want = 2.0 * co - w;
+    assert!((virial - want).abs() < 1e-8 * want.abs(), "virial {virial}, 2 coenergy - energy {want}");
+}
+
+#[test]
+fn nodal_forces_take_the_energy_of_the_hb_curve() {
+    // CalcFields.F90:1700-1714, 1811: `w_dens` is the curve's integral.
+    let (mesh, sim) = simulate("mgdyn_airgap", "airgap.sif", 2, |m| {
+        airgap_fields(m, &["Calculate Nodal Forces", "Separate Magnetic Energy"]);
+        for mt in &mut m.materials {
+            mt.0.remove("relative permeability");
+            let data = vec![0.0, 0.0, 1e-4, 10.0, 1e-3, 1000.0, 1.0, 5e6, 10.0, 1e8];
+            mt.insert("H-B Curve", Value::Real { rows: 5, cols: 2, data });
+        }
+        m.solvers[0].insert("Nonlinear System Max Iterations", Value::Integer(vec![1]));
+    });
+    assert_virial(&mesh, &sim);
 }
