@@ -285,12 +285,14 @@ impl Surface {
     }
 }
 
-/// `DirichletAfromB`: sets the edge rows of `a x = rhs` (in `lay`'s order)
-/// the flux conditions of `loads` determine. `edge_key` is `<var> {e}`.
+/// `DirichletAfromB`: sets the edge rows of `a x = rhs` the flux
+/// conditions of `loads` determine; `edge_row` is each edge's row and
+/// `edge_key` is `<var> {e}`.
 /// Returns the number of flux edges and of tree edges among them.
 pub(crate) fn dirichlet_a_from_b(
     case: &Case,
     lay: &AvLayout,
+    edge_row: &[usize],
     edge_key: &str,
     loads: &FluxLoads,
     a: &mut CsrMatrix<f64>,
@@ -394,7 +396,7 @@ pub(crate) fn dirichlet_a_from_b(
             tree.alist[k as usize].push(e);
         }
     }
-    let row = |e: usize| lay.n_nodal + e;
+    let row = |e: usize| edge_row[e];
     while let Some(&start) = node_list.iter().find(|&&k| !tree.done[k as usize]) {
         tree.search(start, &node_list, &mut |k| set_symm_dirichlet(a, rhs, row(k), 0.0))?;
     }
