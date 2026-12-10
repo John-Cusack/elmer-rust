@@ -9,9 +9,8 @@
 //! tree edges, and its value is the flux `(B,n)` through the faces inside.
 //! Each value is put into the system at once (`SetDOFToValue`,
 //! [`set_symm_dirichlet`]), and the values of the other edges of a cycle are
-//! read back from it as `RHS / diagonal`. For an edge of a `<var> {e}`
-//! boundary, whose value waits in `A % DValues`, that is the ratio of the
-//! assembled entries, as in Elmer.
+//! read back from it as `RHS / diagonal`; those of a `<var> {e}` boundary
+//! are there too, enforced by DefaultDirichletBCs (DefUtils.F90:7137).
 //!
 //! Linear tetrahedra with triangular flux faces, every body active.
 
