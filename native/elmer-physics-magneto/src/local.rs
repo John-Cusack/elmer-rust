@@ -968,6 +968,9 @@ pub(crate) fn rotate_tensor(c: &[[f64; 3]; 3], rotm: &[[[f64; 3]; 3]], basis: &[
     out
 }
 
+/// A complex 3x3 tensor: its real and imaginary parts.
+pub type ComplexTensor<'a> = (&'a [[f64; 3]; 3], &'a [[f64; 3]; 3]);
+
 /// The imaginary sources and the fixing potential of one element of the
 /// harmonic `LocalMatrix`.
 #[derive(Default)]
@@ -985,7 +988,7 @@ pub struct HarmonicSources<'a> {
     /// The complex reluctivity (real, imaginary parts) of an array
     /// `Reluctivity` or a `Reluctivity im`, constant over the element, in
     /// place of `co.nu`. Not with a laminate stack.
-    pub nu: Option<(&'a [[f64; 3]; 3], &'a [[f64; 3]; 3])>,
+    pub nu: Option<ComplexTensor<'a>>,
     /// `Electrodynamics Model`: the (real) permittivity at the nodes
     /// (`GetPermittivity`), which adds `<P grad V, grad v>` and `<P A,
     /// eta>`, `<P A, grad v>`, `<P grad V, eta>` (:1501-1540, 1593-1596).
