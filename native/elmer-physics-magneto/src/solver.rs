@@ -362,7 +362,11 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
     }
     let current = body_force_current(ctx)?;
     let current_im = body_force_current_im(ctx)?;
-    let mut prev: Option<Vec<num_complex::Complex64>> = None;
+    // The first solve starts from the variable as it stands, as the steady
+    // one does: what `SetInitialConditions` wrote (ElmerSolver.F90:1862-2052,
+    // nodal boundary values but no `{e}` ones) or the last time or steady
+    // state iteration. `DefaultDirichletBCs` leaves it alone (`A % Dvalues`).
+    let mut prev: Option<Vec<num_complex::Complex64>> = Some(complex_layout_values(ctx, order));
     let mut fixpot: Option<(Vec<u32>, Vec<f64>, Vec<f64>)> = None;
     // The lowest-order basis: triangle and quadrilateral faces carry edge
     // DOFs only.
@@ -578,6 +582,18 @@ fn layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>, n: usize) -> Vec<f6
         Some(order) if v.values.len() == n => crate::layout::from_order(v.values, order),
         None if v.values.len() == n => v.values.to_vec(),
         _ => vec![0.0; n],
+    }
+}
+
+/// [`layout_values`] of the harmonic solver's interleaved variable, complex;
+/// empty where the variable is not in the solver's numbering yet.
+fn complex_layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>) -> Vec<num_complex::Complex64> {
+    let Some(v) = ctx.primary() else { return Vec::new() };
+    let z: Vec<_> = v.values.chunks_exact(2).map(|c| num_complex::Complex64::new(c[0], c[1])).collect();
+    match order {
+        Some(order) if z.len() == order.len() => crate::layout::from_order(&z, order),
+        Some(_) => Vec::new(),
+        None => z,
     }
 }
 

@@ -566,16 +566,12 @@ pub fn solve_harmonic_ext(
     }
     enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix);
 
-    // `Solver % Variable % Values` as the initial guess: the previous
-    // nonlinear iterate, else the Dirichlet values.
-    let mut x: Vec<Complex64> = match (inputs.prev, order) {
+    // `Solver % Variable % Values` as the initial guess. Without it (the
+    // crate's own entry points, or a variable not numbered yet), zeros.
+    let mut x: Vec<Complex64> = match (inputs.prev.filter(|p| p.len() == n), order) {
         (Some(p), Some(order)) => crate::layout::to_order(p, order),
         (Some(p), None) => p.to_vec(),
-        (None, _) => fixed
-            .iter()
-            .zip(&fixed_re_only)
-            .map(|(v, r)| v.unwrap_or_else(|| Complex64::new(r.unwrap_or(0.0), 0.0)))
-            .collect(),
+        (None, _) => vec![Complex64::new(0.0, 0.0); n],
     };
     let stats = solve_complex(sp, &mut a, &mut rhs, &mut x)?;
     if let Some(order) = order {
