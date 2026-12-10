@@ -126,11 +126,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None, lumped: Default::default() }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None, lumped: Default::default() }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -184,6 +184,7 @@ pub struct WhitneyAv {
     harmonic: bool,
     /// The system kept by `Constant System`.
     kept: Option<crate::piola::ConstantSystem>,
+    lumped: crate::lumped3d::SteadyLumped,
 }
 
 impl Case {
@@ -253,11 +254,17 @@ impl Solver for WhitneyAv {
         Ok(())
     }
 
-    /// `DefaultStart`, the nonlinear loop, `DefaultFinish`
-    /// (WhitneyAVSolver.F90:685, 725; WhitneyAVHarmonicSolver.F90:387, 403).
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+    /// `DefaultStart`, the nonlinear loop, `CalculateLumpedParameters` /
+    /// `CalculateLumped`, `DefaultFinish` (WhitneyAVSolver.F90:685, 713, 725;
+    /// WhitneyAVHarmonicSolver.F90:387, 401, 403).
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         ctx.default_start()?;
         self.iterate(ctx, transient)?;
+        if self.harmonic {
+            crate::lumped3d::harmonic(ctx)?;
+        } else {
+            crate::lumped3d::steady(ctx, &mut self.lumped, dt)?;
+        }
         ctx.default_finish()
     }
 }
@@ -607,7 +614,7 @@ fn output_off(case: &Case, id: usize) -> bool {
 /// perm; then `Norm Permutation` (steady) and, with `nodal.1`, `Variable
 /// Output = False` ([`output_off`]). `nodal.0` is the nodal DOF count.
 #[allow(clippy::too_many_arguments)]
-fn store_solution(
+pub(crate) fn store_solution(
     ctx: &mut SolverCtx<'_>,
     harmonic: bool,
     order: Option<&[u32]>,
@@ -972,30 +979,6 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
 #[cfg(test)]
 mod init_tests {
     use super::*;
-
-    #[test]
-    fn lumped_parameters_are_refused_where_they_would_be_computed() {
-        let section = |k: &str, v: Value| {
-            let mut p = ParamMap::new();
-            p.insert(k, v);
-            vec![p]
-        };
-        let yes = || Value::Logical(true);
-        let model = elmer_solver::Model::default;
-        assert!(refuse_lumped(&model(), false).is_ok());
-        let torque = elmer_solver::Model { bodies: section("R Inner", Value::real(1.0)), ..model() };
-        let pot = elmer_solver::Model { body_forces: section("Calculate Potential", yes()), ..model() };
-        for h in [false, true] {
-            assert!(refuse_lumped(&torque, h).is_err());
-            assert!(refuse_lumped(&pot, h).is_err());
-        }
-        // CalcInert = CalcTorque .AND. .NOT. Visited.
-        let mut inert = elmer_solver::Model { bodies: section("Calculate Inertial Moment", yes()), ..model() };
-        assert!(refuse_lumped(&inert, true).is_err());
-        assert!(refuse_lumped(&inert, false).is_ok());
-        inert.simulation.insert("Rotor Radius", Value::real(1.0));
-        assert!(refuse_lumped(&inert, false).is_err());
-    }
 
     #[test]
     fn the_block_variables_split_nodes_and_edges() {
