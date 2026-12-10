@@ -30,7 +30,7 @@ const CALLER: &str = "AcousticsSolver";
 pub const PROCEDURE: (&str, &str) = ("Acoustics", "AcousticsSolver");
 
 pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(Acoustics::default()))
+    Ok(Box::new(Acoustics))
 }
 
 /// `AcousticsSolver_init` (Acoustics.F90:39): the complex linear system and
@@ -474,7 +474,6 @@ fn physical(t: C, p: C, omega: f64, density: f64, temperature: f64, pressure: f6
     (t.r(omega * density * temperature / pressure), pres)
 }
 
-#[derive(Default)]
 struct Acoustics;
 
 fn flag(p: &ParamMap, key: &str) -> bool {
