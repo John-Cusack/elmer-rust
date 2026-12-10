@@ -135,12 +135,15 @@ pub fn face_numbers_3d(ex: &dyn Exchange, mesh: &ParMesh, faces: &[VisitedFace])
         }
 
         // A face left without a number goes to the next partition listed.
-        let mut unnumbered = [0.0f64];
+        // The second sum tells every partition that one of them has a face
+        // nobody is left to number.
+        let mut unnumbered = [0.0f64; 2];
         for x in f.iter_mut().filter(|x| x.n == 0) {
             unnumbered[0] += 1.0;
             let k = x.neighbours.len();
             if k < 2 {
-                return Err(format!("{CALLER}: a face without a number and no partition left to own it"));
+                unnumbered[1] += 1.0;
+                continue;
             }
             x.neighbours.remove(0);
             if k == 2 {
@@ -148,6 +151,9 @@ pub fn face_numbers_3d(ex: &dyn Exchange, mesh: &ParMesh, faces: &[VisitedFace])
             }
         }
         ex.sum_f64(&mut unnumbered);
+        if unnumbered[1] != 0.0 {
+            return Err(format!("{CALLER}: a face without a number and no partition left to own it"));
+        }
         if unnumbered[0] == 0.0 {
             return Ok(FaceNumbering {
                 numbers: f.iter().map(|x| x.n).collect(),
