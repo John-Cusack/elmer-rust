@@ -579,7 +579,12 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
                 Some(f) => f(sp, a)?,
                 None => Box::new(elmer_core::IdentityPrecond),
             };
-            solver.solve(a, &*m, b, x, &comm).map(|_| ())
+            // `CRS_MatrixVectorMultiply` (CRSMatrix.F90:1717, 1781-1799): the
+            // matrix of a one-dof variable (`ndeg` 1: AV, Jfix, the
+            // CalcFields components) takes the default loop, four partial
+            // sums per row added at the end.
+            let op = elmer_solver::ElmerMatvec::new(a, 1);
+            solver.solve(&op, &*m, b, x, &comm).map(|_| ())
         }
     };
     if let Some(rs) = scaling {
