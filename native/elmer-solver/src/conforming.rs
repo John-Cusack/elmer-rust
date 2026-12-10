@@ -232,6 +232,17 @@ impl SolverDofs for ConformingDofs {
         self.inner.element_basis_scalar(e)
     }
 
+    fn element_edge_basis(
+        &self,
+        mesh: &dyn elmer_core::MeshView,
+        e: ElemId,
+        uvw: [f64; 3],
+        style: (bool, u8),
+        gids: Option<&[u64]>,
+    ) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+        self.inner.element_edge_basis(mesh, e, uvw, style, gids)
+    }
+
     fn element_rule(&self, e: ElemId) -> Result<Vec<QuadPoint>, String> {
         self.inner.element_rule(e)
     }
