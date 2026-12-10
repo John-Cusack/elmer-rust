@@ -695,6 +695,34 @@ fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
     out
 }
 
+/// Which product IterSolver hands the complex Krylov methods
+/// (IterSolve.F90:1324-1337).
+#[derive(Clone, Copy)]
+pub(crate) enum ComplexProduct {
+    /// `CRS_BlockComplexMatrixVectorProd` over the block view.
+    BlockView,
+    /// `CRS_ComplexMatrixVectorProd` (`Linear System Block CRS = False`) of
+    /// a matrix with this `A % ndeg`.
+    Entries(usize),
+}
+
+impl ComplexProduct {
+    pub(crate) fn from_params(p: &ParamMap, ndeg: usize) -> Self {
+        if p.logical("linear system block crs") == Some(false) {
+            ComplexProduct::Entries(ndeg)
+        } else {
+            ComplexProduct::BlockView
+        }
+    }
+
+    pub(crate) fn of(self, a: &CsrMatrix<Complex64>) -> crate::matvec::ElmerComplexMatvec<'_> {
+        match self {
+            ComplexProduct::BlockView => crate::matvec::ElmerComplexMatvec::new(a),
+            ComplexProduct::Entries(ndeg) => crate::matvec::ElmerComplexMatvec::without_block_view(a, ndeg),
+        }
+    }
+}
+
 /// Complex systems (`Linear System Complex`): the solve on the native
 /// complex form of the interleaved real system, with the same keywords as
 /// [`elmer_registry`] reads. Direct: `banded` (`ZGBTF2`/`ZGBTRS`) and the
@@ -711,13 +739,13 @@ pub(crate) fn solve_complex_prec(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     prec: Option<&CsrMatrix<Complex64>>,
-    elmer_product: bool,
+    product: ComplexProduct,
     b: &[Complex64],
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<(), SolverError> {
-    solve_complex_op(p, a, prec, elmer_product, b, x, log, comm)
+    solve_complex_op(p, a, prec, product, b, x, log, comm)
 }
 
 /// [`solve_complex_prec`] with the iterative methods applying `a` as Elmer's
@@ -731,7 +759,7 @@ pub(crate) fn solve_complex_elmer_product(
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<(), SolverError> {
-    solve_complex_op(p, a, None, true, b, x, log, comm)
+    solve_complex_op(p, a, None, ComplexProduct::BlockView, b, x, log, comm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -739,7 +767,7 @@ fn solve_complex_op(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     prec: Option<&CsrMatrix<Complex64>>,
-    elmer_product: bool,
+    product: ComplexProduct,
     b: &[Complex64],
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
@@ -784,11 +812,7 @@ fn solve_complex_op(
             if prec.is_some() && p.integer(CIRCUIT_DOFS_KEY).is_some_and(|c| c > 0) {
                 return Err(SolverError::Unsupported("the Circuit preconditioner with Linear System Preconditioning values".into()));
             }
-            if elmer_product {
-                solve_complex_iterative(p, &crate::matvec::ElmerComplexMatvec(a), prec.unwrap_or(a), b, x, log, comm).map(|_| ())
-            } else {
-                solve_complex_iterative(p, a, prec.unwrap_or(a), b, x, log, comm).map(|_| ())
-            }
+            solve_complex_iterative(p, &product.of(a), prec.unwrap_or(a), b, x, log, comm).map(|_| ())
         }
         other => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
     }
@@ -1184,7 +1208,7 @@ mod tests {
             p.insert("Linear System Convergence Tolerance", elmer_core::Value::real(1e-12));
             p.insert("Linear System Max Iterations", elmer_core::Value::Integer(vec![100]));
             let mut x = vec![Complex64::new(0.0, 0.0); 3];
-            solve_complex_prec(&p, &a, None, false, &b, &mut x, &elmer_core::NullLogger, &elmer_core::SerialComm).unwrap();
+            solve_complex_prec(&p, &a, None, ComplexProduct::BlockView, &b, &mut x, &elmer_core::NullLogger, &elmer_core::SerialComm).unwrap();
             x
         };
         let (x2, xl) = (solve("BiCGStab2"), solve("BiCGStabl"));

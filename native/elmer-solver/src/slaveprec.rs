@@ -124,7 +124,7 @@ pub(crate) fn solve(
     let r = {
         let mut prec = SlavePrecComplex::new(sim, master, &ac, scaling.as_ref(), scale_rhs, mesh, log, comm)?;
         let mut solver = crate::linsys::complex_method(p, log)?;
-        let op = crate::matvec::ElmerComplexMatvec(&ac);
+        let op = crate::matvec::ElmerComplexMatvec::new(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
             Ok(_) => Ok(true),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
