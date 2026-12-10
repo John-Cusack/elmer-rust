@@ -13,11 +13,17 @@
 //! 3. `DefaultSolve`: `GenerateConstraintMatrix` from the projectors with
 //!    `MortarBC % Active`, `Rhs` and `Perm`.
 //!
-//! Ported: Cartesian and normal-tangential slip and tie contact, also in
-//! residual mode, on a flat or plane projector of nodal dofs. Refused: stick
-//! and friction, velocities, the rotational and normal projectors,
-//! p-elements with dofs beyond the nodes, conservative and conditional active sets, linear gaps and
-//! loads, Lagrange-multiplier based contact, dual projectors.
+//! Ported: Cartesian and normal-tangential slip, stick and tie contact, also
+//! in residual mode, on a flat or plane projector of nodal dofs; the initial
+//! contact types (`[Nonlinear System | Transient System] Initial Tie|Stick|Slip
+//! Contact`), `Contact Active|Passive Condition`, the contact velocity
+//! (`Apply Contact Velocity`, by default in a transient run), the slide
+//! friction of a slip contact (`Dynamic Friction Coefficient`,
+//! `SetSlideFriction`) and `Debug Normals`. Refused: friction contact, the
+//! stick coefficient, the rotational and normal projectors, p-elements with
+//! dofs beyond the nodes, conservative active sets, `Contact Active Set
+//! Minimum`, the stick conditions, `Normal Sign`, linear gaps and loads,
+//! Lagrange-multiplier based contact, nodal normals, dual projectors.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -167,14 +173,18 @@ struct Generated {
 /// FlatInterfaceMeshes and PlaneInterfaceMeshes store what they detect in
 /// the boundary condition, `ListAddInteger( BParams, 'Flat Projector
 /// Coordinate', FlatDim )` and `ListAddConstRealArray( BParams, 'Plane
-/// Projector Normal', 3, 1, PlaneNormal )` (MortarUtils.F90:7955 and 8092),
-/// only when it does not have them: every later generation, the nonlinear
-/// ones on the displaced mesh included, reads them back instead of
-/// detecting again.
+/// Projector Normal', 3, 1, PlaneNormal )` (MortarUtils.F90:7955 and 8092).
+/// The plane normal is determined only when the boundary condition does
+/// not have it (8016-8019): every later generation, the nonlinear ones on
+/// the displaced mesh included, reads it back. The flat coordinate is
+/// detected, and stored over the previous one, whenever `Flat Projector
+/// Reduce Dimension` is not given: its `ListGetLogical` (7915) overwrites
+/// the `Found` of the coordinate's `ListGetInteger` (7914) that guards the
+/// detection (7917).
 fn store_detected(bcs: &mut [ParamMap], g: &Generated) {
     for (i, bc) in bcs.iter_mut().enumerate() {
         if let Some(d) = g.flat_dim.get(i).copied().filter(|&d| d > 0) {
-            if bc.get("flat projector coordinate").is_none() {
+            if bc.get("flat projector reduce dimension").is_none() {
                 bc.insert("Flat Projector Coordinate", Value::Integer(vec![d as i32]));
             }
         }
@@ -203,7 +213,12 @@ pub struct MortarContact {
 
 impl MortarContact {
     pub fn new(case_dir: PathBuf, coord_dim: usize) -> Arc<Self> {
-        Arc::new(Self { case_dir, coord_dim, state: Mutex::new(HashMap::new()), first_time: Mutex::new(true) })
+        Arc::new(Self {
+            case_dir,
+            coord_dim,
+            state: Mutex::new(HashMap::new()),
+            first_time: Mutex::new(true),
+        })
     }
 }
 
@@ -212,12 +227,9 @@ fn check_solver(p: &dyn Params, simulation: &dyn Params) -> Result<(), SolverErr
     for k in [
         "apply mortar bcs",
         "apply integral bcs",
-        "apply contact velocity",
         "use nodal normal",
-        "debug normals",
         "use lagrange multiplier for contact",
         "contact linear basis",
-        "eliminate linear constraints",
     ] {
         if flag(p, k) {
             return Err(unsupported(&format!("'{k}' with Apply Contact BCs")));
@@ -226,7 +238,6 @@ fn check_solver(p: &dyn Params, simulation: &dyn Params) -> Result<(), SolverErr
     for k in [
         "apply limiter conservative add after iterations",
         "apply limiter conservative remove after iterations",
-        "nonlinear system initial friction iterations",
         "mortar bc master solver",
     ] {
         if p.get(k).is_some() {
@@ -237,10 +248,6 @@ fn check_solver(p: &dyn Params, simulation: &dyn Params) -> Result<(), SolverErr
         if flag(simulation, k) {
             return Err(unsupported(k));
         }
-    }
-    let st = simulation.string("simulation type").unwrap_or("steady state").to_ascii_lowercase();
-    if st == "transient" {
-        return Err(unsupported("contact in a transient simulation (contact velocity)"));
     }
     Ok(())
 }
@@ -260,23 +267,11 @@ fn check_bc(bc: &dyn Params) -> Result<(), SolverError> {
     }
     for k in [
         "stick contact coefficient",
-        "contact active condition",
-        "contact passive condition",
         "stick active condition",
         "stick passive condition",
         "contact active set minimum",
-        "dynamic friction coefficient",
         "normal sign negative",
         "normal sign positive",
-        "nonlinear system initial tie contact",
-        "nonlinear system initial stick contact",
-        "nonlinear system initial slip contact",
-        "transient system initial tie contact",
-        "transient system initial stick contact",
-        "transient system initial slip contact",
-        "initial tie contact",
-        "initial stick contact",
-        "initial slip contact",
     ] {
         if bc.get(k).is_some() {
             return Err(unsupported(&format!("'{k}'")));
@@ -286,10 +281,23 @@ fn check_bc(bc: &dyn Params) -> Result<(), SolverError> {
 }
 
 /// The contact type of a boundary (CU:344-373).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ContactType {
     Slip,
     Tie,
+    Stick,
+    Friction,
+}
+
+impl ContactType {
+    fn name(self) -> &'static str {
+        match self {
+            ContactType::Slip => "Slip Contact",
+            ContactType::Tie => "Tie Contact",
+            ContactType::Stick => "Stick Contact",
+            ContactType::Friction => "Friction Contact",
+        }
+    }
 }
 
 fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, SolverError> {
@@ -297,17 +305,18 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
         return match t.to_ascii_lowercase().as_str() {
             "slip" | "slide" => Ok(ContactType::Slip),
             "tie" => Ok(ContactType::Tie),
-            "stick" | "friction" => Err(unsupported(&format!("Contact Type = {t}"))),
+            "stick" => Ok(ContactType::Stick),
+            "friction" => Ok(ContactType::Friction),
             other => Err(fatal(format!("Unknown contact type: {other}"))),
         };
     }
-    for (k, t) in [("stick contact", None), ("tie contact", Some(ContactType::Tie)), ("friction contact", None)] {
+    for (k, t) in [
+        ("stick contact", ContactType::Stick),
+        ("tie contact", ContactType::Tie),
+        ("friction contact", ContactType::Friction),
+    ] {
         if let Some(v) = bc.logical(k) {
-            return match (v, t) {
-                (true, Some(t)) => Ok(t),
-                (true, None) => Err(unsupported(k)),
-                (false, _) => Ok(ContactType::Slip),
-            };
+            return Ok(if v { t } else { ContactType::Slip });
         }
     }
     for k in ["slip contact", "slide contact"] {
@@ -319,11 +328,47 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
     Ok(ContactType::Slip)
 }
 
+/// CU:384-427: at the start of the nonlinear (`NonlinIter <= EasyIters`) or
+/// transient (`Timestep == 1`) iteration, or of both, `[Nonlinear System |
+/// Transient System] Initial Tie|Stick|Slip Contact` replace the contact
+/// type, tie before stick before slip. Returns the type and `SkipFriction`
+/// (true when replaced).
+fn initial_contact(
+    bc: &dyn Params,
+    ctype: ContactType,
+    nonlin_iter: i64,
+    timestep: i64,
+    easy_iters: i64,
+) -> (ContactType, bool) {
+    let (mut tie, mut stick, mut slip) = (false, false, false);
+    for (prefix, skip) in [
+        ("nonlinear system ", nonlin_iter > easy_iters),
+        ("transient system ", timestep > 1),
+        ("", nonlin_iter > 1 || timestep > 1),
+    ] {
+        if skip {
+            continue;
+        }
+        tie |= flag(bc, &format!("{prefix}initial tie contact"));
+        stick |= flag(bc, &format!("{prefix}initial stick contact"));
+        slip |= flag(bc, &format!("{prefix}initial slip contact"));
+    }
+    if tie {
+        (ContactType::Tie, true)
+    } else if stick {
+        (ContactType::Stick, true)
+    } else if slip {
+        (ContactType::Slip, true)
+    } else {
+        (ctype, false)
+    }
+}
+
 impl MortarContact {
     /// `GenerateProjectors( Model, Solver, Nonlinear )` on `view`, with the
     /// interface data FlatInterfaceMeshes and PlaneInterfaceMeshes detect
-    /// (CU:260 and CU:263 read them back); [`store_detected`] keeps them in
-    /// the boundary condition for the later generations.
+    /// (CU:260 and CU:263 read them back); [`store_detected`] puts them in
+    /// the boundary condition as they do.
     fn generate(&self, ctx: &SolverCtx<'_>, view: &DisplacedMesh<'_>, nonlinear: bool) -> Result<Generated, SolverError> {
         let model = &ctx.sim.model;
         let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
@@ -340,6 +385,7 @@ impl MortarContact {
             edges: None,
             halo: None,
             rotor: None,
+            bc_values: None,
         };
         let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
         let projectors = match generate_mortar_projectors(&env, &[], nonlinear, &self.case_dir, timestep).map_err(mortar_err)? {
@@ -347,9 +393,11 @@ impl MortarContact {
             Some((_, true)) => return Err(unsupported("Save Projector And Stop")),
             None => vec![None; bcs.len()],
         };
-        // FlatInterfaceMeshes detects the coordinate unless the boundary
-        // condition has it and stores it there (CU:260 reads it back).
-        // PlaneInterfaceMeshes likewise the plane normal (CU:263).
+        // FlatInterfaceMeshes detects the coordinate at each generation
+        // unless Flat Projector Reduce Dimension is given (MortarUtils.F90:
+        // 7914-7917) and stores it (CU:260 reads it back).
+        // PlaneInterfaceMeshes determines the plane normal unless the
+        // boundary condition has it, and stores it there (CU:263).
         let mut flat_dim = vec![0usize; bcs.len()];
         let mut plane_normal = vec![None; bcs.len()];
         for (i, p) in projectors.iter().enumerate() {
@@ -579,6 +627,186 @@ impl elmer_solver::ContactBackend for MortarContact {
     }
 }
 
+/// What `SetSlideFriction` takes from `DetermineContact`'s boundary loop.
+struct SlideFriction {
+    bc_ind: usize,
+    master_ind: usize,
+    rotated: bool,
+    cdofs: usize,
+    dof_n: usize,
+    dof_t1: usize,
+    dof_t2: usize,
+    t1: [f64; 3],
+    t2: [f64; 3],
+    timestep: i64,
+}
+
+/// `ListGetConstRealArray(list, key)` as the 3-vector `VeloDir(1:3,1)`.
+fn const_vector(p: &dyn Params, key: &str) -> Result<Option<[f64; 3]>, SolverError> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(elmer_core::Value::Real { rows, cols, data }) if *rows >= 3 => Ok(Some([data[0], data[*cols], data[2 * cols]])),
+        Some(_) => Err(unsupported(&format!("'{key}' other than a constant 3-vector"))),
+    }
+}
+
+/// `SetSlideFriction` (CU:2432-2611): at each contact node of the slave and
+/// master sides off the stick set, the tangent rows of the system less the
+/// normal row times the dynamic friction coefficient and the direction of
+/// the `Contact Velocity` (or, at the first timestep, `Initial Contact
+/// Velocity`) in the node's tangents, else of the computed contact
+/// velocity `velo` (`Apply Contact Velocity`).
+fn set_slide_friction(
+    ctx: &mut SolverCtx<'_>,
+    f: &SlideFriction,
+    field_perm: &[u32],
+    bperm: &[u32],
+    nact: &[f64],
+    stick: &[f64],
+    velo: Option<&[f64]>,
+) -> Result<(), SolverError> {
+    const KEY: &str = "dynamic friction coefficient";
+    let bcs = &ctx.sim.model.boundary_conditions;
+    let bc = &bcs[f.bc_ind - 1];
+    if bc.get(KEY).is_none() {
+        return Ok(());
+    }
+    ctx.info(CALLER, "Setting contact friction for boundary", 10);
+    let mut velo_name = "contact velocity";
+    let mut given = bc.get(velo_name).is_some();
+    if !given && f.timestep == 1 {
+        velo_name = "initial contact velocity";
+        given = bc.get(velo_name).is_some();
+    }
+    if !given && velo.is_none() {
+        ctx.info(CALLER, "Contact velocity not defined: Give \"Contact Velocity\" or", 3);
+        ctx.info(CALLER, "\"Initial Contact Velocity\" or use e.g. \"Initial Stick Model = True\"", 4);
+        return Err(fatal("Cannot continue with friction without direction!"));
+    }
+    let master_bc = bcs.get(f.master_ind.wrapping_sub(1)).ok_or_else(|| fatal("no master boundary"))?;
+    let active_limit = 0.0f64;
+    let cdofs = f.cdofs;
+    let mut node_done = vec![false; field_perm.len()];
+    let mut ops: Vec<(usize, [f64; 3])> = Vec::new();
+    let nb = ctx.mesh.n_bulk() as u32;
+    for e in (nb..nb + ctx.mesh.n_boundary() as u32).map(ElemId) {
+        let b = ctx.bc_id(e);
+        let slave = b == Some(f.bc_ind);
+        let master = b == Some(f.master_ind);
+        if !(slave || master) {
+            continue;
+        }
+        ctx.set_current_element(e);
+        for &j in ctx.mesh.element(e).nodes {
+            let ju = j as usize;
+            if node_done[ju] || field_perm[ju] == NO_DOF {
+                continue;
+            }
+            // Skipping the nodes not in the boundary, not in contact, and
+            // in tangent stick.
+            let k = bperm[ju];
+            if k == NO_DOF {
+                continue;
+            }
+            let k = k as usize;
+            if nact[k] <= -active_limit || stick[k] >= active_limit {
+                continue;
+            }
+            node_done[ju] = true;
+            let at = |p: &elmer_core::ParamMap| ctx.real_at_node_list(p, KEY, &[j]);
+            let coeff = if slave {
+                at(bc)?.map_or(0.0, |v| v[0])
+            } else {
+                // The slave's coefficient when the master has none.
+                match at(master_bc)? {
+                    Some(v) => v[0],
+                    None => at(bc)?.map_or(0.0, |v| v[0]),
+                }
+            };
+            if coeff.abs() < 1.0e-10 {
+                continue;
+            }
+            let rot = if f.rotated { ctx.nt_solution_rotation(j) } else { None };
+            let (lt1, lt2) = if f.rotated {
+                let a = rot.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                ([a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]])
+            } else {
+                (f.t1, f.t2)
+            };
+            let mut velo_sign = 1.0f64;
+            let mut vc = [0.0f64; 3];
+            if given {
+                let dir = if slave {
+                    const_vector(bc, velo_name)?
+                } else {
+                    match const_vector(master_bc, velo_name)? {
+                        Some(d) => Some(d),
+                        None => {
+                            // The opposite of the slave's velocity.
+                            velo_sign = -1.0;
+                            const_vector(bc, velo_name)?
+                        }
+                    }
+                }
+                .ok_or_else(|| fatal(format!("'{velo_name}' not found")))?;
+                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                vc[f.dof_t1 - 1] = dot(dir, lt1);
+                if cdofs == 3 {
+                    vc[f.dof_t2 - 1] = dot(dir, lt2);
+                }
+            } else if let Some(velo) = velo {
+                vc[f.dof_t1 - 1] = velo[cdofs * k + f.dof_t1 - 1];
+                if cdofs == 3 {
+                    vc[f.dof_t2 - 1] = velo[cdofs * k + f.dof_t2 - 1];
+                }
+                // `Rotated` of GetSolutionRotation: an n-t node.
+                if !slave && rot.is_none() {
+                    velo_sign = -1.0;
+                }
+            }
+            // Normalised to unity so that it only gives the direction.
+            let abs = (vc[0].powi(2) + vc[1].powi(2) + vc[2].powi(2)).sqrt();
+            if abs > f64::MIN_POSITIVE {
+                for v in vc.iter_mut() {
+                    *v = velo_sign * *v / abs;
+                }
+            } else {
+                continue;
+            }
+            for v in vc.iter_mut() {
+                *v *= coeff;
+            }
+            ops.push((field_perm[ju] as usize, vc));
+        }
+    }
+    let n_done = node_done.iter().filter(|&&d| d).count();
+    let sys = ctx.system_mut().ok_or_else(|| fatal("no assembled system"))?;
+    let (a, rhs) = (&mut sys.matrix, &mut sys.rhs);
+    let mut tangents = vec![f.dof_t1];
+    if cdofs == 3 {
+        tangents.push(f.dof_t2);
+    }
+    for (j, vc) in ops {
+        let k = cdofs * j + f.dof_n - 1;
+        for &t in &tangents {
+            let k2 = cdofs * j + t - 1;
+            rhs[k2] -= vc[t - 1] * rhs[k];
+        }
+        for l in a.row_ptr[k]..a.row_ptr[k + 1] {
+            let col = a.col_idx[l];
+            for &t in &tangents {
+                let k2 = cdofs * j + t - 1;
+                let l2 = (a.row_ptr[k2]..a.row_ptr[k2 + 1])
+                    .find(|&l2| a.col_idx[l2] == col)
+                    .ok_or_else(|| fatal("SetSlideFriction: normal and tangent rows of different patterns"))?;
+                a.values[l2] -= vc[t - 1] * a.values[l];
+            }
+        }
+    }
+    ctx.info(CALLER, &format!("Number of friction nodes: {n_done}"), 10);
+    Ok(())
+}
+
 /// The contact field names (`GetContactFields`, CU:729-748), in the order
 /// they are created.
 const FIELDS: [&str; 8] = [
@@ -615,6 +843,26 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
     let load_eps = ctx.params().real("limiter load tolerance").unwrap_or(f64::EPSILON);
     let val_eps = ctx.params().real("limiter value tolerance").unwrap_or(f64::EPSILON);
     let n_nodes = ctx.mesh.n_nodes();
+    let global = |k: &str| ctx.sim.vars.scalar(k).map_or(0, |v| v.round() as i64);
+    let (nonlin_iter, timestep) = (global("nonlin iter"), global("timestep"));
+    let easy_iters = ctx.params().integer("nonlinear system initial friction iterations").map_or(1, i64::from);
+    let debug_normals = flag(ctx.params(), "debug normals");
+    // CU:194-199: `Apply Contact Velocity`, by default in a transient run.
+    let calculate_velocity = ctx.params().logical("apply contact velocity").unwrap_or_else(|| {
+        ctx.simulation_params().string("simulation type").is_some_and(|t| t.eq_ignore_ascii_case("transient"))
+    });
+    let velo_name = format!("{name} contact velocity");
+    // CU:971-982: the displacement of the previous timestep,
+    // `PrevValues(:,1)` of a first-order solver, `PrevValues(:,3)` else.
+    let prev_disp: Option<Vec<f64>> = if calculate_velocity {
+        let id = ctx.solver_id();
+        let time_order = ctx.sim.slots.iter().find(|sl| sl.id == id).map_or(0, |sl| sl.time_order);
+        let col = if time_order == 1 { 0 } else { 2 };
+        let prev = ctx.sim.vars.get(&name).and_then(|v| v.prev_values.get(col)).filter(|p| p.len() == values.len());
+        Some(prev.ok_or_else(|| SolverError::fatal("CalculateMortarDistance", "Previous displacement field required!"))?.clone())
+    } else {
+        None
+    };
 
     // GetContactFields: on the first call the fields over the nodes of the
     // mortar boundaries and their targets.
@@ -651,6 +899,12 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         }
         let perm: Arc<[u32]> = bperm.into();
         for f in FIELDS {
+            // `Contact Velocity` (cDofs components) comes before the
+            // multiplier.
+            if f == "lagrange multiplier" && calculate_velocity {
+                let n = cdofs * j as usize;
+                ctx.sim.vars.add(Variable::new(&velo_name, FieldKind::Nodal, cdofs, Some(perm.clone()), vec![0.0; n]))?;
+            }
             let var = Variable::new(&format!("{name} {f}"), FieldKind::Nodal, 1, Some(perm.clone()), vec![0.0; j as usize]);
             ctx.sim.vars.add(var)?;
         }
@@ -668,6 +922,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
     let [dist_v, gap_v, nload_v, sload_v, weight_v, nact_v, stick_v, _lag_v] = &mut fields[..] else { unreachable!() };
     nact_v.iter_mut().for_each(|v| *v = -1.0);
     stick_v.iter_mut().for_each(|v| *v = -1.0);
+    // VeloVar, when it was created.
+    let mut velo_v: Option<Vec<f64>> =
+        if calculate_velocity { ctx.sim.vars.get(&velo_name).map(|v| v.values.clone()) } else { None };
 
     // RotatedDisplacementField: the solution in the n-t components of the
     // n-t nodes, which the assembled system is written in.
@@ -686,18 +943,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             x[dofs * j..dofs * j + cdofs].copy_from_slice(&r[..cdofs]);
         }
     }
-    // CalculateContactLoad: A x - b of the assembled system, the product
-    // CalculateLoads' MatrixVectorMultiply (SolveCore.F90:364-428), i.e.
-    // CRS_MatrixVectorMultiply for the system's `A % ndeg` (its dofs).
-    let load = {
-        let sys = ctx.system().ok_or_else(|| fatal("no assembled system"))?;
-        let mut r = vec![0.0; sys.matrix.nrows];
-        elmer_solver::crs_matrix_vector_multiply(&sys.matrix, dofs, &x[..sys.matrix.nrows], &mut r);
-        for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
-            *ri -= bi;
-        }
-        r
-    };
+    // CalculateContactLoad: CalculateLoads' A x - b of the assembled system,
+    // in parallel summed to every copy of a shared dof.
+    let load = ctx.system_loads(&x)?.ok_or_else(|| fatal("no assembled system"))?;
     if let Some(v) = ctx.sim.vars.get_mut(&format!("{name} contact load")) {
         let m = v.values.len().min(load.len());
         v.values[..m].copy_from_slice(&load[..m]);
@@ -743,10 +991,18 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             }
         };
         let ctype = contact_type(bc, ctx)?;
+        ctx.info(CALLER, &format!("Using \"{}\" for displacement", ctype.name()), 10);
+        let (ctype, skip_friction) = initial_contact(bc, ctype, nonlin_iter, timestep, easy_iters);
+        if skip_friction {
+            ctx.info(CALLER, &format!("Reverting to \"{}\" for the start", ctype.name()), 10);
+        }
+        if ctype == ContactType::Friction {
+            return Err(unsupported(&format!("{} (boundary condition {bc_ind})", ctype.name())));
+        }
         // CU:299-310: an n-t contact boundary works in the n-t components,
         // the normal first, and its master side enters with -1.
+        let master_ind = bc.integer("mortar bc").or_else(|| bc.integer("contact bc")).unwrap_or(0).max(0) as usize;
         if rotated {
-            let master_ind = bc.integer("mortar bc").or_else(|| bc.integer("contact bc")).unwrap_or(0).max(0) as usize;
             let master_nt = master_ind > 0
                 && ctx.sim.model.boundary_conditions.get(master_ind - 1).is_some_and(|m| flag(m, &format!("normal-tangential {name}")));
             if master_ind > 0 && !master_nt {
@@ -893,6 +1149,21 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         ctx.info(CALLER, &format!("Normal direction for distance measure: {dist_sign}"), 8);
 
         // CalculateMortarDistance (one pass: no dual projector).
+        // CU:1030-1034: `Debug Normals` prints the flags; its other checks
+        // (column indices beyond FieldPerm, and normals no one prints) leave
+        // the results alone.
+        if debug_normals {
+            let l = |b: bool| if b { 'T' } else { 'F' };
+            println!(
+                " Flags: {} {} {} {} {} {}",
+                l(ctype == ContactType::Tie),
+                l(residual),
+                l(rotated),
+                l(false),
+                l(ctype == ContactType::Stick),
+                l(false)
+            );
+        }
         let mut slave = vec![false; field_perm.len()];
         for e in (nb..nb + ctx.mesh.n_boundary() as u32).map(ElemId) {
             if ctx.bc_id(e) == Some(bc_ind) {
@@ -918,10 +1189,11 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let (mut wsum, mut wsum_m) = (0.0f64, 0.0f64);
             let mut dist = 0.0f64;
-            // ContactVec.
+            // ContactVec and ContactVelo.
             let mut cv = [0.0f64; 3];
+            let mut cvelo = [0.0f64; 3];
             // CU:1058: tie contact outside residual mode has nothing to measure.
-            if ctype == ContactType::Slip || residual {
+            if ctype != ContactType::Tie || residual {
                 for (k, coeff) in projector.row(i) {
                     if field_perm[k as usize] == NO_DOF {
                         continue;
@@ -958,6 +1230,10 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                         continue;
                     }
                     let mut c = ctx.mesh.coord(k);
+                    let prev = match &prev_disp {
+                        Some(p) => [p[dofs * l], p[dofs * l + 1], if cdofs == 2 { 0.0 } else { p[dofs * l + 2] }],
+                        None => [0.0; 3],
+                    };
                     // CU:1242-1245: residual mode measures the current position.
                     if residual {
                         for d in 0..3 {
@@ -965,22 +1241,47 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                         }
                     }
                     cv[0] += coeff * dot(gap_normal, c);
+                    // CU:1256-1267: stick keeps the tangential slip of the
+                    // timestep zero.
+                    if ctype == ContactType::Stick {
+                        let mut slip = [-prev[0], -prev[1], -prev[2]];
+                        if residual {
+                            for d in 0..3 {
+                                slip[d] += disp[d];
+                            }
+                        }
+                        cv[1] += coeff * dot(t1, slip);
+                        if cdofs == 3 {
+                            cv[2] += coeff * dot(t2, slip);
+                        }
+                    }
                     if !residual {
                         for d in 0..3 {
                             c[d] += disp[d];
                         }
                     }
                     dist += coeff * dot(normal, c);
+                    if prev_disp.is_some() {
+                        let velo = [disp[0] - prev[0], disp[1] - prev[1], disp[2] - prev[2]];
+                        cvelo[0] += coeff * dot(velo, gap_normal);
+                        cvelo[1] += coeff * dot(velo, t1);
+                        cvelo[2] += coeff * dot(velo, t2);
+                    }
                 }
                 for v in cv.iter_mut() {
                     *v /= wsum;
                 }
                 dist = dist_sign as f64 * dist / wsum;
+                if prev_disp.is_some() {
+                    for v in cvelo.iter_mut() {
+                        *v /= wsum;
+                    }
+                }
             }
             let gap = cv[0];
             // Label 200.
             m.rhs[cdofs * i + dof_n - 1] = -cv[0];
-            if ctype == ContactType::Tie {
+            if matches!(ctype, ContactType::Tie | ContactType::Stick) {
                 m.rhs[cdofs * i + dof_t1 - 1] = -cv[1];
                 if cdofs == 3 {
                     m.rhs[cdofs * i + dof_t2 - 1] = -cv[2];
@@ -989,6 +1290,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             let jj = bperm[j as usize] as usize;
             dist_v[jj] = dist;
             gap_v[jj] = gap;
+            if let Some(vv) = velo_v.as_mut() {
+                vv[cdofs * jj..cdofs * jj + cdofs].copy_from_slice(&cvelo[..cdofs]);
+            }
         }
 
         // NormalContactSet.
@@ -1010,6 +1314,17 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 m.active[ind] = true;
                 continue;
             }
+            // CU:1724-1738: `Contact Active Condition` enforces contact,
+            // `Contact Passive Condition` its absence, where positive at
+            // the node (ListGetRealAtNode).
+            if ctx.real_at_node_list(bc, "contact active condition", &[j])?.is_some_and(|c| c[0] > 0.0) {
+                m.active[ind] = true;
+                continue;
+            }
+            if ctx.real_at_node_list(bc, "contact passive condition", &[j])?.is_some_and(|c| c[0] > 0.0) {
+                m.active[ind] = false;
+                continue;
+            }
             if m.active[ind] {
                 if -nload_v[k] > -load_eps {
                     removed += 1;
@@ -1027,11 +1342,13 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             ctx.info(CALLER, &format!("Removed {removed} nodes from the set"), 6);
         }
 
-        // TangentContactSet: slip frees the tangent, tie follows the normal.
+        // TangentContactSet: slip frees the tangent, stick and tie follow
+        // the normal.
+        let follow = matches!(ctype, ContactType::Tie | ContactType::Stick);
         for i in 0..rows {
             let n_active = m.active[cdofs * i + dof_n - 1];
             for t in (1..=cdofs).filter(|&t| t != dof_n) {
-                m.active[cdofs * i + t - 1] = ctype == ContactType::Tie && n_active;
+                m.active[cdofs * i + t - 1] = follow && n_active;
             }
         }
         for i in 0..rows {
@@ -1068,6 +1385,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                     stick_v[l2] = 0.0;
                     nload_v[l2] = 0.0;
                     sload_v[l2] = 0.0;
+                    if let Some(vv) = velo_v.as_mut() {
+                        vv[cdofs * l2..cdofs * l2 + cdofs].iter_mut().for_each(|v| *v = 0.0);
+                    }
                     done[l2] = true;
                 }
                 coeff_table[l2] += coeff;
@@ -1077,6 +1397,11 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 stick_v[l2] += coeff * stick_v[l];
                 nload_v[l2] += coeff * nload_v[l];
                 sload_v[l2] += coeff * sload_v[l];
+                if let Some(vv) = velo_v.as_mut() {
+                    for d in 0..cdofs {
+                        vv[cdofs * l2 + d] += coeff * vv[cdofs * l + d];
+                    }
+                }
             }
         }
         let eps = 1.0e-8 * coeff_table.iter().fold(0.0f64, |a, &c| a.max(c.abs()));
@@ -1090,11 +1415,47 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 if nact_v[i] >= 0.0 {
                     nload_v[i] /= c;
                     sload_v[i] /= c;
+                    if let Some(vv) = velo_v.as_mut() {
+                        vv[cdofs * i..cdofs * i + cdofs].iter_mut().for_each(|v| *v /= c);
+                    }
                 } else {
                     nload_v[i] = 0.0;
                     sload_v[i] = 0.0;
+                    if let Some(vv) = velo_v.as_mut() {
+                        vv[cdofs * i..cdofs * i + cdofs].iter_mut().for_each(|v| *v = 0.0);
+                    }
                 }
             }
+        }
+        // CU:2396-2413: no velocity at the slave nodes out of contact.
+        if let Some(vv) = velo_v.as_mut() {
+            for i in 0..rows {
+                let j = projector.inv_perm[i];
+                if j == NO_DOF || j as usize >= n_nodes {
+                    continue;
+                }
+                let k = bperm[j as usize] as usize;
+                if nact_v[k] < 0.0 {
+                    vv[cdofs * k..cdofs * k + cdofs].iter_mut().for_each(|v| *v = 0.0);
+                }
+            }
+        }
+
+        // SetSlideFriction (CU:486-489, 2432-2611).
+        if !skip_friction && ctype == ContactType::Slip {
+            let friction = SlideFriction {
+                bc_ind,
+                master_ind,
+                rotated,
+                cdofs,
+                dof_n,
+                dof_t1,
+                dof_t2,
+                t1: contact_t1,
+                t2: contact_t2,
+                timestep,
+            };
+            set_slide_friction(ctx, &friction, &field_perm, &bperm, nact_v, stick_v, velo_v.as_deref())?;
         }
     }
 
@@ -1104,6 +1465,10 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             v.values_changed = true;
         }
     }
+    if let (Some(vals), Some(v)) = (velo_v, ctx.sim.vars.get_mut(&velo_name)) {
+        v.values = vals;
+        v.values_changed = true;
+    }
     Ok(())
 }
 
@@ -1111,8 +1476,10 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 mod tests {
     use super::*;
 
-    /// MortarUtils.F90:7955 and 8092: the detected flat coordinate and plane
-    /// normal go into the boundary condition once; a stored one is kept.
+    /// MortarUtils.F90:7955 and 8092: a detected plane normal goes into the
+    /// boundary condition once and a stored one is kept; the flat coordinate
+    /// is stored over the previous one unless Flat Projector Reduce
+    /// Dimension is given (7914-7917).
     #[test]
     fn detected_interface_data_is_stored_once() {
         let mut bcs = vec![ParamMap::new(), ParamMap::new(), ParamMap::new()];
@@ -1130,14 +1497,15 @@ mod tests {
             Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, -1.0, 0.0] })
         );
         assert!(bcs[1].get("flat projector coordinate").is_none());
-        // A later generation's (here different) detection does not replace it.
+        // A later generation's (here different) plane normal does not
+        // replace the stored one; its flat coordinate does.
         let later = Generated {
             projectors: vec![None; 3],
             flat_dim: vec![3, 0, 0],
             plane_normal: vec![None, Some([0.0003, -1.0, 0.0]), None],
         };
         store_detected(&mut bcs, &later);
-        assert_eq!(bcs[0].integer("flat projector coordinate"), Some(2));
+        assert_eq!(bcs[0].integer("flat projector coordinate"), Some(3));
         assert_eq!(
             bcs[1].get("plane projector normal"),
             Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, -1.0, 0.0] })
@@ -1146,5 +1514,56 @@ mod tests {
             bcs[2].get("plane projector normal"),
             Some(&Value::Real { rows: 3, cols: 1, data: vec![0.0, 0.0, 1.0] })
         );
+        // With Flat Projector Reduce Dimension nothing is detected or stored.
+        let mut reduced = vec![ParamMap::new()];
+        reduced[0].insert("Flat Projector Reduce Dimension", Value::Logical(true));
+        let g = Generated { projectors: vec![None], flat_dim: vec![2], plane_normal: vec![None] };
+        store_detected(&mut reduced, &g);
+        assert!(reduced[0].get("flat projector coordinate").is_none());
+    }
+
+    fn bc(keys: &[&str]) -> ParamMap {
+        let mut p = ParamMap::new();
+        for k in keys {
+            p.insert(k, Value::Logical(true));
+        }
+        p
+    }
+
+    /// `Transient System Initial Slip Contact` turns a stick contact into
+    /// a slip one at the first timestep only, with friction skipped.
+    #[test]
+    fn transient_initial_slip_only_at_the_first_timestep() {
+        let p = bc(&["transient system initial slip contact"]);
+        assert_eq!(initial_contact(&p, ContactType::Stick, 3, 1, 1), (ContactType::Slip, true));
+        assert_eq!(initial_contact(&p, ContactType::Stick, 1, 2, 1), (ContactType::Stick, false));
+    }
+
+    /// The plain keyword holds for the first nonlinear iteration of the
+    /// first timestep, the `Nonlinear System` one for `EasyIters`
+    /// iterations of every timestep; tie wins over stick and slip.
+    #[test]
+    fn initial_contact_prefixes_and_precedence() {
+        let p = bc(&["initial slip contact"]);
+        assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Slip, true));
+        assert_eq!(initial_contact(&p, ContactType::Slip, 2, 1, 1), (ContactType::Slip, false));
+        let p = bc(&["nonlinear system initial stick contact"]);
+        assert_eq!(initial_contact(&p, ContactType::Friction, 2, 5, 2), (ContactType::Stick, true));
+        assert_eq!(initial_contact(&p, ContactType::Friction, 3, 5, 2), (ContactType::Friction, false));
+        let p = bc(&["initial slip contact", "initial tie contact", "initial stick contact"]);
+        assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
+    }
+
+    /// `VeloDir(1:3,1)` of a column vector, the first column of a matrix.
+    #[test]
+    fn const_vector_takes_the_first_column() {
+        let mut p = ParamMap::new();
+        p.insert("contact velocity", Value::Real { rows: 3, cols: 1, data: vec![1.0, 2.0, 3.0] });
+        p.insert("m", Value::Real { rows: 3, cols: 2, data: vec![1.0, 9.0, 2.0, 9.0, 3.0, 9.0] });
+        p.insert("short", Value::Real { rows: 2, cols: 1, data: vec![1.0, 2.0] });
+        assert_eq!(const_vector(&p, "contact velocity").unwrap(), Some([1.0, 2.0, 3.0]));
+        assert_eq!(const_vector(&p, "m").unwrap(), Some([1.0, 2.0, 3.0]));
+        assert_eq!(const_vector(&p, "missing").unwrap(), None);
+        assert!(matches!(const_vector(&p, "short"), Err(SolverError::Unsupported(_))));
     }
 }

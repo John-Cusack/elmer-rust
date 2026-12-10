@@ -967,6 +967,11 @@ impl<'a> SolverCtx<'a> {
                 self.sim.vars.by_id_mut(id).values.fill(0.0);
             }
         }
+        // DefUtils.F90:4074-4079: an adjoint solve freezes the constraint
+        // modes (`Matrix % RhsAdjoint` is made where it is used).
+        if slot.params.logical("solve adjoint equation") == Some(true) {
+            slot.params.insert("Constraint Modes Analysis Frozen", elmer_core::Value::Logical(true));
+        }
         self.sim.slots[self.slot].started = true;
         let (mesh, log, comm) = (self.mesh, self.log, self.comm);
         self.sim.run_slave_solvers(self.slot, "Pre Solvers", mesh, log, comm)?;
@@ -976,12 +981,9 @@ impl<'a> SolverCtx<'a> {
 
     /// `DefaultFinish` (DefUtils.F90:4127), for a solver to call when its
     /// visit is done: the `Post Solvers` run, then `Apply Explicit Control`
-    /// updates `cpar` from the new field. `Solve Adjoint Equation` is
-    /// refused.
+    /// updates `cpar` from the new field, then `Solve Adjoint Equation`
+    /// solves the adjoint system ([`crate::adjoint`]).
     pub fn default_finish(&mut self) -> Result<(), SolverError> {
-        if self.params().logical("solve adjoint equation") == Some(true) {
-            return Err(SolverError::Unsupported("Solve Adjoint Equation".into()));
-        }
         self.sim.slots[self.slot].finished = true;
         // DefUtils.F90:4234: the frozen state's constraint modes.
         crate::constraint_modes::frozen_modes(self)?;
@@ -990,6 +992,10 @@ impl<'a> SolverCtx<'a> {
         self.sim.publish_live();
         if self.params().logical("apply explicit control") == Some(true) {
             crate::control::apply_explicit_control(self)?;
+        }
+        // DefUtils.F90:4160-4228.
+        if self.params().logical("solve adjoint equation") == Some(true) {
+            crate::adjoint::solve_adjoint(self)?;
         }
         // DefUtils.F90:4290.
         if self.params().logical("cutfem") == Some(true) {
@@ -1672,6 +1678,12 @@ impl<'a> SolverCtx<'a> {
             if let Some(sys) = slot.system.as_ref() {
                 slot.asm.bulk = Some((sys.matrix.values.clone(), sys.rhs.clone()));
                 slot.saved_bulk = slot.asm.bulk.clone();
+                // DefUtils.F90:7814-7819: `BulkMass` whenever the matrix has
+                // `MassValues` (with or without `Constraint Modes Mass
+                // Lumping`).
+                if let Some(m) = sys.mass.as_ref() {
+                    slot.saved_bulk_mass = Some(m.values.clone());
+                }
             }
         }
         slot.asm.bulk_done = true;
@@ -1696,12 +1708,18 @@ impl<'a> SolverCtx<'a> {
             if self.params().logical("nonlinear timestepping") == Some(true) {
                 // DefaultFinishBoundaryAssembly's nodal loads, then
                 // DefaultFinishAssembly: CopyBulkMatrix before the time terms.
-                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                if !self.limiter_loads_after(false) {
+                    self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                }
                 self.copy_bulk_for_timestepping()?;
                 self.global_time_terms()?;
             } else {
                 self.global_time_terms()?;
-                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                // DefUtils.F90:7876-7889: with `Apply Limiter Loads After` the
+                // nodal loads wait for the limiter (DefaultDirichletBCs).
+                if !self.limiter_loads_after(false) {
+                    self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+                }
             }
             self.sim.slots[self.slot].asm.boundary_done = true;
             // DefUtils.F90:7917: `Constant System` keeps the whole system
@@ -1719,6 +1737,19 @@ impl<'a> SolverCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `Apply Limiter` with `Apply Limiter Loads After`: DefaultFinish-
+    /// BoundaryAssembly leaves the nodal loads out (DefUtils.F90:7880-7881)
+    /// and DefaultDirichletBCs sets them after `DetermineSoftLimiter`
+    /// (DefUtils.F90:6289-6306), which `soft` asks for: not with `Linear
+    /// System Limiter`, which then gets no nodal loads at all, as in the
+    /// Fortran.
+    fn limiter_loads_after(&self, soft: bool) -> bool {
+        let p = self.params();
+        p.logical("apply limiter") == Some(true)
+            && p.logical("apply limiter loads after") == Some(true)
+            && !(soft && p.logical("linear system limiter") == Some(true))
     }
 
     /// The contact backend of a solver with `Apply Contact BCs`.
@@ -1900,6 +1931,7 @@ impl<'a> SolverCtx<'a> {
         let Some(id) = self.sim.slots[self.slot].variable else {
             return Ok(Vec::new());
         };
+        self.refuse_curve_rows()?;
         let values = self.dirichlet_values_of(id, 0)?;
         self.with_body_force_dirichlet(values)
     }
@@ -2154,12 +2186,19 @@ impl<'a> SolverCtx<'a> {
             let Some(nodes) = self.target_nodes(bc) else { continue };
             for (k, key) in &keys {
                 let Some(value) = bc.get(key) else { continue };
-                if bc.get(&format!("{key} condition")).is_some() {
-                    return Err(SolverError::Unsupported(format!("Dirichlet mask > {key} Condition < on target nodes")));
-                }
                 let b = &self.sim.backends;
                 let vals = crate::expr::eval_at_nodes_with(value, &nodes, &self.fields(), b.matc.as_deref(), &b.udfs)?;
-                for (&n, &x) in nodes.iter().zip(&vals) {
+                // SetPointValues (BoundaryConditionUtils.F90:1987-2028): with
+                // `<name> Condition` a node whose condition is negative is
+                // left free.
+                let cond = match bc.get(&format!("{key} condition")) {
+                    Some(c) => Some(crate::expr::eval_at_nodes_with(c, &nodes, &self.fields(), b.matc.as_deref(), &b.udfs)?),
+                    None => None,
+                };
+                for (j, (&n, &x)) in nodes.iter().zip(&vals).enumerate() {
+                    if cond.as_ref().is_some_and(|c| c[j] < 0.0) {
+                        continue;
+                    }
                     if let Some(s) = v.slot(n) {
                         fixed.insert((offset + s * v.dofs + k) as u32, x);
                     }
@@ -2634,7 +2673,14 @@ impl<'a> SolverCtx<'a> {
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
         // before the boundary conditions.
         let limited = if self.params().logical("apply limiter") == Some(true) {
-            self.determine_soft_limiter()?
+            let limited = self.determine_soft_limiter()?;
+            // DefUtils.F90:6295-6305: `Apply Limiter Loads After`, the
+            // nodal loads after the limiter has read the loads of the
+            // system.
+            if self.limiter_loads_after(true) {
+                self.sim.set_nodal_loads(self.slot, self.mesh, self.log)?;
+            }
+            limited
         } else {
             Vec::new()
         };
@@ -2651,6 +2697,7 @@ impl<'a> SolverCtx<'a> {
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
         self.plane_rows()?;
         self.lumped_rows()?;
+        self.curve_rows()?;
         self.friction_boundaries()?;
         let sim = &mut *self.sim;
         let backend = sim
@@ -2885,6 +2932,15 @@ impl<'a> SolverCtx<'a> {
             return crate::monolithic::solve_merged(self);
         }
         if let Some(modes) = self.sim.slots[self.slot].cmodes.clone().filter(|m| !m.frozen) {
+            // SolveSystem (SolveCore.F90:3214-3292) with `Eigen Analysis`:
+            // the first loop is the eigen solve (ConstraintModesDriver
+            // returns at once, SolveCore.F90:4093-4095 and 4239-4241), then
+            // each mode with `Skip Eigen Analysis` set for good
+            // (SolveCore.F90:4103).
+            if crate::eigen::active(self) {
+                crate::eigen::solve(self)?;
+                self.sim.slots[self.slot].params.insert("Skip Eigen Analysis", Value::Logical(true));
+            }
             return crate::constraint_modes::solve_modes(self, modes);
         }
         // SolveSystem's eigen branch (SolveCore.F90:1410): no ComputeChange.
@@ -3112,11 +3168,26 @@ impl<'a> SolverCtx<'a> {
             // LinearSystemResidual (SolveCore.F90:2991-3015): the product is
             // MatrixVectorMultiply's, CRS_MatrixVectorMultiply for the
             // system's `A % ndeg` (its dofs).
-            let mut r = vec![0.0; n];
-            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
-            for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
-                *ri = bi - *ri;
-            }
+            let r = match &sim.backends.matvec {
+                // In parallel (:3004-3006) the owned rows take the split
+                // matrix's product off the rhs summed over the copies
+                // (ParallelInitSolve's ExchangeRHSIf adds them into b
+                // itself), and a copy's row its own rhs off itself
+                // (SParUpdateResult hands it `A % RHS`): zero.
+                Some(mv) => {
+                    let mut r = mv.owned_residual(&sys.matrix, &x0, &sys.rhs[..n])?;
+                    r.iter_mut().for_each(|ri| *ri = 0.0 - *ri);
+                    r
+                }
+                None => {
+                    let mut r = vec![0.0; n];
+                    crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
+                    for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
+                        *ri = bi - *ri;
+                    }
+                    r
+                }
+            };
             var.values[..n].iter_mut().for_each(|x| *x = 0.0);
             Some(r)
         } else {
@@ -3347,6 +3418,15 @@ impl<'a> SolverCtx<'a> {
                 }
                 pe = q;
                 &pe
+            } else {
+                p
+            };
+            let pc;
+            let p = if sim.backends.collection.is_some() {
+                let mut q = p.clone();
+                q.insert(crate::linsys::COLLECTION_KEY, elmer_core::Value::Logical(true));
+                pc = q;
+                &pc
             } else {
                 p
             };
@@ -3595,6 +3675,29 @@ impl<'a> SolverCtx<'a> {
 
     pub fn system_mut(&mut self) -> Option<&mut LinearSystem> {
         self.sim.slots[self.slot].system.as_mut()
+    }
+
+    /// `CalculateLoads(Solver, Solver % Matrix, x, ..., UseBulkValues =
+    /// .FALSE.)`'s `A x - b` of the assembled system: in a partitioned run
+    /// of a nodal solver every copy of a shared dof gets its owner's load
+    /// (SolveCore.F90:419-490). The serial product is CalculateLoads'
+    /// MatrixVectorMultiply (SolveCore.F90:364-428), CRS_MatrixVectorMultiply
+    /// for the system's `A % ndeg`. `None` without a system. Collective in
+    /// parallel.
+    pub fn system_loads(&self, x: &[f64]) -> Result<Option<Vec<f64>>, SolverError> {
+        let Some(sys) = self.system() else { return Ok(None) };
+        let n = sys.matrix.nrows;
+        let x = x.get(..n).ok_or_else(|| SolverError::fatal("CalculateLoads", "a solution shorter than its system"))?;
+        let ndeg = self.sim.slots[self.slot].variable.map_or(1, |id| self.sim.vars.by_id(id).dofs);
+        if let Some(y) = self.sim.parallel_nodal_loads(self.slot, &sys.matrix.values, ndeg, x, &sys.rhs[..n])? {
+            return Ok(Some(y));
+        }
+        let mut r = vec![0.0; n];
+        crate::crs_matrix_vector_multiply(&sys.matrix, ndeg, x, &mut r);
+        for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
+            *ri -= bi;
+        }
+        Ok(Some(r))
     }
 
     /// Tells the assembly backend that the solver extended its system's

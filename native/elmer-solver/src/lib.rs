@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod adjoint;
 mod anderson;
 pub mod backend;
 mod components;
@@ -31,11 +32,13 @@ pub mod change;
 pub mod conforming;
 mod child;
 mod nt;
+pub mod geometry_fit;
 pub use nt::{boundary_normal, boundary_normal_from_derivatives, tangent_directions};
 mod amg;
 mod pmg;
 mod slaveprec;
 mod constraint_modes;
+pub mod craig_bampton;
 pub mod circuits;
 mod constraints;
 mod coupling_assembly;
@@ -63,6 +66,7 @@ mod lumped;
 mod mesh_pieces;
 mod plane;
 mod cyclic;
+mod curve;
 mod matvec;
 mod monolithic;
 mod multigrid;

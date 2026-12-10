@@ -129,7 +129,17 @@ pub struct ProjectorEnv<'a> {
     /// and, when not 1, `Rotor Periods` of the last rotational or
     /// cylindrical interface. `None` drops them.
     pub rotor: Option<&'a std::cell::Cell<Option<RotorKeys>>>,
+    /// `ListGetReal( BC, key, n, NodeIndexes )` of boundary condition `bc`
+    /// (1-based) at the nodes of a parent mesh element, with the element
+    /// current, paired with the nodes; `None` where the caller cannot evaluate keywords (a
+    /// projector that needs one is then refused).
+    pub bc_values: Option<BcNodeValues<'a>>,
 }
+
+/// `ListGetReal( Model % BCs(bc) % Values, key, n, NodeIndexes, Found )`
+/// at the nodes of a parent mesh element, as `(node, value)`: `None` when
+/// the key is absent.
+pub type BcNodeValues<'a> = &'a dyn Fn(usize, &str, elmer_core::ElemId) -> Result<Option<Vec<(u32, f64)>>, String>;
 
 /// `Rotor Radius` and (when not 1) `Rotor Periods`.
 pub type RotorKeys = (f64, Option<i32>);
@@ -429,6 +439,8 @@ pub fn periodic_projector(
             do_nodes,
             edges: if do_edges { env.edges } else { None },
             halo: env.halo,
+            bc_values: env.bc_values,
+            bc_index: this,
         };
         crate::level::level_projector(&b1, &b2, &o, env.log)?
     } else if normal {

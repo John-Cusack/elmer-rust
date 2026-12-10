@@ -112,6 +112,11 @@ impl RankContext {
         });
     }
 
+    /// Whether a matrix of `a`'s pattern is registered. Local.
+    pub fn is_registered(&self, a: &CsrMatrix<f64>) -> bool {
+        self.matrices.borrow().iter().any(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx)
+    }
+
     /// Records a matrix whose rows have the global dof ids `gid` and owners
     /// `owner` given directly (a DG solver's, [`MatrixParallelInfoDG`]).
     pub fn register_rows(&self, gid: Vec<u64>, owner: Vec<usize>, a: &CsrMatrix<f64>) {
@@ -270,14 +275,14 @@ impl RankContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use elmer_core::Communicator;
 
     /// Rank 0 of two; the other rank's contribution to a max reduction is
     /// `other`. Point-to-point exchange is never reached by these tests.
-    struct TwoRanks {
-        other: f64,
+    pub(crate) struct TwoRanks {
+        pub(crate) other: f64,
     }
 
     impl Communicator for TwoRanks {
@@ -322,6 +327,21 @@ mod tests {
         let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 1.0 }), vec![1], vec![0], vec![false]);
         ctx.register(&[0], 1, &matrix());
         assert!(matches!(ctx.layout_of(&matrix()), Err(DistError::Remote { rank: 0 })));
+    }
+
+    /// A projector's matrix registered through `register_other` numbers an
+    /// unknown pattern, and leaves a known one (its Dirichlet rows) alone.
+    #[test]
+    fn register_other_keeps_a_known_matrix() {
+        use elmer_solver::{AssemblyBackend, Perm};
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1], vec![0], vec![false]);
+        let perm = Perm { perm: vec![0], n_slots: 1 };
+        assert!(!ctx.is_registered(&matrix()));
+        crate::backend::ParAssembly.register_other(&perm, 1, &matrix());
+        assert!(ctx.is_registered(&matrix()));
+        ctx.set_dirichlet_rows(&matrix(), vec![0]);
+        crate::backend::ParAssembly.register_other(&perm, 1, &matrix());
+        assert_eq!(ctx.dirichlet_rows(&matrix()), vec![0]);
     }
 
     /// `NothingShared` (ParallelUtils.F90:250-252): the matrix's rows on

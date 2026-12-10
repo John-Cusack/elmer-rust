@@ -339,6 +339,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_coil::PROCEDURE) {
             elmer_physics_coil::solver_defaults(params, cdim);
         }
+        // `CraigBamptonSolver_init`: the global variable of the norm.
+        if is(params, elmer_solver::craig_bampton::PROCEDURE) {
+            elmer_solver::craig_bampton::solver_defaults(params);
+        }
         // `KESolver_Init0` / `_Init` and `V2F_LDM_Init0` / `_Init`: the
         // condensed bubble element and the K-epsilon variable.
         if is(params, elmer_physics_heat::KE_PROCEDURE) {
@@ -432,6 +436,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `Procedure`, and the `Procedure` when there is none.
         let has_procedure = params.get("procedure").is_some();
         let name = params.string("equation").map(|s| s.trim().to_ascii_lowercase());
+        // `FlowSolver_init` (FlowSolve.F90:59): first order in time whatever
+        // the sif says, before the previous solutions are laid out.
+        if is(params, ("flowsolve", "flowsolver")) || (!has_procedure && name.as_deref() == Some("navier-stokes")) {
+            params.insert("Time Derivative Order", Value::Integer(vec![1]));
+        }
         let (var, dofs, procedure) = match name.as_deref() {
             Some("heat equation") => {
                 if !has_procedure && params.get("radiation solver").is_none() {
@@ -925,7 +934,7 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 40] = [
+    const P_DOFS: [(&str, &str); 41] = [
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
@@ -953,6 +962,7 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("statelecsolvevec", "statelecsolver"),
         ("stresssolve", "stresssolver"),
         ("stokes", "stokessolver"),
+        ("compressiblens", "compressiblens"),
         ("stokes1", "stokessolver"),
         ("q1q0", "stokessolver"),
         ("poisson", "poissonsolver"),
@@ -1326,6 +1336,7 @@ fn periodic_assembly(
         edges: None,
         halo: None,
         rotor: None,
+        bc_values: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -1357,6 +1368,7 @@ pub fn conforming_map(
         edges: None,
         halo: None,
         rotor: None,
+        bc_values: None,
     };
     Ok(generate_conforming_map(&env)?)
 }
@@ -1433,6 +1445,7 @@ impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
             edges: None,
             halo: None,
             rotor: None,
+            bc_values: None,
         };
         Ok(elmer_mortar::extend_conforming_map(&env, &edges, map)?)
     }
@@ -1703,6 +1716,22 @@ pub fn vectorhelmholtz_init_sections(model: &mut Model) {
     }
 }
 
+/// `ReadTargetNames( Model, MeshNamePar//'/mesh.names' )` of LoadMesh
+/// (MeshLoad.F90:148-151): `Use Mesh Names`. The file is the mesh
+/// directory's own in a partitioned run too.
+pub fn target_names(model: &mut Model, mesh_dir: &Path) -> Result<(), SolverError> {
+    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
+        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))
+}
+
+/// Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact)
+/// when a solver asks for it; a partitioned run installs it too.
+pub fn install_contact(sim: &mut Simulation, case_dir: &Path, dim: usize) {
+    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
+        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.to_path_buf(), dim));
+    }
+}
+
 fn run_case_meshes(
     case: Case<'_>,
     solver_meshes: Vec<(String, Box<dyn MeshView>)>,
@@ -1717,8 +1746,7 @@ fn run_case_meshes(
     let globals = job_globals(&mut model.simulation, rank, size)?;
     let fixture_case = fixture_case(&case_dir);
     let registry = solver_registry_for(&fixture_case);
-    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
-        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))?;
+    target_names(&mut model, &mesh_dir)?;
     // MeshExtrudeSlices gives each rank its own share of the layers.
     if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
@@ -1875,10 +1903,7 @@ fn run_case_meshes(
         sim.backends.conforming_edges = Some(Arc::new(ConformingEdgesBackend { coord_dim: coords.dim }));
     }
     sim.backends.conforming = conforming.map(Arc::new);
-    // Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact).
-    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
-        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.clone(), coords.dim));
-    }
+    install_contact(&mut sim, &case_dir, coords.dim);
     sim.set_matc(Rc::new(SifMatc));
     for (name, value) in globals.iter().chain(&env.globals) {
         sim.vars.set_scalar(name, *value);
@@ -1995,6 +2020,10 @@ fn run_case_meshes(
             slot.set_instance(Box::new(crate::openfoam::Elmer2OpenFoamWrite { case_dir: case_dir.to_path_buf() }));
             continue;
         }
+        if crate::openfoam_fit::is_section(params) {
+            slot.set_instance(Box::new(crate::openfoam_fit::OpenFoam2ElmerFit { case_dir: case_dir.to_path_buf(), blocks: None }));
+            continue;
+        }
         if crate::gmsh_reader::is_section(params) {
             slot.set_instance(Box::new(crate::gmsh_reader::GmshOutputReader { case_dir: case_dir.to_path_buf() }));
             continue;
@@ -2010,7 +2039,12 @@ fn run_case_meshes(
     }
     // `Apply Mortar BCs`, or a `Periodic BC Use Lagrange Coefficient` of its
     // variable: the slot's solver behind the mortar constraints.
-    let special = |p: &ParamMap| crate::openfoam::is_section(p) || crate::gmsh_reader::is_section(p) || crate::saveprojection::is_section(p);
+    let special = |p: &ParamMap| {
+        crate::openfoam::is_section(p)
+            || crate::openfoam_fit::is_section(p)
+            || crate::gmsh_reader::is_section(p)
+            || crate::saveprojection::is_section(p)
+    };
     crate::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &special)?;
     let mut report = match control.as_mut() {
         Some(rc) => {
@@ -2093,5 +2127,31 @@ mod job_globals_tests {
     fn parallel_slices_need_single_mesh() {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
+    }
+}
+
+#[cfg(test)]
+mod legacy_solvers_tests {
+    use super::*;
+
+    /// `FlowSolver_init` overrides the sif's `Time Derivative Order`, with
+    /// and without a `Procedure`, before the histories are laid out.
+    #[test]
+    fn flow_solver_is_first_order_in_time() {
+        let mut legacy = ParamMap::new();
+        legacy.insert("Equation", Value::Str("Navier-Stokes".into()));
+        legacy.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut named = ParamMap::new();
+        named.insert("Equation", Value::Str("Flow".into()));
+        named.insert("Procedure", Value::Str("FlowSolve FlowSolver".into()));
+        named.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut other = ParamMap::new();
+        other.insert("Equation", Value::Str("Elasticity Solver".into()));
+        other.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut model = Model { solvers: vec![legacy, named, other], ..Model::default() };
+        let coords = CoordinateSystem::from_keyword(Some("cartesian 2d"), 2).unwrap();
+        legacy_solvers(&mut model, coords);
+        let orders: Vec<_> = model.solvers.iter().map(|p| p.integer("time derivative order")).collect();
+        assert_eq!(orders, [Some(1), Some(1), Some(2)]);
     }
 }

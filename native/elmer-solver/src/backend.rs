@@ -344,6 +344,12 @@ pub trait AssemblyBackend: Send + Sync {
     /// `ParallelInitMatrix`). Nothing by default.
     fn pattern_changed(&self, _perm: &Perm, _dofs: usize, _a: &CsrMatrix<f64>) {}
 
+    /// A matrix a solver made itself over `perm` (a projector's `PSolver %
+    /// Matrix`, `CreateMatrix` and its `ParallelInitMatrix`), numbered as one
+    /// made by [`create_matrix`](Self::create_matrix) would be. A matrix of
+    /// that pattern already known keeps its state. Nothing by default.
+    fn register_other(&self, _perm: &Perm, _dofs: usize, _a: &CsrMatrix<f64>) {}
+
     /// Adds `local.stiff` and `local.force`. `slots` holds one entry per
     /// element node: its perm slot, or [`elmer_core::NO_DOF`] to skip it
     /// (Elmer's `Perm(Indexes)`); local row `dofs * i + c` is component `c`

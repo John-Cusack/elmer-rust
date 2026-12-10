@@ -4,9 +4,11 @@
 //! from the element directors), reparametrised along the lines of
 //! curvature with a Taylor polynomial; the element matrix uses the reduced
 //! membrane (curl kernel with edge DOFs) and MITC shear strains and the
-//! large-deflection terms, solved incrementally as in the Fortran.
+//! large-deflection terms, solved incrementally as in the Fortran. A
+//! background triangle blends its three edges and reduces both strains by
+//! `DoubleReduction` (MITC DOFs transformed to a constant strain).
 //!
-//! Ported: four-node quadrilaterals with the directors of `mesh.director`
+//! Ported: three-node triangles and four-node quadrilaterals with the directors of `mesh.director`
 //! (`ReadSurfaceDirector`) or else the face normals, `Large Deflection` (default on, its nonlinear
 //! iterations and residuals), `Nonlinear Bending Strains`, `Normal
 //! Pressure`, the dead edge loads of `ShellBoundaryMatrix` (`Resultant
@@ -15,11 +17,12 @@
 //! Body`, and two-node beam sections (`BeamStiffnessMatrix` with the shell's
 //! rotations).
 //!
-//! Refused: triangles and other element types, p elements (`Cartesian
-//! Formulation`), a `Director` field, beam axis offsets, live edge loads, `Structure
+//! Refused: other element types, p elements (`Cartesian
+//! Formulation`) and triangles with them, a `Director` field, beam axis offsets, live edge loads, `Structure
 //! Interface` with `Target Nodes`, `Drilling
 //! DOFs`, `Rotate DOFs`, bubbles, explicit strain reduction operators,
-//! mass (transient, harmonic, eigen) and more than one partition.
+//! mass (transient, harmonic, eigen). On more than one partition also p
+//! elements, the eigen mass, the solid coupling and `mesh.director` files.
 //!
 //! Also `SmitcSolver` (Smitc.F90, module `smitc`): the Reissner-Mindlin
 //! plate equations with MITC shear on linear triangles and quadrilaterals,
