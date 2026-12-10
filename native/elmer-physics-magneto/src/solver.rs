@@ -94,6 +94,10 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     if params.get("element").is_some() {
         return;
     }
+    // With the solver's own `Element` (WhitneyAVSolver.F90:158-160).
+    if !harmonic && params.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
+        params.insert("Optimize Bandwidth", Value::Logical(false));
+    }
     let prefix = |s: &ParamMap, p: &str| s.0.keys().any(|k| k.starts_with(p));
     let static_cond = params.logical("static conductivity").unwrap_or_else(|| {
         body_forces.iter().any(|b| prefix(b, "angular velocity") || prefix(b, "lorentz velocity"))
@@ -845,4 +849,29 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+
+    #[test]
+    fn a_block_solver_keeps_the_initial_numbering() {
+        let section = |solver: &str, element: bool| {
+            let mut p = ParamMap::new();
+            p.insert("Procedure", Value::Str("MagnetoDynamics WhitneyAVSolver".into()));
+            p.insert("Linear System Solver", Value::Str(solver.into()));
+            p.insert("Use Lagrange Gauge", Value::Logical(true));
+            if element {
+                p.insert("Element", Value::Str("n:1 e:1".into()));
+            }
+            whitney_init_section(&mut p, &[], &[], false);
+            assert_eq!(p.string("element"), Some("n:1 e:1"));
+            p.logical("optimize bandwidth")
+        };
+        assert_eq!(section("Block", false), Some(false));
+        assert_eq!(section("Iterative", false), None);
+        // Init0 sets it only along with the Element it chooses.
+        assert_eq!(section("Block", true), None);
+    }
 }
