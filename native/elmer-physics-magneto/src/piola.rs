@@ -264,7 +264,7 @@ fn zero_current_density(bc: &ParamMap) -> bool {
 /// (Integration.F90, `CASE (7)`), the 6-point p-reference triangle times
 /// the 3-point segment, the triangle's points outer. Other element types
 /// are refused.
-fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     if degree == 0 {
         // `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the non-Piola basis: the
