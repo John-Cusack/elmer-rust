@@ -536,7 +536,14 @@ impl Jfix {
         fixed.sort_unstable();
         fixed.dedup();
         let list: Vec<(u32, f64)> = fixed.iter().map(|&k| (k, 0.0)).collect();
-        let mode = elmer_solver::assembly::dirichlet_mode(ns)?;
+        // `A % Symmetric` is the Jfix matrix's own flag, `.FALSE.` from
+        // `CreateMatrix` (GeneralUtils.F90:2222): `Linear System Symmetric`
+        // is only ever set on `Solver % Matrix` (MainUtils.F90:2685). So the
+        // Dirichlet columns stay in the other rows
+        // (BoundaryConditionUtils.F90:3353).
+        let mut dir_params = ns.clone();
+        dir_params.insert("linear system symmetric", Value::Logical(false));
+        let mode = elmer_solver::assembly::dirichlet_mode(&dir_params)?;
         // A complex system solves the same matrix for `REAL( JfixRhsC )`
         // and then `AIMAG( JfixRhsC )`, zero on the constrained rows
         // (JfixPotentialSolver.F90:259-280).
@@ -545,7 +552,7 @@ impl Jfix {
             let mut rhs = rhs.to_vec();
             let mut x = vec![0.0; rhs.len()];
             if let Some(par) = par {
-                (par.dirichlet)(&mut a, &mut rhs, &list, ns)?;
+                (par.dirichlet)(&mut a, &mut rhs, &list, &dir_params)?;
                 (par.solve)(ns, &mut a, &mut rhs, &mut x)?;
             } else {
                 elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
