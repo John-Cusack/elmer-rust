@@ -344,17 +344,14 @@ impl IterativeSolver<f64> for DistIterative {
         let layout = ctx.layout_of(&self.a).map_err(to_linalg)?;
         let mut opts = self.opts.clone();
         opts.ndeg = self.ndeg(&ctx);
-        let stats = match &self.itermethod {
-            None => {
-                let mut kept = ctx.take_kept(&self.a);
-                let r = dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, self.reuse);
-                ctx.put_kept(&self.a, kept);
-                let (stats, diag) = r.map_err(to_linalg)?;
-                self.diag = diag;
-                stats
-            }
-            Some(cfg) => itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?,
+        let mut kept = ctx.take_kept(&self.a);
+        let r = match &self.itermethod {
+            None => dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, self.reuse).map_err(to_linalg),
+            Some(cfg) => itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg, &mut kept, self.reuse),
         };
+        ctx.put_kept(&self.a, kept);
+        let (stats, diag) = r?;
+        self.diag = diag;
         // IterSolve.F90:1652-1659.
         if self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
             return Err(LinalgError::Breakdown {
@@ -384,7 +381,11 @@ impl IterativeSolver<f64> for DistIterative {
 /// `dist_solve` with an IterativeMethods.F90 method in place of HUTI: the
 /// zero-rhs shortcut, `ScaleLinearSystem` with the summed diagonal and rhs
 /// scaling, the split matrix and block-local preconditioner, the method on
-/// owned dofs, then back-scaling and the ghost update. Collective.
+/// owned dofs, then back-scaling and the ghost update. The preconditioner is
+/// kept in `kept`, and with `reuse` taken from it, as in
+/// [`dist_solve_kept`] (IterSolve.F90:1108-1118 does not look at the
+/// method). Returns the scaling applied with the statistics. Collective.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn itermethod_solve(
     ex: &dyn Exchange,
     layout: &DofLayout,
@@ -393,7 +394,9 @@ pub(crate) fn itermethod_solve(
     x: &mut [f64],
     opts: &DistSolveOptions,
     cfg: &IterMethodsConfig,
-) -> Result<SolveStats, LinalgError> {
+    kept: &mut elmer_dist::KeptPrecond,
+    reuse: bool,
+) -> Result<(SolveStats, Option<(Vec<f64>, f64)>), LinalgError> {
     let n = layout.n_local();
     if b.len() != n || x.len() != n || a.nrows != n {
         return Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)));
@@ -403,7 +406,7 @@ pub(crate) fn itermethod_solve(
     ex.sum_f64(&mut bb);
     if bb[0].sqrt() <= f64::MIN_POSITIVE {
         x.fill(0.0);
-        return Ok(SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged });
+        return Ok((SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged }, None));
     }
 
     let mut a = a.clone();
@@ -439,21 +442,25 @@ pub(crate) fn itermethod_solve(
     let m = DistCsr::from_local(ex, layout, &a).map_err(to_linalg)?.with_ndeg(opts.ndeg);
     let b_own = layout.sum_to_owned(ex, &b);
     let mut x_own = layout.gather_owned(x);
-    let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
-        DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
-        DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
-        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
-        DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
-    };
+    if !(reuse && kept.is_some()) {
+        let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
+            DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
+            DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
+            DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
+            DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
+        };
+        *kept = Some(prec);
+    }
+    let prec = kept.as_deref().expect("set above");
     let mut solver = cfg.build_real(m.inside())?;
     let comm: &dyn elmer_core::Communicator = ex;
-    let stats = solver.solve(&m.operator(ex), prec.as_ref(), &b_own, &mut x_own, comm)?;
+    let stats = solver.solve(&m.operator(ex), prec, &b_own, &mut x_own, comm)?;
     layout.owned_to_local(ex, &x_own, x);
     for (xi, di) in x.iter_mut().zip(&d) {
         // BackScaleLinearSystem: x * Diag * RhsScaling, left to right.
         *xi = *xi * di * rhs_scaling;
     }
-    Ok(stats)
+    Ok((stats, opts.scaling.then_some((d, rhs_scaling))))
 }
 
 /// A rank-local factorisation result that every rank agrees on.

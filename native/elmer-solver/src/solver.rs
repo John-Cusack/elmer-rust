@@ -3760,6 +3760,18 @@ pub fn solve_other_matrix(
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
         return Ok(true);
     }
+    // A partitioned run's backend keeps its own preconditioner of the matrix:
+    // once `precond` has seen a solve, the later ones ask for it by the
+    // keyword NodalProjectorBegin sets (Stress.F90:2529, IterSolve.F90:1108).
+    let pr;
+    let p = if comm.size() > 1 && precond.is_some_and(|c| c.borrow().is_some()) {
+        let mut q = p.clone();
+        q.insert("Linear System Refactorize", elmer_core::Value::Logical(false));
+        pr = q;
+        &pr
+    } else {
+        p
+    };
     let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
