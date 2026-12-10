@@ -99,3 +99,20 @@ fn np_point_rules_follow_gauss_points_with_np() {
     let b = ElemId(mesh.n_bulk() as u32);
     assert_eq!(setup.gauss_rule_np(b, 16).unwrap().len(), 16);
 }
+
+/// `GaussPoints(Element, RelOrder)`: one point more or less per direction of
+/// the count the element declares. The count is then a target, not a name: a
+/// p tetrahedron's 27 points with -1 are 8, which take the tabulated rule of
+/// 5 points, where `np = 8` gives the collapsed 2 x 2 x 3 brick.
+#[test]
+fn relative_orders_offset_the_declared_count() {
+    let (mesh, setup) = setup("p:2", false);
+    let lay = setup.layout();
+    for (rel, bulk, face) in [(-1, 8, 4), (0, 27, 9), (1, 64, 16)] {
+        assert_eq!(lay.gauss_rule_rel(0, rel).unwrap().len(), bulk, "brick {rel}");
+        assert_eq!(lay.gauss_rule_rel(mesh.n_bulk(), rel).unwrap().len(), face, "face {rel}");
+    }
+    assert!(lay.gauss_rule_rel(0, -3).is_err());
+    assert_eq!(elmer_pdofs::quadrature::p_tetra_rule(8, false).unwrap().len(), 5);
+    assert_eq!(elmer_pdofs::quadrature::p_tetra_rule(8, true).unwrap().len(), 12);
+}

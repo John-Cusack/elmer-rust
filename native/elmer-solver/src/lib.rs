@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod adjoint;
 mod anderson;
 pub mod backend;
 mod components;
@@ -31,11 +32,13 @@ pub mod change;
 pub mod conforming;
 mod child;
 mod nt;
+pub mod geometry_fit;
 pub use nt::{boundary_normal, boundary_normal_from_derivatives, boundary_normal_out_body, tangent_directions};
 mod amg;
 mod pmg;
 mod slaveprec;
 mod constraint_modes;
+pub mod craig_bampton;
 pub mod circuits;
 mod constraints;
 mod coupling_assembly;
@@ -64,6 +67,7 @@ mod lumped;
 mod mesh_pieces;
 mod plane;
 mod cyclic;
+mod curve;
 mod matvec;
 mod monolithic;
 mod multigrid;
@@ -108,7 +112,7 @@ pub use change::{compute_change, ChangeEnv, ChangeReport, SolverState};
 pub use error::SolverError;
 pub use expr::{SharedMatc, TextMatc};
 pub use live::LiveModel;
-pub use matvec::crs_matrix_vector_multiply;
+pub use matvec::{crs_matrix_vector_multiply, ElmerMatvec};
 pub use matvec::{crs_complex_matrix_vector_multiply, ElmerComplexMatvec};
 pub use model::{BodyParams, Model};
 pub use norm::{compute_norm, NormSpec};

@@ -69,6 +69,14 @@ pub trait SolverDofs: Send + Sync {
         let _ = e;
         Err(format!("GaussPoints with {np} points on non-nodal elements is not provided"))
     }
+    /// `GaussPoints(Element, RelOrder = rel)` of element `e`. The default
+    /// serves `rel = 0` only.
+    fn element_rule_rel(&self, e: ElemId, rel: i32) -> Result<Vec<QuadPoint>, String> {
+        if rel == 0 {
+            return self.element_rule(e);
+        }
+        Err(format!("GaussPoints with the relative order {rel} on non-nodal elements is not provided"))
+    }
     /// The node order the basis of `e` expects (Elmer reorders p boundary
     /// elements to their parent edge, `AssignLocalNumber`).
     fn element_nodes(&self, e: ElemId) -> Vec<u32>;
@@ -298,6 +306,12 @@ pub trait AssemblyBackend: Send + Sync {
     /// (`UpdateMatrixTopologyWithFactors`, which ends in
     /// `ParallelInitMatrix`). Nothing by default.
     fn pattern_changed(&self, _perm: &Perm, _dofs: usize, _a: &CsrMatrix<f64>) {}
+
+    /// A matrix a solver made itself over `perm` (a projector's `PSolver %
+    /// Matrix`, `CreateMatrix` and its `ParallelInitMatrix`), numbered as one
+    /// made by [`create_matrix`](Self::create_matrix) would be. A matrix of
+    /// that pattern already known keeps its state. Nothing by default.
+    fn register_other(&self, _perm: &Perm, _dofs: usize, _a: &CsrMatrix<f64>) {}
 
     /// Adds `local.stiff` and `local.force`. `slots` holds one entry per
     /// element node: its perm slot, or [`elmer_core::NO_DOF`] to skip it

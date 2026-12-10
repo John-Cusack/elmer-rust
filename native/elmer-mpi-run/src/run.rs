@@ -599,6 +599,11 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
     let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
+    // The control loop (ElmerSolver.F90:640-735) runs in `elmer-run`'s serial
+    // composition only.
+    if loaded.control.is_some() {
+        return Err(unsupported("a Run Control section in a parallel run"));
+    }
     // `Extruded Mesh Slices` turns a Single Mesh job into a partitioned run
     // of the ranks' slices (MeshExtrudeSlices: `Mesh_out % SingleMesh =
     // .FALSE.`).
@@ -655,6 +660,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     } else {
         agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?
     };
+    elmer_run::case::target_names(&mut model, &loaded.mesh_dir)?;
     // CreateExtrudedMesh (ElmerSolver.F90:897): MeshExtrude of this rank's
     // piece. A first pass on a copy of the model finds the rank's maxima,
     // which the second takes reduced over the ranks.
@@ -849,6 +855,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // `Apply Mortar BCs`: each rank's constraint rows from its own boundary
     // elements, numbered by SetupExtraDOFs ([`ParCollect`]).
     elmer_run::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &|_| false)?;
+    // `Apply Contact BCs`: each rank's contact projectors from its own
+    // boundary elements (MortarUtils.F90:1938-1942, 3529-3531).
+    elmer_run::case::install_contact(&mut sim, &case_dir, coords.dim);
     for slot in &mut sim.slots {
         if slot.variable.is_some() {
             prepare_slot(&mut slot.params);

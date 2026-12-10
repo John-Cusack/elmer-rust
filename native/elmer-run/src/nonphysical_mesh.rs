@@ -37,7 +37,9 @@ fn check(p: &ParamMap) -> Result<(), SolverError> {
             return Err(unsupported(key));
         }
     }
-    if p.get("target surface").is_some() && p.real("nodal penalty factor").is_some_and(|c| c.abs() >= f64::MIN_POSITIVE) {
+    // A value that is not a plain constant counts as one that is not zero.
+    let penalty = p.get("nodal penalty factor").is_some() && p.real("nodal penalty factor").is_none_or(|c| c.abs() >= f64::MIN_POSITIVE);
+    if p.get("target surface").is_some() && penalty {
         return Err(unsupported("Nodal Penalty Factor (NodalDisplacementPenalty)"));
     }
     if p.string("element").is_some_and(|e| elmer_core::normalize_key(e) != "n:1") || p.logical("bubbles") == Some(true) {
@@ -292,7 +294,7 @@ impl Solver for MeshSolver {
         }
 
         ctx.default_initialize()?;
-        let coeff = p.real("mass coefficient").unwrap_or(0.0);
+        let coeff = ctx.creal(&p, "mass coefficient")?.unwrap_or(0.0);
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         for &e in &elems {
             let local = MeshSolver::local_matrix(ctx, e, dim, coeff)?;

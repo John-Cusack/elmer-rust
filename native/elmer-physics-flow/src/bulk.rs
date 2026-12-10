@@ -10,9 +10,9 @@
 //! the convection term, the `Div`, `Gradp` and `Laplace Discretization`
 //! variants, mesh velocity, and the mass matrix for a transient solve.
 //! A rotating frame (`Angular Velocity`) adds its centrifugal force and
-//! Coriolis term. P2/P1 (`Stabilization Method = p2/p1`): the pressure
-//! on the linear element's basis, the other pressure dofs held at zero.
-//! Bubbles, VMS, compressible models, porous drag,
+//! Coriolis term; artificial compressibility is in. P2/P1 (`Stabilization
+//! Method = p2/p1`): the pressure on the linear element's basis, the other
+//! pressure dofs held at zero. Bubbles, VMS, other compressible models, porous drag,
 //! Lorentz and potential forces, anisotropic and non-newtonian viscosity are
 //! not ported; the solver refuses cases that ask for them. Of the latter the
 //! power law, the k-epsilon viscosity (`ke`, `k-epsilon`), the
@@ -124,6 +124,18 @@ pub struct FlowBulkInput<'a> {
     /// stabilization; the rows and columns of the pressure at the other
     /// nodes are zeroed with a unit diagonal (NavierStokes.F90:1290).
     pub p2p1: bool,
+    /// `Compressibility Model = Artificial Compressible`, `None` otherwise.
+    pub pseudo: Option<PseudoCompressible<'a>>,
+}
+
+/// `PseudoCompressible` of `NavierStokesCompose` (NavierStokes.F90:440-443,
+/// 960-969, 1223-1225): continuity gains `rho c (p - p0)`, with `p0` the
+/// nodal pressure the solve started from and `c` the nodal `Artificial
+/// Compressibility` times its scaling.
+#[derive(Clone, Copy)]
+pub struct PseudoCompressible<'a> {
+    pub pressure: &'a [f64],
+    pub compressibility: &'a [f64],
 }
 
 /// The nodal values `Compressibility Model = pressure dependent` reads.
@@ -210,6 +222,10 @@ pub fn flow_bulk_local(
     check_len("load", n, inp.load.len())?;
     if let Some(m) = inp.mesh_velocity {
         check_len("mesh velocity", n, m.len())?;
+    }
+    if let Some(pc) = &inp.pseudo {
+        check_len("artificial pressure", n, pc.pressure.len())?;
+        check_len("artificial compressibility", n, pc.compressibility.len())?;
     }
     if !(2..=3).contains(&dim) {
         return Err(FlowError::Unsupported(format!("coordinate dimension {dim}")));
@@ -355,6 +371,8 @@ pub fn flow_bulk_local(
             ),
             None => ([0.0; 3], 0.0),
         };
+        // Pressure and Compress of the artificial compressibility.
+        let pseudo = inp.pseudo.map(|pc| (interp(&|k| pc.pressure[k]), rho * interp(&|k| pc.compressibility[k])));
 
         let mut velo = [0.0; 3];
         let mut uvelo = [0.0; 3];
@@ -596,6 +614,9 @@ pub fn flow_bulk_local(
                         m[ij(at(p, dim), at(q, dim))] += s * drhodp * bphi[q] * base_p;
                     }
                 }
+                if let Some((_, compress)) = pseudo {
+                    a[ij(at(p, dim), at(q, dim))] += s * compress * bphi[q] * bphi[p];
+                }
                 // Coriolis (NavierStokes.F90:971-1002). The Fortran's last 3D
                 // update writes A(1,3) once more where A(3,1) is meant, so
                 // A(1,3) nets out and A(3,1) stays unset; kept as it is.
@@ -639,6 +660,9 @@ pub fn flow_bulk_local(
         for p in 0..nbs {
             for (i, f) in force.iter().enumerate().take(c) {
                 out.force[at(p, i)] += s * rho * f * bphi[p];
+            }
+            if let Some((pressure, compress)) = pseudo {
+                out.force[at(p, dim)] += s * pressure * bphi[p] * compress;
             }
             if condensed {
                 continue;

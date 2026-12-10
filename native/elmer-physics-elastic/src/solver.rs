@@ -102,14 +102,44 @@ struct PElement {
     nd: usize,
 }
 
-fn p_element(d: &dyn elmer_solver::SolverDofs, e: ElemId) -> Result<PElement, SolverError> {
+fn p_element(d: &dyn elmer_solver::SolverDofs, e: ElemId, rel: i32) -> Result<PElement, SolverError> {
     let mut slots = Vec::new();
     d.element_slots(e, &mut slots);
     Ok(PElement {
         basis: d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?,
-        rule: d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?,
+        rule: d.element_rule_rel(e, rel).map_err(|m| SolverError::fatal("GaussPoints", m))?,
         nodes: d.element_nodes(e),
         nd: slots.len(),
+    })
+}
+
+/// `RelIntegOrder` and `RelIntegOrderBC` (ElasticSolve.F90:1409-1416):
+/// `Relative Integration Order`, overridden by `Bulk Relative Integration
+/// Order` for the bulk and by `Boundary Relative Integration Order` for the
+/// boundary elements.
+fn relative_orders(p: &ParamMap) -> (i32, i32) {
+    let base = p.integer("relative integration order").unwrap_or(0);
+    (
+        p.integer("bulk relative integration order").unwrap_or(base),
+        p.integer("boundary relative integration order").unwrap_or(base),
+    )
+}
+
+/// `GaussPoints(Element, RelOrder = rel)` of a nodal element; `None` for
+/// `rel = 0`, its own rule.
+fn relative_rule(
+    quad: &dyn Quadrature,
+    etype: ElementType,
+    rel: i32,
+) -> Result<Option<Vec<elmer_core::QuadPoint>>, SolverError> {
+    if rel == 0 {
+        return Ok(None);
+    }
+    quad.gauss_points_rel(etype, rel).map(Some).ok_or_else(|| {
+        SolverError::fatal(
+            "GaussPoints",
+            format!("Relative Integration Order = {rel} but a non-p element only has rules for {{-1,0,1}}"),
+        )
     })
 }
 
@@ -171,6 +201,23 @@ fn post_flags(ctx: &SolverCtx<'_>) -> PostFlags {
         principal,
         angle,
         masked,
+    }
+}
+
+/// `STRESS_OUTPUT_FIELDS` (Stress.F90:64): every field an elasticity solver
+/// may recover from the displacement.
+const STRESS_OUTPUT_FIELDS: [&str; 7] =
+    ["stress", "vonmises", "principal stress", "strain", "principal strain", "principal angle", "tresca"];
+
+/// `ElasticityStoreEigenmode(Solver, Mesh, Mode, .FALSE.)` (Stress.F90:1696-1745)
+/// for the real modes of an eigen analysis: each declared output field keeps
+/// its values as its eigenvector `mode`.
+fn store_eigenmode(ctx: &mut SolverCtx<'_>, primary: &str, mode: usize, nomodes: usize) {
+    let eigen_values = ctx.sim.vars.get(primary).map(|v| v.eigen_values.clone()).unwrap_or_default();
+    for name in STRESS_OUTPUT_FIELDS {
+        if let Some(var) = ctx.sim.vars.get_mut(name) {
+            var.store_real_eigenmode(mode, nomodes, &eigen_values);
+        }
     }
 }
 
@@ -571,6 +618,48 @@ impl StressSolver {
         Ok(())
     }
 
+    /// The postprocessing of an eigen analysis (ElasticSolve.F90:2731-2762,
+    /// which StressSolve delegates to; StressSolve.F90:1032-1048): mode by
+    /// mode, the displacement takes the real part of the mode
+    /// (`Displacement = REAL(EigenVectors(i,:))`), `ComputeStressAndStrain`
+    /// runs on it, and `ElasticityStoreEigenmode` keeps the fields with the
+    /// mode. The displacement and the nodal fields are left holding the last
+    /// mode, as in the Fortran.
+    fn postprocess_eigenmodes(
+        &self,
+        ctx: &mut SolverCtx<'_>,
+        flags: PostFlags,
+        cdim: usize,
+        axi: bool,
+        temp_ref: &Option<FieldRef<'_>>,
+    ) -> Result<(), SolverError> {
+        let name = ctx.variable_name().unwrap_or_default().to_string();
+        let modes = {
+            let v = ctx
+                .sim
+                .vars
+                .get(&name)
+                .ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+            v.eigen_vectors.iter().map(|m| m.iter().map(|z| z.re).collect::<Vec<f64>>()).collect::<Vec<_>>()
+        };
+        let nomodes = modes.len();
+        for (i, mode) in modes.iter().enumerate() {
+            ctx.info(CALLER, &format!("Computing stresses for eigenmode: {}", i + 1), 5);
+            {
+                let f = ctx
+                    .primary_mut()
+                    .ok_or_else(|| SolverError::fatal(CALLER, "solver has no displacement variable"))?;
+                if f.values.len() != mode.len() {
+                    return Err(SolverError::fatal(CALLER, "eigenmode and displacement differ in size"));
+                }
+                f.values.copy_from_slice(mode);
+            }
+            self.postprocess(ctx, flags, cdim, axi, temp_ref)?;
+            store_eigenmode(ctx, &name, i, nomodes);
+        }
+        Ok(())
+    }
+
     /// `ComputeStressAndStrain`: L2 projection of the elastic strain and stress
     /// onto the displacement's nodes, then von Mises and the principal values.
     fn postprocess(
@@ -610,7 +699,7 @@ impl StressSolver {
             let plane_stress = flag(body.as_ref().and_then(|b| b.equation), "plane stress");
             let el = ctx.mesh.element(e);
             let pe = match ctx.solver_dofs() {
-                Some(d) => Some(p_element(d, e)?),
+                Some(d) => Some(p_element(d, e, 0)?),
                 None => None,
             };
             let nodes = pe.as_ref().map_or(el.nodes, |p| &p.nodes[..]);
@@ -824,8 +913,11 @@ impl Solver for StressSolver {
         let quasi = flag(Some(ctx.params()), "quasi stationary");
         let cdim = ctx.mesh.dim();
         let coord_name = elmer_core::normalize_key(ctx.simulation_params().string("coordinate system").unwrap_or("cartesian"));
+        // `CSymmetry = AxisSymmetric .OR. CylindricSymmetric` (StressSolve.F90:314,
+        // ElasticSolve.F90:616-617): cylindric symmetric is the axisymmetric
+        // solve, there being no swirl dof.
         let axi = match coord_name.as_str() {
-            "axi symmetric" => true,
+            "axi symmetric" | "cylindric symmetric" => true,
             s if s.starts_with("cartesian") => false,
             other => return Err(unsupported(&format!("coordinate system '{other}'"))),
         };
@@ -858,8 +950,8 @@ impl Solver for StressSolver {
             && ctx.params().logical("harmonic analysis") == Some(true)
             && ctx.params().logical("eigen analysis") != Some(true);
         let eigen = ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) || harmonic;
-        if eigen && (flags.any() || transient) {
-            return Err(unsupported("eigen or harmonic analysis with stress postprocessing or in a transient run"));
+        if eigen && (transient || harmonic && flags.any()) {
+            return Err(unsupported("harmonic analysis with stress postprocessing, or an eigen or harmonic analysis in a transient run"));
         }
         if harmonic {
             // StressSolve.F90:1339: `LOAD_im` from `Stress Bodyforce i im` and
@@ -927,6 +1019,7 @@ impl Solver for StressSolver {
             }
         }
         let orig_eigen = ctx.params().logical("eigen analysis") == Some(true);
+        let (rel_bulk, rel_bc) = relative_orders(ctx.params());
         // Stress.F90:289-327: a Maxwell material (StressSolver_Init has set at
         // least two nonlinear iterates, BDF1 and the `ve_stress` variable).
         let any_maxwell = ctx.sim.model.materials.iter().any(|m| maxwell_here(ctx, m));
@@ -1003,7 +1096,7 @@ impl Solver for StressSolver {
             for e in elems {
                 let el = ctx.mesh.element(e);
                 let pe = match ctx.solver_dofs() {
-                    Some(d) => Some(p_element(d, e)?),
+                    Some(d) => Some(p_element(d, e, rel_bulk)?),
                     None => None,
                 };
                 // A p element's basis takes its nodes in the order of its dofs (p
@@ -1134,7 +1227,10 @@ impl Solver for StressSolver {
                     // displacement-only formulation neither adds nor condenses
                     // local bubbles.
                     Some(p) => stress_bulk_local_p(&*p.basis, &p.rule, p.nd, &inp, &mut local),
-                    None => stress_bulk_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    None => match relative_rule(&*fe.quad, el.etype, rel_bulk)? {
+                        Some(rule) => stress_bulk_local_p(&*fe.basis, &rule, el.nodes.len(), &inp, &mut local),
+                        None => stress_bulk_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    },
                 }
                 .map_err(|x| SolverError::fatal(CALLER, x.to_string()))?;
                 if let Some((lo, hi)) = maxwell_lag {
@@ -1303,14 +1399,18 @@ impl Solver for StressSolver {
                     pseudo_traction: bc
                         .logical("pseudo-traction")
                         .unwrap_or_else(|| ctx.params().logical("pseudo-traction") == Some(true)),
+                    p_element: ctx.solver_dofs().is_some_and(|d| d.is_p_element(e)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match ctx.solver_dofs() {
                     Some(d) => {
-                        let p = p_element(d, e)?;
+                        let p = p_element(d, e, rel_bc)?;
                         stress_boundary_local_p(&*p.basis, &p.rule, p.nd, &inp, &mut local)
                     }
-                    None => stress_boundary_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    None => match relative_rule(&*fe.quad, inp.etype, rel_bc)? {
+                        Some(rule) => stress_boundary_local_p(&*fe.basis, &rule, n, &inp, &mut local),
+                        None => stress_boundary_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    },
                 }
                 .map_err(|x| SolverError::fatal(CALLER, x.to_string()))?;
                 if transient {
@@ -1344,7 +1444,11 @@ impl Solver for StressSolver {
         }
 
         if flags.any() {
-            self.postprocess(ctx, flags, cdim, axi, &temp_ref)?;
+            if ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) {
+                self.postprocess_eigenmodes(ctx, flags, cdim, axi, &temp_ref)?;
+            } else {
+                self.postprocess(ctx, flags, cdim, axi, &temp_ref)?;
+            }
         }
         // StressSolve.F90:1094: RefineMesh with the small-strain estimators.
         let p = ctx.params();
