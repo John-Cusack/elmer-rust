@@ -287,6 +287,9 @@ enum ContactType {
     Tie,
     Stick,
     Friction,
+    /// The first of the type keywords is there and false: CU:364-373 looks
+    /// no further, and no type is set.
+    None,
 }
 
 impl ContactType {
@@ -296,11 +299,12 @@ impl ContactType {
             ContactType::Tie => "Tie Contact",
             ContactType::Stick => "Stick Contact",
             ContactType::Friction => "Friction Contact",
+            ContactType::None => "No Contact Type",
         }
     }
 }
 
-fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, SolverError> {
+fn contact_type(bc: &dyn Params, warn: &dyn Fn()) -> Result<ContactType, SolverError> {
     if let Some(t) = bc.string("contact type") {
         return match t.to_ascii_lowercase().as_str() {
             "slip" | "slide" => Ok(ContactType::Slip),
@@ -316,15 +320,15 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
         ("friction contact", ContactType::Friction),
     ] {
         if let Some(v) = bc.logical(k) {
-            return Ok(if v { t } else { ContactType::Slip });
+            return Ok(if v { t } else { ContactType::None });
         }
     }
     for k in ["slip contact", "slide contact"] {
-        if bc.logical(k).is_some() {
-            return Ok(ContactType::Slip);
+        if let Some(v) = bc.logical(k) {
+            return Ok(if v { ContactType::Slip } else { ContactType::None });
         }
     }
-    ctx.warn(CALLER, "No contact type given, assuming > Slip Contact <");
+    warn();
     Ok(ContactType::Slip)
 }
 
@@ -1007,14 +1011,20 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 a
             }
         };
-        let ctype = contact_type(bc, ctx)?;
+        let ctype = contact_type(bc, &|| ctx.warn(CALLER, "No contact type given, assuming > Slip Contact <"))?;
         ctx.info(CALLER, &format!("Using \"{}\" for displacement", ctype.name()), 10);
         let (ctype, skip_friction) = initial_contact(bc, ctype, nonlin_iter, timestep, easy_iters);
         if skip_friction {
             ctx.info(CALLER, &format!("Reverting to \"{}\" for the start", ctype.name()), 10);
         }
+        // Both go through the stick set of TangentContactSet (CU:1944-2030),
+        // whose tangent rows `indT1 = ind - DofN + DofT1` come from a local
+        // `ind` that is never set (CU:1886, 1959): no result to reproduce.
         if ctype == ContactType::Friction {
             return Err(unsupported(&format!("{} (boundary condition {bc_ind})", ctype.name())));
+        }
+        if ctype == ContactType::None {
+            return Err(unsupported(&format!("a contact type keyword that is False, which leaves no contact type (boundary condition {bc_ind})")));
         }
         // CU:299-310: an n-t contact boundary works in the n-t components,
         // the normal first, and its master side enters with -1.
@@ -1533,6 +1543,23 @@ mod tests {
         let g = Generated { projectors: vec![None], flat_dim: vec![2], plane_normal: vec![None] };
         store_detected(&mut reduced, &g);
         assert!(reduced[0].get("flat projector coordinate").is_none());
+    }
+
+    /// CU:364-373: the first type keyword given decides, also when False:
+    /// then no type is set (and the stick set of a friction contact runs).
+    #[test]
+    fn a_false_type_keyword_leaves_no_type() {
+        let t = |k: &[(&str, bool)]| {
+            let mut p = ParamMap::new();
+            for (k, v) in k {
+                p.insert(k, Value::Logical(*v));
+            }
+            contact_type(&p, &|| ()).unwrap()
+        };
+        assert_eq!(t(&[("stick contact", false), ("tie contact", true)]), ContactType::None);
+        assert_eq!(t(&[("slip contact", false)]), ContactType::None);
+        assert_eq!(t(&[("slide contact", true)]), ContactType::Slip);
+        assert_eq!(t(&[]), ContactType::Slip);
     }
 
     fn bc(keys: &[&str]) -> ParamMap {
