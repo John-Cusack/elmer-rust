@@ -61,7 +61,7 @@ fn scaled(p: &ParamMap) -> Result<bool, SolverError> {
 }
 
 /// The registry's factory.
-pub(crate) fn solver(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
+pub(crate) fn solver(p: &ParamMap, a: &CsrMatrix<f64>, _ndeg: usize) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
     Ok(Box::new(Feti { opts: FetiOptions::from_params(p)?, scaling: scaled(p)?, params: p.clone(), a: a.clone(), diag: None }))
 }
 
