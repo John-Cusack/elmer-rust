@@ -550,6 +550,18 @@ impl Basis {
         Basis { piola, second, degree, gradient: gradient(p) }
     }
 
+    /// Whether faces of element `code` have DOFs of their own: a prism's
+    /// or brick's with the Piola transform, a tetrahedron's from degree 2
+    /// of the first kind on (`-tri_face b:2`).
+    fn face_dofs(self, code: u16) -> bool {
+        match code {
+            706 => true,
+            808 => self.piola,
+            504 => self.degree == 2 && !self.second,
+            _ => false,
+        }
+    }
+
     /// `EDOFs`, the DOFs of one edge.
     fn edge_dofs(self) -> usize {
         if self.second {
@@ -937,8 +949,8 @@ impl Solver for VectorHelmholtz {
                 3 | 4 => {}
                 c => return Err(unsupported(format!("boundary conditions on elements of family {c}"))),
             }
-            // The Piola brick's faces have DOFs of their own, see prism_face.
-            let edges_only = face_of(ctx, b).filter(|(p, _)| !(o.basis.piola && ctx.mesh.element(*p).etype.0 == 808));
+            // Faces with DOFs of their own go through prism_face.
+            let edges_only = face_of(ctx, b).filter(|(p, _)| !o.basis.face_dofs(ctx.mesh.element(*p).etype.0));
             let face = match edges_only {
                 Some((parent, fnodes)) => Some((parent, fnodes, None)),
                 None => prism_face(ctx, b, o.basis)?.map(|(p, f, s)| (p, f, Some(s))),
@@ -1059,7 +1071,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
 type PrismFace = (ElemId, Vec<u32>, Vec<u32>);
 
 /// `Find_Face(Mesh, Parent, Element)` of boundary element `b` whose parent
-/// is a prism or a brick: the parent, the mesh face's nodes and the face's DOF slots
+/// is a prism, a brick or a second-order tetrahedron: the parent, the mesh face's nodes and the face's DOF slots
 /// (`GetElementDOFs` of `Mesh % Faces(k)`: each of `Face % EdgeIndexes`'
 /// edge DOFs, then the face's own), read off the parent's slots, which
 /// hold the edges, then the faces, then the bubbles. `None` when `b` lies
@@ -1071,9 +1083,7 @@ fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<Pri
     let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else {
         return Ok(None);
     };
-    // A tetrahedron's faces carry DOFs of their own from degree 2 on.
-    let code = ctx.mesh.element(parent).etype.0;
-    if !(matches!(code, 706 | 808) || code == 504 && basis.degree == 2) {
+    if !basis.face_dofs(ctx.mesh.element(parent).etype.0) {
         return Ok(None);
     }
     let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DOF layout"))?;
