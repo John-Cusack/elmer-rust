@@ -49,7 +49,6 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "darwin model",
     "eigen analysis",
     "use tree gauge",
-    "helmholtz projection",
     "mass regularize epsilon",
     "current density name",
     "use nodal coilcurrent",

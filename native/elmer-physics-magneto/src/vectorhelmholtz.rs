@@ -380,7 +380,7 @@ fn complex3_at(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, 
 /// triangle (6 points of degree 2), the 9-point quadrilateral, the 4-point
 /// tetrahedron and `GaussPointsWedge2(6, 3)` for the prism. The
 /// second-order tetrahedron is refused.
-fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     match code {
         303 | 706 => {

@@ -266,6 +266,12 @@ fn potential(ctx: &SolverCtx<'_>, caller: &str, kind: Kind) -> Result<Potential,
     if ctx.params().logical("constant bulk matrix") == Some(true) {
         return Err(unsupported(caller, "'Constant Bulk Matrix'"));
     }
+    // `_Init` of MagnetoDynamics' own procedures looks up the solver with
+    // `Helmholtz Projection`, which added these two sections.
+    let own = elmer_solver::solver::procedure_of(ctx.params()).is_some_and(|(lib, _)| lib.eq_ignore_ascii_case("MagnetoDynamics"));
+    if own && !matches!(ctx.params().string("equation"), Some("HP" | "RMC")) {
+        return Err(unsupported(caller, "a section naming MagnetoDynamics' procedure itself, without 'Helmholtz Projection'"));
+    }
     let name = elmer_core::normalize_key(&var_name(ctx.params().string("potential variable").unwrap_or("av")));
     let found = ctx.sim.slots.iter().position(|s| s.variable.is_some_and(|v| elmer_core::normalize_key(&ctx.sim.vars.by_id(v).name) == name));
     let ix = found.ok_or_else(|| SolverError::fatal(caller, format!("Solver associated with potential variable > {name} < not found!")))?;
@@ -307,7 +313,13 @@ fn points(ctx: &SolverCtx<'_>, e: ElemId, piola: bool) -> Result<Points, SolverE
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
     let degree = u8::from(piola);
-    let rule = if piola { crate::piola::rule(code.0, 1)? } else { crate::local::edge_rule(code.0).map_err(SolverError::from)? };
+    // `EdgeElementGaussPoints`: fewer points on a Piola tetrahedron than the
+    // potential's own solver takes.
+    let rule = match code.0 {
+        808 if piola => crate::piola::rule(808, 1)?,
+        c if piola => crate::vectorhelmholtz::rule(c, 1)?,
+        c => crate::local::edge_rule(c).map_err(SolverError::from)?,
+    };
     (0..rule.len())
         .map(|t| {
             let (ev, _, db) = crate::piola::edge_info(code, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], degree)?;
@@ -335,7 +347,16 @@ fn combine(c: &[f64], v: &[[f64; 3]]) -> [f64; 3] {
 /// conditions `fixed` and the framework's nodal ones: the harmonic pair's
 /// `Solver % Matrix % RHS => F(:,k)`, `DefaultDirichletBCs`,
 /// `DefaultSolve`. Returns the solutions.
-fn solve_each(ctx: &mut SolverCtx<'_>, caller: &str, rhs: &[Vec<f64>], fixed: &[(u32, f64)], zero: bool) -> Result<Vec<Vec<f64>>, SolverError> {
+///
+/// Each `DefaultDirichletBCs` writes `1/d^2`, `d = 1/sqrt(a)`, over the
+/// diagonal `a` of the Dirichlet rows, so their count matters to the bits:
+/// the matrix is the one the last solve left, and `first` is the extra call
+/// the harmonic projector makes on the plain right-hand side (:2699).
+fn solve_each(ctx: &mut SolverCtx<'_>, caller: &str, rhs: &[Vec<f64>], fixed: &[(u32, f64)], kind: Kind, first: bool) -> Result<Vec<Vec<f64>>, SolverError> {
+    let zero = kind == Kind::Real;
+    if first {
+        ctx.default_dirichlet_after(fixed)?;
+    }
     let mut out = Vec::new();
     for b in rhs {
         ctx.system_mut().ok_or_else(|| SolverError::fatal(caller, "no linear system"))?.rhs.copy_from_slice(b);
@@ -409,7 +430,7 @@ impl Solver for Projector {
         }
         ctx.default_finish_bulk_assembly()?;
         ctx.default_finish_boundary_assembly()?;
-        let sol = solve_each(ctx, CALLER, &rhs, &[], kind == Kind::Real)?;
+        let sol = solve_each(ctx, CALLER, &rhs, &[], kind, kind == Kind::Harmonic)?;
         if kind != Kind::Harmonic {
             return Ok(());
         }
@@ -550,7 +571,7 @@ impl Solver for Remover {
         ctx.default_finish_boundary_assembly()?;
         let name = ctx.variable_name().unwrap_or("avm").to_ascii_lowercase();
         let fixed = crate::piola::edge_dirichlet(ctx, &var_name(&name), u8::from(pot.piola), &|_| 0)?;
-        let sol = solve_each(ctx, CALLER, &rhs, &fixed, kind == Kind::Real)?;
+        let sol = solve_each(ctx, CALLER, &rhs, &fixed, kind, false)?;
         let vid = ctx.sim.slots[pot.ix].variable.expect("checked");
         let var = ctx.sim.vars.by_id_mut(vid);
         for (j, &k) in pair.iter().enumerate().filter(|&(_, &k)| k != NO_DOF) {
