@@ -6,7 +6,8 @@
 //!
 //! The factors are computed on the first solve. Point radiators on triangle
 //! and quad surfaces of a 3D mesh are supported, with the `Viewfactor
-//! Symmetry` mirror planes, and line radiators; on the lines of a Cartesian
+//! Symmetry` mirror planes and the shadow mesh of `Viewfactor Combine
+//! Elements`, and line radiators; on the lines of a Cartesian
 //! 2D mesh point radiators (`LinearComputeRadiatorFactors`).
 
 use std::collections::HashMap;
@@ -15,8 +16,8 @@ use elmer_core::{ElemId, Params, Value};
 use elmer_solver::{SolverCtx, SolverError};
 use crate::factor_mesh::{factor_nodes, FactorOrder};
 use elmer_viewfactors::{
-    radiator_factors, radiator_factors_2d, saved_rows, surface_direction, CartSurface,
-    ParentInfo, Radiator, RadiatorParams, RadiatorSurface,
+    radiator_factors_2d, radiator_factors_shadowed, saved_rows, surface_direction, CartSurface,
+    ParentInfo, Radiator, RadiatorSurface,
 };
 
 const CALLER: &str = "RadiatorFactors";
@@ -25,6 +26,9 @@ const CALLER: &str = "RadiatorFactors";
 /// orientation looks at.
 #[derive(Clone)]
 struct Spec {
+    /// Node numbers: the global ones, `+ nd` in each mirrored copy of the
+    /// `nd` nodes before it.
+    index: Vec<usize>,
     nodes: Vec<[f64; 3]>,
     left: Option<(ParentInfo, bool)>,
     right: Option<(ParentInfo, bool)>,
@@ -32,7 +36,7 @@ struct Spec {
 }
 
 impl Spec {
-    fn mirrored(&self, axis: usize, plane: f64) -> Spec {
+    fn mirrored(&self, axis: usize, plane: f64, nd: usize) -> Spec {
         let flip = |mut p: [f64; 3]| {
             p[axis] = 2.0 * plane - p[axis];
             p
@@ -44,6 +48,7 @@ impl Spec {
             })
         };
         Spec {
+            index: self.index.iter().map(|k| k + nd).collect(),
             nodes: self.nodes.iter().copied().map(flip).collect(),
             left: parent(self.left),
             right: parent(self.right),
@@ -206,6 +211,7 @@ impl Radiators {
             open |= bc.logical("Radiation Boundary Open") == Some(true);
             let fnodes = factor_nodes(ctx, order.as_ref(), e)?;
             specs.push(Spec {
+                index: fnodes.iter().map(|&n| (ctx.node_gid(n) - 1) as usize).collect(),
                 nodes: fnodes.iter().map(|&n| ctx.mesh.coord(n)).collect(),
                 left: parent_info(ctx, el.parents[0], el.nodes),
                 right: parent_info(ctx, el.parents[1], el.nodes),
@@ -247,9 +253,11 @@ impl Radiators {
 
         let planes = symmetry_planes(ctx)?;
         let mut all = specs.clone();
+        let mut nd = (0..ctx.mesh.n_nodes() as u32).map(|n| ctx.node_gid(n) as usize).max().unwrap_or(0);
         for &(axis, plane) in &planes {
-            let mirrored: Vec<Spec> = all.iter().map(|s| s.mirrored(axis, plane)).collect();
+            let mirrored: Vec<Spec> = all.iter().map(|s| s.mirrored(axis, plane, nd)).collect();
             all.extend(mirrored);
+            nd *= 2;
         }
 
         let surfaces: Vec<RadiatorSurface> = all
@@ -269,18 +277,29 @@ impl Radiators {
             .collect::<Result<_, SolverError>>()?;
 
         let p = ctx.params();
-        let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
-        let params = RadiatorParams::from_keywords(
-            p.real("Viewfactor Area Tolerance"),
-            p.real("Viewfactor Factor Tolerance"),
-            count("Viewfactor Number Of Rays"),
-            count("Viewfactor Line Integration Points"),
-            count("Viewfactor Quad Integration Points"),
-            count("Viewfactor Triangle Integration Points"),
-        );
+        let cart = crate::radiation::cartesian_params(ctx)?;
+        crate::radiation::mapping_solver(ctx)?;
+        let shadow = match cart.shadow {
+            None => Vec::new(),
+            Some(sh) => {
+                // ExtractMeshInfo's compact node numbering.
+                let mut used: Vec<(usize, [f64; 3])> =
+                    all.iter().flat_map(|s| s.index.iter().copied().zip(s.nodes.iter().copied())).collect();
+                used.sort_by_key(|u| u.0);
+                used.dedup_by_key(|u| u.0);
+                let coord: Vec<[f64; 3]> = used.iter().map(|u| u.1).collect();
+                let at = |k: usize| used.binary_search_by_key(&k, |u| u.0).expect("a node of the surfaces");
+                let cart_surfaces: Vec<CartSurface> = all
+                    .iter()
+                    .zip(&surfaces)
+                    .map(|(s, r)| CartSurface { nodes: s.index.iter().map(|&k| at(k)).collect(), normal: r.normal })
+                    .collect();
+                sh.mesh(&cart_surfaces, &coord)?
+            }
+        };
         let nrad = sources.len();
         let mut n = surfaces.len();
-        let mut f = radiator_factors(&surfaces, &sources, &params)
+        let mut f = radiator_factors_shadowed(&surfaces, &sources, &cart.params, &shadow)
             .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
         // RadiationFactors' areas: ElementArea on the mesh.
         let mut areas = Vec::with_capacity(n_orig);
@@ -362,15 +381,6 @@ impl Radiators {
             ));
         }
         let p = ctx.params();
-        for key in [
-            "Viewfactor Surface Shadow Mesh",
-            "Viewfactor Volume Shadow Mesh",
-            "Viewfactor Mapping Solver",
-        ] {
-            if p.get(key).is_some() {
-                return Err(SolverError::Unsupported(format!("solver keyword \"{key}\" with radiators")));
-            }
-        }
         if p.logical("Viewfactor Rigid Mesh Mapping") == Some(true) {
             return Err(SolverError::Unsupported(
                 "solver keyword \"Viewfactor Rigid Mesh Mapping\" with radiators".into(),
@@ -428,19 +438,11 @@ impl Radiators {
                 normal: if dir > 0.0 { *normal } else { normal.map(|c| -c) },
             })
             .collect();
-        let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
-        let params = RadiatorParams::from_keywords(
-            p.real("Viewfactor Area Tolerance"),
-            p.real("Viewfactor Factor Tolerance"),
-            count("Viewfactor Number Of Rays"),
-            count("Viewfactor Line Integration Points"),
-            count("Viewfactor Quad Integration Points"),
-            count("Viewfactor Triangle Integration Points"),
-        );
-        let combine = p.logical("Viewfactor combine elements").unwrap_or(true);
+        let cart = crate::radiation::cartesian_params(ctx)?;
+        crate::radiation::mapping_solver(ctx)?;
         let n = surfaces.len();
         let nrad = points.len();
-        let mut f = radiator_factors_2d(&surfaces, &coord, &points, &params, combine)
+        let mut f = radiator_factors_2d(&surfaces, &coord, &points, &cart.params, cart.combine)
             .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
         let min_factor = p.real("Minimum View Factor").unwrap_or(1.0e-20);
         for x in &mut f {
