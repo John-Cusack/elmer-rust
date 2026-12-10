@@ -11,7 +11,7 @@ use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
 use crate::walls::{navier_stokes_wall_law, WallLawInput};
-use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, SstViscosity};
+use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, PseudoCompressible, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
 use crate::cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
@@ -185,6 +185,13 @@ fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
+/// `Compressibility Model = Artificial Compressible` (FlowSolve.F90:723):
+/// incompressible with `PseudoCompressible`.
+fn pseudo_compressible(mat: Option<&ParamMap>) -> bool {
+    mat.and_then(|m| m.string("compressibility model"))
+        .is_some_and(|c| elmer_core::normalize_key(c) == "artificial compressible")
+}
+
 /// Material, body force and equation options this crate does not port.
 fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMap>) -> Result<(), SolverError> {
     if let Some(m) = mat {
@@ -193,7 +200,6 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
             if matches!(
                 c.as_str(),
                 "perfect gas" | "perfect gas equation 1" | "user defined" | "pressure dependent"
-                    | "artificial compressible"
             ) {
                 return Err(unsupported(format!("Compressibility Model = {c}")));
             }
@@ -616,6 +622,9 @@ impl Solver for FlowSolver {
                     return Err(SolverError::fatal(CALLER, format!("body {} has no material", b.body_id)));
                 }
                 check_body(b.equation, b.material, b.body_force)?;
+                if cyl && pseudo_compressible(b.material) {
+                    return Err(unsupported("Compressibility Model = artificial compressible in Cylindric Symmetric coordinates"));
+                }
             }
         }
         let var_name = ctx.variable_name().unwrap_or_default().to_string();
@@ -719,6 +728,26 @@ impl Solver for FlowSolver {
             }
         }
 
+        // The pressure of artificial compressibility (FlowSolve.F90:420-445,
+        // 620-643): PseudoPressure, the flow solution as the call starts (or
+        // as each iteration does, `Pseudo Pressure Update`), and the scale
+        // `Artificial Compressibility Scaling` / dt.
+        let pseudo_exists = ctx.sim.model.materials.iter().any(|m| pseudo_compressible(Some(m)));
+        let mut pseudo_pressure: Vec<f64> = Vec::new();
+        let (mut pseudo_scale, mut pseudo_update) = (1.0, false);
+        if pseudo_exists {
+            pseudo_pressure = ctx.primary().expect("checked in init").values.to_vec();
+            let np = (pseudo_pressure.len() / nsdofs).max(1);
+            let mean = pseudo_pressure.iter().skip(nsdofs - 1).step_by(nsdofs).sum::<f64>() / np as f64;
+            ctx.info("FlowSolve", &format!("PseudoPressure mean: {mean:.4e}"), 5);
+            let sim = ctx.simulation_params().clone();
+            pseudo_scale = ctx.creal(&sim, "artificial compressibility scaling")?.unwrap_or(1.0);
+            if transient {
+                pseudo_scale /= dt;
+            }
+            pseudo_update = flag(Some(&sim), "pseudo pressure update");
+        }
+
         let grav = gravity(ctx);
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
@@ -732,6 +761,9 @@ impl Solver for FlowSolver {
             // NavierStokesCompose: a positive `Newtonian Viscosity Condition`
             // turns a non-newtonian viscosity model off for this assembly.
             let newtonian = ctx.creal(&p, "newtonian viscosity condition")?.is_some_and(|c| c > 0.0);
+            if pseudo_update && iter > 1 {
+                pseudo_pressure = ctx.primary().expect("checked in init").values.to_vec();
+            }
             ctx.info("FlowSolve", "-------------------------------------", 4);
             ctx.info("FlowSolve", &format!(" NAVIER-STOKES ITERATION {iter:>11}"), 4);
             ctx.info("FlowSolve", "-------------------------------------", 4);
@@ -1004,6 +1036,19 @@ impl Solver for FlowSolver {
                     hk: hk * h_scale,
                     mk: if stabilize_mesh { mk } else { 0.0 },
                 };
+                // FlowSolve.F90:831-841: `Artificial Pressure` of the
+                // material or PseudoPressure, and the scaled compressibility.
+                let pseudo_nodal = if pseudo_compressible(mat) {
+                    let pressure = match ctx.real_at_nodes(mat.expect("has a model"), "artificial pressure", e)? {
+                        Some(pr) => pr,
+                        None => (0..n).map(|k| pseudo_pressure[dofs[k * nsdofs + vdim] as usize]).collect(),
+                    };
+                    let comp: Vec<f64> =
+                        nodal(ctx, mat, "artificial compressibility", e, n)?.iter().map(|c| pseudo_scale * c).collect();
+                    Some((pressure, comp))
+                } else {
+                    None
+                };
                 let inp = FlowBulkInput {
                     etype: el.etype,
                     xyz: &xyz,
@@ -1040,6 +1085,9 @@ impl Solver for FlowSolver {
                     }),
                     spalart_allmaras: sa_tv.as_deref(),
                     sst: sst_fields.as_ref().map(|[k, w, d]| SstViscosity { kinetic_energy: k, dissipation: w, wall_distance: d }),
+                    pseudo: pseudo_nodal
+                        .as_ref()
+                        .map(|(pr, c)| PseudoCompressible { pressure: pr, compressibility: c }),
                 };
                 match &pe {
                     None if bubbles => {

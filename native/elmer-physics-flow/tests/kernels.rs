@@ -4,7 +4,7 @@
 
 use elmer_core::{ElementType, LocalSystem};
 use elmer_fe::{ElmerQuadrature, LagrangeBasis};
-use elmer_physics_flow::{flow_bulk_local, outward_normal, Discretization, FlowBulkInput, StabParams};
+use elmer_physics_flow::{flow_bulk_local, outward_normal, Discretization, FlowBulkInput, PseudoCompressible, StabParams};
 
 #[test]
 fn normals_point_away_from_the_parent() {
@@ -47,6 +47,7 @@ fn input<'a>(
         porous: None,
         potential: None,
         lorentz: None,
+        pseudo: None,
         thermal: false,
         etype: et,
         xyz,
@@ -104,6 +105,34 @@ fn pressure_block_is_tau_laplacian() {
         for q in 0..3 {
             assert_eq!(out.stiff[(p * 3 + 2) * 9 + q * 3 + 2], 0.0);
         }
+    }
+}
+
+/// Artificial compressibility adds `rho c` times the pressure mass matrix
+/// to the continuity rows and that times the reference pressure to the load
+/// (NavierStokes.F90:960, 1223); at the reference pressure the two cancel.
+#[test]
+fn artificial_compressibility_relaxes_to_the_reference_pressure() {
+    let xyz = triangle();
+    let velocity = vec![[0.0; 3]; 3];
+    let load = vec![[0.0; 4]; 3];
+    let rho = vec![2.0; 3];
+    let (pressure, comp) = ([3.0, -1.0, 0.5], [0.25; 3]);
+    let mut out = LocalSystem::zeros(0);
+    let mut inp = input(303, &xyz, &velocity, &load, &rho, true, false, 0.0);
+    inp.pseudo = Some(PseudoCompressible { pressure: &pressure, compressibility: &comp });
+    flow_bulk_local(&LagrangeBasis::new(2), &ElmerQuadrature, &inp, &mut out).unwrap();
+    let area = 0.5 * ((0.9 * 0.9) - (0.2 * 0.2));
+    for p in 0..3 {
+        let mut ap = 0.0;
+        for q in 0..3 {
+            let m = area / if p == q { 6.0 } else { 12.0 };
+            let got = out.stiff[(p * 3 + 2) * 9 + q * 3 + 2];
+            assert!((got - 2.0 * 0.25 * m).abs() < 1e-14, "({p},{q}): {got}");
+            ap += got * pressure[q];
+        }
+        assert!((out.force[p * 3 + 2] - ap).abs() < 1e-14);
+        assert_eq!(&out.force[p * 3..p * 3 + 2], &[0.0, 0.0]);
     }
 }
 
