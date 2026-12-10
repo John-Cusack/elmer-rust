@@ -518,6 +518,18 @@ pub fn solve_harmonic_ext(
             }
         }
     }
+    for (name, fixed) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)] {
+        for (i, v) in crate::steady::point_values(case, name)? {
+            let s = lay.node_slot[i as usize];
+            if s != u32::MAX {
+                fixed[s as usize] = Some(v);
+            }
+        }
+    }
+    let on_points = |bc: &ParamMap| bc.get("target nodes").is_some() || bc.get("target coordinates").is_some();
+    if case.bcs.iter().flatten().any(|bc| bc.get(&whole).is_some() && on_points(bc)) {
+        return Err(MagnetoError::unsupported(format!("the whole-variable value '{whole}' on target nodes")));
+    }
     let mut fixed: Vec<Option<Complex64>> = Vec::with_capacity(n);
     // Rows with only the real part constrained (see [`enforce_dirichlet`]).
     let mut fixed_re_only: Vec<Option<f64>> = vec![None; n];
