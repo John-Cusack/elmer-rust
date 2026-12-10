@@ -40,6 +40,9 @@ pub struct AvSolution {
     /// `Jfix`: its permutation (node to slot) and values, with `Fix Input
     /// Current Density`.
     pub jfix: Option<(Vec<u32>, Vec<f64>)>,
+    /// Edges of the `Magnetic Flux Density` faces, and the gauge tree's
+    /// among them.
+    pub flux_edges: Option<(usize, usize)>,
 }
 
 /// Keywords whose behaviour is not ported, refused when set in the solver
@@ -90,7 +93,7 @@ pub(crate) fn inert(k: &str, v: &elmer_core::Value) -> bool {
     k == "nonlinear system relaxation factor" && matches!(v, elmer_core::Value::Real { rows: 1, cols: 1, data } if data[0] == 1.0)
 }
 
-fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
+fn check_solver(case: &Case, sp: &ParamMap, flux: bool) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
         // Taken from [`SteadyInputs`], whose absence is refused below.
         if PRECOMPUTED.contains(k) {
@@ -141,7 +144,8 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     }
     for bc in case.bcs.iter().flatten() {
         for k in REFUSED_BC_PREFIXES {
-            if has_prefix(bc, k) {
+            // Taken from [`SteadyInputs`].
+            if has_prefix(bc, k) && !(flux && *k == crate::fluxbc::KEY) {
                 return Err(MagnetoError::unsupported(format!("boundary condition '{k}'")));
             }
         }
@@ -241,6 +245,8 @@ pub struct SteadyInputs<'a> {
     /// `Precomputed Fixing Term`: the `Perm` (mesh node to slot) and values
     /// of `g fix`, added to the fixing potential's right-hand side.
     pub fixing_term: Option<(&'a [u32], &'a [f64])>,
+    /// The `Magnetic Flux Density` conditions' values (`DirichletAfromB`).
+    pub flux_density: Option<&'a crate::fluxbc::FluxLoads>,
 }
 
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
@@ -254,7 +260,7 @@ pub fn solve_steady_ext(
     let sp = case
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
-    check_solver(case, sp)?;
+    check_solver(case, sp, inputs.flux_density.is_some())?;
     let set = |k: &str| sp.get(k).is_some_and(|v| *v != elmer_core::Value::Logical(false));
     if set(PRECOMPUTED[0]) && (inputs.source_term.is_none() || order.is_none()) {
         return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed source term' here"));
@@ -519,6 +525,14 @@ pub fn solve_steady_ext(
         }
     }
 
+    // `CALL DirichletAfromB()` (WhitneyAVSolver.F90:1276): its values go into
+    // the system at once, before ConstrainUnused and the enforcement of the
+    // values above.
+    let mut flux_edges = None;
+    if let Some(loads) = inputs.flux_density {
+        flux_edges = Some(crate::fluxbc::dirichlet_a_from_b(case, &lay, &edge_key, loads, &mut a, &mut rhs)?);
+    }
+
     if let Some(order) = order {
         a = crate::layout::permute_matrix(&a, order);
         rhs = crate::layout::to_order(&rhs, order);
@@ -574,6 +588,7 @@ pub fn solve_steady_ext(
         edges: lay.edges,
         norm,
         jfix: fix.map(|f| (f.perm, f.values)),
+        flux_edges,
     })
 }
 
