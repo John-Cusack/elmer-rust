@@ -887,9 +887,7 @@ fn polyline_face_rows(
             // SUM( Basis(1:n) * Values ), 0 where some node has no value.
             let sum = |x: &dyn Fn(usize) -> f64| (0..n).fold(0.0, |acc, k| acc + basis[k] * x(k));
             let mut values = Vec::with_capacity(3 + cols.len());
-            for d in 0..3 {
-                values.push(sum(&|k| xyz[k][d]));
-            }
+            values.extend((0..3).map(|d| sum(&|k| xyz[k][d])));
             for c in cols {
                 values.push(if c.view.elemental {
                     if c.view.n_perm() <= f {
