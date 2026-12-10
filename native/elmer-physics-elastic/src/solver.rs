@@ -537,7 +537,7 @@ impl StressSolver {
             || ip.load.is_some())
         .then_some(ip);
         // StressSolve.F90:1347-1368: `Stress Load` as an array or by
-        // component, `Strain Load` as an array.
+        // component, and `Strain Load` likewise.
         let (mut stress_load, mut strain_load) = (None, None);
         if let Some(bf) = bp.body_force {
             let voigt = |a: props::NodeArray| -> Vec<[f64; 6]> {
@@ -568,8 +568,19 @@ impl StressSolver {
                     stress_load = Some(out);
                 }
             }
+            // GetVoigtLoad (ElasticSolve.F90:2943-2967): both spellings here too.
             if let Some(a) = props::node_array(ctx, bf, "strain load", e)? {
                 strain_load = Some(voigt(a));
+            } else if present_prefix(bf, "strain load") {
+                let mut out = vec![[0.0; 6]; n];
+                for i in 0..6 {
+                    if let Some(v) = props::scalar_nodes(ctx, bf, &format!("strain load {}", i + 1), e)? {
+                        for (o, x) in out.iter_mut().zip(v) {
+                            o[i] = x;
+                        }
+                    }
+                }
+                strain_load = Some(out);
             }
         }
         // "Gravitational Prestress Advection" with "GPA Coeff" (0 when absent).
