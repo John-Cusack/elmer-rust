@@ -117,12 +117,39 @@ fn pos_index_matches_step_offsets() {
     }
 }
 
+/// The layout of a 2007 file (diffuser_sa's channel.result): the variable
+/// lines `name dofs :equation` without sizes, which are the mesh's, and the
+/// permutation repeated or shared as in version 3.
+#[test]
+fn reads_ascii_version_1() {
+    let text = " ASCII 1\n!File started at: 2007/11/16 11:10:13\n Degrees of freedom: \n \
+                flow solution           2  :fs\n velocity 1           1  :fs\n pressure           1  :fs\n \
+                Total DOFs:            2\n Number Of Nodes:          3\n\
+                Time:       1      4 0.100000000000E+001\n\
+                velocity 1\nPerm:          3          2\n          1        2\n          3        1\n\
+                \u{20}  1.5\n  -0.250000000000E+000\n\
+                pressure\nPerm: use previous\n  3.0\n  4.0\n";
+    let rf = ResultFile::from_bytes(text.as_bytes()).unwrap();
+    let h = &rf.header;
+    assert_eq!((h.n_nodes, h.total_dofs(), h.vars.len()), (3, 2, 3));
+    assert_eq!((h.vars[0].name.as_str(), h.vars[0].dofs, h.vars[0].field_size, h.vars[0].perm_size), ("flow solution", 2, 3, 3));
+    assert_eq!(h.vars[1].equation, "fs");
+    let st = &rf.steps[0];
+    assert_eq!((st.saved_count, st.timestep, st.time), (1, 4, 1.0));
+    let v = rf.restart_field(0, "velocity 1").unwrap().unwrap();
+    assert_eq!((v.node, v.slot, v.values), (vec![0, 2], vec![1, 0], vec![1.5, -0.25]));
+    let p = rf.restart_field(0, "pressure").unwrap().unwrap();
+    assert_eq!((p.node, p.values), (vec![0, 2], vec![3.0, 4.0]));
+}
+
 #[test]
 fn rejects_old_versions_and_garbage() {
     assert!(matches!(
-        ResultFile::from_bytes(b" ASCII 1\n"),
+        ResultFile::from_bytes(b" BINARY 1.L\n"),
         Err(elmer_saveio::SaveIoError::Unsupported(_))
     ));
+    // Version 1 wrote the byte order first.
+    assert!(ResultFile::from_bytes(b"L BINARY 1\n").is_err());
     assert!(ResultFile::from_bytes(b"hello\n").is_err());
     assert!(ResultFile::from_bytes(b"").is_err());
     // truncated binary body
