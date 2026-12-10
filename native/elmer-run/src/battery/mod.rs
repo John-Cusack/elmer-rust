@@ -162,6 +162,11 @@ pub(crate) fn init_sections(
                     st.sub_x = (0..mesh.x.len()).map(|i| mesh.x[i][0]).collect();
                     st.sub_elems = mesh.elems.clone();
                 });
+                // `Element % BodyId = BodyId` (MeshBasics.F90:7399) is the body
+                // itself, but the run maps element tags through `Target Bodies`.
+                if model.body_of_tag(mesh.body) != Some(mesh.body as usize) {
+                    return Err(unsupported(&format!("1D Body Id {} with bodies mapped by Target Bodies", mesh.body)));
+                }
                 meshes.push((mesh.name.clone(), Box::new(mesh)));
             }
             "batterypost" => {}
