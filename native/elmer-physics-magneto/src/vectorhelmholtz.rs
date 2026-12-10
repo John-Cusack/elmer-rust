@@ -845,7 +845,7 @@ fn second_edge_dirichlet(ctx: &SolverCtx<'_>, name: &str) -> Result<Vec<(u32, f6
         let mut given = false;
         for key in bc.0.keys().filter(|k| k.starts_with(&prefix)) {
             match crate::material::const_real(bc, key) {
-                Ok(Some(v)) if v == 0.0 => given = true,
+                Ok(Some(0.0)) => given = true,
                 _ => return Err(unsupported(format!("a nonzero '{key}' on the second-kind basis"))),
             }
         }
