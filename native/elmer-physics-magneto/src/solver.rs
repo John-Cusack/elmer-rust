@@ -589,7 +589,7 @@ fn layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>, n: usize) -> Vec<f6
 /// empty where the variable is not in the solver's numbering yet.
 fn complex_layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>) -> Vec<num_complex::Complex64> {
     let Some(v) = ctx.primary() else { return Vec::new() };
-    let z: Vec<_> = v.values.chunks_exact(2).map(|c| num_complex::Complex64::new(c[0], c[1])).collect();
+    let z: Vec<_> = v.values.as_chunks::<2>().0.iter().map(|c| num_complex::Complex64::new(c[0], c[1])).collect();
     match order {
         Some(order) if z.len() == order.len() => crate::layout::from_order(&z, order),
         Some(_) => Vec::new(),
