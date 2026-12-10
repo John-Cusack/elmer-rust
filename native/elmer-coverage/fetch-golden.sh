@@ -26,7 +26,8 @@
 #    substring: Shell_with_Solid_Beam is not sealed by an entry for
 #    Shell_with_Solid_Beam_EigenComplex. The host parses the list and
 #    prints only yes or no, so nothing from the list leaves it. A list it
-#    cannot parse, or one with no entries, refuses every test.
+#    cannot parse, one with no entries, or no list at all refuses every
+#    test.
 #
 # Environment: ORACLE_HOST (ssh target), ORACLE_DATA (the oracle data
 # directory on that host), GOLDEN_SET (the determinism capture set,
@@ -93,8 +94,10 @@ h=$data/heldout
 if ! grep -qF "  $rel/" "$h/lane-tree.manifest"; then
   echo "refused $t: $rel is not in the lane-tree manifest" >&2; exit 3
 fi
+lists=0
 for s in "$h/secret/sealed.json" "$h/seal.json"; do
   [ -f "$s" ] || continue
+  lists=$((lists + 1))
   sealed=$(python3 - "$s" "$t" "$(basename "$rel")" <<'PY' 2>/dev/null
 import json, sys
 path, test, base = sys.argv[1:4]
@@ -134,6 +137,7 @@ PY
     *) echo "refused $t: the seal list $s could not be read" >&2; exit 3 ;;
   esac
 done
+[ $lists -gt 0 ] || { echo "refused $t: no seal list on the host" >&2; exit 3; }
 [ "$check" = 1 ] && exit 0
 cd "$data/determinism/$set_name/$t/run" 2>/dev/null || { echo "refused $t: no golden capture" >&2; exit 3; }
 # The run's own stdout: test-stdout.log, or for a multi-sif test the
