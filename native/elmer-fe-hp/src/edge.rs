@@ -3634,6 +3634,67 @@ fn p_ref_nodal(code: u16, u: f64, v: f64, w: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
     (b, d)
 }
 
+/// The trace `b x n` of the edge basis on a linear triangle or square
+/// embedded in the three-dimensional space, as `EdgeElementInfo` returns it
+/// with `TangentialTrMapping = .TRUE.`.
+pub struct TraceEval {
+    /// `Basis(1:n)`, the p-reference nodal basis.
+    pub basis: Vec<f64>,
+    /// `EdgeBasis(1:DOFs, :)`.
+    pub edge: Vec<[f64; 3]>,
+    /// `DetF = DetJ`.
+    pub det: f64,
+    /// `NormalVector(Element, Nodes, u, v, .FALSE.)` at the same point
+    /// (ElementGeometry.F90, `CASE ( 2 )`): `a1 x a2 / SQRT(Auu*Avv - Auv*Auv)`.
+    pub normal: [f64; 3],
+}
+
+/// `EdgeElementInfo( ..., ApplyPiolaTransform = .TRUE., TangentialTrMapping =
+/// .TRUE. )` of a surface element in 3D (ElemInfo.F90:8339-8363): the
+/// reference `(b x n) = (b2, -b1)` mapped by `1/DetJ * F`. `gindex` as in
+/// [`edge_element_info`].
+pub fn trace_edge_element_info(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uv: [f64; 2],
+    degree: u8,
+) -> Result<TraceEval, String> {
+    let code = etype.0;
+    if !matches!(code, 303 | 404) {
+        return Err(format!("no tangential trace on element type {code}"));
+    }
+    let n = (code % 100) as usize;
+    if nodes.len() != n {
+        return Err("nodal coordinates and element nodes of different lengths".into());
+    }
+    let uvw = [uv[0], uv[1], 0.0];
+    let (basis, dl) = p_ref_nodal(code, uv[0], uv[1], 0.0);
+    let ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    let mut lf = [[0.0f64; 2]; 3];
+    for (c, row) in lf.iter_mut().enumerate() {
+        for (i, f) in row.iter_mut().enumerate() {
+            *f = sum_xd(&nodes.iter().map(|p| p[c]).collect::<Vec<_>>(), &dl, i, n);
+        }
+    }
+    let (_m, det, _lg) = element_metric(2, 3, nodes, n, &dl).ok_or_else(|| "degenerate element".to_string())?;
+    let edge = ev.edge[..ev.dofs]
+        .iter()
+        .map(|b| {
+            let t = [b[1], -b[0]];
+            std::array::from_fn(|k| (lf[k][0] * t[0] + lf[k][1] * t[1]) / det)
+        })
+        .collect();
+    let c = [
+        lf[1][0] * lf[2][1] - lf[1][1] * lf[2][0],
+        lf[0][1] * lf[2][0] - lf[0][0] * lf[2][1],
+        lf[0][0] * lf[1][1] - lf[0][1] * lf[1][0],
+    ];
+    let col = |i: usize, j: usize| lf[0][i] * lf[0][j] + lf[1][i] * lf[1][j] + lf[2][i] * lf[2][j];
+    let len = 1.0 / (col(0, 0) * col(1, 1) - col(0, 1) * col(0, 1)).sqrt();
+    Ok(TraceEval { basis, edge, det, normal: [c[0] * len, c[1] * len, c[2] * len] })
+}
+
 /// `EdgeElementInfo` with `ApplyPiolaTransform = .TRUE.`: H(curl)-conforming
 /// Nédélec basis of the first kind, degree `degree` (1 = lowest-order
 /// "optimal" family, 2 = second-order hierarchic), on the physical element
