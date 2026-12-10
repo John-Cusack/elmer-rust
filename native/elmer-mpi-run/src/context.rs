@@ -224,14 +224,14 @@ impl RankContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use elmer_core::Communicator;
 
     /// Rank 0 of two; the other rank's contribution to a max reduction is
     /// `other`. Point-to-point exchange is never reached by these tests.
-    struct TwoRanks {
-        other: f64,
+    pub(crate) struct TwoRanks {
+        pub(crate) other: f64,
     }
 
     impl Communicator for TwoRanks {

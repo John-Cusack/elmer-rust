@@ -278,17 +278,34 @@ fn unused_precond(_: &ParamMap, _: &CsrMatrix<f64>) -> Result<Box<dyn Preconditi
 }
 
 fn dist_iterative(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
-    let opts = dist_options(p)?;
-    let itermethod = if ITERMETHODS.contains(&method_of(p).as_str()) {
-        Some(IterMethodsConfig::from_params(p)?)
-    } else {
-        None
-    };
-    // IterSolve.F90:1108: `No Precondition Recompute` (and friends) keep
-    // the matrix's preconditioner from its earlier solve.
-    let reuse = elmer_solver::linsys::precond_reuse(p);
-    let collection = p.logical(elmer_solver::linsys::COLLECTION_KEY) == Some(true);
-    Ok(Box::new(DistIterative { opts, itermethod, a: a.clone(), reuse, collection, diag: None }))
+    Ok(Box::new(DistIterative::new(p, a)?))
+}
+
+impl DistIterative {
+    fn new(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Self, SolverError> {
+        let opts = dist_options(p)?;
+        let itermethod = if ITERMETHODS.contains(&method_of(p).as_str()) {
+            Some(IterMethodsConfig::from_params(p)?)
+        } else {
+            None
+        };
+        // IterSolve.F90:1108: `No Precondition Recompute` (and friends) keep
+        // the matrix's preconditioner from its earlier solve.
+        let reuse = elmer_solver::linsys::precond_reuse(p);
+        let collection = p.logical(elmer_solver::linsys::COLLECTION_KEY) == Some(true);
+        Ok(DistIterative { opts, itermethod, a: a.clone(), reuse, collection, diag: None })
+    }
+
+    /// The `A % ndeg` the split inside matrix inherits (SParIterSolver.F90:857,
+    /// SolveCore.F90:1630): the variable's dofs, as in the serial product
+    /// (`BlockEnv::ndeg`), but none for a collection matrix.
+    fn ndeg(&self, ctx: &RankContext) -> usize {
+        if self.collection {
+            0
+        } else {
+            ctx.dofs_of(&self.a)
+        }
+    }
 }
 
 /// One distributed solve of the matrix it was built from: HUTI through
@@ -325,10 +342,8 @@ impl IterativeSolver<f64> for DistIterative {
         let ctx = RankContext::current()
             .ok_or_else(|| LinalgError::Unsupported("parallel solve outside a partitioned run".into()))?;
         let layout = ctx.layout_of(&self.a).map_err(to_linalg)?;
-        // The split inside matrix inherits the matrix's ndeg (its variable's
-        // dofs, as the serial product, `BlockEnv::ndeg`).
         let mut opts = self.opts.clone();
-        opts.ndeg = if self.collection { 0 } else { ctx.dofs_of(&self.a) };
+        opts.ndeg = self.ndeg(&ctx);
         let stats = match &self.itermethod {
             None => {
                 let mut kept = ctx.take_kept(&self.a);
@@ -469,5 +484,19 @@ mod tests {
         q.insert("Linear System Scaling", Value::Logical(false));
         prepare_slot(&mut q);
         assert!(!scaling_of(&q));
+    }
+
+    /// A rank without constraint rows has a collection matrix of its base
+    /// matrix's pattern: the solve's own flag, not the registered dofs,
+    /// says which of the two is being solved.
+    #[test]
+    fn a_collection_matrix_has_no_ndeg() {
+        let a = CsrMatrix { nrows: 3, ncols: 3, row_ptr: vec![0, 1, 2, 3], col_idx: vec![0, 1, 2], values: vec![1.0; 3], diag: None };
+        let (ctx, _g) = RankContext::install(Box::new(crate::context::tests::TwoRanks { other: 0.0 }), vec![1], vec![0]);
+        ctx.register(&[0], 3, &a);
+        let mut p = ParamMap::new();
+        assert_eq!(DistIterative::new(&p, &a).expect("base").ndeg(&ctx), 3);
+        p.insert(elmer_solver::linsys::COLLECTION_KEY, Value::Logical(true));
+        assert_eq!(DistIterative::new(&p, &a).expect("collection").ndeg(&ctx), 0);
     }
 }
