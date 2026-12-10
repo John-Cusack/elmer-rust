@@ -1317,13 +1317,22 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         if ctx.mesh.element(b).etype.0 / 100 < 3 {
             return Err(unsupported(format!("{FLUX} on boundary element {} of an edge", b.0)));
         }
-        let Some((parent, fnodes)) = face_of(ctx, b) else {
-            return Err(unsupported(format!("{FLUX} on boundary element {} outside the tetrahedra and bricks", b.0)));
+        // `mGetElementDofs` of `Mesh % Faces(k)` (LumpingUtils.F90:1997): the
+        // edges' DOFs, then the face's own (a Piola brick's or a prism's).
+        let (parent, fnodes, slots) = match prism_face(ctx, b, basis)? {
+            Some(f) => f,
+            None => {
+                let Some((parent, fnodes)) = face_of(ctx, b) else {
+                    return Err(unsupported(format!("{FLUX} on boundary element {} outside the tetrahedra, bricks and prisms", b.0)));
+                };
+                let fcode = if fnodes.len() == 4 { 404 } else { 303 };
+                let slots = face_slots(ctx, parent, &fnodes, fcode, basis.edge_dofs())?;
+                (parent, fnodes, slots)
+            }
         };
         let fcode: u16 = if fnodes.len() == 4 { 404 } else { 303 };
         let rule = rule_for(fcode, basis)?;
         let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-        let slots = face_slots(ctx, parent, &fnodes, fcode, basis.edge_dofs())?;
         let e_local: Vec<C> = slots
             .iter()
             .map(|&s| if s == NO_DOF { zero } else { C::new(values[2 * s as usize], values[2 * s as usize + 1]) })
@@ -1338,6 +1347,9 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
                 (im * rob0 * (epsr / mur).sqrt(), [zero; 3])
             } else {
                 let bcoef = complex_at(ctx, Some(bc), "electric robin coefficient", b, &fnodes, &pt.basis)?.unwrap_or(zero);
+            if pt.w.len() != e_local.len() {
+                return Err(SolverError::fatal(FLUX, format!("{} face DOFs for {} edge basis functions", e_local.len(), pt.w.len())));
+            }
                 let mag = complex3_at(ctx, Some(bc), "magnetic boundary load", b, &fnodes, &pt.basis)?;
                 let esc = complex3_at(ctx, Some(bc), "electric surface current", b, &fnodes, &pt.basis)?;
                 let a = im * omega / muinv;
