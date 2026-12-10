@@ -1682,6 +1682,13 @@ pub fn whitney_init_sections(model: &mut Model) {
     }
 }
 
+/// `CircuitsAndDynamics_init`, `CircuitsAndDynamicsHarmonic_init` and
+/// `CircuitsOutput_init`, which bind a circuit solver to the slots of its
+/// declared host; the serial and the partitioned run both apply it.
+pub fn circuits_init_sections(model: &mut Model, log: &dyn Logger) -> Result<(), SolverError> {
+    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)
+}
+
 /// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`
 /// on the model's solver sections, as the serial run applies them before
 /// the variables exist; a partitioned run calls it too.
@@ -1815,7 +1822,7 @@ fn run_case_meshes(
         elmer_physics_magneto::mgdyn2d_steady::init_section(p);
     }
     // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
-    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)?;
+    circuits_init_sections(&mut model, log)?;
     // DirectionSolver_Init0: the elemental `<var> Direction`.
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
         elmer_physics_magneto::direction::init_section(p);
