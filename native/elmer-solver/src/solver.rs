@@ -3028,23 +3028,28 @@ impl<'a> SolverCtx<'a> {
         // The preconditioner of a matrix's first solve is computed whatever
         // `Linear System Precondition Recompute` and friends say; a later
         // solve would reuse it, which the preconditioner factory refuses.
-        // IterSolve.F90:1108-1118: with `No Precondition Recompute`, or
-        // `Linear System Refactorize = False` and no `Linear System
-        // Precondition Recompute` above 1, the ILU (`A % ILUValues`) of the
-        // first solve is kept for every later one: the kept preconditioner
-        // of a real iterative solve with an ILU preconditioner.
+        // IterSolve.F90:1108-1118: with `Linear System Refactorize = False`
+        // and no `Linear System Precondition Recompute` above 1, the ILU
+        // (`A % ILUValues`) of the first solve is kept for every later one:
+        // the kept preconditioner of a real iterative solve with an ILU
+        // preconditioner. `No Precondition Recompute` uses the ILU an
+        // earlier solve left, and makes none itself.
         let first_solve;
         let p = &slot.params;
         // Serial only: a distributed solve keeps its preconditioner in its
         // own backend, which reads the reuse keywords from `p` itself.
         let keep_ilu = self.comm.size() == 1 && crate::linsys::keeps_ilu(p);
-        let p = if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
+        let no_ilu = keep_ilu && p.logical("no precondition recompute") == Some(true) && slot.kept_ilu.borrow().is_none();
+        let p = if no_ilu {
+            first_solve = crate::linsys::without_ilu(p);
+            &first_solve
+        } else if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
             first_solve = crate::linsys::without_precond_reuse(p);
             &first_solve
         } else {
             p
         };
-        let kept_ilu = if keep_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
+        let kept_ilu = if keep_ilu && !no_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
         slot.linear_solves += 1;
         for k in [
             "nonlinear system acceleration scaled",

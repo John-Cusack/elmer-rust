@@ -315,9 +315,10 @@ pub fn precond_reuse(p: &ParamMap) -> bool {
 }
 
 /// IterSolve.F90:1108-1118 for a real iterative solve: the ILU kept from
-/// the matrix's first solve (`No Precondition Recompute`, or `Linear System
-/// Refactorize = False` with no `Linear System Precondition Recompute`
-/// above 1) with an `ilu[n]` or `ilut` preconditioner, which is all
+/// an earlier solve of the matrix (`Linear System Refactorize = False` with
+/// no `Linear System Precondition Recompute` above 1, whose first solve
+/// makes it, or `No Precondition Recompute`, which makes none:
+/// [`without_ilu`]) with an `ilu[n]` or `ilut` preconditioner, which is all
 /// `A % ILUValues` holds. Not for complex, direct, block or multigrid
 /// solves, nor `Linear System ILU Factor`.
 pub fn keeps_ilu(p: &ParamMap) -> bool {
@@ -341,6 +342,16 @@ pub fn without_precond_reuse(p: &ParamMap) -> ParamMap {
     for k in ["no precondition recompute", "linear system precondition recompute", "linear system refactorize"] {
         q.0.remove(k);
     }
+    q
+}
+
+/// `p` for a solve with `No Precondition Recompute` of a real matrix that
+/// has no ILU yet: IterSolve.F90:1108 skips the factorization, the first
+/// one too, and CRS_LUSolve without `A % ILUValues` divides by the matrix's
+/// diagonal (CRSMatrix.F90:5377-5383).
+pub fn without_ilu(p: &ParamMap) -> ParamMap {
+    let mut q = without_precond_reuse(p);
+    q.insert("Linear System Preconditioning", elmer_core::Value::Str("diagonal".into()));
     q
 }
 
@@ -1258,5 +1269,22 @@ mod tests {
         // Componentwise first: |2 - 1| / (2 + 1).
         let f = backward_error_stop(&p, &a).unwrap();
         assert_eq!(f(&[1.0], &[1.0], &[0.0]), 1.0 / 3.0);
+    }
+
+    /// `No Precondition Recompute` on a matrix without an ILU: the solve
+    /// divides by the diagonal, whatever ILU the section names.
+    #[test]
+    fn no_recompute_without_an_ilu_is_the_diagonal() {
+        let mut p = ParamMap::default();
+        p.insert("Linear System Solver", elmer_core::Value::Str("Iterative".into()));
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("ILU2".into()));
+        p.insert("No Precondition Recompute", elmer_core::Value::Logical(true));
+        assert!(keeps_ilu(&p));
+        let q = without_ilu(&p);
+        assert!(!precond_reuse(&q));
+        let a = CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 2, 4], col_idx: vec![0, 1, 0, 1], values: vec![2.0, 1.0, 1.0, 4.0], diag: Some(vec![0, 3]) };
+        let mut z = vec![0.0; 2];
+        precond(&q, &a).unwrap().apply(&[1.0, 1.0], &mut z);
+        assert_eq!(z, vec![0.5, 0.25]);
     }
 }
