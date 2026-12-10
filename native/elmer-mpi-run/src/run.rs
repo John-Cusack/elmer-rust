@@ -783,6 +783,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // ElmerSolver_mpi runs in its working directory wherever the `.sif` is
     // (`sif/case.sif`): the case directory is the empty path.
     let loaded = SifFrontend { mesh: no_mesh }.load_in(sif, Path::new("")).map_err(SolverError::Unsupported)?;
+    // The control loop (ElmerSolver.F90:640-735) runs in `elmer-run`'s serial
+    // composition only.
+    if loaded.control.is_some() {
+        return Err(unsupported("a Run Control section in a parallel run"));
+    }
     // `Extruded Mesh Slices` turns a Single Mesh job into a partitioned run
     // of the ranks' slices (MeshExtrudeSlices: `Mesh_out % SingleMesh =
     // .FALSE.`).
