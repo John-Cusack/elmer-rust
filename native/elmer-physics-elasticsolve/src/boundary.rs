@@ -25,9 +25,52 @@ pub struct ParentInput<'a> {
     /// Local coordinates of each boundary node in the parent, in the boundary
     /// element's node order (`Parent % TYPE % NodeU/V/W` of the matching node).
     pub node_uvw: &'a [[f64; 3]],
-    /// Centre of the parent: the normal points away from it
-    /// (`CheckNormalDirectionParent`).
+    /// Centre of the parent: the fluid normal of an `FSI BC` points away from
+    /// it (`CheckNormalDirectionParent`).
     pub center: [f64; 3],
+}
+
+/// The side `CheckNormalDirection` (ElementGeometry.F90:455-565) turns the
+/// normal of a boundary element to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalSide {
+    /// Away from the element with this centre.
+    Away([f64; 3]),
+    /// Into the element with this centre (the `Normal Target Body`).
+    Into([f64; 3]),
+    /// Between two elements of one body: as the boundary element's node order
+    /// gives it.
+    AsIs,
+}
+
+impl NormalSide {
+    /// Which of a boundary element's parents (the left, then the right; each
+    /// its body number) `CheckNormalDirection` measures the normal against, and
+    /// whether the normal points into it: `out_body` is the condition's `Normal
+    /// Target Body` (0 without one), `passive` tells a parent's
+    /// `CheckPassiveElement`.
+    pub fn parent(left: Option<usize>, right: Option<usize>, out_body: usize, passive: [bool; 2]) -> Option<(usize, bool)> {
+        let (side, body) = match (left, right) {
+            (Some(l), Some(r)) if out_body > 0 => {
+                if l == out_body {
+                    (1, r)
+                } else {
+                    (0, l)
+                }
+            }
+            (Some(l), Some(r)) if l > r => (0, l),
+            (Some(l), Some(r)) if l < r => (1, r),
+            (Some(l), Some(r)) => match passive {
+                [true, false] => (1, r),
+                [false, true] => (0, l),
+                _ => return None,
+            },
+            (Some(l), None) => (0, l),
+            (None, Some(r)) => (1, r),
+            (None, None) => return None,
+        };
+        Some((side, out_body > 0 && body == out_body))
+    }
 }
 
 /// The flow element of an `FSI BC` (`FlowElement`, ElasticSolve.F90:2565-2630):
@@ -110,6 +153,8 @@ pub struct BoundaryInput<'a> {
     pub normal_traction: &'a [f64],
     pub spring: Spring<'a>,
     pub parent: ParentInput<'a>,
+    /// The orientation of the boundary normal.
+    pub side: NormalSide,
     /// Gauss points per element; `None` is the Elmer default rule.
     pub np: Option<usize>,
     /// `DOFs` per basis function in the local system: `cdim`, or `cdim + 1`
@@ -186,8 +231,14 @@ pub fn elastic_boundary_local_p(
     basis.eval(inp.etype, inp.xyz, centre_uvw, &mut be).map_err(ElasticError::Basis)?;
     let centre: [f64; 3] = std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
     let n_centre = boundary_normal(inp.etype, inp.xyz, centre_uvw)?;
-    let flip = (0..3).map(|a| (inp.parent.center[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
-    let sign = if flip { -1.0 } else { 1.0 };
+    let towards = |c: &[f64; 3]| (0..3).map(|a| (c[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
+    let sign = match &inp.side {
+        NormalSide::Away(c) if towards(c) => -1.0,
+        NormalSide::Into(c) if !towards(c) => -1.0,
+        _ => 1.0,
+    };
+    // `SUM( RefNormal * FluidNormal ) > 0` (ElasticSolve.F90:5518).
+    let fluid_sign = if (sign < 0.0) == towards(&inp.parent.center) { 1.0 } else { -1.0 };
 
     if let Some(f) = &inp.fsi {
         if ntot != n {
@@ -245,12 +296,16 @@ pub fn elastic_boundary_local_p(
         let mut pressure_force: [f64; 3] = std::array::from_fn(|a| beta * normal[a]);
         if let Some(f) = &inp.fsi {
             // `FluidNormal = NormalVector( ..., Parent=Parent )` points out of
-            // the structural parent, as `ref_normal` does here, so the sign
-            // test `SUM( RefNormal * FluidNormal ) > 0` takes the plus branch:
-            // `Force = Force + MATMUL( FlowStress, Normal )`.
+            // the structural parent: `Force = Force +- MATMUL( FlowStress,
+            // Normal )` by the side `RefNormal` is on.
             let st = flow_stress(basis, f, bas, cdim, &mut fbe)?;
             for (a, pf) in pressure_force.iter_mut().enumerate() {
-                *pf += (0..3).map(|b| st[a][b] * normal[b]).sum::<f64>();
+                let v = (0..3).map(|b| st[a][b] * normal[b]).sum::<f64>();
+                if fluid_sign > 0.0 {
+                    *pf += v;
+                } else {
+                    *pf -= v;
+                }
             }
         }
         let traction: [f64; 3] =
