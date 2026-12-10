@@ -79,6 +79,7 @@ pub mod restart;
 pub mod results;
 pub mod sim;
 pub mod solver;
+pub mod stab;
 pub mod stl;
 pub mod time;
 pub mod variable;

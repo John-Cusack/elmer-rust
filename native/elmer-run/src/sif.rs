@@ -232,7 +232,7 @@ impl Frontend for SifFrontend {
         // the Mesh DB directory (ElmerSolver.F90:3886). The name is the part
         // of the mesh path after its last `/` (ModelDescription.F90:3131-3155).
         let base = name.trim_end_matches('/').rsplit('/').next().unwrap_or(&name).to_string();
-        model.header.insert("Mesh Name", elmer_core::Value::Str(base));
+        model.header.insert("Mesh Name", elmer_core::Value::Str(base.clone()));
         // `OutputPath` (ModelDescription.F90): the Header's `Results
         // Directory`, where SaveData puts its files without an `Output
         // Directory`.
@@ -263,9 +263,16 @@ impl Frontend for SifFrontend {
             if solver_meshes.iter().any(|(n, _)| n == name) {
                 continue;
             }
+            // The first mesh's name: the solver shares it
+            // (ModelDescription.F90:3270-3306).
+            if name == base && elmer_core::Params::logical(s, "mesh enforce local copy") != Some(true) {
+                continue;
+            }
             let dir = case_dir.join(&db).join(name);
             solver_meshes.push((name.to_string(), (self.mesh)(&dir, &model.simulation)?));
         }
+        // OutletCompute_Init's `CreateLineMesh` (ArteryOutlet.F90:59-76).
+        crate::artery_outlet::create_line_meshes(&mut model, &mut solver_meshes)?;
         Ok(LoadedCase { model, reloads, mesh, case_dir, mesh_dir, solver_meshes, control })
     }
 }

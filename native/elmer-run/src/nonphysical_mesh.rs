@@ -381,8 +381,8 @@ impl Solver for MeshSolver {
         }
         let now = coords_of(ctx);
         // No DisplaceMesh: each moved element keeps the `Element % hK` and
-        // `StabilizationMK` it had.
-        ctx.sim.displace_stab(ctx.mesh, &now, &new, None);
+        // `StabilizationMK` it had
+        // ([`elmer_solver::stab`]).
         set_coords(&now, &new)?;
         ctx.sync_model();
         Ok(())

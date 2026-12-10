@@ -20,7 +20,6 @@ mod marching;
 pub mod partition;
 pub mod mesh_solve;
 pub mod motion;
-mod nonphysical;
 mod phase_change;
 mod transient_phase;
 mod project;
@@ -48,7 +47,6 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("MeshChecksum", "MeshChecksum", checksum::factory);
     registry.register("MarchingODESolver", "MarchingODESolver", marching::factory);
     registry.register("MeshSolve", "MeshSolver", mesh_solve::factory);
-    registry.register(nonphysical::PROCEDURE.0, nonphysical::PROCEDURE.1, nonphysical::factory);
     registry.register(flow_line::PROCEDURE.0, flow_line::PROCEDURE.1, flow_line::factory);
     registry.register("PartitionMesh", "PartitionMeshSolver", partition::factory);
     registry.register("SteadyPhaseChange", "SteadyPhaseChange", phase_change::factory);
