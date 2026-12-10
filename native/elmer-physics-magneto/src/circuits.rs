@@ -268,6 +268,21 @@ pub(crate) fn circuit_model_depth(ctx: &SolverCtx<'_>) -> Result<f64, SolverErro
     Ok(if csymmetry(ctx)? { 2.0 * std::f64::consts::PI } else { 1.0 })
 }
 
+/// The harmonic foil winding's `-i_multiplier * REAL(nofturns) / REAL(j) *
+/// coilthickness**(j-1)` (CircuitsAndDynamics.F90:1697): `REAL()` without a
+/// kind rounds the number of turns to single precision; the complex rest is
+/// double.
+fn foil_dof_factor(i_multiplier: Complex64, nofturns: f64, thickness: f64, j: usize) -> Complex64 {
+    -i_multiplier * f64::from(nofturns as f32) / j as f64 * thickness.powi(j as i32 - 1)
+}
+
+/// The transient foil winding's `-REAL(nofturns) / REAL(j) *
+/// coilthickness**(j-1)` (CircuitsAndDynamics.F90:502): here the quotient
+/// is a single precision one too.
+fn foil_dof_factor_transient(nofturns: f64, thickness: f64, j: usize) -> f64 {
+    f64::from(-(nofturns as f32) / j as f32) * thickness.powi(j as i32 - 1)
+}
+
 /// `LagrangeMultiplierName(Solver)`: `Lagrange Multiplier Name`, else
 /// `Lagrange Multiplier <equation>`, as the FEM solve names it.
 pub(crate) fn lagrange_multiplier_name(p: &ParamMap) -> String {
@@ -1542,7 +1557,7 @@ fn add_component_equations_and_couplings(
                     m = Complex64::new(1.0, 0.0);
                 }
                 for j in 1..=pdofs {
-                    let v = -m * comp.nofturns / j as f64 * comp.coil_thickness.powi(j as i32 - 1);
+                    let v = foil_dof_factor(m, comp.nofturns, comp.coil_thickness, j);
                     cm.add_cmplx(vvar, 2 * j + vvar, v.re, v.im)?;
                     cm.add_cmplx(2 * j + vvar, ivar, v.re, v.im)?;
                 }
@@ -2465,7 +2480,7 @@ fn add_component_equations_transient(
                 // the pdof rows.
                 cm.add(vvar, vvar, 1.0)?;
                 for j in 1..=pdofs {
-                    let val = -comp.nofturns / j as f64 * comp.coil_thickness.powi(j as i32 - 1);
+                    let val = foil_dof_factor_transient(comp.nofturns, comp.coil_thickness, j);
                     cm.add(vvar, j + vvar, val)?;
                     cm.add(j + vvar, ivar, val)?;
                 }
@@ -3270,6 +3285,18 @@ mod tests {
         assert_eq!(circuit_row_owners(&model, 3).unwrap(), vec![0, 0, 0, 0, 2, 2]);
         model.circuit_tot_n += 2;
         assert!(circuit_row_owners(&model, 3).is_err());
+    }
+
+    /// The transient values are those of a gfortran -O3 build of the
+    /// expression: the default-kind `REAL()`s are single precision.
+    #[test]
+    fn foil_dof_factors_round_to_single() {
+        assert_eq!(foil_dof_factor_transient(100.0, 0.01, 3), -3.33333320617675791e-3);
+        assert_eq!(foil_dof_factor_transient(32.3, 0.01, 1), -3.22999992370605469e1);
+        let one = Complex64::new(1.0, 0.0);
+        assert_eq!(foil_dof_factor(one, 32.3, 0.01, 1).re, -3.22999992370605469e1);
+        // The harmonic quotient is a double one.
+        assert_eq!(foil_dof_factor(one, 100.0, 0.01, 3).re, -100.0 / 3.0 * (0.01 * 0.01));
     }
 
     fn section(entries: &[(&str, Value)]) -> ParamMap {
