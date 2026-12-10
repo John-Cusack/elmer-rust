@@ -160,12 +160,6 @@ pub trait SolverDofs: Send + Sync {
     fn max_edge_face_dofs(&self) -> (usize, usize) {
         (0, 0)
     }
-    /// `Mesh % Faces(face) % BDOFs` of the 0-based mesh face `face`: its
-    /// face dofs. 0 by default.
-    fn face_bdofs(&self, face: u32) -> usize {
-        let _ = face;
-        0
-    }
     /// `GaussPoints(Face)` of the mesh edge between `nodes` when the
     /// layout gives it p definitions; `None` for the nodal rule.
     fn edge_rule(&self, nodes: [u32; 2]) -> Option<Result<Vec<QuadPoint>, String>> {
