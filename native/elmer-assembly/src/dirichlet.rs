@@ -356,7 +356,7 @@ fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> 
         if i + 1 >= n || row.len() % 2 != 0 {
             return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} is not made of pairs")));
         }
-        let sum = row.chunks_exact(2).fold(0.0, |s, p| s + p[0].hypot(p[1]));
+        let sum = row.as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
         if sum > f64::MIN_POSITIVE {
             d[i] = 1.0 / sum;
             d[i + 1] = d[i];
