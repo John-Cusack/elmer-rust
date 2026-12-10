@@ -48,6 +48,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::vhnodal::register(registry);
     crate::dcrcomplex::register(registry);
     crate::amsprec::register(registry);
+    crate::helmproj::register(registry);
 }
 
 pub fn calc_fields_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -252,7 +253,17 @@ impl Solver for WhitneyAv {
         Ok(())
     }
 
+    /// `DefaultStart`, the nonlinear loop, `DefaultFinish`
+    /// (WhitneyAVSolver.F90:685, 725; WhitneyAVHarmonicSolver.F90:387, 403).
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        ctx.default_start()?;
+        self.iterate(ctx, transient)?;
+        ctx.default_finish()
+    }
+}
+
+impl WhitneyAv {
+    fn iterate(&mut self, ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
         // Coil components: the framework-assembled DoSolve, which takes the
         // circuit matrix.
         if self.harmonic && crate::avharmonic::applies(ctx) {
@@ -494,7 +505,7 @@ fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Op
         }
         for &[i, j] in crate::topology::edge_map(fam) {
             let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
-            let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
+            let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi, [lo, hi])?;
             map.insert((lo, hi), v);
         }
     }

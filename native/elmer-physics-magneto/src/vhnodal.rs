@@ -187,8 +187,8 @@ fn complex_at_ip(ctx: &SolverCtx<'_>, p: &ParamMap, key: &str, im_key: &str, e: 
 }
 
 /// `NormalVector(Element, Nodes)` of a linear triangle or quadrilateral
-/// (unturned; only its squared components are used).
-fn normal(xyz: &[[f64; 3]], code: u16) -> Result<[f64; 3], SolverError> {
+/// at its centre (unturned).
+pub(crate) fn normal(xyz: &[[f64; 3]], code: u16) -> Result<[f64; 3], SolverError> {
     let (du, dv): (Vec<f64>, Vec<f64>) = match code {
         303 => (vec![-1.0, 1.0, 0.0], vec![-1.0, 0.0, 1.0]),
         404 => (vec![-0.25, 0.25, 0.25, -0.25], vec![-0.25, -0.25, 0.25, 0.25]),

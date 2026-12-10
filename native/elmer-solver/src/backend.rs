@@ -174,6 +174,23 @@ pub trait SolverDofs: Send + Sync {
         let _ = nodes;
         None
     }
+    /// `ElementInfo(Element, Nodes, u, v, w, detJ, Basis, dBasisdx,
+    /// EdgeBasis = WBasis, USolver = Solver)` (ElemInfo.F90:385-405) of
+    /// element `e`: the first-kind edge basis and the nodal `Basis` at
+    /// `uvw`, with the Piola transform (`piola`, of `degree`) or the
+    /// lowest-order one of `GetEdgeBasis`. `gids` are the mesh nodes'
+    /// global numbers in a partitioned run. The default refuses.
+    fn element_edge_basis(
+        &self,
+        mesh: &dyn MeshView,
+        e: ElemId,
+        uvw: [f64; 3],
+        (piola, degree): (bool, u8),
+        gids: Option<&[u64]>,
+    ) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+        let _ = (mesh, uvw, piola, degree, gids);
+        Err(format!("the edge basis of element {} is not provided", e.0))
+    }
     /// `isActivePElement(Element, Solver)`. The default is `false`.
     fn is_p_element(&self, e: ElemId) -> bool {
         let _ = e;

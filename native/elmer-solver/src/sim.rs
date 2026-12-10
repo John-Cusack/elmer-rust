@@ -194,6 +194,9 @@ pub struct SolverSlot {
     /// Precondition Recompute` (IterSolve.F90:1108-1118): the ILU of the
     /// matrix's first iterative solve, for all its later ones.
     pub(crate) kept_ilu: crate::solver::PrecondCache,
+    /// The rows and nonzeros of the collection matrix [`Self::kept_ilu`]
+    /// belongs to, when the solve has linear constraints.
+    pub(crate) kept_ilu_size: Option<(usize, usize)>,
     /// `NonlinearAcceleration`'s SAVEd history ([`crate::anderson`]).
     pub(crate) anderson: Option<crate::anderson::Anderson>,
     /// `Solver % dt`: the step size of the current visit (`Timestep Scale`
@@ -216,6 +219,9 @@ pub struct SolverSlot {
     /// `A % BulkMassValues`: the mass matrix of the same snapshot
     /// (`CopyBulkMatrix( A, BulkMass = ... )`, MatrixAssembly.F90:645-660).
     pub(crate) saved_bulk_mass: Option<Vec<f64>>,
+    /// The harmonic system a disabled `Harmonic Mode` solver leaves in place
+    /// of its real one, for the block solve of another solver.
+    pub(crate) harmonic: Option<crate::harmonic::HarmonicSystem>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -320,6 +326,7 @@ impl SolverSlot {
             times_visited: 0,
             linear_solves: 0,
             kept_ilu: Default::default(),
+            kept_ilu_size: None,
             anderson: None,
             dt: 0.0,
             state: SolverState::default(),
@@ -330,6 +337,7 @@ impl SolverSlot {
             nlts_bulk: None,
             bulk_residual: None,
             saved_bulk_mass: None,
+            harmonic: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
@@ -1222,11 +1230,12 @@ impl Simulation {
     /// Gauss points (`exported`), both optionally masked and initialised.
     /// `-dg` fields live on the DG indexes of the active elements
     /// (`CreateDGPerm`), optionally masked. A field without a type flag
-    /// follows the primary variable's permutation, with a mask only on the
+    /// follows the primary variable's permutation and, for a DG solver, its
+    /// type (`Variable_on_nodes_on_elements`), with a mask only on the
     /// nodes of the masked elements (`CreateMaskedPerm`). Masks of `-nodal`
     /// fields, initial conditions of DG fields and time derivatives are
     /// refused.
-    fn add_exported_variables(&mut self, slot: &SolverSlot, mesh: &dyn MeshView, apply_ics: bool) -> Result<(), SolverError> {
+    pub(crate) fn add_exported_variables(&mut self, slot: &SolverSlot, mesh: &dyn MeshView, apply_ics: bool) -> Result<(), SolverError> {
         for l in 1.. {
             let key = format!("exported variable {l}");
             let Some(text) = slot.params.string(&key).map(str::to_string) else { break };
@@ -1282,10 +1291,20 @@ impl Simulation {
                     };
                     let n = perm.iter().filter(|&&s| s != NO_DOF).count();
                     let mut values = vec![0.0; n * spec.dofs];
+                    // `VariableType = Solver % Variable % TYPE` (MainUtils.F90:
+                    // 1944): without a type flag a DG solver's field is DG too.
+                    let dg = match slot.variable {
+                        Some(id) if !nodal_flag && self.vars.by_id(id).kind == FieldKind::Dg => self.dg_indexes.clone(),
+                        _ => None,
+                    };
+                    let kind = if dg.is_some() { FieldKind::Dg } else { FieldKind::Nodal };
                     if apply_ics {
-                        self.apply_initial_conditions(slot, &spec, mesh, &perm, &mut values)?;
+                        match &dg {
+                            Some(ix) => self.apply_dg_initial_conditions(slot, &spec, mesh, ix, &perm, &mut values)?,
+                            None => self.apply_initial_conditions(slot, &spec, mesh, &perm, &mut values)?,
+                        }
                     }
-                    let mut v = Variable::new(&spec.name, FieldKind::Nodal, spec.dofs, Some(perm), values);
+                    let mut v = Variable::new(&spec.name, kind, spec.dofs, Some(perm), values);
                     v.output = spec.output;
                     self.vars.add_with_components(v, &spec.components)?;
                 }
@@ -2032,7 +2051,8 @@ impl Simulation {
         perm: &[u32],
         values: &mut [f64],
     ) -> Result<(), SolverError> {
-        if spec.dofs != 1 {
+        let given = |ic: &ParamMap| ic.get(&spec.name).is_some() || spec.components.iter().any(|c| ic.get(c).is_some());
+        if spec.dofs != 1 && self.model.initial_conditions.iter().any(given) {
             return Err(SolverError::Unsupported(format!(
                 "Solver {}: initial conditions of the {}-component DG variable {}",
                 slot.id, spec.dofs, spec.name
