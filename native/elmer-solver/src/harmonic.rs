@@ -278,13 +278,13 @@ fn imaginary_variable(vars: &mut crate::variable::VariableStore, id: crate::VarI
 /// the variable, the imaginary ones to `<name> im`, made when missing.
 pub(crate) fn store_harmonic_values(vars: &mut crate::variable::VariableStore, id: crate::VarId, x: &[f64]) -> Result<(), SolverError> {
     let var = vars.by_id_mut(id);
-    for (v, z) in var.values.iter_mut().zip(x.chunks_exact(2)) {
+    for (v, z) in var.values.iter_mut().zip(x.as_chunks::<2>().0) {
         *v = z[0];
     }
     var.values_changed = true;
     let im_id = imaginary_variable(vars, id)?;
     let iv = vars.by_id_mut(im_id);
-    for (v, z) in iv.values.iter_mut().zip(x.chunks_exact(2)) {
+    for (v, z) in iv.values.iter_mut().zip(x.as_chunks::<2>().0) {
         *v = z[1];
     }
     iv.values_changed = true;
