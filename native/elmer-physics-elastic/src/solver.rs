@@ -1337,6 +1337,7 @@ impl Solver for StressSolver {
                     pseudo_traction: bc
                         .logical("pseudo-traction")
                         .unwrap_or_else(|| ctx.params().logical("pseudo-traction") == Some(true)),
+                    p_element: ctx.solver_dofs().is_some_and(|d| d.is_p_element(e)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match ctx.solver_dofs() {

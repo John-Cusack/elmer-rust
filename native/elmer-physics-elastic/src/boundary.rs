@@ -47,15 +47,20 @@ pub struct StressBoundaryInput<'a> {
     /// `Pseudo-Traction` (the BC's, else the solver's): the load is not
     /// multiplied by the length of the normal (`MetricTerm`).
     pub pseudo_traction: bool,
+    /// The boundary element is an active p element ([`normal_vector`]).
+    pub p_element: bool,
 }
 
 /// `NormalVector(Boundary, Nodes, u, v)` (ElementGeometry.F90:634-751)
 /// before its orientation check: of a line in a 2-D mesh `(-dy/du, dx/du,
 /// 0) / SQRT(dx/du**2 + dy/du**2)`, of a surface `dx/du x dx/dv` times
 /// `1/SQRT(Auu*Avv - Auv*Auv)`, the tangents `DOT_PRODUCT`s of the local
-/// derivatives (`NodalFirstDerivatives`) with the nodes. `None` for other
-/// elements and where Elmer would divide by zero.
-pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64) -> Option<[f64; 3]> {
+/// derivatives (`NodalFirstDerivatives`) with the nodes. `p_element`: an
+/// active p element, whose triangle has the derivatives on the p reference
+/// triangle (`dTriangleNodalPBasisAll`, PElementBase.F90:1629, through
+/// ElementBasis.F90:2276); the normal is the same but for rounding. `None`
+/// for other elements and where Elmer would divide by zero.
+pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64, p_element: bool) -> Option<[f64; 3]> {
     let def = elmer_fe::element_type(etype.0).ok()?;
     let n = def.n_nodes;
     if xyz.len() < n {
@@ -75,7 +80,12 @@ pub fn normal_vector(etype: ElementType, xyz: &[[f64; 3]], u: f64, v: f64) -> Op
             Some([-dydu * det, dxdu * det, 0.0])
         }
         2 => {
-            elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            if p_element && etype.0 == 303 {
+                let (half, c6) = (1.0 / 2.0, 3f64.sqrt() / 6.0);
+                dl.copy_from_slice(&[[-half, -c6, 0.0], [half, -c6, 0.0], [0.0, 2.0 * c6, 0.0]]);
+            } else {
+                elmer_fe::basis::nodal_first_derivatives(def, u, v, 0.0, &mut dl);
+            }
             let (dxdu, dydu, dzdu) = (dot(&dl, 0, 0), dot(&dl, 0, 1), dot(&dl, 0, 2));
             let (dxdv, dydv, dzdv) = (dot(&dl, 1, 0), dot(&dl, 1, 1), dot(&dl, 1, 2));
             let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
@@ -191,7 +201,7 @@ fn boundary_impl(
         // LocalBoundaryMatrix (ElasticSolve.F90:5499-5505), small displacements:
         // `RefNormal = NormalVector(Element, Nodes, u, v, .TRUE.)`, `Normal`
         // the same (CofDefG = I) and `MetricTerm = SQRT(SUM(Normal**2))`.
-        let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw[0], qp.uvw[1])
+        let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw[0], qp.uvw[1], inp.p_element)
             .ok_or_else(|| StressError::Basis("degenerate boundary element".into()))?;
         if (0..3).map(|a| dcoord[a] * normal[a]).sum::<f64>() > 0.0 {
             for v in &mut normal {

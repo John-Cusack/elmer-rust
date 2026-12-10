@@ -479,6 +479,7 @@ fn edge_bc(p: [[f64; 3]; 2], center: [f64; 3], o: EdgeOpt<'_>) -> LocalSystem {
         np: None,
         stride: 0,
         pseudo_traction: false,
+        p_element: false,
     };
     let mut out = LocalSystem::zeros(0);
     stress_boundary_local(&P1Basis, &Gauss, &inp, &mut out).unwrap();
