@@ -123,7 +123,7 @@ pub fn stat_current_bulk_local(
 
         for p in 0..n {
             for q in 0..n {
-                out.stiff[p * n + q] += w * mat.conductivity.stiffness(phi, dphi, p, q, cfg.dim);
+                out.stiff[p * n + q] += mat.conductivity.stiffness(w, phi, dphi, p, q, cfg.dim);
             }
         }
         if let (Some(mass), Some(eps)) = (out.mass.as_mut(), &mat.relative_permittivity) {

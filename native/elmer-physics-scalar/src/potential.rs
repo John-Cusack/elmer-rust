@@ -18,6 +18,15 @@ pub enum Coefficient {
     Full(Vec<[[f64; 3]; 3]>),
 }
 
+/// `ListGetElementReal` of a scalar keyword: a constant as given, else
+/// interpolated from the nodal values.
+fn scalar_at_ip(phi: &[f64], c: &[f64]) -> f64 {
+    match c {
+        [c0, rest @ ..] if rest.iter().all(|x| x == c0) => *c0,
+        _ => interp(phi, c),
+    }
+}
+
 impl Coefficient {
     pub fn len(&self) -> usize {
         match self {
@@ -37,7 +46,7 @@ impl Coefficient {
         let mut out = [0.0; 3];
         match self {
             Coefficient::Scalar(c) => {
-                let c = interp(phi, c);
+                let c = scalar_at_ip(phi, c);
                 for i in 0..dim {
                     out[i] = c * grad[i];
                 }
@@ -59,10 +68,12 @@ impl Coefficient {
         out
     }
 
-    /// `int`-ready stiffness integrand `grad phi_p . C grad phi_q`: the first
-    /// `dim` components for a tensor, all three for a scalar (`MATMUL`).
+    /// The stiffness integrand `w grad phi_p . C grad phi_q`: the first
+    /// `dim` components for a tensor, all three for a scalar, whose weight
+    /// multiplies first (`Weight * CondAtIp * MATMUL(...)`).
     pub(crate) fn stiffness(
         &self,
+        w: f64,
         phi: &[f64],
         dphi: &[[f64; 3]],
         p: usize,
@@ -72,13 +83,13 @@ impl Coefficient {
         match self {
             Coefficient::Scalar(c) => {
                 let s: f64 = (0..3).map(|i| dphi[p][i] * dphi[q][i]).sum();
-                interp(phi, c) * s
+                w * scalar_at_ip(phi, c) * s
             }
-            Coefficient::Diagonal(c) => (0..dim)
+            Coefficient::Diagonal(c) => w * (0..dim)
                 .map(|i| {
                     phi.iter().zip(c).map(|(b, c)| b * c[i]).sum::<f64>() * dphi[p][i] * dphi[q][i]
                 })
-                .sum(),
+                .sum::<f64>(),
             Coefficient::Full(c) => {
                 let mut a = 0.0;
                 for i in 0..dim {
@@ -88,7 +99,7 @@ impl Coefficient {
                             * dphi[q][j];
                     }
                 }
-                a
+                w * a
             }
         }
     }
@@ -212,8 +223,9 @@ pub fn potential_post_local(
     Ok(())
 }
 
-/// `LUdecomp` of the small element mass matrix (partial pivoting), for
-/// repeated `LUSolve`s against different right-hand sides.
+/// `LUDecomp` (LinearAlgebra.F90:191-256) of the small element mass matrix,
+/// columns pivoted and the diagonal stored inverted, for repeated `LUSolve`s
+/// (:132-180) against different right-hand sides.
 pub struct DenseLu {
     n: usize,
     lu: Vec<f64>,
@@ -223,49 +235,64 @@ pub struct DenseLu {
 impl DenseLu {
     /// Factors the row-major `n x n` matrix `a`.
     pub fn new(mut a: Vec<f64>, n: usize) -> Result<Self, ScalarError> {
+        let fails = || ScalarError::Invalid("LU-decomposition fails".into());
         let mut piv = vec![0usize; n];
-        for c in 0..n {
-            let p = (c..n)
-                .max_by(|&x, &y| a[x * n + c].abs().total_cmp(&a[y * n + c].abs()))
-                .expect("non-empty range");
-            if a[p * n + c] == 0.0 {
-                return Err(ScalarError::Invalid("LU-decomposition fails".into()));
-            }
-            piv[c] = p;
-            if p != c {
-                for j in 0..n {
-                    a.swap(c * n + j, p * n + j);
+        for i in 0..n {
+            let mut j = i;
+            for k in i + 1..n {
+                if a[i * n + k].abs() > a[i * n + j].abs() {
+                    j = k;
                 }
             }
-            for i in c + 1..n {
-                let f = a[i * n + c] / a[c * n + c];
-                a[i * n + c] = f;
-                for j in c + 1..n {
-                    a[i * n + j] -= f * a[c * n + j];
+            if a[i * n + j] == 0.0 {
+                return Err(fails());
+            }
+            piv[i] = j;
+            if j != i {
+                for k in 0..=i {
+                    a.swap(k * n + j, k * n + i);
                 }
             }
+            for k in i + 1..n {
+                a[i * n + k] /= a[i * n + i];
+            }
+            for k in i + 1..n {
+                if j != i {
+                    a.swap(k * n + i, k * n + j);
+                }
+                for l in i + 1..n {
+                    a[k * n + l] -= a[k * n + i] * a[i * n + l];
+                }
+            }
+        }
+        for i in 0..n {
+            if a[i * n + i] == 0.0 {
+                return Err(fails());
+            }
+            a[i * n + i] = 1.0 / a[i * n + i];
         }
         Ok(Self { n, lu: a, piv })
     }
 
     /// Solves `A x = b` in place.
     pub fn solve(&self, x: &mut [f64]) {
-        let n = self.n;
-        // LAPACK order: all row interchanges first, then the unit lower factor
-        // (whose rows carry the later interchanges).
-        for (c, &p) in self.piv.iter().enumerate() {
-            x.swap(c, p);
-        }
-        for c in 0..n {
-            for i in c + 1..n {
-                x[i] -= self.lu[i * n + c] * x[c];
+        let (n, a) = (self.n, &self.lu);
+        for i in 0..n {
+            let mut s = x[i];
+            for j in 0..i {
+                s -= a[i * n + j] * x[j];
             }
+            x[i] = a[i * n + i] * s;
         }
         for i in (0..n).rev() {
+            let mut s = x[i];
             for j in i + 1..n {
-                x[i] -= self.lu[i * n + j] * x[j];
+                s -= a[i * n + j] * x[j];
             }
-            x[i] /= self.lu[i * n + i];
+            x[i] = s;
+        }
+        for i in (0..n).rev() {
+            x.swap(i, self.piv[i]);
         }
     }
 }
