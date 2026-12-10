@@ -506,4 +506,52 @@ mod tests {
         p.insert(elmer_solver::linsys::COLLECTION_KEY, Value::Logical(true));
         assert_eq!(DistIterative::new(&p, &a).expect("collection").ndeg(&ctx), 0);
     }
+
+    /// Counts its applications.
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Preconditioner<f64> for Counted {
+        fn apply(&self, r: &[f64], z: &mut [f64]) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            z.copy_from_slice(r);
+        }
+    }
+
+    /// The IterativeMethods.F90 methods, as HUTI's: the scaling comes back
+    /// for the round trip on the system, and a kept preconditioner is used
+    /// only with `reuse`.
+    #[test]
+    fn gcr_returns_its_scaling_and_reuses_a_kept_preconditioner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a = CsrMatrix {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 4],
+            col_idx: vec![0, 1, 0, 1],
+            values: vec![4.0, 1.0, 1.0, 16.0],
+            diag: Some(vec![0, 3]),
+        };
+        let mut p = ParamMap::new();
+        p.insert("Linear System Solver", Value::Str("iterative".into()));
+        p.insert("Linear System Iterative Method", Value::Str("gcr".into()));
+        p.insert("Linear System Preconditioning", Value::Str("ilu0".into()));
+        p.insert("Linear System Max Iterations", Value::Integer(vec![20]));
+        p.insert("Linear System Convergence Tolerance", Value::Real { rows: 1, cols: 1, data: vec![1e-12] });
+        elmer_dist::ThreadComm::run(1, |ex| {
+            let layout = DofLayout::new(ex, vec![1, 2], vec![0, 0]).expect("layout");
+            let opts = dist_options(&p).expect("options");
+            let cfg = IterMethodsConfig::from_params(&p).expect("gcr");
+            let b = [5.0, 17.0];
+            let applied = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut kept: elmer_dist::KeptPrecond = Some(Box::new(Counted(applied.clone())));
+            for (reuse, used) in [(true, true), (false, false)] {
+                applied.store(0, Ordering::Relaxed);
+                let mut x = [0.0; 2];
+                let (_, scaling) = itermethod_solve(ex, &layout, &a, &b, &mut x, &opts, &cfg, &mut kept, reuse).expect("solved");
+                assert!(x.iter().all(|x| (x - 1.0).abs() < 1e-10), "{x:?}");
+                assert_eq!(scaling.expect("scaled").0, vec![0.5, 0.25]);
+                assert_eq!(applied.load(Ordering::Relaxed) > 0, used);
+            }
+        });
+    }
 }
