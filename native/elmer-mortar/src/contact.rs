@@ -329,10 +329,15 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
 }
 
 /// CU:384-427: at the start of the nonlinear (`NonlinIter <= EasyIters`) or
-/// transient (`Timestep == 1`) iteration, or of both, `[Nonlinear System |
-/// Transient System] Initial Tie|Stick|Slip Contact` replace the contact
-/// type, tie before stick before slip. Returns the type and `SkipFriction`
-/// (true when replaced).
+/// transient (`Timestep == 1`) iteration `Nonlinear System | Transient
+/// System Initial Tie|Stick|Slip Contact` replace the contact type, tie
+/// before stick before slip. Returns the type and `SkipFriction` (true when
+/// replaced).
+///
+/// The third round of the Fortran's loop, the keyword without a prefix, asks
+/// for `TRIM('')//' Initial Tie Contact'`: a name with a leading blank, which
+/// `ListFind` compares as it is (Lists.F90:2284-2319) and so never finds. A
+/// plain `Initial Slip Contact` has no effect in Elmer, nor here.
 fn initial_contact(
     bc: &dyn Params,
     ctype: ContactType,
@@ -344,7 +349,6 @@ fn initial_contact(
     for (prefix, skip) in [
         ("nonlinear system ", nonlin_iter > easy_iters),
         ("transient system ", timestep > 1),
-        ("", nonlin_iter > 1 || timestep > 1),
     ] {
         if skip {
             continue;
@@ -1539,18 +1543,21 @@ mod tests {
         assert_eq!(initial_contact(&p, ContactType::Stick, 1, 2, 1), (ContactType::Stick, false));
     }
 
-    /// The plain keyword holds for the first nonlinear iteration of the
-    /// first timestep, the `Nonlinear System` one for `EasyIters`
+    /// The plain keyword is never found (its name is asked for with a
+    /// leading blank), the `Nonlinear System` one holds for `EasyIters`
     /// iterations of every timestep; tie wins over stick and slip.
     #[test]
     fn initial_contact_prefixes_and_precedence() {
         let p = bc(&["initial slip contact"]);
-        assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Slip, true));
-        assert_eq!(initial_contact(&p, ContactType::Slip, 2, 1, 1), (ContactType::Slip, false));
+        assert_eq!(initial_contact(&p, ContactType::Stick, 1, 1, 1), (ContactType::Stick, false));
         let p = bc(&["nonlinear system initial stick contact"]);
         assert_eq!(initial_contact(&p, ContactType::Friction, 2, 5, 2), (ContactType::Stick, true));
         assert_eq!(initial_contact(&p, ContactType::Friction, 3, 5, 2), (ContactType::Friction, false));
-        let p = bc(&["initial slip contact", "initial tie contact", "initial stick contact"]);
+        let p = bc(&[
+            "nonlinear system initial slip contact",
+            "transient system initial tie contact",
+            "nonlinear system initial stick contact",
+        ]);
         assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
     }
 
