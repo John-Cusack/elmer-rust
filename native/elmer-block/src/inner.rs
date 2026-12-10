@@ -180,20 +180,6 @@ impl<'a> ElmerInner<'a> {
                     }
                 };
                 let mut solver = iterative(p, Some(a))?;
-                // DEBUG (scratch branch): x, b and the matrix of each inner solve.
-                static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-                let dk = K.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let dump = |t: &str, v: &[f64]| {
-                    if dk <= 4 && std::env::var("ELMER_DBG").is_ok() {
-                        let by: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let _ = std::fs::write(format!("h_{t}_{dk}.bin"), by);
-                    }
-                };
-                dump("x0", x);
-                dump("b", b);
-                dump("av", &a.values);
-                dump("ac", &a.col_idx.iter().map(|&c| f64::from(c)).collect::<Vec<_>>());
-                dump("ar", &a.row_ptr.iter().map(|&c| c as f64).collect::<Vec<_>>());
                 let ndeg = self.ndeg.get(block).copied().unwrap_or(1);
                 let stats = if ndeg > 1 {
                     let op = ElmerOp { a, ndeg: crate::split::product_ndeg(a, ndeg) };
@@ -201,7 +187,6 @@ impl<'a> ElmerInner<'a> {
                 } else {
                     solver.solve(&CsrOp(a), m, b, x, self.comm)?
                 };
-                dump("x1", x);
                 check_converged(p, &stats.status, self.global_abort)?;
                 Ok(InnerStats {
                     iterations: stats.iterations,

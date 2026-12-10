@@ -1001,8 +1001,23 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
         } else {
             p
         };
+        // DEBUG (scratch branch): x, b and the matrix of each inner solve.
+        static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let dk = K.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dump = |t: &str, v: &[f64]| {
+            if dk <= 4 && std::env::var("ELMER_DBG").is_ok() {
+                let by: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(format!("{}/h_{t}_{dk}.bin", std::env::var("ELMER_DBG").unwrap_or_default()), by);
+            }
+        };
+        dump("x0", x);
+        dump("b", b);
+        dump("av", &a.values);
+        dump("ac", &a.col_idx.iter().map(|&c| f64::from(c)).collect::<Vec<_>>());
+        dump("ar", &a.row_ptr.iter().map(|&c| c as f64).collect::<Vec<_>>());
         let converged = crate::solver::solve_linear(self.linear, &env, p, a, b, x, bnorm, nullify, self.log, self.comm)
             .map_err(to_block_error)?;
+        dump("x1", x);
         // IterSolve.F90:1640-1660.
         if !converged && p.logical("linear system abort not converged").unwrap_or(true) && self.global_abort {
             return Err(elmer_block::BlockError::Numerical {
