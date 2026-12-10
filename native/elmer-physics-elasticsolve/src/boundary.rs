@@ -117,14 +117,16 @@ pub struct BoundaryInput<'a> {
     pub stride: usize,
     /// The flow traction of an `FSI BC`.
     pub fsi: Option<FsiInput<'a>>,
+    /// The boundary element is an active p element (`NormalVector`).
+    pub p_element: bool,
 }
 
 /// The unit normal of a boundary element at a point, unoriented:
 /// `NormalVector(Element, Nodes, u, v, .TRUE.)` (ElasticSolve.F90:5499),
 /// [`elmer_physics_elastic::normal_vector`]; the orientation is applied
 /// by the caller.
-fn boundary_normal(etype: elmer_core::ElementType, xyz: &[[f64; 3]], uvw: [f64; 3]) -> Result<[f64; 3], ElasticError> {
-    elmer_physics_elastic::normal_vector(etype, xyz, uvw[0], uvw[1])
+fn boundary_normal(inp: &BoundaryInput<'_>, uvw: [f64; 3]) -> Result<[f64; 3], ElasticError> {
+    elmer_physics_elastic::normal_vector(inp.etype, inp.xyz, uvw[0], uvw[1], inp.p_element)
         .ok_or_else(|| ElasticError::Basis("degenerate boundary element".into()))
 }
 
@@ -185,7 +187,7 @@ pub fn elastic_boundary_local_p(
     let mut be = BasisEval::default();
     basis.eval(inp.etype, inp.xyz, centre_uvw, &mut be).map_err(ElasticError::Basis)?;
     let centre: [f64; 3] = std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
-    let n_centre = boundary_normal(inp.etype, inp.xyz, centre_uvw)?;
+    let n_centre = boundary_normal(inp, centre_uvw)?;
     let flip = (0..3).map(|a| (inp.parent.center[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
     let sign = if flip { -1.0 } else { 1.0 };
 
@@ -209,7 +211,7 @@ pub fn elastic_boundary_local_p(
             s *= r;
         }
 
-        let mut ref_normal = boundary_normal(inp.etype, inp.xyz, qp.uvw)?;
+        let mut ref_normal = boundary_normal(inp, qp.uvw)?;
         for v in &mut ref_normal {
             *v *= sign;
         }

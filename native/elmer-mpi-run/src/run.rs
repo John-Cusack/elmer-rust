@@ -595,6 +595,11 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
     let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
+    // The control loop (ElmerSolver.F90:640-735) runs in `elmer-run`'s serial
+    // composition only.
+    if loaded.control.is_some() {
+        return Err(unsupported("a Run Control section in a parallel run"));
+    }
     // `Extruded Mesh Slices` turns a Single Mesh job into a partitioned run
     // of the ranks' slices (MeshExtrudeSlices: `Mesh_out % SingleMesh =
     // .FALSE.`).

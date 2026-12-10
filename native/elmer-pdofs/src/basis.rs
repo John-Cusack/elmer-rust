@@ -16,7 +16,7 @@
 
 use elmer_core::ElementType;
 use elmer_fe::quadrature::{
-    gauss_points, gauss_points_1d, gauss_points_brick, gauss_points_quad, GaussRule,
+    gauss_points, gauss_points_1d, gauss_points_brick, gauss_points_quad, gauss_points_rel, GaussRule,
 };
 use elmer_fe_hp::maps::{
     bubble_dofs, edge_direction, face_direction, tetra_edge_direction, tetra_face_direction,
@@ -206,6 +206,51 @@ impl DofLayout<'_> {
         self.p_gauss_rule(e, Some(np))
     }
 
+    /// `GaussPoints(Element, RelOrder = rel)` (Integration.F90:2925-2993):
+    /// `(NINT(n ** (1/dim)) + rel) ** dim` points of a p element that
+    /// declares `n`, a serendipity quadrilateral's count then mapped to its
+    /// economic one, and the rule of that count as without `np` (so a
+    /// simplex takes its tabulated rule of the same degree); the type's
+    /// `GaussPoints0` / `GaussPoints2` of any other element.
+    pub fn gauss_rule_rel(&self, e: usize, rel: i32) -> Result<GaussRule, Error> {
+        if rel == 0 {
+            return self.p_gauss_rule(e, None);
+        }
+        let el = &self.mesh.elements[e];
+        let etype = ElementType(el.code);
+        let unsupported = |err: elmer_fe::FeError| Error::Unsupported(err.to_string());
+        let Some(pd) = el.pdefs.as_ref().filter(|_| self.is_active_p(e)) else {
+            return gauss_points_rel(etype, rel).map_err(unsupported);
+        };
+        let n = match pd.gauss_points {
+            0 => elmer_fe::element_type(el.code).map_err(unsupported)?.gauss_points,
+            n => n,
+        };
+        let dim = match el.family() {
+            2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        };
+        let p1d = (n as f64).powf(1.0 / f64::from(dim)).round() as i32 + rel;
+        if p1d < 1 {
+            return Err(Error::BadDefinition("GaussPoints: Number of integration points must remain positive!".into()));
+        }
+        let mut n = (p1d as usize).pow(dim);
+        if pd.serendipity && el.family() == 4 {
+            n = match n {
+                9 => 8,
+                16 => 12,
+                25 => 20,
+                36 => 25,
+                49 => 36,
+                64 => 45,
+                81 => 60,
+                n => n,
+            };
+        }
+        self.p_rule_of(e, n, false)
+    }
+
     fn p_gauss_rule(&self, e: usize, np: Option<usize>) -> Result<GaussRule, Error> {
         let el = &self.mesh.elements[e];
         let etype = ElementType(el.code);
@@ -224,6 +269,17 @@ impl DofLayout<'_> {
             }
             n => n,
         };
+        self.p_rule_of(e, n, np.is_some())
+    }
+
+    /// The rule `GaussPoints` takes for `n` points of the active p element
+    /// `e` (Integration.F90:3007 on); `named`: the caller gave the count.
+    fn p_rule_of(&self, e: usize, n: usize, named: bool) -> Result<GaussRule, Error> {
+        let el = &self.mesh.elements[e];
+        let pd = el.pdefs.as_ref().expect("active p element");
+        let fe = |r: Result<GaussRule, elmer_fe::FeError>| {
+            r.map_err(|err| Error::Unsupported(err.to_string()))
+        };
         match el.family() {
             2 => fe(gauss_points_1d(n)),
             4 => {
@@ -235,14 +291,12 @@ impl DofLayout<'_> {
                     gauss_points_quad_p(n, economic)
                 }
             }
-            3 => match np {
-                Some(n) if triangle_rule_tabulated(n) => gauss_points_triangle_p(n),
-                Some(n) => gauss_points_p_triangle(n),
-                None => p_triangle_rule(n),
-            },
-            5 => p_tetra_rule(n, np.is_some()),
+            3 if !named => p_triangle_rule(n),
+            3 if triangle_rule_tabulated(n) => gauss_points_triangle_p(n),
+            3 => gauss_points_p_triangle(n),
+            5 => p_tetra_rule(n, named),
             6 => gauss_points_p_pyramid(n),
-            7 => p_wedge_rule(n, np.is_some()),
+            7 => p_wedge_rule(n, named),
             8 => fe(gauss_points_brick(n)),
             _ => Err(Error::Unsupported(format!(
                 "p integration rule for type {}",
