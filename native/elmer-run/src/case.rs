@@ -436,6 +436,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `Procedure`, and the `Procedure` when there is none.
         let has_procedure = params.get("procedure").is_some();
         let name = params.string("equation").map(|s| s.trim().to_ascii_lowercase());
+        // `FlowSolver_init` (FlowSolve.F90:59): first order in time whatever
+        // the sif says, before the previous solutions are laid out.
+        if is(params, ("flowsolve", "flowsolver")) || (!has_procedure && name.as_deref() == Some("navier-stokes")) {
+            params.insert("Time Derivative Order", Value::Integer(vec![1]));
+        }
         let (var, dofs, procedure) = match name.as_deref() {
             Some("heat equation") => {
                 if !has_procedure && params.get("radiation solver").is_none() {
@@ -1961,5 +1966,31 @@ mod job_globals_tests {
     fn parallel_slices_need_single_mesh() {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
+    }
+}
+
+#[cfg(test)]
+mod legacy_solvers_tests {
+    use super::*;
+
+    /// `FlowSolver_init` overrides the sif's `Time Derivative Order`, with
+    /// and without a `Procedure`, before the histories are laid out.
+    #[test]
+    fn flow_solver_is_first_order_in_time() {
+        let mut legacy = ParamMap::new();
+        legacy.insert("Equation", Value::Str("Navier-Stokes".into()));
+        legacy.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut named = ParamMap::new();
+        named.insert("Equation", Value::Str("Flow".into()));
+        named.insert("Procedure", Value::Str("FlowSolve FlowSolver".into()));
+        named.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut other = ParamMap::new();
+        other.insert("Equation", Value::Str("Elasticity Solver".into()));
+        other.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut model = Model { solvers: vec![legacy, named, other], ..Model::default() };
+        let coords = CoordinateSystem::from_keyword(Some("cartesian 2d"), 2).unwrap();
+        legacy_solvers(&mut model, coords);
+        let orders: Vec<_> = model.solvers.iter().map(|p| p.integer("time derivative order")).collect();
+        assert_eq!(orders, [Some(1), Some(1), Some(2)]);
     }
 }

@@ -231,7 +231,7 @@ impl Solver for CompressibilityScale {
             ("Suggested Compressibility", compress_suggest),
             ("Compressibility Scaling Factor", scale / scale_old),
         ] {
-            ctx.info(CALLER, &format!("{what:<24}{x:.4e}"), 5);
+            ctx.info(CALLER, &format!("{what:<24.24}{:>15}", format!("{x:.4e}")), 5);
         }
         Ok(())
     }
