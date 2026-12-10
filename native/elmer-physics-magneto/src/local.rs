@@ -813,6 +813,11 @@ pub fn harmonic_bulk_matrix(
             c = rotate_tensor(&c, r, basis);
         }
         let mu = interp(basis, &co.nu);
+        // `Nu(i,j) = SUM(Basis(1:n) * Acoef_t(i,j,1:n))` (:1442-1454).
+        let nu_t = src.nu.map(|(re, im)| {
+            let ip = |t: &[[f64; 3]; 3]| t.map(|r| r.map(|v| basis.iter().fold(0.0, |acc, b| acc + b * v)));
+            (ip(re), ip(im))
+        });
         // The laminate stack's complex reluctivity (`mu`, :1427-1440).
         let (mu, mu_im) = match lam {
             Some(lam) => laminate_mu(mu, lam, basis)?,
@@ -906,7 +911,12 @@ pub fn harmonic_bulk_matrix(
             for j in 0..ne {
                 let q = np + j;
                 let cj = &pt.curl[j];
-                loc.add(p, q, dot(&[mu * cj[0], mu * cj[1], mu * cj[2]], &pt.curl[i]) * det_j * s);
+                if let Some((re, im)) = &nu_t {
+                    loc.add(p, q, dot(&matvec(re, cj), &pt.curl[i]) * det_j * s);
+                    stiff_im[p * nd + q] += dot(&matvec(im, cj), &pt.curl[i]) * det_j * s;
+                } else {
+                    loc.add(p, q, dot(&[mu * cj[0], mu * cj[1], mu * cj[2]], &pt.curl[i]) * det_j * s);
+                }
                 if lam.is_some() {
                     stiff_im[p * nd + q] += dot(&[mu_im * cj[0], mu_im * cj[1], mu_im * cj[2]], &pt.curl[i]) * det_j * s;
                 }
@@ -972,6 +982,10 @@ pub struct HarmonicSources<'a> {
     /// A coil component's element (WhitneyAVHarmonicSolver.F90:1326-1361,
     /// 1501, 1590); `None` elsewhere.
     pub coil: Option<CoilTerms<'a>>,
+    /// The complex reluctivity (real, imaginary parts) of an array
+    /// `Reluctivity` or a `Reluctivity im`, constant over the element, in
+    /// place of `co.nu`. Not with a laminate stack.
+    pub nu: Option<(&'a [[f64; 3]; 3], &'a [[f64; 3]; 3])>,
     /// `Electrodynamics Model`: the (real) permittivity at the nodes
     /// (`GetPermittivity`), which adds `<P grad V, grad v>` and `<P A,
     /// eta>`, `<P A, grad v>`, `<P grad V, eta>` (:1501-1540, 1593-1596).
