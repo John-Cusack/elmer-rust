@@ -34,7 +34,8 @@ fn stage(name: &str) -> PathBuf {
 
 fn mpirun(np: usize, dir: &Path, sif: &str) -> Option<Output> {
     let mut cmd = Command::new("mpirun");
-    cmd.args(["--oversubscribe", "--bind-to", "none", "-np", &np.to_string(), RUN, sif])
+    // A rank left waiting in a reduction fails the test instead of hanging.
+    cmd.args(["--oversubscribe", "--bind-to", "none", "--timeout", "120", "-np", &np.to_string(), RUN, sif])
         .current_dir(dir)
         .env("HWLOC_COMPONENTS", "-gl")
         .env("OMP_NUM_THREADS", "1");
@@ -232,5 +233,93 @@ fn single_mesh_writes_partition_pieces() {
         pieces,
         ["<Piece Source=\"case_3np1_t0001.vtu\"/>", "<Piece Source=\"case_3np2_t0001.vtu\"/>", "<Piece Source=\"case_3np3_t0001.vtu\"/>"]
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A partition without any of the free surface (FreeSurfaceSolver.F90:318
+/// returns there, the others solving over `ParEnv % ActiveComm`) must not
+/// leave the others waiting. Two rows of two elements, the lower one on
+/// rank 1; the level surface at y = 2 gains 0.5 per step, which `Maximum
+/// Displacement` cuts to 0.1, so it is at 2.3 after three steps.
+#[test]
+fn a_partition_without_the_free_surface() {
+    let dir = std::env::temp_dir().join(format!("elmer-mpi-run-freesurface-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let part = dir.join("box/partitioning.2");
+    std::fs::create_dir_all(&part).unwrap();
+    let node = |i: usize| format!("{} -1 {} {} 0.0\n", i + 1, i % 3, i / 3);
+    let write = |r: usize, name: &str, text: String| std::fs::write(part.join(format!("part.{r}.{name}")), text).unwrap();
+    write(1, "header", "6 2 2\n2\n404 2\n202 2\n3 0\n".into());
+    write(1, "nodes", (3..9).map(node).collect());
+    write(1, "elements", "3 1 404 4 5 8 7\n4 1 404 5 6 9 8\n".into());
+    write(1, "boundary", "1 1 3 0 202 8 7\n2 1 4 0 202 9 8\n".into());
+    write(2, "header", "6 2 0\n1\n404 2\n3 0\n".into());
+    write(2, "nodes", (0..6).map(node).collect());
+    write(2, "elements", "1 1 404 1 2 5 4\n2 1 404 2 3 6 5\n".into());
+    write(2, "boundary", String::new());
+    for r in 1..=2 {
+        write(r, "shared", "4 2 1 2\n5 2 1 2\n6 2 1 2\n".into());
+    }
+    let sif = r#"Header
+  Mesh DB "." "box"
+End
+Simulation
+  Coordinate System = Cartesian 2D
+  Simulation Type = Transient
+  Steady State Max Iterations = 1
+  Timestepping Method = BDF
+  BDF Order = 1
+  Timestep Sizes = 1.0
+  Timestep Intervals = 3
+  Output Intervals = 0
+End
+Body 1
+  Material = 1
+End
+Body 2
+  Equation = 1
+  Material = 1
+  Body Force = 1
+  Initial Condition = 1
+End
+Equation 1
+  Active Solvers(1) = 1
+  Convection = "constant"
+End
+Solver 1
+  Equation = Free
+  Variable = Surf
+  Procedure = "FreeSurfaceSolver" "FreeSurfaceSolver"
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Max Iterations = 100
+  Linear System Convergence Tolerance = 1.0e-13
+  Nonlinear System Max Iterations = 1
+  Nonlinear System Consistent Norm = True
+  Stabilization Method = Stabilized
+  Maximum Displacement = Real 0.1
+End
+Body Force 1
+  Surf Accumulation Flux 2 = Real 0.5
+End
+Material 1
+  Convection Velocity 1 = Real 0.0
+  Convection Velocity 2 = Real 0.0
+End
+Initial Condition 1
+  Surf = Real 2.0
+End
+Boundary Condition 1
+  Target Boundaries = 1
+  Body Id = 2
+End
+Solver 1 :: Reference Norm = Real 2.3
+Solver 1 :: Reference Norm Tolerance = Real 1.0e-10
+"#;
+    std::fs::write(dir.join("case.sif"), sif).unwrap();
+    let Some(out) = mpirun(2, &dir, "case.sif") else { return };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(dir.join("TEST.PASSED_2")).unwrap().trim(), "1", "{stdout}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
