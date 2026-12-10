@@ -827,7 +827,13 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 .iter()
                 .map(|&nd| pv.slot(nd).map_or(0.0, |s| (pv.values[s] - prev[s]) / dt))
                 .collect();
-            let c11 = if matches!(coil_kind(&coil), Some("foil winding")) { vec![0.0; n] } else { c_re.clone() };
+            // CMat_ip(1,1), of the array when the conductivity is one
+            // (GetElectricConductivityTensor, MagnetoDynamicsUtils.F90:37-90).
+            let c11 = match &c_tensor {
+                _ if matches!(coil_kind(&coil), Some("foil winding")) => vec![0.0; n],
+                Some(t) => vec![t[0][0]; n],
+                None => c_re.clone(),
+            };
             Some(RealE { psol, coil, c11, depth: model_depth })
         } else {
             None
