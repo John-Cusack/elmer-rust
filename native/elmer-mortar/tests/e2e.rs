@@ -29,14 +29,15 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A scratch copy of `tests/fixtures/<case>` without the expected files.
-fn scratch(case: &str) -> PathBuf {
+/// A scratch copy `name` of `tests/fixtures/<case>` without the expected
+/// files.
+fn scratch(case: &str, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(case);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("elmer-mortar-e2e")
-        .join(case);
+        .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(src.join("case.sif"), dir.join("case.sif")).unwrap();
@@ -78,12 +79,18 @@ fn read_result(path: &Path) -> (Vec<u32>, Vec<f64>) {
 
 /// Runs `tests/fixtures/<case>`.
 fn run(case: &str) -> Solution {
-    let dir = scratch(case);
+    run_changed(case, case, |_| {})
+}
+
+/// [`run`] in the scratch directory `name`, with the model changed first.
+fn run_changed(case: &str, name: &str, change: impl FnOnce(&mut elmer_solver::Model)) -> Solution {
+    let dir = scratch(case, name);
     let sif = dir.join("case.sif");
     let path = sif.to_str().unwrap();
     let mut parsed = elmer_sif::parse_file(path).unwrap();
     elmer_sif::complete(&mut parsed.sif, path).unwrap();
-    let model = elmer_run::sif::to_model(&parsed.sif.runs[0]).unwrap();
+    let mut model = elmer_run::sif::to_model(&parsed.sif.runs[0]).unwrap();
+    change(&mut model);
     let mesh = elmer_mesh::load(dir.join("mesh").to_str().unwrap()).unwrap();
     let view = MeshViewAdapter::new(&mesh);
     let coords = coordinate_system(&model, &view).unwrap();
@@ -190,4 +197,22 @@ fn periodic_offset_norm() {
 #[test]
 fn periodic_nonconforming_norm() {
     check("periodic_nonconforming", 3.75473557e-2);
+}
+
+/// `Periodic BC Explicit`: the slave side takes the master side's last
+/// values. The exact solution does not depend on the periodic direction, so
+/// the steady-state iterations converge to the implicit condition's
+/// solution; the first one, from zero, is far from it.
+#[test]
+fn periodic2_explicit_converges_to_the_implicit_solution() {
+    let explicit = |name: &str, iterations: i32| {
+        run_changed("periodic2", name, |m| {
+            m.simulation.insert("Steady State Max Iterations", Value::Integer(vec![iterations]));
+            m.boundary_conditions[1].insert("Periodic BC Explicit", Value::Logical(true));
+        })
+    };
+    let one = explicit("periodic2-explicit-1", 1);
+    assert!((one.norm - 2.43762993).abs() > 0.1, "norm {}", one.norm);
+    let many = explicit("periodic2-explicit-100", 100);
+    assert!((many.norm - 2.43762993).abs() < 1e-4, "norm {}", many.norm);
 }

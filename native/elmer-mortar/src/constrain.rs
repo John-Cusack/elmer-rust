@@ -9,6 +9,7 @@
 
 use elmer_assembly::list::ListMatrix;
 use elmer_core::{CsrMatrix, Params, NO_DOF};
+pub use elmer_solver::backend::{periodic_active, periodic_scale};
 
 use crate::projector::Projector;
 use crate::MortarError;
@@ -100,30 +101,6 @@ pub struct PeriodicTarget<'a> {
     pub jump_weights: Option<&'a [f64]>,
 }
 
-/// The `ActivePart` test of `SetDirichletBoundaries`: does boundary
-/// condition `bc` make `name` periodic?
-pub fn periodic_active(bc: &dyn Params, name: &str) -> bool {
-    flag(bc, &format!("periodic bc {name}"))
-        || flag(bc, &format!("anti periodic bc {name}"))
-        || bc.get(&format!("periodic bc scale {name}")).is_some()
-}
-
-/// The sign tying the slave to the master side, or `None` when the boundary
-/// condition does not constrain `name`.
-pub fn periodic_scale(bc: &dyn Params, name: &str) -> Option<f64> {
-    if flag(bc, &format!("periodic bc {name}")) {
-        Some(if flag(bc, "antisymmetric bc") {
-            1.0
-        } else {
-            -1.0
-        })
-    } else if flag(bc, &format!("anti periodic bc {name}")) {
-        Some(1.0)
-    } else {
-        bc.real(&format!("periodic bc scale {name}"))
-    }
-}
-
 /// `AddToMatrixElement` on the CSR structure `(row_ptr, cols)` with
 /// coefficients `values`: a missing entry is an error unless the value is
 /// zero.
@@ -155,6 +132,14 @@ fn add(
 /// alongside `a` and `b` (it shares `a`'s structure). `n_nodes` sizes the
 /// per-node `Done` mask. Returns the number of slave nodes set. Eigen and
 /// harmonic mass/damping rows are not touched.
+///
+/// A `Periodic BC Explicit` boundary leaves the matrix alone here: its
+/// slave dofs are Dirichlet dofs, whose values the solver takes from the
+/// master side's last iterate (`elmer_solver::SolverCtx::dirichlet_values`).
+/// `fixed` tells whether a row is one; a slave row that is not is an error,
+/// so that a solver which gathers its Dirichlet values another way cannot
+/// drop the condition.
+#[allow(clippy::too_many_arguments)]
 pub fn set_periodic_boundaries(
     a: &mut CsrMatrix<f64>,
     b: &mut [f64],
@@ -163,34 +148,32 @@ pub fn set_periodic_boundaries(
     projectors: &[Option<Projector>],
     t: &PeriodicTarget<'_>,
     n_nodes: usize,
+    fixed: &dyn Fn(usize) -> bool,
 ) -> Result<usize, MortarError> {
     // A Lagrange boundary is the solver's constraint, not eliminated here.
     let active: Vec<bool> = bcs
         .iter()
-        .map(|bc| {
-            periodic_active(*bc, t.name) && !flag(*bc, "periodic bc use lagrange coefficient")
-        })
+        .map(|bc| periodic_active(*bc, t.name) && implicit(*bc))
         .collect();
-    if !active.iter().any(|&x| x) {
-        return Ok(0);
-    }
-    for (bc, &on) in bcs.iter().zip(&active) {
-        if !on {
-            continue;
-        }
-        // SetPeriodicBoundariesPass1 hands a Lagrange boundary to the
-        // solver's constraints (`MortarBCs`) and pass 2 skips it.
-        if flag(*bc, "periodic bc use lagrange coefficient") {
-            continue;
-        }
-        if flag(*bc, "periodic bc explicit") {
-            return Err(MortarError::Unsupported("periodic bc explicit".into()));
-        }
-    }
     let row = |node: u32| -> Option<usize> {
         let s = t.perm[node as usize];
         (s != NO_DOF).then(|| t.ndofs * s as usize + t.dof)
     };
+    for (bc, p) in bcs.iter().zip(projectors) {
+        if !periodic_active(*bc, t.name) || !flag(*bc, "periodic bc explicit") {
+            continue;
+        }
+        let Some(p) = p else { continue };
+        if p.inv_perm.iter().any(|&ii| ii != NO_DOF && row(ii).is_some_and(|k| !fixed(k))) {
+            return Err(MortarError::Unsupported(format!(
+                "Periodic BC Explicit of {} in a solver that does not take its values as Dirichlet values",
+                t.name
+            )));
+        }
+    }
+    if !active.iter().any(|&x| x) {
+        return Ok(0);
+    }
 
     // Pass 1: move the slave equations onto the master rows.
     let mut done = vec![false; n_nodes];

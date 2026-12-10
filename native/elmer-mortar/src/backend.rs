@@ -243,6 +243,7 @@ impl AssemblyBackend for PeriodicAssembly {
                     )));
                 }
                 let weights = self.jump_weights.lock().unwrap();
+                let set: std::collections::HashSet<u32> = fixed.iter().map(|&(k, _)| k).collect();
                 for (dof, name) in names.iter().enumerate() {
                     let t = PeriodicTarget {
                         name,
@@ -259,6 +260,7 @@ impl AssemblyBackend for PeriodicAssembly {
                         &self.projectors,
                         &t,
                         self.n_nodes,
+                        &|k| set.contains(&(k as u32)),
                     )?;
                 }
             }

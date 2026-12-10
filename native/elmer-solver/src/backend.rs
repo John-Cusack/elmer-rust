@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use elmer_core::{
-    normalize_key, CsrMatrix, DirectSolver, ElemId, ElementBasis, IterativeSolver, LocalSystem, Logger, MeshView, ParamMap,
+    normalize_key, CsrMatrix, DirectSolver, ElemId, ElementBasis, IterativeSolver, LocalSystem, Logger, MeshView, ParamMap, Params,
     Preconditioner, QuadPoint, Quadrature,
 };
 
@@ -200,6 +200,34 @@ pub struct NodalProjectorView {
     pub rows: Vec<usize>,
     pub cols: Vec<u32>,
     pub values: Vec<f64>,
+}
+
+fn flag(p: &dyn Params, k: &str) -> bool {
+    p.logical(k).unwrap_or(false)
+}
+
+/// The `ActivePart` test of `SetDirichletBoundaries`: does boundary
+/// condition `bc` make `name` periodic?
+pub fn periodic_active(bc: &dyn Params, name: &str) -> bool {
+    flag(bc, &format!("periodic bc {name}"))
+        || flag(bc, &format!("anti periodic bc {name}"))
+        || bc.get(&format!("periodic bc scale {name}")).is_some()
+}
+
+/// The sign tying the slave to the master side, or `None` when the boundary
+/// condition does not constrain `name`.
+pub fn periodic_scale(bc: &dyn Params, name: &str) -> Option<f64> {
+    if flag(bc, &format!("periodic bc {name}")) {
+        Some(if flag(bc, "antisymmetric bc") {
+            1.0
+        } else {
+            -1.0
+        })
+    } else if flag(bc, &format!("anti periodic bc {name}")) {
+        Some(1.0)
+    } else {
+        bc.real(&format!("periodic bc scale {name}"))
+    }
 }
 
 /// Sets each [`DirectRow`] (`ZeroRow` + `SetMatrixElement`); a column off

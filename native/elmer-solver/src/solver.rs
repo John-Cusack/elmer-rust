@@ -1813,6 +1813,69 @@ impl<'a> SolverCtx<'a> {
         Ok((self.with_body_force_dirichlet(values)?, rows))
     }
 
+    /// `Periodic BC Explicit` (SetPeriodicBoundariesPass1,
+    /// BoundaryConditionUtils.F90:2157-2182): the dofs of the slave side are
+    /// Dirichlet dofs whose values are the projector's interpolation of the
+    /// variable's current values on the master side, so the solution only
+    /// becomes periodic over the iterations. An implicit periodic boundary
+    /// listed before keeps the nodes it set (`Done`).
+    ///
+    /// Fortran indexes the component variable's values with the row of the
+    /// whole vector, which is out of bounds for more than one dof per node:
+    /// refused. So are projectors that are not nodal.
+    fn explicit_periodic_values(&self, id: crate::VarId, offset: usize) -> Result<BTreeMap<u32, f64>, SolverError> {
+        use crate::backend::{periodic_active, periodic_scale};
+        let mut fixed = BTreeMap::new();
+        let bcs = &self.sim.model.boundary_conditions;
+        let on = |bc: &ParamMap, key: &str| bc.logical(key) == Some(true);
+        if !bcs.iter().any(|bc| on(bc, "periodic bc explicit")) {
+            return Ok(fixed);
+        }
+        let v = self.sim.vars.by_id(id);
+        let mut names = self.sim.vars.component_names(id);
+        names.push(v.name.clone());
+        let active = |bc: &ParamMap| names.iter().any(|n| periodic_active(bc, n));
+        if !bcs.iter().any(|bc| on(bc, "periodic bc explicit") && active(bc)) {
+            return Ok(fixed);
+        }
+        if v.dofs != 1 {
+            return Err(SolverError::Unsupported(format!("Periodic BC Explicit of the vector {}", v.name)));
+        }
+        if offset > 0 {
+            return Err(SolverError::fatal("SetDirichletBoundaries", "Periodicity not considered with offset"));
+        }
+        let views = self.sim.backends.assembly.as_ref().map_or_else(Vec::new, |b| b.nodal_periodic_projectors());
+        let mut done = vec![false; self.mesh.n_nodes()];
+        for (i, bc) in bcs.iter().enumerate().filter(|(_, bc)| active(bc)) {
+            let Some(scale) = periodic_scale(bc, &v.name) else { continue };
+            let explicit = on(bc, "periodic bc explicit");
+            if !explicit && on(bc, "periodic bc use lagrange coefficient") {
+                continue;
+            }
+            let Some(p) = views.iter().find(|p| p.bc == i + 1) else {
+                if explicit && bc.get("periodic bc").is_some() {
+                    return Err(SolverError::Unsupported("Periodic BC Explicit without a nodal projector".into()));
+                }
+                continue;
+            };
+            for (r, &node) in p.inv_perm.iter().enumerate().filter(|(_, &n)| n != NO_DOF) {
+                if !explicit {
+                    done[node as usize] = true;
+                    continue;
+                }
+                let Some(k) = v.slot(node).filter(|_| !done[node as usize]) else { continue };
+                let mut x = 0.0;
+                for l in p.rows[r]..p.rows[r + 1] {
+                    if let Some(m) = (p.cols[l] != NO_DOF).then(|| v.slot(p.cols[l])).flatten() {
+                        x -= scale * p.values[l] * v.values[m];
+                    }
+                }
+                fixed.insert(k as u32, x);
+            }
+        }
+        Ok(fixed)
+    }
+
     /// DefaultDirichletBCs over the components (`DOF` outer, the boundary
     /// elements inner, as SetDirichletBoundaries is called per component).
     /// On the nodes of the solver's own n-t system, a boundary condition
@@ -1837,7 +1900,8 @@ impl<'a> SolverCtx<'a> {
                 .map(|k| (k, names.get(k).cloned().unwrap_or_else(|| format!("{} {}", v.name, k + 1))))
                 .collect()
         };
-        let mut fixed: BTreeMap<u32, f64> = BTreeMap::new();
+        // The boundary conditions below win over an explicit periodic value.
+        let mut fixed = self.explicit_periodic_values(id, offset)?;
         // Non-nodal dofs (DefUtils.F90:6355): of this solver's own variable,
         // or of a variable numbered over the same dofs (a block variable),
         // through the dof index each layout slot stands for.
