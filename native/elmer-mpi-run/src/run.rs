@@ -1089,6 +1089,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // ConformingEdgePerm of its own partition, as PeriodicPermutation
     // makes them.
     sim.backends.conforming = elmer_run::conforming_map(&sim.model, &mesh, coords.dim, log)?.map(Arc::new);
+    if let Some(map) = &sim.backends.conforming {
+        ctx.set_conformed(&map.partner);
+    }
     // `SetInitialConditions`: the initial conditions (in `setup`), the
     // solvers' and the Simulation's `Restart File`, then the Dirichlet
     // initialisation (in the restart), as the serial run composes them.
