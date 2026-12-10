@@ -677,6 +677,8 @@ mod tests {
             master_scale: 1.0,
             mortar_perm: false,
             rhs: None,
+            child: None,
+            nitsche: false,
             diag: None,
             active: None,
         };
