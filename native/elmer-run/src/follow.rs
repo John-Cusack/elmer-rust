@@ -747,7 +747,8 @@ mod tests {
             p.insert(k, v);
             p
         };
-        for (def, want) in [("p:2", [0, 1]), ("p:1", [1, 0]), ("n:1 e:1", [1, 0])] {
+        // A p quad's third edge runs from node 4 to node 3 (getQuadEdgeMap).
+        for (def, want, third) in [("p:2", [0, 1], [3, 2]), ("p:1", [1, 0], [2, 3]), ("n:1 e:1", [1, 0], [2, 3])] {
             let model = Model {
                 solvers: vec![section("Element", Value::Str(def.into()))],
                 equations: vec![section("Active Solvers", Value::Integer(vec![1]))],
@@ -757,7 +758,7 @@ mod tests {
             let mut mesh = mesh0.clone();
             p_boundary_order(&mut mesh, &model);
             assert_eq!(mesh.elements[1].nodes, want, "{def}");
-            assert_eq!(mesh.elements[2].nodes, [2, 3], "{def}");
+            assert_eq!(mesh.elements[2].nodes, third, "{def}");
         }
     }
 
