@@ -645,6 +645,19 @@ struct SlideFriction {
     timestep: i64,
 }
 
+/// `DistOffset` (CU:1694-1702): on the first call `Mortar BC Initial Contact
+/// Depth`, else `Contact Depth Offset Initial`; `Contact Depth Offset` when
+/// neither is given or later. `ListGetCReal` each: they may depend on time.
+fn depth_offset(first_time: bool, get: impl Fn(&str) -> Result<Option<f64>, SolverError>) -> Result<f64, SolverError> {
+    let initial: &[&str] = &["mortar bc initial contact depth", "contact depth offset initial"];
+    for k in initial.iter().filter(|_| first_time).chain(&["contact depth offset"]) {
+        if let Some(v) = get(k)? {
+            return Ok(v);
+        }
+    }
+    Ok(0.0)
+}
+
 /// `ListGetConstRealArray(list, key)` as the 3-vector `VeloDir(1:3,1)`.
 fn const_vector(p: &dyn Params, key: &str) -> Result<Option<[f64; 3]>, SolverError> {
     match p.get(key) {
@@ -1301,11 +1314,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 
         // NormalContactSet.
         let bc = &ctx.sim.model.boundary_conditions[bc_ind - 1];
-        let mut found = None;
-        if first_time {
-            found = bc.real("mortar bc initial contact depth").or_else(|| bc.real("contact depth offset initial"));
-        }
-        let offset = found.or_else(|| bc.real("contact depth offset")).unwrap_or(0.0);
+        let offset = depth_offset(first_time, |k| ctx.creal(bc, k))?;
         let (mut added, mut removed) = (0usize, 0usize);
         for i in 0..rows {
             let j = projector.inv_perm[i];
@@ -1559,6 +1568,21 @@ mod tests {
             "nonlinear system initial stick contact",
         ]);
         assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
+    }
+
+    /// CU:1694-1702: the initial offsets only on the first call, each read
+    /// through the getter that evaluates dependent values.
+    #[test]
+    fn depth_offset_order() {
+        let get = |k: &str| Ok(match k {
+            "contact depth offset initial" => Some(0.5),
+            "contact depth offset" => Some(0.25),
+            _ => None,
+        });
+        assert_eq!(depth_offset(true, get).unwrap(), 0.5);
+        assert_eq!(depth_offset(false, get).unwrap(), 0.25);
+        assert_eq!(depth_offset(true, |k| Ok((k == "mortar bc initial contact depth").then_some(0.125))).unwrap(), 0.125);
+        assert_eq!(depth_offset(false, |k| Ok((k == "mortar bc initial contact depth").then_some(0.125))).unwrap(), 0.0);
     }
 
     /// `VeloDir(1:3,1)` of a column vector, the first column of a matrix.
