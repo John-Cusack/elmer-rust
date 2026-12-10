@@ -48,6 +48,15 @@ pub struct LimiterState {
 }
 
 impl LimiterState {
+    /// `LowerLimitActive .OR. UpperLimitActive`, `None` while neither is
+    /// allocated (ComputeChange's `LimitMask`).
+    pub(crate) fn active_mask(&self) -> Option<Vec<bool>> {
+        let [l, u] = &self.active;
+        let n = l.len().max(u.len());
+        let on = |v: &Vec<bool>, i: usize| v.get(i).copied().unwrap_or(false);
+        (n > 0).then(|| (0..n).map(|i| on(l, i) || on(u, i)).collect())
+    }
+
     /// The bound MPRGP takes (`itermethod_mprgp`): the lower limits if
     /// there are any, else the upper ones (`true` for upper).
     pub(crate) fn mprgp_bound(&self) -> Option<(Vec<f64>, bool)> {
