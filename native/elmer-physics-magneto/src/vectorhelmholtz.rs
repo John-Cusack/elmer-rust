@@ -1241,6 +1241,12 @@ impl Solver for CalcFields {
                 }
             }
         }
+        // VectorHelmholtz.F90:1881-1882.
+        if ctx.comm.size() > 1 {
+            let mut x = [energy, energy_im];
+            ctx.comm.sum_f64(&mut x);
+            [energy, energy_im] = x;
+        }
         ctx.info(CALC_CALLER, &format!("(Electro) Integral of Divergence of Poynting Vector: {energy} {energy_im}"), 4);
         let sim = &mut ctx.sim.model.simulation;
         elmer_solver::results::add_result(sim, "res: Integral of Div Poynting Vector", energy);
