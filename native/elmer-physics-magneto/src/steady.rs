@@ -120,9 +120,6 @@ fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         // Elmer then defaults to a tree gauge (WhitneyAVSolver.F90:534).
         return Err(MagnetoError::unsupported("the tree gauge of a direct solve"));
     }
-    if sp.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
-        return Err(MagnetoError::unsupported("Linear System Solver = block"));
-    }
     if case.components.iter().any(Option::is_some) {
         return Err(MagnetoError::unsupported("Component sections (coils)"));
     }
@@ -239,7 +236,8 @@ pub struct SteadyInputs<'a> {
     /// constant zero, by the edge's sorted node pair: the integral of the
     /// tangential component from the smaller to the larger global node.
     pub edge_values: Option<&'a std::collections::HashMap<(u32, u32), f64>>,
-    /// The `Linear System Block Mode` solve of the assembled system.
+    /// The block solve of the assembled system (`Linear System Block Mode`
+    /// or `Linear System Solver = Block`).
     pub system_solve: Option<SystemSolve<'a>>,
     /// `Precomputed Source Term`: `g % Values` in Elmer's slot order (the
     /// `order` of the solve), added to the right-hand side.
@@ -261,6 +259,9 @@ pub fn solve_steady_ext(
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
     check_solver(case, sp)?;
+    if inputs.system_solve.is_none() && sp.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
+        return Err(MagnetoError::unsupported("Linear System Solver = block"));
+    }
     let set = |k: &str| sp.get(k).is_some_and(|v| *v != elmer_core::Value::Logical(false));
     if set(PRECOMPUTED[0]) && (inputs.source_term.is_none() || order.is_none()) {
         return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed source term' here"));
@@ -563,7 +564,7 @@ pub fn solve_steady_ext(
     match inputs.system_solve {
         Some(f) => {
             if order.is_none() {
-                return Err(MagnetoError::unsupported("Linear System Block Mode without Elmer's DOF layout"));
+                return Err(MagnetoError::unsupported("a block linear system without Elmer's DOF layout"));
             }
             f(&a, &rhs, &mut x)?;
         }

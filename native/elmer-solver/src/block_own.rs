@@ -19,7 +19,11 @@
 //! a solver assembles and keeps itself (the non-Piola steady
 //! `WhitneyAVSolver`).
 //!
-//! Refused: the other splittings (A-V, Hdiv, Re-Im, nodal, Cartesian,
+//! `Block A-V System` (`BlockPickAV`, :1004) is the split by node and edge
+//! dofs. `Linear System Solver = Block` gets to the same BlockSolveInt from
+//! SolveLinearSystem (SolveCore.F90:1663), on the scaled system.
+//!
+//! Refused: the other splittings (Hdiv, Re-Im, nodal, Cartesian,
 //! domain, `Block Complex System`), add matrices and constraint modes,
 //! constraints with a split matrix or more than one constraint matrix, a
 //! nested system of one block (no constraints), the tailored matrices other
@@ -52,7 +56,6 @@ fn check(p: &ParamMap) -> Result<(), SolverError> {
         "eliminate linear constraints",
         "harmonic analysis",
         "block monolithic",
-        "block a-v system",
         "block hdiv system",
         "block re-im system",
         "block nodal system",
@@ -140,7 +143,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         let prec_values = sim.slots[slot].asm.prec.as_deref().filter(|v| v.len() == sys.matrix.values.len());
         let s = &sim.slots[slot];
         let cm = s.constraints.as_ref().or(s.own_constraints.as_ref());
-        lambda = split_solve(sim, slot, mesh, &sys.matrix, &sys.rhs[..n], prec_values, &mut x, log, comm, None, cm)?;
+        lambda = split_solve(sim, slot, mesh, &sys.matrix, &sys.rhs[..n], prec_values, &mut x, log, comm, None, cm, None)?;
     }
     let sim = &mut *ctx.sim;
     if let Some((values, perm)) = lambda {
@@ -178,7 +181,54 @@ pub(crate) fn solve_system(ctx: &SolverCtx<'_>, a: &CsrMatrix<f64>, b: &[f64], x
     if ctx.sim.slots[ctx.slot].asm.prec.is_some() {
         return Err(SolverError::Unsupported("A % PrecValues of a system the solver keeps itself".into()));
     }
-    split_solve(ctx.sim, ctx.slot, ctx.mesh, a, b, None, x, ctx.log, ctx.comm, None, None).map(|_| ())
+    if crate::block_mode::active(ctx.params()) {
+        return split_solve(ctx.sim, ctx.slot, ctx.mesh, a, b, None, x, ctx.log, ctx.comm, None, None, None).map(|_| ());
+    }
+    // `Linear System Solver = Block`: SolveLinearSystem's zero right-hand
+    // side test and scaling around BlockSolveExt (SolveCore.F90:1502-1700).
+    let p = ctx.params();
+    if !crate::block_alias::is_block(p) {
+        return Err(SolverError::fatal(CALLER, "a block solve without Linear System Block Mode or Linear System Solver = Block"));
+    }
+    for k in [
+        "linear system complex",
+        "nonlinear system acceleration",
+        "nonlinear system compute change in scaled system",
+        "linear system normalize guess",
+        "linear system nullify first guess",
+    ] {
+        if p.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("{k} with Linear System Solver = Block on a solver's own system")));
+        }
+    }
+    let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();
+    if bnorm <= f64::MIN_POSITIVE && p.logical("skip zero rhs test") != Some(true) {
+        ctx.info("SolveLinearSystem", "Solution trivially zero!", 5);
+        x.fill(0.0);
+        return Ok(());
+    }
+    let (mut a, mut b) = (a.clone(), b.to_vec());
+    let scale = p.logical("linear system skip scaling") != Some(true) && p.logical("linear system scaling").unwrap_or(true);
+    let scaling = if scale {
+        let method = if p.logical("linear system row equilibration") == Some(true) {
+            elmer_sparse::ScalingMethod::RowEquilibration
+        } else {
+            elmer_sparse::ScalingMethod::from_keyword(p.string("linear system scaling method").unwrap_or("diagonal"))?
+        };
+        let opts = elmer_sparse::ScaleOptions { method, apply: true, rhs_scaling: bnorm != 0.0 };
+        Some(elmer_sparse::scale_system(&mut a, Some(&mut b[..]), Some(&mut *x), &opts))
+    } else {
+        None
+    };
+    if p.logical("linear system nullify guess") == Some(true) {
+        x.fill(0.0);
+    }
+    let outer = scaling.as_ref().map(|rs| elmer_block::OuterScaling { diag: rs.diag(), rhs_scaling: rs.rhs_scaling() });
+    split_solve(ctx.sim, ctx.slot, ctx.mesh, &a, &b, None, x, ctx.log, ctx.comm, None, None, outer)?;
+    if let Some(rs) = scaling {
+        rs.unscale(&mut a, Some(&mut b[..]), Some(&mut *x));
+    }
+    Ok(())
 }
 
 /// SolveSystem's BlockSolveExt on the harmonic system of
@@ -218,7 +268,7 @@ pub(crate) fn solve_harmonic(
         return Err(SolverError::Unsupported("constraints, add matrices or N-T systems in a Harmonic Mode block system".into()));
     }
     // CreateChildMatrix makes no PrecValues for Aharm.
-    split_solve(sim, slot, mesh, a, b, None, x, log, comm, Some((dofs, complex)), None).map(|_| ())
+    split_solve(sim, slot, mesh, a, b, None, x, log, comm, Some((dofs, complex)), None, None).map(|_| ())
 }
 
 /// The block variable of the constraint rows (BlockPickConstraint,
@@ -344,7 +394,8 @@ fn pick_constraint(cm: &crate::constraints::ConstraintMatrix, n: usize, coeff: f
 /// slot `slot` (section, variable dofs, dof layout); `harmonic` overrides
 /// the dofs and `Linear System Complex` for the harmonic system. With the
 /// constraint matrix `cm` (BlockPickConstraint) the multipliers' values and
-/// `ConsPerm` come back.
+/// `ConsPerm` come back. `outer_scaling` is SolveLinearSystem's scaling of
+/// `a`, `b` and `x`, when it called the block solve.
 #[allow(clippy::too_many_arguments)]
 fn split_solve(
     sim: &crate::sim::Simulation,
@@ -358,6 +409,7 @@ fn split_solve(
     comm: &dyn elmer_core::Communicator,
     harmonic: Option<(usize, bool)>,
     cm: Option<&crate::constraints::ConstraintMatrix>,
+    outer_scaling: Option<elmer_block::OuterScaling<'_>>,
 ) -> Result<Option<Multipliers>, SolverError> {
     let p = &sim.slots[slot].params;
     check(p)?;
@@ -382,6 +434,15 @@ fn split_solve(
     let s = &sim.slots[slot];
     let split = if hcurl {
         let (index, novar) = pick_hcurl(s, p, mesh.n_nodes(), dofs, n)?;
+        Split::Index(index, novar)
+    } else if p.logical("block a-v system") == Some(true) {
+        let perm = s.perm.as_ref().ok_or_else(|| SolverError::fatal("BlockPickAV", "the solver has no permutation"))?;
+        let n_edges = s.solver_dofs().map_or(0, |d| d.n_edges());
+        let (index, novar) = pick_av(perm, p, mesh.n_nodes(), n_edges, dofs, n)?;
+        if novar < 2 {
+            // NoVar = 1: DefaultSolve of the one block under `outer:`.
+            return Err(SolverError::Unsupported("Block A-V System with only nodal or only edge dofs".into()));
+        }
         Split::Index(index, novar)
     } else if horver {
         let (index, novar) = pick_hor_ver(s, p, mesh, dofs, n)?;
@@ -513,7 +574,7 @@ fn split_solve(
     let global_abort = sim_p.logical("global abort not converged").unwrap_or(true);
     let opts = elmer_block::BlockOptions {
         additive_namespaces: sim_p.logical("additive namespaces") == Some(true),
-        outer_scaling: None,
+        outer_scaling,
         global_abort,
         schur: None,
         sections: None,
@@ -615,6 +676,58 @@ fn pick_hor_ver(
         return Err(SolverError::fatal(C, format!("dof {} is neither vertical nor horizontal", r + 1)));
     }
     Ok((tag.into_iter().map(|t| t as usize - 1).collect(), 2))
+}
+
+/// `BlockPickAV` (BlockSolve.F90:1004-1099): the nodes' dofs are block 1,
+/// the others (edges, faces, bubbles) the next one; with `Block Split
+/// Piola` those past the first `n_nodes + n_edges` of `perm` a third. Two
+/// dofs (real and imaginary) share a block, or with `Block Split Complex`
+/// get one each. Returns the 0-based block of each row and `NoVar`.
+fn pick_av(
+    perm: &[u32],
+    p: &ParamMap,
+    n_nodes: usize,
+    n_edges: usize,
+    dofs: usize,
+    n: usize,
+) -> Result<(Vec<usize>, usize), SolverError> {
+    const C: &str = "BlockPickAV";
+    if !(1..=2).contains(&dofs) {
+        return Err(SolverError::fatal(C, format!("Only implemented for 1 or 2 dofs: {dofs}")));
+    }
+    let split_piola = p.logical("block split piola") == Some(true);
+    let (mut vis, mut ais, mut pis) = (0, 0, 0);
+    let mut tag = vec![usize::MAX; n];
+    for (i, &j) in perm.iter().enumerate() {
+        if j == elmer_core::NO_DOF {
+            continue;
+        }
+        // The last dof of the slot (`BlockIndex(dofs*j)`), in 1-based blocks.
+        let t = if i < n_nodes {
+            vis = 1;
+            1
+        } else if split_piola && i >= n_nodes + n_edges {
+            pis = 1;
+            vis + ais + 1
+        } else {
+            ais = 1;
+            vis + 1
+        };
+        for k in 0..dofs {
+            *tag.get_mut(dofs * j as usize + k).ok_or_else(|| SolverError::fatal(C, "dof outside the matrix"))? = t - 1;
+        }
+    }
+    if let Some(r) = tag.iter().position(|&t| t == usize::MAX) {
+        return Err(SolverError::fatal(C, format!("row {} has no block", r + 1)));
+    }
+    let mut novar = vis + ais + pis;
+    if dofs == 2 && p.logical("block split complex") == Some(true) {
+        for (r, t) in tag.iter_mut().enumerate() {
+            *t = 2 * *t + r % 2;
+        }
+        novar *= 2;
+    }
+    Ok((tag, novar))
 }
 
 /// `BlockPickMatrixHcurl` (BlockSolve.F90:1792-1937) without `Block Complex
@@ -922,6 +1035,23 @@ mod tests {
     }
 
     #[test]
+    fn pick_av_splits_nodes_from_edges() {
+        let no = elmer_core::NO_DOF;
+        // Two nodes (one without a dof), two edges, one face.
+        let perm = [2, no, 0, 3, 1];
+        let p = ParamMap::new();
+        assert_eq!(pick_av(&perm, &p, 2, 2, 1, 4).unwrap(), (vec![1, 1, 0, 1], 2));
+        let mut q = ParamMap::new();
+        q.insert("Block Split Piola", elmer_core::Value::Logical(true));
+        assert_eq!(pick_av(&perm, &q, 2, 2, 1, 4).unwrap(), (vec![1, 2, 0, 1], 3));
+        assert_eq!(pick_av(&[no, 1, 0], &p, 1, 2, 2, 4).unwrap(), (vec![0; 4], 1));
+        q.insert("Block Split Complex", elmer_core::Value::Logical(true));
+        assert_eq!(pick_av(&[1, 0], &q, 1, 1, 2, 4).unwrap(), (vec![2, 3, 0, 1], 4));
+        assert!(pick_av(&perm, &p, 2, 2, 1, 5).is_err());
+        assert!(pick_av(&perm, &p, 2, 2, 3, 12).is_err());
+    }
+
+    #[test]
     fn pick_matrix_perm_orders_rows_by_block() {
         // Rows 0 and 2 in block 2, row 1 in block 1.
         let a = csr(3, 3, &[&[(0, 1.0), (1, 2.0), (2, 3.0)], &[(0, 4.0), (1, 5.0)], &[(1, 6.0), (2, 7.0)]]);
@@ -1030,7 +1160,7 @@ mod tests {
         p.insert("Prec Matrix Something", elmer_core::Value::Logical(true));
         assert!(check(&p).is_err());
         let mut p = ParamMap::default();
-        p.insert("Block A-V System", elmer_core::Value::Logical(true));
+        p.insert("block hdiv system", elmer_core::Value::Logical(true));
         assert!(check(&p).is_err());
     }
 }

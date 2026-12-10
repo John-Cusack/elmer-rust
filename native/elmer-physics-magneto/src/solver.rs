@@ -315,7 +315,8 @@ impl Solver for WhitneyAv {
         let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
             Ok(ctx.block_solve_own_system(a, b, x)?)
         };
-        let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode { Some(&block) } else { None };
+        let block_solver = ctx.block_linear_solver();
+        let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode || block_solver { Some(&block) } else { None };
         let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
         // The variable as it stands (`GetScalarLocalSolution(Aloc)` and the
         // iterative solver's initial guess `x % Values`): before the first
@@ -343,10 +344,11 @@ impl Solver for WhitneyAv {
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, "Jfix", jperm, jvalues)?;
         }
-        if block_mode {
-            // SolveSystem's block mode does no ComputeChange.
+        if block_mode || block_solver {
             ctx.block_solve_own_done();
-        } else {
+        }
+        // SolveSystem's block mode does no ComputeChange.
+        if !block_mode {
             ctx.nonlinear_change()?;
         }
         Ok(())
@@ -654,6 +656,7 @@ fn solve_nonlinear(
     };
     let mut prev = layout_values(ctx, order, n);
     let ev = edge_dirichlet_values(ctx)?;
+    let block_solver = ctx.block_linear_solver();
     let mut fixpot: Option<(Vec<u32>, Vec<f64>)> = None;
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
@@ -671,6 +674,11 @@ fn solve_nonlinear(
                 let m = bp.material.ok_or_else(|| MagnetoError::Input(format!("body {} has no material", bp.body_id)))?;
                 Ok(crate::reluct::function_at(view, m, el, basis, t, b, CALLER)?)
             };
+            // `Linear System Solver = Block`: SolveLinearSystem's
+            // BlockSolveExt on the assembled system.
+            let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
+                Ok(view.block_solve_own_system(a, b, x)?)
+            };
             let inputs = crate::steady::SteadyInputs {
                 edge_values: ev.as_ref(),
                 material_mag: mag,
@@ -679,7 +687,7 @@ fn solve_nonlinear(
                 prev: Some(&prev),
                 newton_eps: newton.then_some(newton_eps),
                 jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
-                system_solve: None,
+                system_solve: if block_solver { Some(&block) } else { None },
                 // The precomputed terms are refused in the nonlinear solve.
                 source_term: None,
                 fixing_term: None,
@@ -693,6 +701,9 @@ fn solve_nonlinear(
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, "Jfix", jperm.clone(), jvalues.clone())?;
             fixpot = Some((jperm, jvalues));
+        }
+        if block_solver {
+            ctx.block_solve_own_done();
         }
         ctx.nonlinear_change()?;
         prev = s.values;

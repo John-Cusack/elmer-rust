@@ -595,7 +595,8 @@ impl<'a> SolverCtx<'a> {
 
     /// `Linear System Block Mode` without `Block Solvers` (BlockSolveExt
     /// splitting the solver's own matrix) for a system the solver assembled
-    /// and keeps itself, in its slot's dof order: `x` holds the initial
+    /// and keeps itself, in its slot's dof order (or `Linear System Solver =
+    /// Block` with such a split, SolveLinearSystem's scaling included): `x` holds the initial
     /// guess and gets the solution. Call
     /// [`block_solve_own_done`](Self::block_solve_own_done) after it.
     pub fn block_solve_own_system(
@@ -610,6 +611,13 @@ impl<'a> SolverCtx<'a> {
     /// BlockSolveInt allocated the solver's block matrix (`TotMatrix`).
     pub fn block_solve_own_done(&mut self) {
         crate::block_own::mark_block_matrix(self.sim, self.slot);
+    }
+
+    /// Whether SolveLinearSystem calls BlockSolveExt (`Linear System Solver
+    /// = Block`): [`block_solve_own_system`](Self::block_solve_own_system)
+    /// then scales the system around the block solve.
+    pub fn block_linear_solver(&self) -> bool {
+        crate::block_alias::is_block(self.params())
     }
 
     /// Whether `default_solve` goes through `Linear System Block Mode`.
