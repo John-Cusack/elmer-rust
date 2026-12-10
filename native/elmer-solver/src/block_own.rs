@@ -529,7 +529,7 @@ fn split_solve(
         }
     }
     log.info(CALLER, "Block matrix system created", 12);
-    let mut prec = prec_matrices(p, &bsys, prec_values, nested, log)?;
+    let mut prec = prec_matrices(p, &|k| sim.creal(p, k, mesh), &bsys, prec_values, nested, log)?;
     let mut xb: Vec<f64> = back.iter().map(|&k| x_mono[k]).collect();
     let mut bb: Vec<f64> = back.iter().map(|&k| b_mono[k]).collect();
     let mut cons_perm = None;
@@ -789,8 +789,10 @@ fn pick_matrix_perm(
 /// `A(i,i) + c A(i,i+1)` for odd `i` and `A(i,i) - c A(i,i-1)` for even `i`,
 /// summed value by value; for `Block Nested System` the matrix's
 /// `PrecValues` on its pattern.
+/// `creal` is `ListGetCReal` of the section (BlockSolve.F90:2403-2409).
 fn prec_matrices(
     p: &ParamMap,
+    creal: &dyn Fn(&str) -> Result<Option<f64>, SolverError>,
     sys: &elmer_block::BlockSystem,
     prec_values: Option<&[f64]>,
     nested: bool,
@@ -801,9 +803,9 @@ fn prec_matrices(
     let nb = sys.nblocks();
     let mut out: Vec<Option<CsrMatrix<f64>>> = vec![None; nb];
     for (r, slot) in out.iter_mut().enumerate() {
-        let mut coeff = p.real(&format!("prec matrix complex coeff {}", r + 1));
+        let mut coeff = creal(&format!("prec matrix complex coeff {}", r + 1))?;
         if coeff.is_none() {
-            coeff = p.real("prec matrix complex coeff");
+            coeff = creal("prec matrix complex coeff")?;
         }
         let got = match coeff {
             Some(_) => true,
@@ -1044,24 +1046,27 @@ mod tests {
         let sys = elmer_block::BlockSystem::from_blocks(2, vec![d(4.0), d(1.0), d(-1.0), d(4.0)]).unwrap();
         let mut p = ParamMap::default();
         p.insert("Block Split Complex", elmer_core::Value::Logical(true));
-        let out = prec_matrices(&p, &sys, None, false, &elmer_core::NullLogger).unwrap();
+        let out = prec_matrices(&p, &|k| Ok(p.real(k)), &sys, None, false, &elmer_core::NullLogger).unwrap();
         // A(1,1) + A(1,2) and A(2,2) - A(2,1).
         assert_eq!(out[0].as_ref().unwrap().values, vec![5.0]);
         assert_eq!(out[1].as_ref().unwrap().values, vec![5.0]);
         p.insert("Prec Matrix Complex Coeff 2", elmer_core::Value::Real { data: vec![0.5], rows: 1, cols: 1 });
-        let out = prec_matrices(&p, &sys, None, false, &elmer_core::NullLogger).unwrap();
+        let out = prec_matrices(&p, &|k| Ok(p.real(k)), &sys, None, false, &elmer_core::NullLogger).unwrap();
         assert_eq!(out[1].as_ref().unwrap().values, vec![4.5]);
+        // A coefficient that depends on something is evaluated.
+        let out = prec_matrices(&p, &|k| Ok(k.ends_with(" 1").then_some(2.0)), &sys, None, false, &elmer_core::NullLogger).unwrap();
+        assert_eq!(out[0].as_ref().unwrap().values, vec![6.0]);
         // PrecValues take over.
-        let out = prec_matrices(&p, &sys, Some(&[9.0]), false, &elmer_core::NullLogger).unwrap();
+        let out = prec_matrices(&p, &|k| Ok(p.real(k)), &sys, Some(&[9.0]), false, &elmer_core::NullLogger).unwrap();
         assert!(out.iter().all(Option::is_none));
     }
 
     #[test]
     fn prec_matrices_nested_moves_prec_values() {
         let sys = elmer_block::BlockSystem::from_blocks(1, vec![Some(csr(1, 1, &[&[(0, 2.0)]]))]).unwrap();
-        let out = prec_matrices(&ParamMap::default(), &sys, Some(&[3.0]), true, &elmer_core::NullLogger).unwrap();
+        let out = prec_matrices(&ParamMap::default(), &|_| Ok(None), &sys, Some(&[3.0]), true, &elmer_core::NullLogger).unwrap();
         assert_eq!(out[0].as_ref().unwrap().values, vec![3.0]);
-        let out = prec_matrices(&ParamMap::default(), &sys, Some(&[3.0]), false, &elmer_core::NullLogger).unwrap();
+        let out = prec_matrices(&ParamMap::default(), &|_| Ok(None), &sys, Some(&[3.0]), false, &elmer_core::NullLogger).unwrap();
         assert!(out[0].is_none());
     }
 
