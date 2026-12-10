@@ -164,12 +164,10 @@ pub fn generate_constraint_matrix(
     // 1185-1191), when any projector has a dual.
     let transpose = projectors.iter().flatten().any(|p| p.child.is_some());
     let mut trows: Vec<Vec<f64>> = Vec::new();
-    // Only a dual projector's own rows: with others, in additive mode or
-    // on a vector field the `TValues` are not ported.
-    if transpose && (bcount > 1 || summed || t.dofs > 1) {
-        return Err(MortarError::Unsupported(
-            "a biorthogonal projector with other projectors, Mortar BCs Additive or a vector field".into(),
-        ));
+    // A projector without a dual gives its own values. On a vector field
+    // the `TValues` are not ported.
+    if transpose && t.dofs > 1 {
+        return Err(MortarError::Unsupported("a biorthogonal projector on a vector field".into()));
     }
     let mut rhs: Vec<f64> = Vec::new();
     let mut inv_perm: Vec<usize> = Vec::new();
@@ -411,8 +409,8 @@ pub fn generate_constraint_matrix(
             6,
         );
         if eliminated > 0 {
-            for r in &mut rows {
-                pack_row(r);
+            for (r, t) in rows.iter_mut().zip(&mut trows) {
+                pack_row(r, t);
             }
         }
     }
@@ -566,17 +564,25 @@ fn add_vector(
     Ok(())
 }
 
-/// `CRS_PackMatrix` on one row: repeated columns merged into their first
-/// occurrence, summed in order.
-fn pack_row(r: &mut Vec<(u32, f64)>) {
+/// `CRS_PackMatrix` on one row and its `TValues`: repeated columns merged
+/// into their first occurrence, summed in order.
+fn pack_row(r: &mut Vec<(u32, f64)>, t: &mut Vec<f64>) {
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(r.len());
-    for &(c, v) in r.iter() {
-        match out.iter_mut().find(|e| e.0 == c) {
-            Some(e) => e.1 += v,
-            None => out.push((c, v)),
+    let mut tout: Vec<f64> = Vec::with_capacity(t.len());
+    for (&(c, v), &tv) in r.iter().zip(t.iter()) {
+        match out.iter().position(|e| e.0 == c) {
+            Some(k) => {
+                out[k].1 += v;
+                tout[k] += tv;
+            }
+            None => {
+                out.push((c, v));
+                tout.push(tv);
+            }
         }
     }
     *r = out;
+    *t = tout;
 }
 
 #[cfg(test)]

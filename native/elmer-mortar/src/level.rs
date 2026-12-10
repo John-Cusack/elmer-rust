@@ -20,7 +20,7 @@
 //! (`AddNodalProjectorStrongGeneric`); `Level Projector Condition`; in 3D
 //! the surface integrator ([`crate::generic`]) with the biorthogonal basis
 //! (`Projector % Child`, the constraint's `TValues`). Refused: the strong
-//! projector with edge dofs, the conforming strong one, p-elements, `Create
+//! projector with edge dofs, the conforming strong one, p-elements in 2D, `Create
 //! Dual Projector`, `Biorthogonal Dual Lagrange Coefficients`, the
 //! biorthogonal basis of the weak projector in 2D or with edge dofs, and
 //! Nitsche in 3D or with the Simulation `signs`.
@@ -580,6 +580,9 @@ pub struct LevelOptions<'a> {
     pub do_nodes: bool,
     /// `DoEdges`: the solver's edge dofs, when they are projected.
     pub edges: Option<crate::projector::EdgeEnv<'a>>,
+    /// `pElemBasis`: the solver's p elements, whose faces the projector
+    /// takes with all their dofs.
+    pub p: Option<crate::projector::EdgeEnv<'a>>,
     /// In a parallel run, the parent mesh's elements of other partitions:
     /// only the slave elements of the partition's own give rows.
     pub halo: Option<&'a [bool]>,
@@ -663,8 +666,29 @@ pub fn level_projector(
         return Err(MortarError::Unsupported("Projector Symmetry".into()));
     }
 
-    // NodePerm: slave nodes, less those on the master side.
-    let mut node_perm = vec![0usize; o.n_nodes];
+    // pElemBasis and pElemProj: the p faces of both sides, whose dofs are
+    // rows and columns unless `Projector Linear Basis`.
+    let p_faces = match &o.p {
+        Some(_) if mesh_dim != 3 => {
+            return Err(MortarError::Unsupported("the 1D level projector on p-elements".into()));
+        }
+        Some(ed) => {
+            let faces = |b: &InterfaceMesh| {
+                (0..b.n_bulk())
+                    .map(|e| (ed.p_face)(b.parent(e)).map_err(|m| MortarError::Unsupported(format!("{CALLER}: {m}"))))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let proj = !flag(bc, "projector linear basis");
+            if proj {
+                log.info(CALLER, "Using p-elements when creating mortar projector", 8);
+            }
+            Some((faces(b1)?, faces(b2)?, proj))
+        }
+        None => None,
+    };
+    let p_proj = p_faces.as_ref().filter(|p| p.2);
+    // NodePerm: slave dofs, less those on the master side.
+    let mut node_perm = vec![0usize; if p_proj.is_some() { o.p.map_or(0, |p| p.n_dofs) } else { o.n_nodes }];
     let foreign = |e: usize| o.halo.is_some_and(|h| h[b1.parent(e).0 as usize]);
     for e in 0..b1.n_bulk() {
         if !o.do_nodes {
@@ -673,18 +697,30 @@ pub fn level_projector(
         if foreign(e) {
             continue;
         }
-        for &n in b1.element(ElemId(e as u32)).nodes {
-            node_perm[b1.inv_perm[n as usize] as usize] = 1;
+        match p_proj {
+            Some(p) => p.0[e].dofs.iter().for_each(|&k| node_perm[k as usize] = 1),
+            None => {
+                for &n in b1.element(ElemId(e as u32)).nodes {
+                    node_perm[b1.inv_perm[n as usize] as usize] = 1;
+                }
+            }
         }
     }
     if o.do_nodes && bc.logical("level projector eliminate redundant nodes").unwrap_or(true) {
         let mut m = 0;
         for e in 0..b2.n_bulk() {
-            for &n in b2.element(ElemId(e as u32)).nodes {
-                let k = b2.inv_perm[n as usize] as usize;
+            let mut clear = |k: usize| {
                 if node_perm[k] != 0 {
                     node_perm[k] = 0;
                     m += 1;
+                }
+            };
+            match p_proj {
+                Some(p) => p.1[e].dofs.iter().for_each(|&k| clear(k as usize)),
+                None => {
+                    for &n in b2.element(ElemId(e as u32)).nodes {
+                        clear(b2.inv_perm[n as usize] as usize);
+                    }
                 }
             }
         }
@@ -885,6 +921,7 @@ pub fn level_projector(
                 face_dof0: ed.face_dof0,
             }),
             biorth,
+            p: p_faces.as_ref().map(|(slave, master, proj)| crate::generic::GenericP { slave, master, proj: *proj }),
         };
         crate::generic::weak_generic(b1, b2, &setup, &node_perm, &mut inv_perm, &mut list, child.as_deref_mut(), log)?;
     }
