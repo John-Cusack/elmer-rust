@@ -125,11 +125,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None, lumped: Default::default() }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None, lumped: Default::default() }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -183,6 +183,7 @@ pub struct WhitneyAv {
     harmonic: bool,
     /// The system kept by `Constant System`.
     kept: Option<crate::piola::ConstantSystem>,
+    lumped: crate::lumped3d::SteadyLumped,
 }
 
 impl Case {
@@ -252,7 +253,19 @@ impl Solver for WhitneyAv {
         Ok(())
     }
 
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+    /// The solve, then `CalculateLumpedParameters` / `CalculateLumped`.
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        self.solve_system(ctx, transient)?;
+        if self.harmonic {
+            crate::lumped3d::harmonic(ctx)
+        } else {
+            crate::lumped3d::steady(ctx, &mut self.lumped, dt)
+        }
+    }
+}
+
+impl WhitneyAv {
+    fn solve_system(&mut self, ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
         // Coil components: the framework-assembled DoSolve, which takes the
         // circuit matrix.
         if self.harmonic && crate::avharmonic::applies(ctx) {
@@ -590,7 +603,7 @@ fn output_off(case: &Case, id: usize) -> bool {
 /// perm; then `Norm Permutation` (steady) and, with `nodal.1`, `Variable
 /// Output = False` ([`output_off`]). `nodal.0` is the nodal DOF count.
 #[allow(clippy::too_many_arguments)]
-fn store_solution(
+pub(crate) fn store_solution(
     ctx: &mut SolverCtx<'_>,
     harmonic: bool,
     order: Option<&[u32]>,

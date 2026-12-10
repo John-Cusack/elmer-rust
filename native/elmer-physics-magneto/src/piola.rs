@@ -84,7 +84,7 @@ pub fn init_element(static_cond: bool, second_order: bool) -> &'static str {
 /// `EdgeBasisDegree`: 2 with `Quadratic Approximation`, else 1; 0 stands
 /// for the lowest-order Whitney basis without the Piola transform, which
 /// the transient `WhitneyAVSolver` runs through this module too.
-fn degree(sp: &ParamMap) -> u8 {
+pub(crate) fn degree(sp: &ParamMap) -> u8 {
     if !is_piola(sp) {
         0
     } else if sp.logical("quadratic approximation") == Some(true) {

@@ -51,6 +51,7 @@ pub(crate) mod jfix;
 pub mod helmholtz_bem;
 pub mod poisson_bem;
 pub mod layout;
+pub mod lumped3d;
 pub mod local;
 pub mod material;
 pub mod mgdyn2d;
