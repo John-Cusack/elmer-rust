@@ -26,6 +26,11 @@ pub enum Step {
     MakeDir(String),
     /// `file(REMOVE <files>)`, relative to the run directory.
     Remove(Vec<String>),
+    /// `file(WRITE <file> <text>)`, relative to the run directory: the text
+    /// with the script's variables in place, as `file(READ)` and
+    /// `string(REPLACE)` set them. Written at its place between the solver
+    /// runs, which a script may give a different file each.
+    Write(String, String),
     /// `${MESH2D_BIN} <args>` in a serial run: the pristine `Mesh2D`, an
     /// external tool (GPL, not ported) as ElmerGrid is. Adaptive remeshing
     /// runs it again from the solver, through the child's `PATH`.
@@ -130,9 +135,50 @@ fn substitute(arg: &str, nprocs: u32, source: &Path) -> String {
         .replace("${CMAKE_CURRENT_BINARY_DIR}", ".")
 }
 
+fn set_var(vars: &mut Vec<(String, String)>, name: &str, text: String) {
+    vars.retain(|(n, _)| n != name);
+    vars.push((name.to_string(), text));
+}
+
+/// A quoted argument's value: `\n`, `\t` and escaped punctuation resolved,
+/// then the known `${NAME}`s in place. A variable's text is taken as it is.
+fn expand(arg: &str, vars: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = arg;
+    while let Some(c) = rest.chars().next() {
+        if let Some((name, after)) = rest.strip_prefix("${").and_then(|r| r.split_once('}')) {
+            if let Some((_, text)) = vars.iter().find(|(n, _)| n == name) {
+                out.push_str(text);
+                rest = after;
+                continue;
+            }
+        }
+        rest = &rest[c.len_utf8()..];
+        match (c, rest.chars().next()) {
+            ('\\', Some(e)) => {
+                out.push(match e {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    e => e,
+                });
+                rest = &rest[e.len_utf8()..];
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `arg` names a variable that is not set.
+fn has_unknown(arg: &str, vars: &[(String, String)]) -> bool {
+    arg.split("${").skip(1).any(|r| r.split_once('}').is_none_or(|(n, _)| !vars.iter().any(|(v, _)| v == n)))
+}
+
 /// The steps of `runtest.cmake` in order.
 pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
     let mut steps = Vec::new();
+    let mut vars: Vec<(String, String)> = Vec::new();
     for (name, args) in calls(runtest) {
         match name.as_str() {
             "execute_process" => {
@@ -175,6 +221,28 @@ pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
             }
             "file" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("REMOVE")) => {
                 steps.push(Step::Remove(args[1..].iter().map(|a| substitute(a, nprocs, source)).collect()));
+            }
+            "file" if args.len() == 3 && args[0].eq_ignore_ascii_case("READ") => {
+                let from = args[1].replace("${TEST_SOURCE}", &source.to_string_lossy());
+                // A file only an earlier step makes cannot be read here.
+                match fs::read_to_string(&from) {
+                    Ok(text) => set_var(&mut vars, &args[2], text),
+                    Err(_) => steps.push(Step::Other(format!("file(READ {})", args[1]))),
+                }
+            }
+            "string" if args.len() >= 5 && args[0].eq_ignore_ascii_case("REPLACE") => {
+                let a: Vec<String> = args[1..].iter().map(|a| expand(a, &vars)).collect();
+                set_var(&mut vars, &args[3], a[3..].concat().replace(&a[0], &a[1]));
+            }
+            "file" if args.len() >= 3 && args[0].eq_ignore_ascii_case("WRITE") => {
+                let text = args[2..].iter().map(|a| expand(a, &vars)).collect::<Vec<_>>().concat();
+                // An unknown variable is empty in CMake, which would hide
+                // what is not modelled here.
+                if args[2..].iter().any(|a| has_unknown(a, &vars)) {
+                    steps.push(Step::Other(format!("file(WRITE {})", args[1])));
+                } else {
+                    steps.push(Step::Write(substitute(&args[1], nprocs, source), text));
+                }
             }
             "run_elmer_test" => steps.push(Step::Solve(None)),
             "execute_elmer_solver" => steps.push(Step::Solve(args.first().cloned())),
@@ -395,6 +463,12 @@ pub fn snapshot_boundaries(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// [`Step::Write`] in the staged directory `dir`.
+pub fn write_file(dir: &Path, rel: &str, text: &str) -> Result<(), String> {
+    let to = inside(dir, rel).ok_or_else(|| format!("file(WRITE): {rel} outside the run directory"))?;
+    fs::write(&to, text).map_err(|e| format!("file(WRITE) {}: {e}", to.display()))
 }
 
 /// A relative path that stays inside the run directory, or `None`.

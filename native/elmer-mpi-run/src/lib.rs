@@ -15,6 +15,9 @@
 //!   (`elmer-mpi`), with `Nonlinear System Consistent Norm` counting each
 //!   shared node once, on its owner.
 //!
+//! `Linear System Solver = feti` goes to `elmer-dist`'s FETI solver
+//! instead ([`feti`]).
+//!
 //! `Mesh Levels` splits every rank's piece and numbers the new nodes across
 //! ranks ([`levels`]).
 //!
@@ -29,6 +32,7 @@ pub mod complex;
 pub mod context;
 pub mod edges;
 pub mod eigen;
+pub mod feti;
 pub mod levels;
 pub mod mesh;
 pub mod run;
