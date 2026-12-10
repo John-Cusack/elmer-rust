@@ -1454,6 +1454,9 @@ impl Solver for HeatSolver {
 
                 ctx.default_finish_bulk_assembly()?;
 
+                if let Some(Some(r)) = self.radiators.as_mut() {
+                    r.update_powers(ctx)?;
+                }
                 for &e in &bnd {
                     ctx.element_dofs(e, &mut dofs);
                     if dofs.contains(&NO_DOF) {
