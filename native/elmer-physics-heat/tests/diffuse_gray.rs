@@ -111,12 +111,25 @@ fn cartesian_cavity_runs() {
     assert!(got.is_finite() && got > 100.0, "norm {got}");
 }
 
+/// The method keywords: lines have no closed form or clipping, so they
+/// change nothing in 2D, an unknown shadowing stops the run, and the shadow
+/// meshes from disk are refused.
 #[test]
-fn closed_form_view_factors_are_refused() {
+fn view_factor_method_keywords() {
     let mesh = SimMesh::new(read_elmer_mesh(&data("radiation"), 2));
-    let mut m = model();
-    m.simulation.insert("Coordinate System", st("Cartesian 2D"));
-    m.solvers[0].insert("Viewfactor Closed Form Integration", Value::Logical(true));
-    let err = run(m, &mesh).err().expect("refused").to_string();
-    assert!(err.contains("Closed Form"), "{err}");
+    let with = |key: &str, v: Value| {
+        let mut m = model();
+        m.simulation.insert("Coordinate System", st("Cartesian 2D"));
+        if !key.is_empty() {
+            m.solvers[0].insert(key, v);
+        }
+        run(m, &mesh).map(|s| norm(&s, "temperature")).map_err(|e| e.to_string())
+    };
+    let base = with("", st("")).unwrap();
+    assert_eq!(with("Viewfactor Closed Form Integration", Value::Logical(true)).unwrap(), base);
+    assert_eq!(with("Viewfactor Shadowing", st("clipping")).unwrap(), base);
+    let err = with("Viewfactor Shadowing", st("magic")).unwrap_err();
+    assert!(err.contains("Unknown \"Viewfactor Shadowing\": magic"), "{err}");
+    let err = with("Viewfactor Volume Shadow Mesh", st("coarse")).unwrap_err();
+    assert!(err.contains("Shadow Mesh"), "{err}");
 }

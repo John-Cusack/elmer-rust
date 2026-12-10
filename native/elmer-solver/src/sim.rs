@@ -38,6 +38,9 @@ pub enum ExecWhen {
     /// the timestep's ahead-of-time solvers, the corrector with the
     /// after-time ones.
     PredCorr,
+    /// `when created` (`SOLVER_EXEC_WHENCREATED`): once, in `AddSolvers`,
+    /// before any other solver is set up.
+    WhenCreated,
 }
 
 impl ExecWhen {
@@ -53,9 +56,8 @@ impl ExecWhen {
                 "before saving" => ExecWhen::BeforeSaving,
                 "after saving" => ExecWhen::AfterSaving,
                 "predictor-corrector" => ExecWhen::PredCorr,
-                "when created" | "after control" => {
-                    return Err(SolverError::Unsupported(format!("Exec Solver = {s}")))
-                }
+                "when created" => ExecWhen::WhenCreated,
+                "after control" => return Err(SolverError::Unsupported(format!("Exec Solver = {s}"))),
                 _ => return Err(SolverError::fatal("AddExecWhenFlag", format!("Unknown \"exec solver\" flag: {s}"))),
             });
         }
@@ -74,6 +76,10 @@ impl ExecWhen {
             ExecWhen::AfterSaving
         } else if flag("predictor-corrector") {
             ExecWhen::PredCorr
+        } else if flag("when created") {
+            ExecWhen::WhenCreated
+        } else if flag("after control") {
+            return Err(SolverError::Unsupported("After Control = True".into()));
         } else {
             ExecWhen::Always
         })
@@ -986,7 +992,16 @@ impl Simulation {
         let after_restart = self.model.simulation.logical("restart before initial conditions") == Some(true);
         // AddSolvers: each solver on its mesh (`Solver % Mesh`), with that
         // mesh's variable list.
-        for i in 0..self.model.solvers.len() {
+        let created: Vec<bool> = self
+            .model
+            .solvers
+            .iter()
+            .map(|p| Ok(!p.0.is_empty() && ExecWhen::from_params(p)? == ExecWhen::WhenCreated))
+            .collect::<Result<_, SolverError>>()?;
+        for i in (0..created.len()).filter(|&i| created[i]) {
+            self.create_and_run(i, mesh, registry, !after_restart, log, comm)?;
+        }
+        for i in (0..created.len()).filter(|&i| !created[i]) {
             let m = self.mesh_index_of(&self.model.solvers[i].clone())?;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -994,10 +1009,14 @@ impl Simulation {
             self.enter_mesh(0);
             if let Some(mut slot) = built? {
                 slot.mesh_ix = m;
-                self.slots.push(slot);
+                let at = self.slots.partition_point(|s| s.id < slot.id);
+                self.slots.insert(at, slot);
             }
         }
         for ix in 0..self.slots.len() {
+            if self.slots[ix].exec_when == ExecWhen::WhenCreated {
+                continue;
+            }
             let m = self.slots[ix].mesh_ix;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -1034,6 +1053,36 @@ impl Simulation {
             r?;
         }
         Ok(())
+    }
+
+    /// The first pass of `AddSolvers` (ElmerSolver.F90:1602-1655) for the
+    /// `Exec Solver = When Created` section `Solver i+1`: the solver is set
+    /// up and run at once (`SingleSolver` with a zero step, steady), so that
+    /// the others are set up on what it leaves, as the mesh RigidMeshMapper
+    /// moved. It does not run again.
+    fn create_and_run(
+        &mut self,
+        i: usize,
+        mesh: &dyn MeshView,
+        registry: &SolverRegistry,
+        apply_ics: bool,
+        log: &dyn Logger,
+        comm: &dyn Communicator,
+    ) -> Result<(), SolverError> {
+        if self.mesh_index_of(&self.model.solvers[i].clone())? != 0 {
+            return Err(SolverError::Unsupported("Exec Solver = When Created for a solver on its own mesh".into()));
+        }
+        let Some(slot) = self.build_slot(i, mesh, Some(registry), apply_ics)? else { return Ok(()) };
+        let at = self.slots.partition_point(|s| s.id < slot.id);
+        self.slots.insert(at, slot);
+        self.init_slot(at, mesh, log, comm)?;
+        if !self.slots[at].has_procedure() {
+            return Ok(());
+        }
+        log.info("AddSolvers", &format!("Executing solver {} immediately when created!", i + 1), 5);
+        // Not SolverActivate: `nonlin iter` is left alone, as for an
+        // auxiliary solver.
+        self.activate_rounds(at, 0.0, 1.0, false, true, mesh, log, comm)
     }
 
     /// The slot of `Solver i+1` (`AddEquationBasics`): procedure from the
@@ -1387,6 +1436,9 @@ impl Simulation {
                 }
                 None => {
                     if let Some(slot) = self.build_slot(i, mesh, Some(registry), false)? {
+                        if slot.exec_when == ExecWhen::WhenCreated {
+                            return Err(SolverError::Unsupported("Exec Solver = When Created in a later RUN block".into()));
+                        }
                         let at = self.slots.partition_point(|s| s.id < slot.id);
                         self.slots.insert(at, slot);
                         added.push(i + 1);
