@@ -587,13 +587,16 @@ fn flux_row(ctx: &SolverCtx<'_>, modes: &Modes, n: i32) -> Result<Vec<f64>, Solv
         .ok_or_else(|| SolverError::fatal("ConstraintModesDriver", "BulkValues not associated!"))?;
     let a = &sys.matrix;
     let id = slot.variable.expect("set up with a variable");
-    let x = &ctx.sim.vars.by_id(id).values;
+    let var = ctx.sim.vars.by_id(id);
+    // MatrixVectorMultiply( A, x, Fluxes ) with the bulk values
+    // (SolveCore.F90:4425, 4433), `A % ndeg` the variable's dofs.
+    let fluxes = crate::loads::product(a, var.dofs, values, &var.values);
     let mut row = vec![0.0; modes.count];
     for (j, &k) in modes.index.iter().enumerate() {
         if k <= 0 {
             continue;
         }
-        let flux: f64 = (a.row_ptr[j]..a.row_ptr[j + 1]).map(|p| values[p] * x[a.col_idx[p] as usize]).sum();
+        let flux = fluxes[j];
         if k != n {
             row[k as usize - 1] -= flux;
         }
