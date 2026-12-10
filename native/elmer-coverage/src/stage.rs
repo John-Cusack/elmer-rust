@@ -310,15 +310,20 @@ pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
             }
             "file" if args.len() == 3 && args[0].eq_ignore_ascii_case("READ") => {
                 let from = args[1].replace("${TEST_SOURCE}", &source.to_string_lossy());
-                // A file only an earlier step makes cannot be read here.
-                match fs::read_to_string(&from) {
-                    Ok(text) => set_var(&mut vars, &args[2], text),
-                    Err(_) => steps.push(Step::Other(format!("file(READ {})", args[1]))),
+                // A file only an earlier step makes cannot be read here; a
+                // `file(WRITE)` that needs its text reports it.
+                vars.retain(|(n, _)| n != &args[2]);
+                if let Ok(text) = fs::read_to_string(&from) {
+                    set_var(&mut vars, &args[2], text);
                 }
             }
             "string" if args.len() >= 5 && args[0].eq_ignore_ascii_case("REPLACE") => {
                 let a: Vec<String> = args[1..].iter().map(|a| expand(a, &vars)).collect();
-                set_var(&mut vars, &args[3], a[3..].concat().replace(&a[0], &a[1]));
+                if args[1..].iter().any(|a| has_unknown(a, &vars)) {
+                    vars.retain(|(n, _)| n != &args[3]);
+                } else {
+                    set_var(&mut vars, &args[3], a[3..].concat().replace(&a[0], &a[1]));
+                }
             }
             "file" if args.len() >= 3 && args[0].eq_ignore_ascii_case("WRITE") => {
                 let text = args[2..].iter().map(|a| expand(a, &vars)).collect::<Vec<_>>().concat();
