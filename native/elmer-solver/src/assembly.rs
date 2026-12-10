@@ -38,8 +38,7 @@ pub fn perm_options(params: &ParamMap) -> PermOptions {
 /// back to `Linear System Scaling` (default true); `Linear System Row
 /// Equilibration` before `Linear System Scaling Method` (default
 /// `diagonal`), as `ScaleLinearSystem` chooses (MatrixScaling.F90). Other
-/// scaling methods, and row equilibration of a complex system (its
-/// pairwise row sums), are refused.
+/// scaling methods are refused.
 pub fn dirichlet_mode(params: &ParamMap) -> Result<DirichletMode, SolverError> {
     let scaled = params
         .logical("linear system dirichlet scaling")
@@ -53,9 +52,10 @@ pub fn dirichlet_mode(params: &ParamMap) -> Result<DirichletMode, SolverError> {
         DirichletScaling::None
     } else if params.logical("linear system row equilibration") == Some(true) {
         if params.logical("linear system complex") == Some(true) {
-            return Err(SolverError::Unsupported("Dirichlet conditions with row equilibration of a complex system".into()));
+            DirichletScaling::RowEquilibrationComplex
+        } else {
+            DirichletScaling::RowEquilibration
         }
-        DirichletScaling::RowEquilibration
     } else {
         match method.as_str() {
             "diagonal" => DirichletScaling::Diagonal,
