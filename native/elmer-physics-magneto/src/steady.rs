@@ -525,11 +525,14 @@ pub fn solve_steady_ext(
         }
     }
 
-    // `CALL DirichletAfromB()` (WhitneyAVSolver.F90:1276): its values go into
-    // the system at once, before ConstrainUnused and the enforcement of the
-    // values above.
+    // `CALL DirichletAfromB()` (WhitneyAVSolver.F90:1276): it reads and sets
+    // the system's rows at once, after DefaultDirichletBCs has enforced the
+    // values above (EnforceDirichletConditions, DefUtils.F90:7137).
+    let mode = elmer_solver::assembly::dirichlet_mode(sp)?;
     let mut flux_edges = None;
     if let Some(loads) = inputs.flux_density {
+        let list: Vec<(u32, f64)> = fixed.iter().enumerate().filter_map(|(r, v)| v.map(|v| (r as u32, v))).collect();
+        elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
         flux_edges = Some(crate::fluxbc::dirichlet_a_from_b(case, &lay, &edge_key, loads, &mut a, &mut rhs)?);
     }
 
@@ -551,14 +554,15 @@ pub fn solve_steady_ext(
         }
     }
 
-    // EnforceDirichletConditions, done at solve time in Elmer.
+    // EnforceDirichletConditions; done above already before DirichletAfromB.
     let list: Vec<(u32, f64)> = fixed
         .iter()
         .enumerate()
         .filter_map(|(r, v)| v.map(|v| (r as u32, v)))
         .collect();
-    let mode = elmer_solver::assembly::dirichlet_mode(sp)?;
-    elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+    if flux_edges.is_none() {
+        elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+    }
 
     let mut x = match (inputs.prev, order) {
         (Some(p), Some(order)) => crate::layout::to_order(p, order),
