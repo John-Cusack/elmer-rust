@@ -378,8 +378,8 @@ fn complex3_at(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, 
 /// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., degree)`
 /// (Integration.F90:3358): on the p-reference elements the 3-point
 /// triangle (6 points of degree 2), the 9-point quadrilateral, the 4-point
-/// tetrahedron (11 points of degree 2) and `GaussPointsWedge2(6, 3)` for
-/// the prism.
+/// tetrahedron (11 points of degree 2), `GaussPointsWedge2(6, 3)` for the
+/// prism and `GaussPointsPBrick(3, 3, 3)` for the brick.
 fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     match code {
@@ -411,6 +411,7 @@ fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, Solver
             Ok(w)
         }
         404 => elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(fatal),
+        808 => crate::calcfields2d::p_brick_27(),
         504 => {
             let np = if degree == 2 { 11 } else { 4 };
             let mut p = elmer_fe::quadrature::gauss_points_tetra(np).map_err(fatal)?;
@@ -603,19 +604,19 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
         // DefinePortParameters / ElectricPortModel: only the `eigenmode`
         // port (Port Type Index 3); the keys EMPortSolver sets are read
-        // by it alone.
+        // by it alone, and `Port Ground` by EMPortSolver_Init0 alone.
         let port_type = bc.string("port type").map(|t| t.trim().to_ascii_lowercase());
         if port_type.as_deref().is_some_and(|t| t != "eigenmode") || (port_type.is_none() && bc.get("port impedance").is_some()) {
             return Err(unsupported(format!("port type '{}'", port_type.as_deref().unwrap_or("rectangular"))));
         }
         for key in bc.0.keys().filter(|k| k.starts_with("port ")) {
-            let known = ["port type", "port index", "port passive", "port beta", "port beta im", "port beta parent"].contains(&key.as_str())
+            let known = ["port type", "port index", "port passive", "port beta", "port beta im", "port beta parent", "port ground"].contains(&key.as_str())
                 || key.strip_prefix("port label ").is_some_and(|n| n.trim().parse::<u32>().is_ok());
             if !known {
                 return Err(unsupported(format!("boundary condition '{key}'")));
             }
         }
-        // The Piola bases: `<var> re|im {e}` is ported on prisms (zero, see
+        // The Piola bases: `<var> re|im {e}` is ported on prisms and bricks (zero, see
         // [`prism_edge_dirichlet`]). `Variable` reads `-nooutput e[...]`
         // once Init0 sets `Variable Output = False`, so this check of the
         // nodal values then finds no key.
@@ -625,16 +626,11 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         let piola = style(sp).0;
         let raw = |v: &str| v.split('[').next().unwrap_or(v).trim().to_ascii_lowercase();
         if let Some(var) = sp.string("variable").map(|v| if piola { raw(v) } else { dirichlet_name(v) }) {
-            let prec = sp.0.keys().any(|k| k.starts_with("linear system preconditioning damp coefficient"))
-                || sp.logical("curl-curl preconditioning") == Some(true);
             for c in ["re", "im"] {
                 let name = format!("{var} {c}");
                 for key in bc.0.keys().filter(|k| k.starts_with(&name)) {
                     if !key.starts_with(&format!("{name} {{e}}")) {
                         return Err(unsupported(format!("Dirichlet conditions on '{key}'")));
-                    }
-                    if !piola && prec {
-                        return Err(unsupported(format!("'{key}' with a preconditioning matrix")));
                     }
                 }
             }
@@ -646,7 +642,8 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
 /// `ElectricPortModel` (VectorHelmholtzUtils.F90:243-438) of an
 /// `eigenmode` port face: `B = i Beta` with the real `Port Beta`, and the
 /// face's edge values of eigenmode `Eigenfunction Index` of the port
-/// solver (`Re_Eigenf`, `Im_Eigenf` beyond the nodal DOFs), `None` with
+/// solver (`Re_Eigenf`, `Im_Eigenf` beyond the nodal DOFs: the edges',
+/// then a quadrilateral's own), `None` with
 /// `Port Passive`.
 struct EigenPort {
     beta: f64,
@@ -694,9 +691,6 @@ fn eigen_port(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId, fnodes: &[u32], sol
         return Ok(None);
     }
     let soln = soln.ok_or_else(|| SolverError::fatal(CALLER, "no eigensolver"))?;
-    if fnodes.len() != 3 {
-        return Err(unsupported("an eigenmode port on quadrilateral faces"));
-    }
     let beta = match bc.get("port beta") {
         None => 0.0,
         Some(Value::Real { data, .. }) if data.len() == 1 => data[0],
@@ -716,11 +710,15 @@ fn eigen_port(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId, fnodes: &[u32], sol
     let mut slots = Vec::new();
     dofs.element_slots(b, &mut slots);
     let n = ctx.mesh.element(b).nodes.len();
-    if slots.len() != n + edges.len() {
-        return Err(unsupported("an eigenmode port whose solver has other than one nodal and one edge DOF"));
+    // A quadrilateral's two own DOFs of the Piola basis follow its edges;
+    // both solvers order them by the face's global node numbers
+    // (SquareFaceDofsOrdering), so they carry over as they are.
+    let own = if fnodes.len() == 4 { 2 } else { 0 };
+    if slots.len() != n + edges.len() + own {
+        return Err(unsupported("an eigenmode port whose solver has other than one nodal DOF and the first-order Piola basis"));
     }
-    let mut eigenf = Vec::with_capacity(3);
-    for &[a, c] in edge_map(3) {
+    let mut eigenf = Vec::with_capacity(edges.len() + own);
+    for &[a, c] in edge_map(fnodes.len() as u16) {
         let mut want = [fnodes[a], fnodes[c]];
         want.sort_unstable();
         let l = edges
@@ -737,11 +735,17 @@ fn eigen_port(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId, fnodes: &[u32], sol
         }
         eigenf.push(ev[s as usize]);
     }
+    for &s in &slots[n + edges.len()..] {
+        if s == NO_DOF {
+            return Err(SolverError::fatal(CALLER, "a port face DOF outside the port solver"));
+        }
+        eigenf.push(ev[s as usize]);
+    }
     let passive = bc.logical("port passive") == Some(true);
     Ok(Some(EigenPort { beta, eigenf: (!passive).then_some(eigenf) }))
 }
 
-/// `DefaultDirichletBCs` of `<var> re|im {e}` on prism faces: the face
+/// `DefaultDirichletBCs` of `<var> re|im {e}` on prism and brick faces: the face
 /// is active (its parent is), so `BCMode = 2` fixes its edges' and its own
 /// DOFs; only zero values, for which `VectorElementEdgeDOFs` and
 /// `SolveLocalFaceDOFs` give zero.
@@ -767,7 +771,7 @@ fn prism_edge_dirichlet(ctx: &SolverCtx<'_>, var: &str, basis: Basis, active: &s
                 return Err(unsupported(format!("'{prefix}' on element type {}", ctx.mesh.element(b).etype.0)));
             }
             let Some((parent, _, slots)) = prism_face(ctx, b, basis)? else {
-                return Err(unsupported(format!("'{prefix}' outside the prisms")));
+                return Err(unsupported(format!("'{prefix}' outside the prisms and bricks")));
             };
             if !active.contains(&parent.0) {
                 return Err(unsupported(format!("'{prefix}' on a face of an inactive element")));
@@ -865,7 +869,9 @@ impl Solver for VectorHelmholtz {
                 3 | 4 => {}
                 c => return Err(unsupported(format!("boundary conditions on elements of family {c}"))),
             }
-            let face = match face_of(ctx, b) {
+            // The Piola brick's faces have DOFs of their own, see prism_face.
+            let edges_only = face_of(ctx, b).filter(|(p, _)| !(o.basis.piola && ctx.mesh.element(*p).etype.0 == 808));
+            let face = match edges_only {
                 Some((parent, fnodes)) => Some((parent, fnodes, None)),
                 None => prism_face(ctx, b, o.basis)?.map(|(p, f, s)| (p, f, Some(s))),
             };
@@ -885,10 +891,10 @@ impl Solver for VectorHelmholtz {
         } else {
             edge_dirichlet(ctx, &sp)?
         };
-        if !fixed.is_empty() && o.prec.is_some() {
-            return Err(unsupported("'{e}' conditions with the preconditioning matrix (DefaultDirichletBCs on A % PrecValues)"));
-        }
         ctx.default_dirichlet_after(&fixed)?;
+        // VectorHelmholtz.F90:526-533: DefaultDirichletBCs once more with
+        // `A % PrecValues` in place of the values.
+        ctx.default_dirichlet_prec()?;
         ctx.set_wave_flux(boundary_wave_flux);
         ctx.default_solve()?;
         Ok(())
@@ -981,15 +987,15 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     Ok((to_real(&stiff, &force, nd), prec))
 }
 
-/// A prism's boundary face: the parent, the face's nodes and its DOF slots.
+/// A prism's or Piola brick's boundary face: the parent, the face's nodes and its DOF slots.
 type PrismFace = (ElemId, Vec<u32>, Vec<u32>);
 
 /// `Find_Face(Mesh, Parent, Element)` of boundary element `b` whose parent
-/// is a prism: the parent, the mesh face's nodes and the face's DOF slots
+/// is a prism or a brick: the parent, the mesh face's nodes and the face's DOF slots
 /// (`GetElementDOFs` of `Mesh % Faces(k)`: each of `Face % EdgeIndexes`'
 /// edge DOFs, then the face's own), read off the parent's slots, which
 /// hold the edges, then the faces, then the bubbles. `None` when `b` lies
-/// on no prism.
+/// on neither.
 fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<PrismFace>, SolverError> {
     let el = ctx.mesh.element(b);
     let nb = ctx.mesh.n_bulk();
@@ -997,7 +1003,7 @@ fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<Pri
     let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else {
         return Ok(None);
     };
-    if ctx.mesh.element(parent).etype.0 != 706 {
+    if !matches!(ctx.mesh.element(parent).etype.0, 706 | 808) {
         return Ok(None);
     }
     let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DOF layout"))?;
@@ -1058,7 +1064,7 @@ fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<Pri
 
 /// `LocalMatrixBC` on the face of boundary element `b` (`fnodes`, in the
 /// face's order) of `parent`: a tetrahedron's triangle glued at the
-/// parent's edge DOFs, or a prism's face at `slots`.
+/// parent's edge DOFs, or a prism's or Piola brick's face at `slots`.
 #[allow(clippy::too_many_arguments)]
 fn local_matrix_bc(
     ctx: &mut SolverCtx<'_>,

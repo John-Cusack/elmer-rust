@@ -2701,6 +2701,39 @@ impl<'a> SolverCtx<'a> {
         Ok(())
     }
 
+    /// `DefaultDirichletBCs` once more with `A % PrecValues` in place of
+    /// `A % Values`, after [`default_dirichlet`](Self::default_dirichlet): the same constrained dofs,
+    /// their rows cleared and the diagonal scaled from the preconditioning
+    /// values (EnforceDirichletConditions, BoundaryConditionUtils.F90:3269).
+    /// It sets the right-hand side again too, with that scale, which a zero
+    /// value does not show. Nothing without a preconditioning matrix.
+    pub fn default_dirichlet_prec(&mut self) -> Result<(), SolverError> {
+        let sim = &mut *self.sim;
+        let slot = &sim.slots[self.slot];
+        if slot.asm.prec.is_none() || slot.asm.constrained.is_empty() {
+            return Ok(());
+        }
+        if !self.dirichlet_values_with_rows()?.1.is_empty() {
+            return Err(SolverError::Unsupported("periodic or other dependent rows with a preconditioning matrix".into()));
+        }
+        let sim = &mut *self.sim;
+        let backend = sim
+            .backends
+            .assembly
+            .as_ref()
+            .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+        let slot = &mut sim.slots[self.slot];
+        let (Some(sys), Some(prec)) = (slot.system.as_mut(), slot.asm.prec.as_mut()) else { return Ok(()) };
+        if prec.len() != sys.matrix.values.len() {
+            return Err(SolverError::fatal("DefaultDirichletBCs", "the preconditioning matrix has another size"));
+        }
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        let done = backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, (None, None), &[], &slot.asm.constrained, &dp);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        done
+    }
+
     /// `DefaultDirichletBCs` with the dof values a solver gathered itself:
     /// applies `fixed` to the system and records them as the constrained
     /// dofs (`A % ConstrainedDOF`), as [`default_dirichlet`](Self::default_dirichlet)
