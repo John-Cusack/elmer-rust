@@ -194,6 +194,9 @@ pub struct SolverSlot {
     /// Precondition Recompute` (IterSolve.F90:1108-1118): the ILU of the
     /// matrix's first iterative solve, for all its later ones.
     pub(crate) kept_ilu: crate::solver::PrecondCache,
+    /// The rows and nonzeros of the collection matrix [`Self::kept_ilu`]
+    /// belongs to, when the solve has linear constraints.
+    pub(crate) kept_ilu_size: Option<(usize, usize)>,
     /// `NonlinearAcceleration`'s SAVEd history ([`crate::anderson`]).
     pub(crate) anderson: Option<crate::anderson::Anderson>,
     /// `Solver % dt`: the step size of the current visit (`Timestep Scale`
@@ -317,6 +320,7 @@ impl SolverSlot {
             times_visited: 0,
             linear_solves: 0,
             kept_ilu: Default::default(),
+            kept_ilu_size: None,
             anderson: None,
             dt: 0.0,
             state: SolverState::default(),
