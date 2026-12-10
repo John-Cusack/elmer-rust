@@ -249,7 +249,6 @@ fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         "steady state constraint modes",
         "consider p fluxes",
         "linear system symmetric",
-        "eigen analysis",
         "solve adjoint equation",
         "apply source control",
         "monolithic slave",
@@ -627,6 +626,13 @@ pub(crate) fn solve_modes(ctx: &mut SolverCtx<'_>, modes: Modes) -> Result<f64, 
     let params = &mut ctx.sim.slots[ctx.slot].params;
     let skip = params.get("skip zero rhs test").cloned();
     params.insert("Skip Zero Rhs Test", Value::Logical(true));
+    // A `No Precondition Recompute` an iterative eigen solve of this visit
+    // left set (EigenSolve.F90:450-457) has the mode solves reuse its
+    // preconditioner. A serial run recomputes it for each mode, as below,
+    // on the same matrix.
+    if ctx.comm.size() == 1 {
+        params.0.remove("no precondition recompute");
+    }
     let fluxes = ctx.params().logical("constraint modes fluxes") == Some(true);
     let linkage = ctx.params().logical("constraint modes linkage") == Some(true);
     if linkage && !fluxes && ctx.mesh.dim() == 3 {
@@ -721,6 +727,10 @@ pub(crate) fn solve_modes(ctx: &mut SolverCtx<'_>, modes: Modes) -> Result<f64, 
         finalize(ctx, lumped);
     }
     let params = &mut ctx.sim.slots[ctx.slot].params;
+    // SolveCore.F90:4277-4282: after the last mode.
+    if r.is_ok() {
+        params.insert("No Precondition Recompute", Value::Logical(false));
+    }
     match skip {
         Some(v) => params.insert("Skip Zero Rhs Test", v),
         None => params.0.remove("skip zero rhs test"),
