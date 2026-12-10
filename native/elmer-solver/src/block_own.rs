@@ -419,9 +419,6 @@ fn split_solve(
         if p.0.keys().any(|k| k.starts_with("schur operator")) {
             return Err(SolverError::Unsupported("Schur Operator with constraints in Linear System Block Mode".into()));
         }
-    } else if matches!(split, Split::Whole) {
-        // NoVar = 1 with BlockDummy: BlockKrylovIter on one block.
-        return Err(SolverError::Unsupported("Linear System Block Mode of one block (Block Nested System without constraints)".into()));
     }
     let novar = match &split {
         Split::Index(_, k) => *k,
@@ -462,9 +459,15 @@ fn split_solve(
             let back = s.perm.clone();
             (s, back)
         }
-        Split::Whole => {
+        Split::Whole => 'whole: {
             log.info(CALLER, "Using the original matrix as the (1,1) block!", 10);
-            let cm = cm.expect("one block refused above");
+            let Some(cm) = cm else {
+                // NoVar = 1 with BlockDummy (BlockSolve.F90:5328): the outer
+                // BlockKrylovIter on the matrix itself.
+                let mut s = elmer_block::BlockSystem::from_blocks(1, vec![Some(a.clone())]).map_err(crate::solver::block_error)?;
+                s.set_ndeg(0, 0, dofs);
+                break 'whole (s, (0..n).collect());
+            };
             let coeff = p.real("block diag coeff").unwrap_or(1.0);
             let (c1, c1t, cprec, perm) = pick_constraint(cm, n, coeff)?;
             let m = c1.nrows;
