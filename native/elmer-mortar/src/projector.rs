@@ -200,28 +200,73 @@ impl ProjectorEnv<'_> {
     }
 }
 
-/// `NodalProjector` without the repeating (rotational/sliding) branch:
-/// interpolate the nodes of `b1` in the elements of `b2` (`MeshProjector`)
-/// and return to parent node numbering.
+/// `Repeating` and `AntiRepeating` of `PeriodicProjector`: the target is
+/// one sector of a structure that repeats along the first interface
+/// coordinate, with alternating sign when `anti`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Repeat {
+    pub on: bool,
+    pub anti: bool,
+}
+
+/// `PreRotationalProjector` (MortarUtils.F90:1069-1123): moves each point
+/// of `points` by whole widths of `b2`'s first coordinate into `b2`'s
+/// range. Returns, for an antiperiodic structure, which points moved by an
+/// odd number of sectors (`MirrorNode`).
+pub(crate) fn pre_rotational_projector(points: &mut [[f64; 3]], b2: &InterfaceMesh, repeat: Repeat) -> Vec<bool> {
+    let mut mirror = vec![false; points.len()];
+    if !repeat.on {
+        return mirror;
+    }
+    let lo = b2.coords.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+    let hi = b2.coords.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+    let width = hi - lo;
+    for (x, m) in points.iter_mut().zip(&mut mirror) {
+        let sector = ((x[0] - lo) / width).floor();
+        x[0] -= sector * width;
+        *m = repeat.anti && (sector as i64).rem_euclid(2) != 0;
+    }
+    mirror
+}
+
+/// `PostRotationalProjector` (MortarUtils.F90:1129-1158): the rows of the
+/// mirror points change sign.
+pub(crate) fn post_rotational_projector(rows: &[usize], values: &mut [f64], mirror: &[bool]) {
+    for (i, _) in mirror.iter().enumerate().filter(|(_, &m)| m) {
+        for v in &mut values[rows[i]..rows[i + 1]] {
+            *v = -*v;
+        }
+    }
+}
+
+/// `NodalProjector` (MortarUtils.F90:3139-3197): interpolate the nodes of
+/// `b1` in the elements of `b2` (`MeshProjector`), as a sector of a
+/// repeating structure when `repeat` says so, and return to parent node
+/// numbering.
 pub fn nodal_projector(
     b2: &InterfaceMesh,
     b1: &InterfaceMesh,
+    repeat: Repeat,
     opts: InterpOptions,
     coord_dim: usize,
     log: &dyn Logger,
 ) -> Result<Projector, MortarError> {
+    let mut b1 = std::borrow::Cow::Borrowed(b1);
+    let mirror = if repeat.on { pre_rotational_projector(&mut b1.to_mut().coords, b2, repeat) } else { Vec::new() };
     let loc = Locator::new(b2, opts)?;
     let p = build_projector(
         &loc,
-        b1,
+        b1.as_ref(),
         &LagrangeBasis::new(coord_dim),
         &Extras::default(),
         log,
     )?;
+    let mut values = p.values;
+    post_rotational_projector(&p.rows, &mut values, &mirror);
     Ok(Projector {
         rows: p.rows,
         cols: p.cols.iter().map(|&c| b2.inv_perm[c as usize]).collect(),
-        values: p.values,
+        values,
         inv_perm: b1.inv_perm.clone(),
         projector_bc: 0,
         galerkin: false,
@@ -236,14 +281,78 @@ pub fn nodal_projector(
     })
 }
 
-/// Projector families of `PeriodicProjector` that are not ported (the
-/// radial, flat, plane and axial ones are, see [`crate::level`], and the
-/// normal one of a 2D mesh, see [`crate::normal`]).
-const REFUSED: [&str; 3] = [
-    "sliding projector",
-    "anti sliding projector",
-    "stride projector",
+
+/// The keywords of a boundary condition (`Projector Max Distance` of the
+/// Simulation and solver sections too) the projector routines read with
+/// `ListGetCReal`, so that they may depend on time: the caller evaluates
+/// them before building a projector; one left unevaluated is refused where
+/// it is used.
+pub const PROJECTOR_CREAL_KEYS: [&str; 18] = [
+    "rotational projector angle offset",
+    "mesh rotate 3",
+    "cylinder center x",
+    "cylinder center y",
+    "cylinder center z",
+    "cylinder normal x",
+    "cylinder normal y",
+    "cylinder normal z",
+    "axial projector center x",
+    "axial projector center y",
+    "axial projector center z",
+    "axial projector normal x",
+    "axial projector normal y",
+    "axial projector normal z",
+    "projector max distance",
+    "max search normal",
+    "nitsche penalty",
+    "nitsche conductivity",
 ];
+
+/// The keywords read with `ListGetConstReal`: a value that depends on
+/// variables is fatal.
+pub const PROJECTOR_CONST_KEYS: [&str; 4] =
+    ["mortar bc scaling", "projector multiplier", "projector edge multiplier", "projector node multiplier"];
+
+/// Refuses a keyword of `bc` that decides the projector but holds a value
+/// [`Params::real`] does not see, which would otherwise be taken as absent.
+fn refuse_unevaluated(env: &ProjectorEnv<'_>, bc: &dyn Params, rotational: bool, axial: bool) -> Result<(), MortarError> {
+    let dependent = |p: &dyn Params, k: &str| matches!(p.get(k), Some(elmer_core::Value::Dependent(_)));
+    let used = |k: &str| {
+        if k.starts_with("cylinder") || k == "mesh rotate 3" || k.starts_with("rotational") {
+            rotational
+        } else if k.starts_with("axial") {
+            axial
+        } else {
+            true
+        }
+    };
+    for k in PROJECTOR_CREAL_KEYS.iter().filter(|k| used(k)) {
+        if dependent(bc, k) || *k == "projector max distance" && dependent(env.simulation, k) {
+            return Err(MortarError::Unsupported(format!("a non-constant {k} of a projector made outside a solver's activation")));
+        }
+    }
+    for k in PROJECTOR_CONST_KEYS {
+        if dependent(bc, k) || k != "mortar bc scaling" && dependent(env.simulation, k) {
+            let args = [bc.get(k), env.simulation.get(k)].into_iter().flatten().any(|v| match v {
+                elmer_core::Value::Dependent(d) => !d.variables.is_empty(),
+                _ => false,
+            });
+            return Err(if args {
+                MortarError::Fatal(format!("ListGetConstReal: Constant cannot depend on variables: {k}"))
+            } else {
+                MortarError::Unsupported(format!("a MATC or procedure {k} of a projector made outside a solver's activation"))
+            });
+        }
+    }
+    for k in ["periodic bc matrix", "periodic bc rotate", "periodic bc scale", "periodic bc translate", "plane projector normal"] {
+        if dependent(bc, k) {
+            return Err(MortarError::Fatal(format!(
+                "ListGetConstRealArray: Value type for property [{k}] not used consistently."
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn flag(p: &dyn Params, k: &str) -> bool {
     p.logical(k).unwrap_or(false)
@@ -339,11 +448,13 @@ pub fn periodic_projector(
     };
     map_interface_coordinate(&mut b1, &mut b2, map.as_deref())?;
 
-    if let Some(k) = REFUSED.iter().find(|k| flag(bc, k)) {
-        return Err(MortarError::Unsupported(format!(
-            "{k} (only the generic, rotational, radial, flat, plane, axial and normal projectors are ported)"
-        )));
+    // An obsolete name for the strong level projector (it sets two other
+    // keywords).
+    if flag(bc, "stride projector") {
+        return Err(MortarError::Unsupported("stride projector (use Level Projector)".into()));
     }
+    let anti_sliding = flag(bc, "anti sliding projector");
+    let sliding = anti_sliding || flag(bc, "sliding projector");
     let anti_rotational = flag(bc, "anti rotational projector");
     let rotational = anti_rotational || flag(bc, "rotational projector");
     let anti_radial = flag(bc, "anti radial projector");
@@ -355,6 +466,7 @@ pub fn periodic_projector(
     let plane = anti_plane || flag(bc, "plane projector");
     let cylindrical = flag(bc, "cylindrical projector");
     let family = rotational || cylindrical || radial || flat || plane || axial;
+    refuse_unevaluated(env, bc, rotational || cylindrical, axial)?;
     let normal = flag(bc, "normal projector");
     // `Mortar BC Scaling`, -1 by default for the anti projectors.
     let node_scale = bc
@@ -407,11 +519,18 @@ pub fn periodic_projector(
         )));
     }
 
-    // Not sliding or normal, so the overlay defaults to on, except for the
-    // mapped families.
-    if bc.logical("mortar bc enforce overlay").unwrap_or(!family && !normal) {
+    // The overlay defaults to on for the generic projector only.
+    if bc.logical("mortar bc enforce overlay").unwrap_or(!family && !normal && !sliding) {
         overlay_interface_meshes(&b1, &mut b2, bc, env.log)?;
     }
+    // Repeating and AntiRepeating (MortarUtils.F90:8484-8491).
+    let repeating = (rotational || sliding || axial) && !full_circle;
+    let anti_repeating = repeating
+        && bc.logical("antisymmetric bc").unwrap_or(anti_rotational || anti_sliding || anti_axial);
+    if full_circle && !level && !normal {
+        return Err(MortarError::Fatal(format!("{CALLER}: Full circle cannot be dealt with the generic projector!")));
+    }
+    let repeat = Repeat { on: repeating, anti: anti_repeating };
 
     let mut p = if level {
         let solver_flag = |k: &str| env.solver.is_some_and(|s| flag(s, k));
@@ -437,10 +556,8 @@ pub fn periodic_projector(
             node_scale,
             // An axial interface never sets `FullCircle` (MortarUtils.F90:
             // 8471-8491): it repeats, by one period when a full circle.
-            repeating: (rotational || axial) && !full_circle,
-            anti_repeating: (rotational || axial)
-                && !full_circle
-                && bc.logical("antisymmetric bc").unwrap_or(anti_rotational || anti_axial),
+            repeating,
+            anti_repeating,
             full_circle,
             radius,
             periods,
@@ -457,12 +574,7 @@ pub fn periodic_projector(
         if env.edges.is_some_and(|e| e.p_elements) {
             return Err(MortarError::Unsupported("the normal projector on p-elements".into()));
         }
-        // AntiRepeating: (Rotational .OR. Axial) .AND. .NOT. FullCircle
-        // with `Antisymmetric BC`, by default the anti projectors.
-        let anti = (rotational || axial)
-            && !full_circle
-            && bc.logical("antisymmetric bc").unwrap_or(anti_rotational || anti_axial);
-        if anti {
+        if anti_repeating {
             return Err(MortarError::Fatal(format!(
                 "{CALLER}: Antiperiodic projector cannot be dealt with the normal projector!"
             )));
@@ -517,6 +629,7 @@ pub fn periodic_projector(
         weighted_projector(
             &b2,
             &b1,
+            repeat,
             env.interp_options(),
             env.coord_dim,
             rel_order,
@@ -524,7 +637,7 @@ pub fn periodic_projector(
             env.log,
         )?
     } else {
-        nodal_projector(&b2, &b1, env.interp_options(), env.coord_dim, env.log)?
+        nodal_projector(&b2, &b1, repeat, env.interp_options(), env.coord_dim, env.log)?
     };
 
     p.projector_bc = this;
@@ -751,6 +864,26 @@ pub fn generate_mortar_projectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A master of one segment `[0, 10]`: points 2, 13, -4 and 25 lie in
+    /// sectors 0, 1, -1 and 2, so they interpolate at 2, 3, 6 and 5 and the
+    /// odd sectors change sign when the structure is antiperiodic.
+    #[test]
+    fn repeating_nodal_projector_folds_the_points_into_the_sector() {
+        let b2 = InterfaceMesh::from_elements(vec![[0.0; 3], [10.0, 0.0, 0.0]], vec![4, 5], &[(202, vec![0, 1])]);
+        let b1 = InterfaceMesh::points([2.0, 13.0, -4.0, 25.0].map(|x| [x, 0.0, 0.0]).to_vec());
+        for (anti, s) in [(false, 1.0), (true, -1.0)] {
+            let repeat = Repeat { on: true, anti };
+            let p = nodal_projector(&b2, &b1, repeat, InterpOptions::default(), 2, &elmer_core::NullLogger).unwrap();
+            let want = [[0.8, 0.2], [0.7 * s, 0.3 * s], [0.4 * s, 0.6 * s], [0.5, 0.5]];
+            for (i, w) in want.iter().enumerate() {
+                for (c, v) in p.row(i) {
+                    assert!((v - w[c as usize - 4]).abs() < 1.0e-14, "row {i}: {v}");
+                }
+                assert_eq!(p.row(i).count(), 2);
+            }
+        }
+    }
 
     #[test]
     fn rowsum_scales_to_unit_abs_sum() {
