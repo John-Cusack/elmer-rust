@@ -3767,7 +3767,7 @@ pub(crate) fn solve_linear(
                 LinearSolverChoice::Direct(d) => d,
                 _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
             };
-            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, direct)?;
+            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, block.ndeg, direct)?;
             let op = crate::matvec::ElmerComplexMatvec(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
         } else {
@@ -3897,7 +3897,7 @@ pub(crate) fn solve_linear(
             }
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
-                    _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),
+                    _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs, block.ndeg),
                     _ if pmg_prec => {
                         // The lowest level's direct solver (`mglowest:`
                         // namespace, the section's direct method).
@@ -3908,7 +3908,7 @@ pub(crate) fn solve_linear(
                             .p_degrees
                             .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
                         match linear.select_for(q, matrix, log)? {
-                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, d),
+                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, block.ndeg, d),
                             _ => Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
                         }
                     }
