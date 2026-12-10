@@ -1642,6 +1642,8 @@ pub fn whitney_init_sections(model: &mut Model) {
     for p in &mut model.solvers {
         elmer_physics_magneto::solver::whitney_init_section(p, &model.body_forces, &model.boundary_conditions, transient);
     }
+    // The Helmholtz projection's solvers.
+    elmer_physics_magneto::helmproj::init_model(model);
 }
 
 /// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`

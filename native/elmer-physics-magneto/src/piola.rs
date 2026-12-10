@@ -260,7 +260,7 @@ fn zero_current_density(bc: &ParamMap) -> bool {
 /// the brick for either degree (the p-reference brick is the standard
 /// one), 11 on the p-reference tetrahedron (first order). Other element
 /// types are refused.
-fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     if degree == 0 {
         // `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the non-Piola basis: the
