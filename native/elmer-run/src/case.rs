@@ -1725,6 +1725,9 @@ pub fn magneto_init_sections(model: &mut Model, dim: usize, log: &dyn Logger) ->
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
         elmer_physics_magneto::mgdyn2d_steady::init_section(p);
     }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d::is_section(p)) {
+        elmer_physics_magneto::mgdyn2d::init_section(p);
+    }
     // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
     circuits_init_sections(model, log)?;
     // DirectionSolver_Init0: the elemental `<var> Direction`.
