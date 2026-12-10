@@ -345,6 +345,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_heat::SST_PROCEDURE) {
             elmer_physics_heat::sst_solver_defaults(params, serendipity, transient);
         }
+        // `AcousticsSolver_init`: the complex system and the variable.
+        if is(params, elmer_physics_flow::acoustics::PROCEDURE) {
+            elmer_physics_flow::acoustics::solver_defaults(params, cdim);
+        }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
         }
