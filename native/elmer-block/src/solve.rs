@@ -160,6 +160,7 @@ const OWN_SPLIT_KEYS: &[&str] = &[
     "block nested system",
     "block split complex",
     "linear system complex",
+    "linear system residual mode",
 ];
 
 fn refuse_unported(p: &ParamMap, slaves: bool, own: bool, complex: bool) -> Result<(), BlockError> {

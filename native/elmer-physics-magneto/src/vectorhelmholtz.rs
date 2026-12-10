@@ -9,7 +9,8 @@
 //! on the first-order Piola-transformed edge basis of tetrahedra
 //! (`Element = "n:0 e:1 ..."` of `_Init0`), on the first- and
 //! second-order (`Quadratic Approximation`) bases of prisms, the latter also
-//! with `Gradient Basis Functions`, or on the lowest-order basis without the
+//! with `Gradient Basis Functions`, on the first-order basis of the second
+//! kind on tetrahedra (`Second Kind Basis`, `"n:0 e:2"`), or on the lowest-order basis without the
 //! Piola transform (`GetEdgeBasis`, `Element = "n:0 e:1"`) of tetrahedra and
 //! bricks, with the Robin, magnetic
 //! boundary load, surface current and absorbing conditions of
@@ -46,7 +47,7 @@
 //! Control` loop: `_Init0` adds their keywords, and [`boundary_wave_flux`]
 //! is `BoundaryWaveFlux` of `LumpingUtils` on this basis. `<var> re {e}` and
 //! `<var> im {e}` are Dirichlet values of the edge DOFs (`DefaultDirichletBCs`,
-//! without the Piola transform).
+//! without the Piola transform, or zeros on the second-kind basis).
 //!
 //! Serial only (a complex system is refused in parallel). Refused: other
 //! element types and bases, the gauge and scalar-potential options,
@@ -58,6 +59,7 @@
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_fe_hp::edge::edge_element_info_nodal_v;
+use elmer_fe_hp::edge_second_linear::{edge_element_info_second_linear, EDGE_DOFS as SECOND_EDGE_DOFS};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, WaveFlux};
 use num_complex::Complex64 as C;
 
@@ -440,8 +442,12 @@ struct Point {
 
 fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3], b: Basis) -> Result<Point, SolverError> {
     let gindex: Vec<i64> = nodes.iter().map(|&k| k as i64 + 1).collect();
-    let (ev, basis, _) =
-        edge_element_info_nodal_v(ElementType(code), xyz, &gindex, uvw, b.degree, b.gradient, 3).map_err(|m| SolverError::fatal(CALLER, m))?;
+    let info = if b.second {
+        edge_element_info_second_linear(ElementType(code), xyz, &gindex, uvw, 3)
+    } else {
+        edge_element_info_nodal_v(ElementType(code), xyz, &gindex, uvw, b.degree, b.gradient, 3)
+    };
+    let (ev, basis, _) = info.map_err(|m| SolverError::fatal(CALLER, m))?;
     Ok(Point { w: ev.edge[..ev.dofs].to_vec(), curl: ev.curl[..ev.dofs].to_vec(), basis, det: ev.det })
 }
 
@@ -532,8 +538,26 @@ fn face_of(ctx: &SolverCtx<'_>, b: ElemId) -> Option<(ElemId, Vec<u32>)> {
 struct Basis {
     /// `PiolaVersion`.
     piola: bool,
+    /// `SecondFamily` (with the Piola transform always).
+    second: bool,
     degree: u8,
     gradient: bool,
+}
+
+impl Basis {
+    fn of(p: &ParamMap) -> Self {
+        let (piola, second, degree) = style(p);
+        Basis { piola, second, degree, gradient: gradient(p) }
+    }
+
+    /// `EDOFs`, the DOFs of one edge.
+    fn edge_dofs(self) -> usize {
+        if self.second {
+            SECOND_EDGE_DOFS
+        } else {
+            self.degree as usize
+        }
+    }
 }
 
 /// The solver's options.
@@ -556,7 +580,6 @@ const REFUSED_SOLVER: &[&str] = &[
     "lorenz condition",
     "apply conservation of charge",
     "eigen analysis",
-    "second kind basis",
     "cubic approximation",
 ];
 
@@ -568,6 +591,9 @@ const REFUSED_BC: &[&str] = &[
 ];
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
+    if Basis::of(sp).second && Basis::of(sp).degree != 1 {
+        return Err(unsupported("'second kind basis' with 'quadratic approximation'"));
+    }
     for k in REFUSED_SOLVER {
         if sp.logical(k) == Some(true) {
             return Err(unsupported(format!("'{k}'")));
@@ -623,7 +649,7 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         // The basis without the Piola transform: DefaultDirichletBCs of the
         // edge DOFs ([`edge_dirichlet`]); a second DefaultDirichletBCs puts
         // them on `A % PrecValues` too.
-        let piola = style(sp).0;
+        let piola = style(sp).0 && !style(sp).1;
         let raw = |v: &str| v.split('[').next().unwrap_or(v).trim().to_ascii_lowercase();
         if let Some(var) = sp.string("variable").map(|v| if piola { raw(v) } else { dirichlet_name(v) }) {
             for c in ["re", "im"] {
@@ -791,13 +817,56 @@ fn dirichlet_name(v: &str) -> String {
 }
 
 /// `DefaultDirichletBCs` of `<var> re {e}` (even rows) and `<var> im {e}`
-/// (odd rows) on the edge DOFs of the lowest-order basis.
+/// (odd rows) on the edge DOFs of the lowest-order basis, or zeros on
+/// both DOFs of each edge of the second-kind basis.
 fn edge_dirichlet(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<Vec<(u32, f64)>, SolverError> {
     let Some(var) = sp.string("variable").map(dirichlet_name) else { return Ok(Vec::new()) };
+    let second = Basis::of(sp).second;
     let mut fixed = Vec::new();
     for (k, c) in [(0u32, "re"), (1, "im")] {
-        let f = crate::piola::edge_dirichlet(ctx, &format!("{var} {c}"), 0, &|_| 0)?;
+        let name = format!("{var} {c}");
+        let f = if second { second_edge_dirichlet(ctx, &name)? } else { crate::piola::edge_dirichlet(ctx, &name, 0, &|_| 0)? };
         fixed.extend(f.into_iter().map(|(s, v)| (2 * s + k, v)));
+    }
+    Ok(fixed)
+}
+
+/// `DefaultDirichletBCs` (DefUtils.F90:6700-6858) of `<name> {e}` on the
+/// second-kind basis: both DOFs of every edge of the boundary face, for a
+/// constant zero, whose `VectorElementEdgeDOFs` are zero. Other values are
+/// refused.
+fn second_edge_dirichlet(ctx: &SolverCtx<'_>, name: &str) -> Result<Vec<(u32, f64)>, SolverError> {
+    let prefix = format!("{name} {{e}}");
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
+    let mut fixed = Vec::new();
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        let mut given = false;
+        for key in bc.0.keys().filter(|k| k.starts_with(&prefix)) {
+            match crate::material::const_real(bc, key) {
+                Ok(Some(v)) if v == 0.0 => given = true,
+                _ => return Err(unsupported(format!("a nonzero '{key}' on the second-kind basis"))),
+            }
+        }
+        if !given {
+            continue;
+        }
+        if bc.0.keys().any(|k| k.ends_with(" condition") && k.strip_suffix(" condition").is_some_and(|v| name.starts_with(&format!("{v} ")))) {
+            return Err(unsupported(format!("'{prefix}' with a condition")));
+        }
+        let fam = ctx.mesh.element(b).etype.0 / 100;
+        if fam != 3 {
+            return Err(unsupported(format!("'{prefix}' of the second-kind basis on elements of family {fam}")));
+        }
+        let Some((parent, fnodes)) = face_of(ctx, b) else {
+            return Err(unsupported(format!("'{prefix}' on boundary element {} outside the tetrahedra", b.0)));
+        };
+        if !active.contains(&parent.0) {
+            return Err(unsupported(format!("'{prefix}' on boundary element {} of an inactive element", b.0)));
+        }
+        let slots = face_slots(ctx, parent, &fnodes, 303, SECOND_EDGE_DOFS)?;
+        fixed.extend(slots.into_iter().filter(|&s| s != NO_DOF).map(|s| (s, 0.0)));
     }
     Ok(fixed)
 }
@@ -833,9 +902,8 @@ impl Solver for VectorHelmholtz {
         let first = active.first().copied().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
         let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Harmonic wave equation requires angular frequency!"))?;
-        let (piola, _, degree) = style(&sp);
         let o = Opts {
-            basis: Basis { piola, degree, gradient: gradient(&sp) },
+            basis: Basis::of(&sp),
             omega,
             mu0inv,
             eps0,
@@ -885,7 +953,7 @@ impl Solver for VectorHelmholtz {
             local_matrix_bc(ctx, &bc, b, parent, &fnodes, slots, port.as_ref(), &o)?;
         }
         ctx.default_finish_boundary_assembly()?;
-        let fixed = if o.basis.piola {
+        let fixed = if o.basis.piola && !o.basis.second {
             let var = ctx.variable_name().unwrap_or("e").to_ascii_lowercase();
             prism_edge_dirichlet(ctx, &var, o.basis, &active_set)?
         } else {
@@ -1003,7 +1071,9 @@ fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<Pri
     let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else {
         return Ok(None);
     };
-    if !matches!(ctx.mesh.element(parent).etype.0, 706 | 808) {
+    // A tetrahedron's faces carry DOFs of their own from degree 2 on.
+    let code = ctx.mesh.element(parent).etype.0;
+    if !(matches!(code, 706 | 808) || code == 504 && basis.degree == 2) {
         return Ok(None);
     }
     let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DOF layout"))?;
@@ -1089,7 +1159,7 @@ fn local_matrix_bc(
     let zero = C::new(0.0, 0.0);
     let nd = match &prism_slots {
         Some(s) => s.len(),
-        None => edge_map(code / 100).len(),
+        None => o.basis.edge_dofs() * edge_map(code / 100).len(),
     };
     let mut stiff = vec![zero; nd * nd];
     let mut force = vec![zero; nd];
@@ -1129,7 +1199,7 @@ fn local_matrix_bc(
     }
     let slots = match prism_slots {
         Some(s) => s,
-        None => face_slots(ctx, parent, fnodes, code)?,
+        None => face_slots(ctx, parent, fnodes, code, o.basis.edge_dofs())?,
     };
     if let Some(damp) = o.prec {
         let p: Vec<C> = if o.mass_proportional || o.curl_curl_prec {
@@ -1169,20 +1239,20 @@ fn parent_material(ctx: &SolverCtx<'_>, parent: ElemId) -> Result<(C, C), Solver
 }
 
 /// The edge DOFs of face `fnodes` (`fcode`): its edges at the parent's
-/// edge DOFs, in the face's edge order.
-fn face_slots(ctx: &SolverCtx<'_>, parent: ElemId, fnodes: &[u32], fcode: u16) -> Result<Vec<u32>, SolverError> {
+/// edge DOFs (`edofs` per edge), in the face's edge order.
+fn face_slots(ctx: &SolverCtx<'_>, parent: ElemId, fnodes: &[u32], fcode: u16, edofs: usize) -> Result<Vec<u32>, SolverError> {
     let pnodes = ctx.mesh.element(parent).nodes.to_vec();
     let mut pslots = Vec::new();
     ctx.element_slots(parent, &mut pslots);
     let emap = edge_map(ctx.mesh.element(parent).etype.0 / 100);
-    let mut slots = Vec::with_capacity(4);
+    let mut slots = Vec::with_capacity(4 * edofs);
     for &[a, c] in edge_map(fcode / 100) {
         let (na, nc) = (fnodes[a], fnodes[c]);
         let l = emap
             .iter()
             .position(|&[i, j]| (pnodes[i] == na && pnodes[j] == nc) || (pnodes[i] == nc && pnodes[j] == na))
             .ok_or_else(|| SolverError::fatal(CALLER, "a face edge outside its parent"))?;
-        slots.push(pslots[l]);
+        slots.extend_from_slice(&pslots[edofs * l..edofs * (l + 1)]);
     }
     Ok(slots)
 }
@@ -1217,9 +1287,8 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         return Err(SolverError::fatal(FLUX, "Invalid number of components for vector potential!"));
     }
     let values = var.values;
-    let (piola, _, degree) = style(sp);
-    let basis = Basis { piola, degree, gradient: gradient(sp) };
-    if degree != 1 {
+    let basis = Basis::of(sp);
+    if basis.degree != 1 {
         return Err(unsupported(format!("{FLUX} of the second-order basis")));
     }
     let (mu0inv, eps0) = vacuum(ctx);
@@ -1244,7 +1313,7 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         let fcode: u16 = if fnodes.len() == 4 { 404 } else { 303 };
         let rule = rule_for(fcode, basis)?;
         let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-        let slots = face_slots(ctx, parent, &fnodes, fcode)?;
+        let slots = face_slots(ctx, parent, &fnodes, fcode, basis.edge_dofs())?;
         let e_local: Vec<C> = slots
             .iter()
             .map(|&s| if s == NO_DOF { zero } else { C::new(values[2 * s as usize], values[2 * s as usize + 1]) })
@@ -1335,12 +1404,11 @@ impl Solver for CalcFields {
                 return Err(SolverError::Unsupported(format!("{CALC_CALLER}: '{k}'")));
             }
         }
-        let (piola, second, degree) = style(&psp);
-        if second || degree > 2 || with_ndofs(&psp) {
-            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first- and second-order bases of the first kind")));
-        }
         // ElementInfo(..., USolver = pSolver): the primary solver's style.
-        let basis = Basis { piola, degree, gradient: gradient(&psp) };
+        let basis = Basis::of(&psp);
+        if basis.second && basis.degree != 1 || with_ndofs(&psp) {
+            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the bases of the first kind and the first-order one of the second")));
+        }
         let pix = ctx
             .sim
             .slots
