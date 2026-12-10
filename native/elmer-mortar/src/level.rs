@@ -14,9 +14,9 @@
 //! `Projector Node Multiplier`, `Projector Max Distance`, `Mortar BC
 //! Scaling` and `Level Projector Eliminate Redundant Nodes`, also on a
 //! rotational interface (repeating, anti-repeating or a full circle), and
-//! the strong (node-to-segment) projector of nodal dofs on a
-//! non-rotational interface (`AddNodalProjectorStrongGeneric`). Refused: the
-//! strong projector of a rotational interface or with edge dofs, the
+//! the strong (node-to-segment) projector of nodal dofs
+//! (`AddNodalProjectorStrongGeneric`). Refused: the strong projector with
+//! edge dofs, the
 //! conforming strong one, p-elements, biorthogonal or dual bases of the weak
 //! projector and Nitsche. The 3D surface integrator
 //! (`AddProjectorWeakGeneric`) is [`crate::generic`]'s.
@@ -780,10 +780,7 @@ pub fn level_projector(
         };
     }
     if strong_nodes {
-        if rotational || cylindrical || o.repeating || o.full_circle {
-            return Err(MortarError::Unsupported("the strong (node-to-segment) level projector of a rotational interface".into()));
-        }
-        let tol = StrongTol { xtol, ytol, arc_coeff };
+        let tol = StrongTol { xtol, ytol, arc_coeff, xrange };
         strong_generic(b1, b2, o, node_coeff, max_distance, &tol, &node_perm, &mut inv_perm, &mut list, log)?;
     } else if mesh_dim == 2 {
         if !o.do_nodes {
@@ -851,21 +848,26 @@ pub fn level_projector(
     })
 }
 
-/// `XTol`, `YTol` and `ArcCoeff` of the level projector.
+/// `XTol`, `YTol`, `ArcCoeff` and `XRange` of the level projector.
 struct StrongTol {
     xtol: f64,
     ytol: f64,
     arc_coeff: f64,
+    xrange: f64,
 }
 
-/// `AddNodalProjectorStrongGeneric` (MortarUtils.F90:3955-4159) of a
-/// non-rotational interface: each slave node's row is the node itself
+/// `AddNodalProjectorStrongGeneric` (MortarUtils.F90:3955-4159): each slave
+/// node's row is the node itself
 /// (`NodeCoeff`, the projector being `P = I - Q`) less the basis of the
 /// master element it lies in at the master nodes (`NodeScale * NodeCoeff`
 /// times them, below 1e-8 dropped). The master element is the first of the
 /// `y` and `x` tolerances whose smallest basis value at the node is at
 /// least -1e-12, else the one with the largest smallest value, if that is
-/// above -1e-6; a node without one has only its own entry.
+/// above -1e-6; a node without one gets an empty row. On a rotational
+/// interface `x` is an angle, times `ArcCoeff`; a full circle maps the left
+/// half (`LeftCircle`) to [0, 360] to take away the jump at 180 degrees, and a
+/// repeating one shifts the master element by whole periods (an anti-repeating
+/// one without a sign change: the Fortran has none here).
 #[allow(clippy::too_many_arguments)]
 fn strong_generic(
     b1: &InterfaceMesh,
@@ -885,6 +887,14 @@ fn strong_generic(
     let mut st = MetricStatus::default();
     let mut be = BasisEval::default();
     let mut n_undefined = 0usize;
+    let arc = tol.arc_coeff;
+    let arc_tol = arc * tol.xtol;
+    let arc_range = arc * tol.xrange;
+    let extent = |nodes: &[[f64; 3]]| {
+        let xmax = nodes.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+        let xmin = nodes.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+        (xmax, xmin)
+    };
     // The projector of style P x + Q x = 0 (`SelfProject`).
     let sgn0 = -1.0f64;
     for ind in 0..b1.coords.len() {
@@ -895,9 +905,14 @@ fn strong_generic(
         }
         node_perm[parent as usize] = 0;
         inv_perm[nrow - 1] = parent;
-        let x1 = tol.arc_coeff * b1.coords[ind][0];
+        let mut x1 = arc * b1.coords[ind][0];
         let y1 = b1.coords[ind][1];
         let z1 = if max_distance.is_some() { b1.coords[ind][2] } else { 0.0 };
+        // x is in [-180,180] and the right part of the circle is [-90,90].
+        let left_circle = o.full_circle && x1.abs() > arc * 90.0;
+        if left_circle && x1 < 0.0 {
+            x1 += arc * 360.0;
+        }
         let mut found = false;
         let mut max_min_basis = -f64::MAX;
         let mut coeff: Vec<f64> = Vec::new();
@@ -916,27 +931,57 @@ fn strong_generic(
                 continue;
             }
             // NodesM: x and y of the master element, z zero.
-            let nodes_m: Vec<[f64; 3]> =
-                elm.nodes.iter().map(|&k| [tol.arc_coeff * b2.coords[k as usize][0], b2.coords[k as usize][1], 0.0]).collect();
-            let xmaxm = nodes_m.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
-            let xminm = nodes_m.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
-            if (x1 - xmaxm).max(xminm - x1) < tol.xtol {
-                let def = element_type(elm.etype.0).map_err(fe)?;
-                let shape = Shape::get(elm.etype.0)
-                    .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0)))?;
-                let uvw = global_to_local(shape, &nodes_m, [x1, y1, z1], o.coord_dim);
-                element_info(def, &nodes_m, uvw, o.coord_dim, &mut st, &mut be).map_err(fe)?;
-                let nm = elm.nodes.len();
-                let min_basis = be.basis[..nm].iter().copied().fold(f64::INFINITY, f64::min);
-                if min_basis > max_min_basis {
-                    max_min_basis = min_basis;
-                    coeff = be.basis[..nm].to_vec();
-                    coeffi = elm.nodes.to_vec();
-                    found = max_min_basis >= -1.0e-12;
+            let mut nodes_m: Vec<[f64; 3]> =
+                elm.nodes.iter().map(|&k| [arc * b2.coords[k as usize][0], b2.coords[k as usize][1], 0.0]).collect();
+            if left_circle {
+                // The master nodes are all on the right.
+                if nodes_m.iter().all(|c| c[0].abs() - arc * 90.0 < arc_tol) {
+                    continue;
                 }
-                if found {
+                for c in nodes_m.iter_mut().filter(|c| c[0] < 0.0) {
+                    c[0] += arc * 360.0;
+                }
+            }
+            let (mut xmaxm, mut xminm) = extent(&nodes_m);
+            // An element over the +180/-180 jump could give a faulty hit.
+            if o.full_circle && !left_circle && xmaxm - xminm > arc * 180.0 {
+                continue;
+            }
+            let mut second_range = false;
+            if o.repeating {
+                let nrange = ((xmaxm - x1) / arc_range).floor();
+                if nrange != 0.0 {
+                    nodes_m.iter_mut().for_each(|c| c[0] -= nrange * arc_range);
+                    (xmaxm, xminm) = extent(&nodes_m);
+                }
+                // There may be a hit in the next period as well.
+                second_range = xminm + arc_range < x1 + arc_tol;
+            }
+            loop {
+                if (x1 - xmaxm).max(xminm - x1) < tol.xtol {
+                    let def = element_type(elm.etype.0).map_err(fe)?;
+                    let shape = Shape::get(elm.etype.0)
+                        .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0)))?;
+                    let uvw = global_to_local(shape, &nodes_m, [x1, y1, z1], o.coord_dim);
+                    element_info(def, &nodes_m, uvw, o.coord_dim, &mut st, &mut be).map_err(fe)?;
+                    let nm = elm.nodes.len();
+                    let min_basis = be.basis[..nm].iter().copied().fold(f64::INFINITY, f64::min);
+                    if min_basis > max_min_basis {
+                        max_min_basis = min_basis;
+                        coeff = be.basis[..nm].to_vec();
+                        coeffi = elm.nodes.to_vec();
+                        found = max_min_basis >= -1.0e-12;
+                    }
+                }
+                if found || !second_range {
                     break;
                 }
+                second_range = false;
+                nodes_m.iter_mut().for_each(|c| c[0] += arc_range);
+                (xmaxm, xminm) = extent(&nodes_m);
+            }
+            if found {
+                break;
             }
         }
         if !found {

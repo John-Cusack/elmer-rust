@@ -638,6 +638,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     } else {
         agree(&*ex, load_mesh(&loaded.mesh_dir, rank, np, scale))?
     };
+    elmer_run::case::target_names(&mut model, &loaded.mesh_dir)?;
     // CreateExtrudedMesh (ElmerSolver.F90:897): MeshExtrude of this rank's
     // piece. A first pass on a copy of the model finds the rank's maxima,
     // which the second takes reduced over the ranks.

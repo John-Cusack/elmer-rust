@@ -1543,6 +1543,14 @@ pub fn run_case_with_control(
     run_case_meshes(case, solver_meshes, control, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
+/// `ReadTargetNames( Model, MeshNamePar//'/mesh.names' )` of LoadMesh
+/// (MeshLoad.F90:148-151): `Use Mesh Names`. The file is the mesh
+/// directory's own in a partitioned run too.
+pub fn target_names(model: &mut Model, mesh_dir: &Path) -> Result<(), SolverError> {
+    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
+        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))
+}
+
 /// Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact)
 /// when a solver asks for it; a partitioned run installs it too.
 pub fn install_contact(sim: &mut Simulation, case_dir: &Path, dim: usize) {
@@ -1565,8 +1573,7 @@ fn run_case_meshes(
     let globals = job_globals(&mut model.simulation, rank, size)?;
     let fixture_case = fixture_case(&case_dir);
     let registry = solver_registry_for(&fixture_case);
-    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
-        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))?;
+    target_names(&mut model, &mesh_dir)?;
     // MeshExtrudeSlices gives each rank its own share of the layers.
     if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
