@@ -905,6 +905,45 @@ mod tests {
         }
     }
 
+    /// `u3 - u2 = 0` couples two slave dofs, the other being that of
+    /// `u2 - u0 = 0`: the recursive elimination sends row 3 to the master
+    /// 0, so the solution is the saddle-point system's, and a multiplier
+    /// is its eliminated row's residual over the slave entry.
+    #[test]
+    fn chained_slave_dofs_are_eliminated_recursively() {
+        let a = csr(
+            &[
+                &[(0, 2.0), (1, -1.0)],
+                &[(0, -1.0), (1, 2.0), (2, -1.0)],
+                &[(1, -1.0), (2, 2.0), (3, -1.0)],
+                &[(2, -1.0), (3, 2.0)],
+            ],
+            4,
+        );
+        let b = [1.0, 0.5, 0.0, 2.0];
+        let c = ConstraintMatrix {
+            matrix: csr(&[&[(3, 2.0), (2, -2.0)], &[(2, 1.0), (0, -1.0)]], 4),
+            rhs: vec![0.0, 0.0],
+            inv_perm: vec![3, 2],
+            tvalues: None,
+        };
+        // u0 = u2 = u3 = s: 4 s - 2 u1 = 3, -2 s + 2 u1 = 0.5.
+        let want = [1.75, 2.0, 1.75, 1.75];
+        let log = elmer_core::NullLogger;
+        for slave in [false, true] {
+            let mut p = ParamMap::new();
+            p.insert("eliminate slave", elmer_core::Value::Logical(slave));
+            let (m, r, e) = eliminate(&a, &b, &c, &p, &log).unwrap();
+            let x = dense_solve(&m, &r);
+            for (v, w) in x.iter().zip(want) {
+                assert!((v - w).abs() < 1e-13, "{slave}: {x:?}");
+            }
+            // ((f - A u)(3) / 2, (f - A u)(2) / 1)
+            let l = e.multipliers(&a, &b, &x);
+            assert!((l[0] - 0.125).abs() < 1e-13 && (l[1] - 0.25).abs() < 1e-13, "{l:?}");
+        }
+    }
+
     /// The dual (`TValues`) of `u2 - u0 = 0`, here twice the row: the slave
     /// row is copied from it by default (`Use Transpose Values`), from the
     /// row itself when that is false, and either way the solution keeps
