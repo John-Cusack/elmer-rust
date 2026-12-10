@@ -237,6 +237,9 @@ pub struct SolverSlot {
     /// `A % FCT_D`, `A % BulkValues` and `A % MassValuesLumped` of the last
     /// `CRS_FCTLowOrder` (`Linear System FCT`), for `FCT_Correction`.
     pub(crate) fct: Option<crate::fct::FctData>,
+    /// `A % BulkMassValues`: the mass matrix of the same snapshot
+    /// (`CopyBulkMatrix( A, BulkMass = ... )`, MatrixAssembly.F90:645-660).
+    pub(crate) saved_bulk_mass: Option<Vec<f64>>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -323,6 +326,7 @@ impl SolverSlot {
             nlts_bulk: None,
             bulk_residual: None,
             fct: None,
+            saved_bulk_mass: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,

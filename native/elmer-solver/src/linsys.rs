@@ -364,6 +364,12 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
         return Err(SolverError::Unsupported("Linear System ILU Factor".into()));
     }
     let name = normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
+    if p.logical(UNFACTORED_LU_KEY) == Some(true) {
+        if name == "ilut" || name.starts_with("ilu") {
+            return Ok(Box::new(UnfactoredLu::new(a)));
+        }
+        return Err(SolverError::Unsupported(format!("preconditioner {name} without its factorization")));
+    }
     if name == "circuit" {
         let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
         let cdofs = p.integer(CIRCUIT_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
@@ -409,9 +415,46 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
     Ok(Box::new(Ilu::ilu_n(a, level as usize)?))
 }
 
+/// Set on a section whose ILU preconditioner (`ilu[n]`, `ilut`) is never
+/// factored: IterSolve.F90:1108 skips the factorization under `No
+/// Precondition Recompute`, so `A % ILUValues` stays unassociated, and
+/// `CRS_LUPrecondition` (IterSolve.F90:1373-1378) then runs the fallback
+/// of `CRS_LUSolve` ([`UnfactoredLu`]).
+pub const UNFACTORED_LU_KEY: &str = "__linear system ilu values unassociated";
+
+/// `CRS_LUSolve` (CRSMatrix.F90:5377-5383) without `A % ILUValues`: each
+/// entry divided by the matrix diagonal, a zero diagonal leaving it as it
+/// is. The diagonal is that of the (scaled) matrix being solved.
+pub struct UnfactoredLu {
+    diag: Vec<f64>,
+}
+
+impl UnfactoredLu {
+    pub fn new(a: &CsrMatrix<f64>) -> Self {
+        let diag = (0..a.nrows)
+            .map(|i| (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&j| a.col_idx[j] as usize == i).map_or(0.0, |j| a.values[j]))
+            .collect();
+        Self { diag }
+    }
+}
+
+impl Preconditioner<f64> for UnfactoredLu {
+    fn apply(&self, r: &[f64], z: &mut [f64]) {
+        for ((z, &r), &d) in z.iter_mut().zip(r).zip(&self.diag) {
+            *z = if d != 0.0 { r / d } else { r };
+        }
+    }
+}
+
 /// The number of extra dofs (`A % ExtraDOFs`, the constraint rows of a
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
 pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
+
+/// Set for the solve of a collection matrix in a partitioned run: its
+/// `A % ndeg` is AllocateMatrix's -1 (CRSMatrix.F90:3186), whatever the base
+/// matrix's is. A rank without constraint rows has the base matrix's own
+/// pattern, so the parallel solve cannot tell the two apart by itself.
+pub const COLLECTION_KEY: &str = "__linear system collection";
 
 /// `A % ParallelDOFs` of a collection matrix with an `AddMatrix`: the rows
 /// the circuit block of the Circuit preconditioner spans.
@@ -1083,6 +1126,29 @@ pub(crate) fn serial_direct_default(p: &ParamMap, comm: &dyn Communicator) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ILU fallback of CRS_LUSolve: a division by the diagonal, a zero
+    /// one leaving the entry; other preconditioners are refused with it.
+    #[test]
+    fn unfactored_ilu_divides_by_the_diagonal() {
+        let a = CsrMatrix {
+            nrows: 3,
+            ncols: 3,
+            row_ptr: vec![0, 2, 3, 4],
+            col_idx: vec![0, 1, 1, 2],
+            values: vec![4.0, 1.0, 3.0, 0.0],
+            diag: None,
+        };
+        let mut p = ParamMap::default();
+        p.insert(UNFACTORED_LU_KEY, elmer_core::Value::Logical(true));
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("ILU1".into()));
+        let m = precond(&p, &a).expect("the fallback");
+        let mut z = [0.0; 3];
+        m.apply(&[2.0, 6.0, 5.0], &mut z);
+        assert_eq!(z, [0.5, 2.0, 5.0]);
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("vanka".into()));
+        assert!(precond(&p, &a).is_err());
+    }
 
     /// CircuitPrecCreate's block: only the circuit rows' entries in the
     /// circuit columns, each complex `c` as `[re, im; -im, re]`.

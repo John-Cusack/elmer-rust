@@ -24,7 +24,7 @@
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, QuadPoint};
 use elmer_fe::{CoordinateKind, CoordinateSystem};
 
-use crate::bulk::StabParams;
+use crate::bulk::{StabParams, PseudoCompressible};
 use crate::error::FlowError;
 use crate::lorentz::{lorentz_force, LorentzNodal};
 
@@ -61,16 +61,6 @@ pub struct CylindricBulkInput<'a> {
     pub want_mass: bool,
     /// `PseudoCompressible`: the nodal pressure and compressibility.
     pub pseudo: Option<PseudoCompressible<'a>>,
-}
-
-/// Artificial compressibility (`Compressibility Model = Artificial
-/// Compressible`): the continuity equation gets `Compress (p - P)` with
-/// `Compress = Density * NodalCompressibility` at the point and `P` the
-/// `NodalPressure` FlowSolve passes (its PseudoPressure, or the material's
-/// `Artificial Pressure`).
-pub struct PseudoCompressible<'a> {
-    pub pressure: &'a [f64],
-    pub compressibility: &'a [f64],
 }
 
 /// The local stiffness matrix and force vector of one bulk element,

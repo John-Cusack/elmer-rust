@@ -33,6 +33,7 @@
 
 pub mod boundary;
 pub mod bulk;
+pub mod compressible_ns;
 pub mod cylindric;
 pub mod error;
 pub mod fix_tangent;
@@ -54,11 +55,12 @@ pub mod walls;
 pub use boundary::{flow_boundary_local, outward_normal, FlowBoundaryInput};
 pub use bulk::{
     flow_bulk_local, spalart_allmaras_viscosity, sst_viscosity, Discretization, FlowBulkInput, KeViscosity, PressureDependent,
+    PseudoCompressible,
     SstViscosity, StabParams,
 };
 pub use cylindric::{
     cylindric_boundary_local, cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBoundaryInput,
-    CylindricBulkInput, PseudoCompressible,
+    CylindricBulkInput,
 };
 pub use error::FlowError;
 pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, FlowSolver};

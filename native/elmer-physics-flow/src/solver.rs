@@ -12,12 +12,12 @@ use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
 use crate::walls::{navier_stokes_wall_law, WallLawInput};
-use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, PressureDependent, SstViscosity};
+use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, PressureDependent, PseudoCompressible, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
 use crate::cylindric::{
     cylindric_boundary_local, cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBoundaryInput,
-    CylindricBulkInput, PseudoCompressible,
+    CylindricBulkInput,
 };
 
 const CALLER: &str = "FlowSolver";
@@ -40,6 +40,7 @@ pub fn register(registry: &mut SolverRegistry) {
     let (lib, entry) = crate::REGISTRY_ENTRY;
     registry.register(lib, entry, factory);
     registry.register("Stokes", "StokesSolver", crate::stokes::factory);
+    registry.register("CompressibleNS", "CompressibleNS", crate::compressible_ns::factory);
     registry.register("StreamSolver", "StreamSolver", crate::stream::factory);
     registry.register("FixTangentVelo", "FixTangentVelo", crate::fix_tangent::factory);
     registry.register("AdvectionReaction", "AdvectionReactionSolver", crate::adv_react::factory);
@@ -682,11 +683,6 @@ impl Solver for FlowSolver {
                     return Err(SolverError::fatal(CALLER, format!("body {} has no material", b.body_id)));
                 }
                 check_body(b.equation, b.material, b.body_force)?;
-                if pseudo_compressible(b.material) && cylindric(ctx)?.is_none() {
-                    return Err(unsupported(
-                        "Compressibility Model = artificial compressible outside Cylindric Symmetric and Axi Symmetric coordinates",
-                    ));
-                }
             }
         }
         let var_name = ctx.variable_name().unwrap_or_default().to_string();
@@ -1188,6 +1184,19 @@ impl Solver for FlowSolver {
                 // (NavierStokes.F90:323-324).
                 let (hk, mk) = element_stab(ctx, e)?;
                 let stab = StabParams { hk: hk * h_scale, mk };
+                // FlowSolve.F90:831-841: `Artificial Pressure` of the
+                // material or PseudoPressure, and the scaled compressibility.
+                let pseudo_nodal = if pseudo_compressible(mat) {
+                    let pressure = match ctx.real_at_nodes(mat.expect("has a model"), "artificial pressure", e)? {
+                        Some(pr) => pr,
+                        None => (0..n).map(|k| pseudo_pressure[dofs[k * nsdofs + vdim] as usize]).collect(),
+                    };
+                    let comp: Vec<f64> =
+                        nodal(ctx, mat, "artificial compressibility", e, n)?.iter().map(|c| pseudo_scale * c).collect();
+                    Some((pressure, comp))
+                } else {
+                    None
+                };
                 let inp = FlowBulkInput {
                     etype: el.etype,
                     xyz: &xyz,
@@ -1230,6 +1239,9 @@ impl Solver for FlowSolver {
                     }),
                     spalart_allmaras: sa_tv.as_deref(),
                     sst: sst_fields.as_ref().map(|[k, w, d]| SstViscosity { kinetic_energy: k, dissipation: w, wall_distance: d }),
+                    pseudo: pseudo_nodal
+                        .as_ref()
+                        .map(|(pr, c)| PseudoCompressible { pressure: pr, compressibility: c }),
                 };
                 match &pe {
                     None if bubbles && transient => {
