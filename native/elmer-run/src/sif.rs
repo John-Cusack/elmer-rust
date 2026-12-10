@@ -167,6 +167,12 @@ fn run_control(path: &str) -> Result<Option<crate::run_control::RunControl>, Str
     Ok(Some(rc))
 }
 
+/// [`run_control`]'s parameters set in MATC for a caller that reads the
+/// model of `path` without running it.
+pub fn set_control_parameters(path: &str) -> Result<(), String> {
+    run_control(path).map(|_| ())
+}
+
 /// The directory a case runs in. ElmerSolver reads its `Mesh DB`, includes
 /// and outputs from its working directory wherever the `.sif` is
 /// (`ElmerSolver sif/case.sif` in the circuits and wire tests), so a

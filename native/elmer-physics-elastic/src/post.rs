@@ -722,6 +722,18 @@ pub enum Projector {
     },
 }
 
+/// `ListSetNameSpace('stress:')` (NodalProjectorSetup, Stress.F90:2413) over
+/// the solver section: a `stress: <key>` entry stands for `<key>`.
+fn stress_namespace(section: &elmer_core::ParamMap) -> elmer_core::ParamMap {
+    let mut out = section.clone();
+    for (k, v) in &section.0 {
+        if let Some(key) = k.strip_prefix("stress:") {
+            out.insert(key.trim(), v.clone());
+        }
+    }
+    out
+}
+
 impl Projector {
     /// The projector of `mass` for the running solver.
     pub fn new(ctx: &elmer_solver::SolverCtx<'_>, mass: &MassSystem) -> Result<Self, elmer_solver::SolverError> {
@@ -735,10 +747,11 @@ impl Projector {
         // first visit's; here a later visit computes its own at its first
         // component, and one whose section asks for reuse is refused.
         // Known divergence: a stress-only gap after a transient's first step starts here.
+        let section = stress_namespace(ctx.params());
         let params = if ctx.times_visited() <= 1 {
-            elmer_solver::linsys::without_precond_reuse(ctx.params())
+            elmer_solver::linsys::without_precond_reuse(&section)
         } else {
-            ctx.params().clone()
+            section
         };
         Ok(match ctx.sim.backends.linear.select_for(&params, &a, ctx.log)? {
             elmer_solver::backend::LinearSolverChoice::Direct(mut d) => {
@@ -775,5 +788,23 @@ impl Projector {
                     .map(|_| ())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{ParamMap, Params, Value};
+
+    #[test]
+    fn stress_keywords_stand_for_the_plain_ones_in_the_projection() {
+        let mut p = ParamMap::new();
+        p.insert("Linear System Preconditioning", Value::Str("multigrid".into()));
+        p.insert("Linear System Iterative Method", Value::Str("gcr".into()));
+        p.insert("stress: Linear System Preconditioning", Value::Str("ilu1".into()));
+        let q = stress_namespace(&p);
+        assert_eq!(q.string("linear system preconditioning"), Some("ilu1"));
+        assert_eq!(q.string("linear system iterative method"), Some("gcr"));
+        assert_eq!(p.string("linear system preconditioning"), Some("multigrid"));
     }
 }
