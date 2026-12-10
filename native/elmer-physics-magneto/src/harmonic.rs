@@ -42,7 +42,7 @@ pub struct HarmonicSolution {
 }
 
 /// `Variable = P[P re:1 P im:1]`: the two component names.
-fn components(sp: &ParamMap) -> Result<(String, String), MagnetoError> {
+pub(crate) fn components(sp: &ParamMap) -> Result<(String, String), MagnetoError> {
     let spec = sp.string("variable").unwrap_or("AV[AV re:1 AV im:1]");
     let (_, inner) = spec
         .split_once('[')
@@ -83,8 +83,24 @@ fn angular_frequency(case: &Case, sp: &ParamMap, body: i32) -> Result<Option<f64
     Ok(None)
 }
 
+/// `GetPermittivity` (MagnetoDynamicsUtils.F90:530-570) of a material, a
+/// constant: `Relative Permittivity` times `Permittivity of Vacuum`
+/// (default 8.854187817e-12), else `Permittivity`, else the vacuum's (the
+/// imaginary parts are refused in `check`).
+fn permittivity(material: &ParamMap, constants: &ParamMap) -> Result<f64, MagnetoError> {
+    let pvac = const_real(constants, "permittivity of vacuum")?.unwrap_or(8.854187817e-12);
+    if let Some(r) = const_real(material, "relative permittivity")? {
+        return Ok(pvac * r);
+    }
+    Ok(const_real(material, "permittivity")?.unwrap_or(pvac))
+}
+
 fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable", "use lagrange gauge"]) {
+        // `Electrodynamics Model`: the permittivity terms of `LocalMatrix`.
+        if *k == "electrodynamics model" {
+            continue;
+        }
         match sp.get(k) {
             None | Some(Value::Logical(false)) => {}
             Some(v) if crate::steady::inert(k, v) => {}
@@ -167,6 +183,22 @@ pub struct HarmonicInputs<'a> {
     /// The fixing potential solved at the first iteration (`JFixSolve =
     /// .FALSE.` after it): `Perm`, `Jfix` and `Jfix Im`.
     pub jfix_pot: Option<(&'a [u32], &'a [f64], &'a [f64])>,
+    /// `VectorElementEdgeDOFs` of the `<re> {e}` and `<im> {e}` values that
+    /// are not a constant zero, by the edge's sorted node pair (as
+    /// [`crate::steady::SteadyInputs::edge_values`]).
+    pub edge_values: [Option<&'a std::collections::HashMap<(u32, u32), f64>>; 2],
+    /// `Solver % Matrix % COMPLEX` when `DefaultDirichletBCs` runs: `.FALSE.`
+    /// (the `Matrix_t` default) until the first `SolveLinearSystem` sets it
+    /// from `Linear System Complex` (SolveCore.F90:1258-1260). It picks the
+    /// diagonal `EnforceDirichletConditions` scales the Dirichlet rows by.
+    pub complex_matrix: bool,
+}
+
+/// The variable's own name (`Variable = "a[a re:1 a im:1]"` gives `a`),
+/// the name of DefaultDirichletBCs' whole-variable call.
+pub(crate) fn base_name(sp: &ParamMap) -> String {
+    let spec = sp.string("variable").unwrap_or("AV[AV re:1 AV im:1]");
+    elmer_core::normalize_key(spec.split('[').next().unwrap_or(spec))
 }
 
 /// `Laminate Stack Model` of a material (WhitneyAVHarmonicSolver.F90:525-551):
@@ -234,7 +266,9 @@ pub fn solve_harmonic_ext(
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
     }
+    let electro = sp.logical("electrodynamics model") == Some(true);
     let (name_re, name_im) = components(sp)?;
+    let whole = base_name(sp);
 
     let lay = AvLayout::build(case, solver_id, true)?;
     let (n, n_nodal) = (lay.n(), lay.n_nodal);
@@ -243,7 +277,7 @@ pub fn solve_harmonic_ext(
     let mut omega_used = None;
     // `JfixPotentialSolver` phase 1 (WhitneyAVHarmonicSolver.F90:341-343).
     let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() {
-        Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?.complex())
+        Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n, None)?.complex())
     } else {
         None
     };
@@ -288,6 +322,7 @@ pub fn solve_harmonic_ext(
             load: loads,
         };
         let lam = laminate(material, nn, omega)?;
+        let eps = if electro { Some(vec![permittivity(material, &case.constants)?; nn]) } else { None };
         let (xyz, gindex) = geometry(case, &el.nodes);
         // `JfixPot(1:n)` (WhitneyAVHarmonicSolver.F90:1293).
         let gather = |perm: &[u32], v: &[f64]| -> Vec<f64> {
@@ -304,20 +339,30 @@ pub fn solve_harmonic_ext(
             current_im: inputs.current_im.get(e).and_then(|c| c.as_deref()),
             jfix_collect: fix.is_some(),
             jfix_pot: pot.as_ref().map(|(re, im)| (&re[..], &im[..])),
+            coil: None,
+            permittivity: eps.as_deref(),
         };
         let h = local::harmonic_bulk_matrix(el.code, &xyz, &gindex, nn, &co, lam.as_ref(), &src)?;
-        let (loc, damp, stiff_im) = (h.loc, h.damp, h.stiff_im);
+        let (loc, damp, mass, stiff_im) = (h.loc, h.damp, h.mass, h.stiff_im);
         if let Some(f) = fix.as_mut() {
             f.add_local(&el.nodes, &h.jfix_force[0], &h.jfix_vec[0]);
             f.add_local_im(&el.nodes, &h.jfix_force[1], &h.jfix_vec[1]);
         }
-        // STIFF = -omega^2 MASS + i omega DAMP + STIFF with MASS = 0.
+        // STIFF = -omega^2 MASS + i omega DAMP + STIFF, MASS = 0 but with
+        // the Electrodynamics Model.
         let stiff: Vec<Complex64> = loc
             .stiff
             .iter()
             .zip(&damp)
             .zip(&stiff_im)
-            .map(|((&k, &d), &ki)| Complex64::new(k, omega * d + ki))
+            .zip(&mass)
+            .map(|(((&k, &d), &ki), &m)| {
+                if electro {
+                    Complex64::new(-(omega * omega * m) + k, omega * d + ki)
+                } else {
+                    Complex64::new(k, omega * d + ki)
+                }
+            })
             .collect();
         let force: Vec<Complex64> = loc.force.iter().zip(&h.force_im).map(|(&f, &fi)| Complex64::new(f, fi)).collect();
         glue(&mut a, &mut rhs, &lay.elem_dofs[k], &stiff, &force);
@@ -325,7 +370,7 @@ pub fn solve_harmonic_ext(
 
     // Phase 2 and `LocalFixMatrixC` (WhitneyAVHarmonicSolver.F90:581-596).
     if let Some(f) = fix.as_mut() {
-        f.solve(case)?;
+        f.solve(case, None)?;
         for (k, &e) in lay.active.iter().enumerate() {
             let el = &case.mesh.bulk[e];
             let np = el.nodes.len();
@@ -400,12 +445,12 @@ pub fn solve_harmonic_ext(
         glue(&mut a, &mut rhs, &lay.dofs_of(&fnodes, &eids), &stiff, &force);
     }
 
-    // DefaultDirichletBCs, per component: nodal values and zero edge values.
+    // DefaultDirichletBCs, per component: nodal values and edge values.
     let mut fixed_re: Vec<Option<f64>> = vec![None; n];
     let mut fixed_im: Vec<Option<f64>> = vec![None; n];
     for b in &case.mesh.boundary {
         let Some(bc) = case.bc(b.constraint) else { continue };
-        for (name, fixed) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)] {
+        for ((name, fixed), ev) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)].into_iter().zip(inputs.edge_values) {
             if bc.get(&format!("{name} condition")).is_some() {
                 return Err(MagnetoError::unsupported(format!("'{name} Condition'")));
             }
@@ -419,39 +464,89 @@ pub fn solve_harmonic_ext(
             }
             let edge_key = format!("{name} {{e}}");
             if has_prefix(bc, &edge_key) {
+                let mut zero = true;
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&edge_key)) {
                     if const_real(bc, k)? != Some(0.0) {
-                        return Err(MagnetoError::unsupported(format!("a nonzero edge Dirichlet value '{k}'")));
+                        zero = false;
+                        if ev.is_none() {
+                            return Err(MagnetoError::unsupported(format!("a nonzero edge Dirichlet value '{k}'")));
+                        }
                     }
                 }
                 if !is_active(b.parents[0]) && !is_active(b.parents[1]) {
                     continue;
                 }
+                // The lowest-order basis: edge DOFs only, no face DOFs to
+                // SolveLocalFaceDOFs for.
+                if !zero && !matches!(b.code / 100, 3 | 4) {
+                    return Err(MagnetoError::unsupported(format!("a nonzero '{edge_key}' on element type {}", b.code)));
+                }
                 if let Some(eids) = lay.edges.of_element(b.code, &b.nodes) {
-                    for e in eids {
-                        fixed[n_nodal + e as usize] = Some(0.0);
+                    let pairs = crate::topology::edge_map(b.code / 100);
+                    for (e, &[i, j]) in eids.into_iter().zip(pairs) {
+                        let v = if zero {
+                            0.0
+                        } else {
+                            let key = (b.nodes[i].min(b.nodes[j]), b.nodes[i].max(b.nodes[j]));
+                            *ev.and_then(|m| m.get(&key))
+                                .ok_or_else(|| MagnetoError::Input(format!("no '{edge_key}' value of an edge")))?
+                        };
+                        fixed[n_nodal + e as usize] = Some(v);
                     }
+                }
+            }
+        }
+        // The whole-variable call (`SetDirichletBoundaries(..., GetVarName(x),
+        // -1, x % DOFs, ...)`, DefUtils.F90:6349): `ListGetRealArray` of the
+        // variable's own name sets the first `MIN(DOFs, SIZE(WorkA,1))`
+        // components at the nodes (BoundaryConditionUtils.F90,
+        // SetElementValues).
+        if let Some(v) = bc.get(&whole) {
+            let vals = match v {
+                Value::Real { rows, cols: 1, data } if *rows <= 2 && data.len() == *rows => data.clone(),
+                _ => return Err(MagnetoError::unsupported(format!("a non-constant whole-variable Dirichlet value '{whole}'"))),
+            };
+            for &i in &b.nodes {
+                let s = lay.node_slot[i as usize];
+                if s == u32::MAX {
+                    continue;
+                }
+                fixed_re[s as usize] = Some(vals[0]);
+                if let Some(&im) = vals.get(1) {
+                    fixed_im[s as usize] = Some(im);
                 }
             }
         }
     }
     let mut fixed: Vec<Option<Complex64>> = Vec::with_capacity(n);
+    // Rows with only the real part constrained (see [`enforce_dirichlet`]).
+    let mut fixed_re_only: Vec<Option<f64>> = vec![None; n];
     for r in 0..n {
         fixed.push(match (fixed_re[r], fixed_im[r]) {
             (None, None) => None,
             (Some(re), Some(im)) => Some(Complex64::new(re, im)),
-            _ => {
+            (Some(re), None) => {
+                fixed_re_only[r] = Some(re);
+                None
+            }
+            (None, Some(_)) => {
                 return Err(MagnetoError::unsupported(
-                    "a Dirichlet condition on only one of the real and imaginary parts",
+                    "a Dirichlet condition on only the imaginary part",
                 ))
             }
         });
+    }
+    if fixed_re_only.iter().any(Option::is_some) && sp.logical("linear system symmetric") == Some(true) {
+        return Err(MagnetoError::unsupported(
+            "a Dirichlet condition on only the real part with Linear System Symmetric",
+        ));
     }
 
     if let Some(order) = order {
         a = crate::layout::permute_matrix(&a, order);
         rhs = crate::layout::to_order(&rhs, order);
         fixed = crate::layout::to_order(&fixed, order);
+        fixed_re_only = crate::layout::to_order(&fixed_re_only, order);
     }
 
     // ConstrainUnused (WhitneyAVHarmonicSolver.F90:795).
@@ -464,14 +559,23 @@ pub fn solve_harmonic_ext(
             fixed[r].get_or_insert(Complex64::new(0.0, 0.0));
         }
     }
-    enforce_dirichlet(&mut a, &mut rhs, &fixed, sp);
+    for (r, f) in fixed_re_only.iter_mut().enumerate() {
+        if fixed[r].is_some() {
+            *f = None;
+        }
+    }
+    enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix);
 
     // `Solver % Variable % Values` as the initial guess: the previous
     // nonlinear iterate, else the Dirichlet values.
     let mut x: Vec<Complex64> = match (inputs.prev, order) {
         (Some(p), Some(order)) => crate::layout::to_order(p, order),
         (Some(p), None) => p.to_vec(),
-        (None, _) => fixed.iter().map(|v| v.unwrap_or_default()).collect(),
+        (None, _) => fixed
+            .iter()
+            .zip(&fixed_re_only)
+            .map(|(v, r)| v.unwrap_or_else(|| Complex64::new(r.unwrap_or(0.0), 0.0)))
+            .collect(),
     };
     let stats = solve_complex(sp, &mut a, &mut rhs, &mut x)?;
     if let Some(order) = order {
@@ -503,12 +607,34 @@ pub fn solve_harmonic_ext(
 /// `EnforceDirichletConditions` (BoundaryConditionUtils.F90:3269) on the
 /// complex system: with `Linear System Symmetric`, move the constrained
 /// columns of the other rows to the right-hand side; then each constrained
-/// row becomes `s x = s v`, `s = |a_kk|` under the default diagonal
-/// scaling (Elmer scales by the modulus of the complex diagonal), 1
-/// without it.
-fn enforce_dirichlet(a: &mut CsrMatrix<Complex64>, b: &mut [Complex64], fixed: &[Option<Complex64>], sp: &ParamMap) {
+/// row becomes `s x = s v`, `s = 1 / DiagScaling(k)**2` under the default
+/// diagonal scaling, 1 without it.
+///
+/// `DiagScaling` is `ScaleLinearSystem(ApplyScaling=.FALSE.)`'s
+/// (MatrixScaling.F90:118-215). With `complex_matrix` (`A % COMPLEX`) it
+/// is `1/SQRT(ABS(a_kk))` of the complex diagonal. Without it, which is
+/// the first solve's `DefaultDirichletBCs` (see
+/// [`HarmonicInputs::complex_matrix`]), it is the real one of Elmer's
+/// interleaved system: rows `2k-1` and `2k` both hold `Re a_kk` on the
+/// diagonal, so `1/SQRT(ABS(Re a_kk))`; when any such diagonal is at most
+/// `TINY`, those rows take the sum of the row's absolute values instead
+/// (`|Re| + |Im|` of each complex entry, the same for both real rows).
+///
+/// `re_only` rows have only their real part constrained (the real row
+/// `2k-1` of Elmer's real-block system). The complex system the iterative
+/// solver sees takes its rows from the real rows `2k-1` and its
+/// right-hand side from both (`CMPLX(b(2k-1), b(2k))`), so such a row
+/// becomes `s x = s v + i b_im` with the imaginary right-hand side kept.
+fn enforce_dirichlet(
+    a: &mut CsrMatrix<Complex64>,
+    b: &mut [Complex64],
+    fixed: &[Option<Complex64>],
+    re_only: &[Option<f64>],
+    sp: &ParamMap,
+    complex_matrix: bool,
+) {
     let n = a.nrows;
-    if fixed.iter().all(Option::is_none) {
+    if fixed.iter().all(Option::is_none) && re_only.iter().all(Option::is_none) {
         return;
     }
     let diag = a.diag.clone().expect("diagonal");
@@ -517,10 +643,28 @@ fn enforce_dirichlet(a: &mut CsrMatrix<Complex64>, b: &mut [Complex64], fixed: &
         .or_else(|| sp.logical("linear system scaling"))
         .unwrap_or(true)
         && sp.string("linear system scaling method").map(elmer_core::normalize_key).as_deref() != Some("none");
-    let scale: Vec<f64> = if scaled {
+    let scale: Vec<f64> = if !scaled {
+        vec![1.0; n]
+    } else if complex_matrix {
         <Complex64 as elmer_sparse::ElmerScalar>::diagonal_scaling(a)
     } else {
-        vec![1.0; n]
+        // The real branch of ScaleLinearSystemDiagonal (MatrixScaling.F90:
+        // 179-205) on the interleaved system.
+        let tiny = f64::MIN_POSITIVE;
+        let mut d: Vec<f64> = (0..n).map(|k| a.values[diag[k]].re).collect();
+        if d.iter().any(|v| v.abs() <= tiny) {
+            for (k, dk) in d.iter_mut().enumerate() {
+                if dk.abs() <= tiny {
+                    let mut s = 0.0;
+                    for v in &a.values[a.row_ptr[k]..a.row_ptr[k + 1]] {
+                        s += v.re.abs();
+                        s += v.im.abs();
+                    }
+                    *dk = s;
+                }
+            }
+        }
+        d.iter().map(|&v| if v.abs() > tiny { 1.0 / v.abs().sqrt() } else { 1.0 }).collect()
     };
     if sp.logical("linear system symmetric") == Some(true) {
         for r in 0..n {
@@ -546,6 +690,18 @@ fn enforce_dirichlet(a: &mut CsrMatrix<Complex64>, b: &mut [Complex64], fixed: &
         a.values[a.row_ptr[k]..a.row_ptr[k + 1]].fill(Complex64::new(0.0, 0.0));
         a.values[diag[k]] = Complex64::new(s, 0.0);
         b[k] = v * s;
+    }
+    for k in 0..n {
+        let Some(v) = re_only[k] else { continue };
+        let s = if scaled {
+            let d = if scale[k].abs() <= f64::MIN_POSITIVE { 1.0 } else { scale[k] };
+            1.0 / (d * d)
+        } else {
+            1.0
+        };
+        a.values[a.row_ptr[k]..a.row_ptr[k + 1]].fill(Complex64::new(0.0, 0.0));
+        a.values[diag[k]] = Complex64::new(s, 0.0);
+        b[k] = Complex64::new(v * s, b[k].im);
     }
 }
 

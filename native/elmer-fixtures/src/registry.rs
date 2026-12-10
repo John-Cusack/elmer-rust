@@ -151,6 +151,31 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     // reluctivity.F90`: the 3x3 reluctivity of the coordinates.
     ("mgdyn_anisotropic_rel", "reluctivity", "reluct", |_| crate::reluctivity::reluct()),
     ("mgdyn_anisotropic_rel2", "reluctivity", "reluctfun", |_| crate::reluctivity::reluctfun_coord()),
+    // `mgdyn_anisotropic_cond/currents.f90` (50 Hz) and
+    // `mgdyn_lamstack_lowfreq_transient/currents.f90` (500 Hz): the coil's
+    // source current density of the coordinates and time.
+    ("mgdyn_anisotropic_cond", "currents", "currdens1", |_| crate::currents::currdens(50.0, crate::currents::Component::X)),
+    ("mgdyn_anisotropic_cond", "currents", "currdens2", |_| crate::currents::currdens(50.0, crate::currents::Component::Y)),
+    ("mgdyn_anisotropic_cond", "currents", "currdens3", |_| crate::currents::currdens(50.0, crate::currents::Component::Z)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens1", |_| crate::currents::currdens(500.0, crate::currents::Component::X)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens2", |_| crate::currents::currdens(500.0, crate::currents::Component::Y)),
+    ("mgdyn_lamstack_lowfreq_transient", "currents", "currdens3", |_| crate::currents::currdens(500.0, crate::currents::Component::Z)),
+    // `mhd/exmag.f90`: the applied vertical field `B0 sin(w t)` and
+    // `-dB/dt = -B0 w cos(w t)` (`B0 = 1e-4`, `f = 3`, `w = 2 PI f`) of
+    // their argument (`Time`).
+    ("mhd", "exmag", "appliedB", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            b0 * (2.0 * std::f64::consts::PI * f * t[0]).sin()
+        }))
+    }),
+    ("mhd", "exmag", "applieddBdt", |_| {
+        Udf::Node(Arc::new(|_, t| {
+            let (b0, f) = (0.0001_f64, 3.0_f64);
+            let w = 2.0 * std::f64::consts::PI * f;
+            -(b0 * w * (w * t[0]).cos())
+        }))
+    }),
     // `HeatAnisoUDF/HeatCondAniso.F90`: the 2x2 conductivity
     // `diag(1 + t/5, 20 - 2 t)` of its argument (`Coordinate 1`).
     ("HeatAnisoUDF", "HeatCondAniso", "HeatCondAniso", |_| {
@@ -219,6 +244,8 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // `mgdyn_bh_relfun/reluctivity.F90`: the reluctivity of its material's
     // `my h-b curve`, stored in the IP variable `nu`.
     ("mgdyn_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb),
+    // `mgdyn2D_bh_relfun/reluctivity.F90`: the 2x2 one, `diag(nu, 1.5 nu)`.
+    ("mgdyn2D_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb_2d),
 ];
 
 /// The level-set `Viscosity`: each material's `Inside Viscosity`, `Outside

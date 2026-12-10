@@ -312,6 +312,42 @@ impl DistCsr {
         }
     }
 
+    /// `y = |A| x` on owned vectors (`SParABSMatrixVectorVals`,
+    /// SParIterSolver.F90:2895-3009): the same split as
+    /// [`matvec`](Self::matvec), each stored value taken absolute, the
+    /// inside rows summed left to right. Collective.
+    pub fn abs_matvec(&self, comm: &dyn Exchange, x: &[f64], y: &mut [f64]) {
+        let send: Vec<(usize, Vec<f64>)> = self
+            .send_if
+            .iter()
+            .map(|b| {
+                let part = (0..b.row_ptr.len() - 1)
+                    .map(|j| {
+                        (b.row_ptr[j]..b.row_ptr[j + 1])
+                            .fold(0.0, |s, k| s + b.vals[k].abs() * x[b.cols[k] as usize])
+                    })
+                    .collect();
+                (b.rank, part)
+            })
+            .collect();
+        let mut recv: Vec<(usize, Vec<f64>)> = self
+            .recv_if
+            .iter()
+            .map(|(r, p)| (*r, vec![0.0; p.len()]))
+            .collect();
+        let a = &self.inside;
+        for (i, yi) in y.iter_mut().enumerate().take(a.nrows) {
+            *yi = (a.row_ptr[i]..a.row_ptr[i + 1])
+                .fold(0.0, |s, k| s + a.values[k].abs() * x[a.col_idx[k] as usize]);
+        }
+        comm.exchange_f64(&send, &mut recv);
+        for ((_, pos), (_, vals)) in self.recv_if.iter().zip(&recv) {
+            for (&p, &v) in pos.iter().zip(vals) {
+                y[p as usize] += v;
+            }
+        }
+    }
+
     /// The matrix as a [`LinearOperator`] on owned vectors, for HUTI.
     pub fn operator<'a>(&'a self, comm: &'a dyn Exchange) -> DistOperator<'a> {
         DistOperator { a: self, comm }
@@ -367,6 +403,26 @@ mod tests {
             (y0[0], y2[0])
         });
         assert_eq!(out[0], (1.0, 2.0));
+    }
+
+    /// Two ranks, each holding half of a shared 2x2 block: `|A| x` takes the
+    /// absolute value of the summed entries, not of each rank's part.
+    #[test]
+    fn abs_matvec_of_summed_entries() {
+        let out = ThreadComm::run(2, |c| {
+            // Global dofs 0 (owned by rank 0) and 1 (owned by rank 1), both
+            // local to both ranks; each rank adds half of [[2, -4], [-6, 8]].
+            let layout = DofLayout::new(c, vec![0, 1], vec![0, 1]).expect("layout");
+            let a = from_triplets(2, 2, vec![(0, 0, 1.0), (0, 1, -2.0), (1, 0, -3.0), (1, 1, 4.0)]);
+            let m = DistCsr::from_local(c, &layout, &a).expect("split");
+            let x = [1.0];
+            let (mut y, mut z) = ([0.0], [0.0]);
+            m.abs_matvec(c, &x, &mut y);
+            m.matvec(c, &x, &mut z);
+            (y[0], z[0])
+        });
+        assert_eq!(out[0], (6.0, -2.0));
+        assert_eq!(out[1], (14.0, 2.0));
     }
 
     #[test]

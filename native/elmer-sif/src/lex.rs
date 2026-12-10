@@ -172,8 +172,18 @@ impl Lexer {
     fn resolve_include(&self, name: &str) -> Option<String> {
         // Elmer tries each include-path entry, then the bare name
         // (relative to CWD), and qualified names directly.
-        for dir in &self.include_path {
-            let d = dir.trim();
+        // OpenIncludeFile (GeneralUtils.F90) first drops the leading
+        // blanks and quotes and one trailing quote, so `Include "f"`
+        // names `f`; a name with `:` or a leading `/` or `\` is
+        // qualified and skips the include path.
+        let name = name.trim_start_matches([' ', '"']);
+        let name = name.trim_end();
+        let name = name.strip_suffix('"').unwrap_or(name);
+        let qualified =
+            name.contains(':') || name.starts_with('/') || name.starts_with('\\');
+        let path: &[String] = if qualified { &[] } else { &self.include_path };
+        for dir in path {
+            let d = dir.trim().trim_matches('"').trim();
             if d.is_empty() {
                 continue;
             }
@@ -287,6 +297,10 @@ impl Lexer {
                 raw = expand_matc(&raw)
                     .map_err(|e| SifError::new(lineno, format!("MATC: {e}")))?;
             }
+        } else if raw.trim_start().starts_with('$') {
+            // Unevaluated reading (`parse_control_section`): a MATC
+            // statement line defines nothing the reader keeps.
+            raw.clear();
         }
         let _ = file;
         Ok(raw)

@@ -65,6 +65,7 @@ pub mod poisson_assembly;
 pub mod poisson_ml;
 pub mod poisson_solver;
 pub mod registry;
+pub mod currents;
 pub mod reluctivity;
 pub mod single_edge_elements;
 pub mod single_elements;

@@ -203,6 +203,7 @@ fn worker(a: &[String]) {
                 huti,
                 precond,
                 scaling: true,
+                row_equilibration: false,
                 ndeg: 0,
             };
             let mut x = vec![0.0; p.layout.n_local()];

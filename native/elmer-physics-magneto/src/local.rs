@@ -67,7 +67,7 @@ fn interp(basis: &[f64], c: &[f64]) -> f64 {
     s
 }
 
-fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+pub(crate) fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let mut s = 0.0;
     for i in 0..3 {
         s += a[i] * b[i];
@@ -75,7 +75,7 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     s
 }
 
-fn matvec(c: &[[f64; 3]; 3], v: &[f64; 3]) -> [f64; 3] {
+pub(crate) fn matvec(c: &[[f64; 3]; 3], v: &[f64; 3]) -> [f64; 3] {
     let mut r = [0.0; 3];
     for (i, ri) in r.iter_mut().enumerate() {
         let mut s = 0.0;
@@ -268,7 +268,7 @@ pub(crate) fn bulk_matrix_ext(
             None => None,
         };
         let velo = ext.motion.map(|m| m.velocity(basis, xyz));
-        let extra = PointExtra { a_t, jfix_pot, mu, gauge, velo };
+        let extra = PointExtra { a_t, jfix_pot, mu, gauge, velo, coil: None };
         add_bulk_point_ext(&mut loc, basis, &pt.dbasis[..n], &pt.w[..ne], curl, pt.det_j, rule.s[t], np, co, &extra);
     }
     if let Some(jac) = jac {
@@ -349,6 +349,9 @@ pub(crate) struct PointExtra<'a> {
     pub gauge: Option<Gauge>,
     /// `velo`, with `HasVelocity` in steady state.
     pub velo: Option<[f64; 3]>,
+    /// A coil component's element: the `NONCOIL_CONDUCTOR` gate and the
+    /// foil winding's `RotM` (WhitneyAVSolver.F90:2237-2246, 2276).
+    pub coil: Option<&'a CoilTerms<'a>>,
 }
 
 /// `B_ip = MATMUL(Aloc(np+1:nd), RotWBasis(1:nd-np,:))` and `babs =
@@ -407,7 +410,7 @@ pub(crate) fn add_newton_point(
 /// 2420-2422): `JAC(p,q) += muder * SUM(B_ip*RotWBasis(j,:)) *
 /// SUM(B_ip*RotWBasis(i,:)) * detJ * s / Babs`, `jac` row-major `nd x nd`.
 #[allow(clippy::too_many_arguments)]
-fn add_hb_newton_point(jac: &mut [f64], nd: usize, np: usize, curl: &[[f64; 3]], muder: f64, b_ip: &[f64; 3], babs: f64, det_j: f64, s: f64) {
+pub(crate) fn add_hb_newton_point(jac: &mut [f64], nd: usize, np: usize, curl: &[[f64; 3]], muder: f64, b_ip: &[f64; 3], babs: f64, det_j: f64, s: f64) {
     let ne = curl.len();
     for i in 0..ne {
         let p = np + i;
@@ -451,7 +454,13 @@ pub(crate) fn add_bulk_point_ext(
 ) {
     let ne = w.len();
     let mu = extra.mu.unwrap_or_else(|| interp(basis, &co.nu));
-    let (c, mut l, m) = sources(basis, db, co);
+    let (mut c, mut l, m) = sources(basis, db, co);
+    // A foil winding: C = RotM C RotM^T before the sources (the coil
+    // models have no `Electric Potential` source, so `L` keeps its value).
+    if let Some(r) = extra.coil.and_then(|k| k.rotm) {
+        c = rotate_tensor(&c, r, &basis[..r.len()]);
+    }
+    let constraint_active = extra.coil.is_none_or(|k| k.constraint_active);
     if let Some(pot) = extra.jfix_pot {
         let mut g = [0.0; 3];
         for (k, gk) in g.iter_mut().enumerate() {
@@ -465,7 +474,7 @@ pub(crate) fn add_bulk_point_ext(
     }
     // Conductor: <C grad V, grad v> and <C grad V, eta>.
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-    if csum > elmer_sparse::AEPS {
+    if constraint_active && csum > elmer_sparse::AEPS {
         for p in 0..np {
             for q in 0..np {
                 loc.add(p, q, dot(&matvec(&c, &db[q]), &db[p]) * det_j * s);
@@ -541,6 +550,7 @@ pub(crate) fn add_mass_point(
     s: f64,
     np: usize,
     co: &BulkCoeffs,
+    coil: Option<&CoilTerms<'_>>,
 ) {
     let n = basis.len();
     let ne = w.len();
@@ -554,17 +564,49 @@ pub(crate) fn add_mass_point(
             *cij = v;
         }
     }
+    if let Some(r) = coil.and_then(|k| k.rotm) {
+        c = rotate_tensor(&c, r, &basis[..r.len()]);
+    }
     let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-    if csum > elmer_sparse::AEPS {
+    if coil.is_none_or(|k| k.constraint_active) && csum > elmer_sparse::AEPS {
         for p in 0..np {
             for (j, wj) in w.iter().enumerate() {
                 mass[p * nd + np + j] += dot(&matvec(&c, wj), &db[p]) * det_j * s;
             }
         }
     }
+    // `<C A, eta>` is not used in a stranded coil.
+    if coil.is_some_and(|k| k.stranded) {
+        return;
+    }
     for i in 0..ne {
         for j in 0..ne {
             mass[(np + i) * nd + np + j] += dot(&matvec(&c, &w[j]), &w[i]) * det_j * s;
+        }
+    }
+}
+
+/// The low-frequency laminate stack's eddy term of the transient `MASS`
+/// (WhitneyAVSolver.F90:2447-2456), after [`add_mass_point`] at the same
+/// point: `LamCond LamThick^2/12 (curl eta_j, curl eta_i)` with the nodal
+/// `thick` and `cond` interpolated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_laminate_mass_point(
+    mass: &mut [f64],
+    nd: usize,
+    np: usize,
+    basis: &[f64],
+    curl: &[[f64; 3]],
+    det_j: f64,
+    s: f64,
+    thick: &[f64],
+    cond: &[f64],
+) {
+    let lt = interp(basis, thick);
+    let lc = interp(basis, cond);
+    for (i, ci) in curl.iter().enumerate() {
+        for (j, cj) in curl.iter().enumerate() {
+            mass[(np + i) * nd + np + j] += lc * (lt * lt) / 12.0 * dot(ci, cj) * det_j * s;
         }
     }
 }
@@ -746,6 +788,7 @@ pub fn harmonic_bulk_matrix(
     let nd = np + ne;
     let mut loc = Local::new(nd);
     let mut damp = vec![0.0; nd * nd];
+    let mut mass = vec![0.0; nd * nd];
     let mut stiff_im = vec![0.0; nd * nd];
     let mut force_im = vec![0.0; nd];
     let mut jfix_force = [vec![0.0; n], vec![0.0; n]];
@@ -765,6 +808,9 @@ pub fn harmonic_bulk_matrix(
                 }
                 *cij = v;
             }
+        }
+        if let Some(r) = src.coil.as_ref().and_then(|c| c.rotm) {
+            c = rotate_tensor(&c, r, basis);
         }
         let mu = interp(basis, &co.nu);
         // The laminate stack's complex reluctivity (`mu`, :1427-1440).
@@ -826,15 +872,29 @@ pub fn harmonic_bulk_matrix(
         }
 
         let csum: f64 = c.iter().flatten().map(|x| x.abs()).sum();
-        if csum > elmer_sparse::AEPS {
+        let constraint_active = src.coil.as_ref().is_none_or(|c| c.constraint_active);
+        let stranded = src.coil.as_ref().is_some_and(|c| c.stranded);
+        // `P_ip = SUM(Permittivity(1:n) * Basis(1:n))` of the
+        // `Electrodynamics Model` (:1400).
+        let p_ip = src.permittivity.map(|eps| interp(basis, eps));
+        if constraint_active && (csum > elmer_sparse::AEPS || p_ip.is_some()) {
             for p in 0..np {
                 for q in 0..np {
+                    if let Some(pp) = p_ip {
+                        damp[p * nd + q] += pp * dot(&db[q], &db[p]) * det_j * s;
+                    }
                     loc.add(p, q, dot(&matvec(&c, &db[q]), &db[p]) * det_j * s);
                 }
                 let cdp = matvec(&c, &db[p]);
                 for (j, wj) in pt.w.iter().enumerate().take(ne) {
                     damp[p * nd + np + j] += dot(&matvec(&c, wj), &db[p]) * det_j * s;
+                    if let Some(pp) = p_ip {
+                        mass[p * nd + np + j] += pp * dot(wj, &db[p]) * det_j * s;
+                    }
                     loc.add(np + j, p, dot(&cdp, wj) * det_j * s);
+                    if let Some(pp) = p_ip {
+                        damp[(np + j) * nd + p] += pp * dot(wj, &db[p]) * det_j * s;
+                    }
                 }
             }
         }
@@ -850,11 +910,52 @@ pub fn harmonic_bulk_matrix(
                 if lam.is_some() {
                     stiff_im[p * nd + q] += dot(&[mu_im * cj[0], mu_im * cj[1], mu_im * cj[2]], &pt.curl[i]) * det_j * s;
                 }
-                damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
+                if !stranded {
+                    damp[p * nd + q] += dot(&matvec(&c, &pt.w[j]), &pt.w[i]) * det_j * s;
+                }
+                if let Some(pp) = p_ip {
+                    mass[p * nd + q] += pp * dot(&pt.w[j], &pt.w[i]) * det_j * s;
+                }
             }
         }
     }
-    Ok(HarmonicLocal { loc, damp, stiff_im, force_im, jfix_force, jfix_vec })
+    Ok(HarmonicLocal { loc, damp, mass, stiff_im, force_im, jfix_force, jfix_vec })
+}
+
+/// `MATMUL(MATMUL(RotMLoc, C), TRANSPOSE(RotMLoc))` with `RotMLoc` the
+/// nodal `rotm` interpolated with `basis`.
+pub(crate) fn rotate_tensor(c: &[[f64; 3]; 3], rotm: &[[[f64; 3]; 3]], basis: &[f64]) -> [[f64; 3]; 3] {
+    let mut r = [[0.0; 3]; 3];
+    for (i, ri) in r.iter_mut().enumerate() {
+        for (j, rij) in ri.iter_mut().enumerate() {
+            let mut v = 0.0;
+            for (m, b) in rotm.iter().zip(basis) {
+                v += m[i][j] * b;
+            }
+            *rij = v;
+        }
+    }
+    let mut rc = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = 0.0;
+            for k in 0..3 {
+                v += r[i][k] * c[k][j];
+            }
+            rc[i][j] = v;
+        }
+    }
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = 0.0;
+            for k in 0..3 {
+                v += rc[i][k] * r[j][k];
+            }
+            out[i][j] = v;
+        }
+    }
+    out
 }
 
 /// The imaginary sources and the fixing potential of one element of the
@@ -868,6 +969,24 @@ pub struct HarmonicSources<'a> {
     /// `JfixPot(1:n)` (real, imaginary parts) once the fixing potential is
     /// solved (`Jfix` without `JFixSolve`).
     pub jfix_pot: Option<(&'a [f64], &'a [f64])>,
+    /// A coil component's element (WhitneyAVHarmonicSolver.F90:1326-1361,
+    /// 1501, 1590); `None` elsewhere.
+    pub coil: Option<CoilTerms<'a>>,
+    /// `Electrodynamics Model`: the (real) permittivity at the nodes
+    /// (`GetPermittivity`), which adds `<P grad V, grad v>` and `<P A,
+    /// eta>`, `<P A, grad v>`, `<P grad V, eta>` (:1501-1540, 1593-1596).
+    pub permittivity: Option<&'a [f64]>,
+}
+
+/// What a coil body changes in the harmonic `LocalMatrix`.
+pub struct CoilTerms<'a> {
+    /// `ConstraintActive` (`Activate Constraint`): without it the nodal
+    /// conductor block `NONCOIL_CONDUCTOR` is left out.
+    pub constraint_active: bool,
+    /// A stranded coil: no `<i omega C A, eta>` term.
+    pub stranded: bool,
+    /// `UseRotM` (a foil winding): `C = RotM C RotM^T`, `RotM` at the nodes.
+    pub rotm: Option<&'a [[[f64; 3]; 3]]>,
 }
 
 /// One element of the harmonic `LocalMatrix`.
@@ -876,6 +995,8 @@ pub struct HarmonicLocal {
     pub loc: Local,
     /// `D`.
     pub damp: Vec<f64>,
+    /// `MASS`, nonzero only with the `Electrodynamics Model`.
+    pub mass: Vec<f64>,
     /// The imaginary part of `K`.
     pub stiff_im: Vec<f64>,
     /// The imaginary part of `FORCE`.
@@ -1089,5 +1210,33 @@ mod tests {
         let total: f64 = loc.force[..3].iter().sum();
         assert!((total - 10.0).abs() < 1e-13);
         assert!(loc.force[3..].iter().all(|&f| f == 0.0));
+    }
+
+    /// The coil terms: without `Activate Constraint` the nodal conductor
+    /// block is gone, a stranded coil has no `<C A, eta>` damping, and a
+    /// foil winding's RotM turns the conductivity.
+    #[test]
+    fn coil_terms_of_the_harmonic_matrix() {
+        let co = coeffs(1.0, 5.0);
+        let plain = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &HarmonicSources::default()).unwrap();
+        let src = |constraint_active, stranded| HarmonicSources {
+            coil: Some(CoilTerms { constraint_active, stranded, rotm: None }),
+            ..Default::default()
+        };
+        let off = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &src(false, false)).unwrap();
+        let nd = 10;
+        assert!(plain.loc.at(0, 0) != 0.0 && off.loc.at(0, 0) == 0.0);
+        assert!((0..4).all(|p| (4..nd).all(|q| off.damp[p * nd + q] == 0.0)));
+        assert_eq!(off.damp[4 * nd + 4], plain.damp[4 * nd + 4]);
+        let stranded = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &src(true, true)).unwrap();
+        assert!((4..nd).all(|p| (4..nd).all(|q| stranded.damp[p * nd + q] == 0.0)));
+        assert_eq!(stranded.loc.at(0, 0), plain.loc.at(0, 0));
+        // An isotropic conductivity is unchanged by a rotation.
+        let r = [[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]; 4];
+        let turned = HarmonicSources { coil: Some(CoilTerms { constraint_active: true, stranded: false, rotm: Some(&r) }), ..Default::default() };
+        let rot = harmonic_bulk_matrix(504, &TET, &[1, 2, 3, 4], 4, &co, None, &turned).unwrap();
+        for (a, b) in rot.damp.iter().zip(&plain.damp) {
+            assert!((a - b).abs() < 1e-12);
+        }
     }
 }
