@@ -13,6 +13,10 @@ use crate::error::ScalarError;
 /// (`ListGetElementReal`'s `Rdim`): one value, a diagonal or a full tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Coefficient {
+    /// A constant keyword on an element of `n` nodes: `ListGetElementReal`
+    /// returns its value as it is, without `SUM(Basis * values)`, which
+    /// differs from it in the last bits (Lists.F90:7025, 7057).
+    Constant { value: f64, n: usize },
     Scalar(Vec<f64>),
     Diagonal(Vec<[f64; 3]>),
     Full(Vec<[[f64; 3]; 3]>),
@@ -21,6 +25,7 @@ pub enum Coefficient {
 impl Coefficient {
     pub fn len(&self) -> usize {
         match self {
+            Coefficient::Constant { n, .. } => *n,
             Coefficient::Scalar(v) => v.len(),
             Coefficient::Diagonal(v) => v.len(),
             Coefficient::Full(v) => v.len(),
@@ -31,13 +36,23 @@ impl Coefficient {
         self.len() == 0
     }
 
+    /// `CondAtIp` of a scalar keyword at the point with basis values `phi`;
+    /// `None` for a tensor.
+    fn scalar_at(&self, phi: &[f64]) -> Option<f64> {
+        match self {
+            Coefficient::Constant { value, .. } => Some(*value),
+            Coefficient::Scalar(c) => Some(interp(phi, c)),
+            Coefficient::Diagonal(_) | Coefficient::Full(_) => None,
+        }
+    }
+
     /// `C grad`, restricted to the first `dim` components, at the point with
     /// basis values `phi`.
     pub(crate) fn times(&self, phi: &[f64], grad: &[f64; 3], dim: usize) -> [f64; 3] {
         let mut out = [0.0; 3];
         match self {
-            Coefficient::Scalar(c) => {
-                let c = interp(phi, c);
+            Coefficient::Constant { .. } | Coefficient::Scalar(_) => {
+                let c = self.scalar_at(phi).expect("a scalar");
                 for i in 0..dim {
                     out[i] = c * grad[i];
                 }
@@ -59,21 +74,33 @@ impl Coefficient {
         out
     }
 
-    /// `int`-ready stiffness integrand `grad phi_p . C grad phi_q`: the first
-    /// `dim` components for a tensor, all three for a scalar (`MATMUL`).
-    pub(crate) fn stiffness(
-        &self,
-        phi: &[f64],
-        dphi: &[[f64; 3]],
-        p: usize,
-        q: usize,
-        dim: usize,
-    ) -> f64 {
-        match self {
-            Coefficient::Scalar(c) => {
-                let s: f64 = (0..3).map(|i| dphi[p][i] * dphi[q][i]).sum();
-                interp(phi, c) * s
+    /// Adds one point's stiffness of weight `w` to the row-major `n x n`
+    /// `stiff` as `LocalMatrix` forms it (StatCurrentSolve.F90:671-692): for
+    /// a scalar `(Weight * CondAtIp) * MATMUL(dBasisdx, TRANSPOSE(dBasisdx))`,
+    /// for a tensor `Weight * A` with `A` over the first `dim` components.
+    pub(crate) fn add_stiffness(&self, stiff: &mut [f64], w: f64, phi: &[f64], dphi: &[[f64; 3]], dim: usize) {
+        let n = dphi.len();
+        if let Some(c) = self.scalar_at(phi) {
+            let wc = w * c;
+            for (row, dp) in stiff.chunks_exact_mut(n).zip(dphi) {
+                for (s, dq) in row.iter_mut().zip(dphi) {
+                    *s += wc * (dp[0] * dq[0] + dp[1] * dq[1] + dp[2] * dq[2]);
+                }
             }
+            return;
+        }
+        for p in 0..n {
+            for q in 0..n {
+                stiff[p * n + q] += w * self.tensor_integrand(phi, dphi, p, q, dim);
+            }
+        }
+    }
+
+    /// `A` of a tensor coefficient: `grad phi_p . C grad phi_q` over the
+    /// first `dim` components.
+    fn tensor_integrand(&self, phi: &[f64], dphi: &[[f64; 3]], p: usize, q: usize, dim: usize) -> f64 {
+        match self {
+            Coefficient::Constant { .. } | Coefficient::Scalar(_) => 0.0,
             Coefficient::Diagonal(c) => (0..dim)
                 .map(|i| {
                     phi.iter().zip(c).map(|(b, c)| b * c[i]).sum::<f64>() * dphi[p][i] * dphi[q][i]
@@ -267,5 +294,32 @@ impl DenseLu {
             }
             x[i] /= self.lu[i * n + i];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A constant conductivity is used as it is, and multiplied into the
+    /// weight before the gradient product (StatCurrentSolve.F90:671-672).
+    #[test]
+    fn constant_coefficient_is_not_interpolated() {
+        let (c, w) = (58.14e6, 0.037);
+        let phi = [0.5854101966249685, 0.1381966011250105, 0.1381966011250105, 0.1381966011250105];
+        let dphi = [[-1.1, -0.7, 0.3], [0.9, 0.2, -0.4], [0.1, 0.6, 0.7], [0.1, -0.1, -0.6]];
+        // The nodal form differs: the basis sums to one only to rounding.
+        assert_ne!(interp(&phi, &[c; 4]).to_bits(), f64::to_bits(c));
+        let k = Coefficient::Constant { value: c, n: 4 };
+        let mut stiff = vec![0.0; 16];
+        k.add_stiffness(&mut stiff, w, &phi, &dphi, 3);
+        for p in 0..4 {
+            for q in 0..4 {
+                let s = dphi[p][0] * dphi[q][0] + dphi[p][1] * dphi[q][1] + dphi[p][2] * dphi[q][2];
+                assert_eq!(stiff[p * 4 + q].to_bits(), (w * c * s).to_bits());
+            }
+        }
+        let g = k.times(&phi, &dphi[0], 3);
+        assert_eq!(g, [c * dphi[0][0], c * dphi[0][1], c * dphi[0][2]]);
     }
 }
