@@ -15,20 +15,14 @@ pub(crate) fn dot<T: IterScalar>(comm: &dyn Communicator, x: &[T], y: &[T]) -> T
     T::from_parts(buf[0], buf[1])
 }
 
-/// Euclidean norm (`dnrm2` / `dznrm2`). In parallel `SParNorm` /
-/// `SParCNorm`: the local sum of the squared components, then the global
-/// sum.
+/// Euclidean norm (`dnrm2` / `dznrm2`): the square root of the sum of the
+/// squared components, each complex entry's real part then its imaginary
+/// one, as both the reference BLAS' mid-range accumulator and, in parallel,
+/// `SParNorm` / `SParCNorm` add them.
 pub(crate) fn nrm2<T: IterScalar>(comm: &dyn Communicator, x: &[T]) -> f64 {
     let mut s = 0.0;
-    if comm.size() > 1 {
-        for v in x {
-            s = s + v.re() * v.re() + v.im() * v.im();
-        }
-    } else {
-        for v in x {
-            let a = v.abs();
-            s += a * a;
-        }
+    for v in x {
+        s = s + v.re() * v.re() + v.im() * v.im();
     }
     let mut buf = [s];
     comm.sum_f64(&mut buf);
@@ -84,4 +78,26 @@ pub(crate) fn pcond<T: Scalar>(m: &dyn Preconditioner<T>, r: &[T], z: &mut [T]) 
 /// Elmer's divergence test: over the limit or NaN.
 pub(crate) fn diverged(res: f64, max_tol: f64) -> bool {
     res > max_tol || res.is_nan()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex64 as C;
+
+    /// The complex norm adds the squared components; a sum of squared
+    /// moduli rounds differently for some lengths.
+    #[test]
+    fn the_complex_norm_sums_the_components() {
+        let comm = elmer_core::SerialComm;
+        let mut moduli_differ = false;
+        for n in 1..100 {
+            let z: Vec<C> = (1..=n).map(|k| C::new((k as f64).sin(), (k as f64).cos() * 0.3)).collect();
+            let v: Vec<f64> = z.iter().flat_map(|c| [c.re, c.im]).collect();
+            assert_eq!(nrm2(&comm, &z).to_bits(), nrm2(&comm, &v).to_bits());
+            let moduli = z.iter().fold(0.0, |s, c| s + c.norm() * c.norm()).sqrt();
+            moduli_differ |= nrm2(&comm, &z) != moduli;
+        }
+        assert!(moduli_differ);
+    }
 }

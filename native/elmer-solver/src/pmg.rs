@@ -138,6 +138,9 @@ pub(crate) struct PmgPrecond {
     cmats: Vec<Option<CsrMatrix<C>>>,
     /// `MG Smoother Relaxation Factor`, indexed by `InvLevel`.
     relax: Vec<f64>,
+    /// `A % ndeg` of the top matrix; the lower levels come from
+    /// `AllocateMatrix`, which have none.
+    ndeg: usize,
 }
 
 /// The complex smoothers of `MGSmooth`.
@@ -342,7 +345,7 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], mut direct: Box<dyn D
         .map(|m| if s.complex { crate::linsys::to_complex(m).map(Some) } else { Ok(None) })
         .collect::<Result<Vec<_>, _>>()?;
     let h = Hierarchy::new(mats.into_iter().map(|m| (m, None)).collect(), None)?;
-    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts: s.opts, cmats, relax: s.relax })
+    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts: s.opts, cmats, relax: s.relax, ndeg: 0 })
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -460,7 +463,9 @@ impl PmgPrecond {
                 }
             }
         }
-        a.apply(x, r);
+        // MGmv: CRS_MatrixVectorMultiply, whose partial sums follow `ndeg`.
+        let ndeg = if level == self.total() { self.ndeg } else { 0 };
+        crate::matvec::crs_matrix_vector_multiply(a, ndeg, x, r);
         for (ri, bi) in r.iter_mut().zip(b) {
             *ri = bi - *ri;
         }
@@ -571,14 +576,15 @@ pub(crate) fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], 
 pub(crate) struct PmgComplex(PmgPrecond);
 
 /// The p-multigrid preconditioner of a complex system whose scaled
-/// interleaved real form is `a` (`GlobalMatrix`).
+/// interleaved real form is `a` (`GlobalMatrix`), with its `A % ndeg`.
 pub(crate) fn complex_preconditioner(
     p: &ParamMap,
     a: &CsrMatrix<f64>,
+    ndeg: usize,
     degree: &[u32],
     direct: Box<dyn DirectSolver<f64> + Send>,
 ) -> Result<PmgComplex, SolverError> {
-    Ok(PmgComplex(build(p, a, degree, direct)?))
+    Ok(PmgComplex(PmgPrecond { ndeg, ..build(p, a, degree, direct)? }))
 }
 
 impl elmer_core::Preconditioner<C> for PmgComplex {
