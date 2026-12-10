@@ -542,6 +542,28 @@ mod tests {
         );
     }
 
+    /// A script that writes one file anew before each of its runs
+    /// (`file(READ)`, `string(REPLACE)`, `file(WRITE)`).
+    #[test]
+    fn files_written_between_runs() {
+        let src = tmp("written");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.sif"), "  X = False ! 50% \\n\n").unwrap();
+        let text = "file(READ \"${TEST_SOURCE}/a.sif\" T)\nstring(REPLACE \"X = False\" \"X = True\"\n  U \"${T}\")\nfile(WRITE a.sif \"${U}\")\nRUN_ELMER_TEST()\nfile(WRITE a.sif \"${U}\\n  Y = 1\\n\")\nRUN_ELMER_TEST()\nfile(WRITE a.sif \"${Z}\")\n";
+        let one = "  X = True ! 50% \\n\n";
+        assert_eq!(
+            steps(text, 2, &src),
+            vec![
+                Step::Write("a.sif".into(), one.into()),
+                Step::Solve(None),
+                Step::Write("a.sif".into(), format!("{one}\n  Y = 1\n")),
+                Step::Solve(None),
+                Step::Other("file(WRITE a.sif)".into()),
+            ]
+        );
+        fs::remove_dir_all(&src).unwrap();
+    }
+
     #[test]
     fn ntasks_and_options() {
         let text = "execute_process(COMMAND ${ELMERGRID_BIN} 1 2 sq -partdual ${MPIEXEC_NTASKS}\n  OUTPUT_QUIET)\nEXECUTE_ELMER_SOLVER(init.sif)\n";

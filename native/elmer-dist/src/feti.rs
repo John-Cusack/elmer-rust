@@ -687,7 +687,9 @@ pub fn feti_solve(
     agree(comm, if sizes_ok { Ok(()) } else { Err(format!("FETI: vectors that do not fit {n} local dofs")) })
         .map_err(to_linalg)?;
 
-    // FetiAddDtoB: the values in the scaled system.
+    // FetiAddDtoB (Feti.F90:657): the value over `A % DiagScaling`. As in
+    // Elmer it is not divided by the rhs scaling, so a nonzero value is only
+    // met when the rhs is not scaled.
     let conditions: Vec<(u32, f64)> = if o.total {
         sys.conditions.iter().map(|&(i, v)| (i, sys.diag.map_or(v, |d| v / d[i as usize]))).collect()
     } else {
