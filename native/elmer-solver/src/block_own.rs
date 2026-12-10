@@ -25,9 +25,9 @@
 //!
 //! Refused: the other splittings (A-V, Hdiv, Re-Im, nodal, Cartesian,
 //! domain, `Block Complex System`), add matrices and constraint modes,
-//! constraints with a split matrix or more than one constraint matrix, a
-//! nested system of one block (no constraints), the tailored matrices other
-//! than the complex sums, `Block Monolithic`, the residual mode of a
+//! constraints with a split matrix or more than one constraint matrix, one
+//! block without `Block Nested System`, the tailored matrices other than the
+//! complex sums, `Block Monolithic`, the residual mode of a
 //! harmonic system or one the solver keeps itself, eigen and `Harmonic
 //! Analysis` systems, and what `elmer-block` refuses.
 

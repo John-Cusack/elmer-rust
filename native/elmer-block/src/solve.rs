@@ -284,8 +284,10 @@ pub fn block_solve_system<'a>(
     if params.logical("block monolithic") == Some(true) {
         return Err(BlockError::fatal("BlockSolveInt", "a monolithic block system goes through block_monolithic_system"));
     }
-    if sys.nblocks() < 2 {
-        // BlockSolver hands a single block to DefaultSolve under `outer:`.
+    if sys.nblocks() < 2 && !opts.own {
+        // BlockSolver hands a single block to DefaultSolve under `outer:`;
+        // a solver's own matrix comes here as one block only with `Block
+        // Nested System`, whose BlockKrylovIter runs (BlockSolve.F90:5328).
         return Err(BlockError::Unsupported("a block linear system of one block".into()));
     }
     if b.len() < sys.size() || x.len() < sys.size() {
