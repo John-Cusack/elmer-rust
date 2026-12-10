@@ -716,6 +716,22 @@ fn solve_complex(
     b: &mut [Complex64],
     x: &mut [Complex64],
 ) -> Result<elmer_core::SolveStats, MagnetoError> {
+    {
+        // DEBUG (scratch branch): the real 2n system.
+        let mut m = CsrMatrix { nrows: 2 * a.nrows, ncols: 2 * a.ncols, row_ptr: vec![0], col_idx: vec![], values: vec![], diag: None };
+        for r in 0..a.nrows {
+            for c in 0..2 {
+                for k in a.row_ptr[r]..a.row_ptr[r + 1] {
+                    let z = a.values[k];
+                    m.col_idx.extend([2 * a.col_idx[k], 2 * a.col_idx[k] + 1]);
+                    m.values.extend(if c == 0 { [z.re, -z.im] } else { [z.im, z.re] });
+                }
+                m.row_ptr.push(m.values.len());
+            }
+        }
+        let f = |v: &[Complex64]| v.iter().flat_map(|z| [z.re, z.im]).collect::<Vec<_>>();
+        elmer_solver::solver::dbg_dump(sp, &m, &f(b), &f(x));
+    }
     let log = NullLogger;
     let bnorm = b.iter().fold(0.0, |s, v| s + v.re * v.re + v.im * v.im).sqrt();
     if bnorm <= f64::MIN_POSITIVE && sp.logical("skip zero rhs test") != Some(true) {

@@ -3759,6 +3759,37 @@ pub fn solve_given_matrix(
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
+/// DEBUG (scratch branch): with `ELMER_DBG` set, every system as
+/// `linsys_{a,b,x}<k>.dat`, k counting the solves.
+pub fn dbg_dump(p: &ParamMap, a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &[f64]) {
+    use std::io::Write;
+    static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let Ok(max) = std::env::var("ELMER_DBG") else { return };
+    let k = K.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let eq = p.string("equation").unwrap_or("?");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("linsys_list.txt") {
+        let _ = writeln!(f, "{k} {eq} n={} nnz={}", a.nrows, a.values.len());
+    }
+    if k > max.parse().unwrap_or(1) {
+        return;
+    }
+    let file = |n: &str| std::fs::File::create(format!("linsys_{n}{k}.dat")).map(std::io::BufWriter::new);
+    if let Ok(mut f) = file("a") {
+        for r in 0..a.nrows {
+            for k in a.row_ptr[r]..a.row_ptr[r + 1] {
+                let _ = writeln!(f, "{} {} {:?}", r + 1, a.col_idx[k] as usize + 1, a.values[k]);
+            }
+        }
+    }
+    for (n, v) in [("b", b), ("x", x)] {
+        if let Ok(mut f) = file(n) {
+            for (r, v) in v.iter().enumerate() {
+                let _ = writeln!(f, "{} {v:?}", r + 1);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_linear(
     linear: &crate::LinearSolverRegistry,
@@ -3772,6 +3803,7 @@ pub(crate) fn solve_linear(
     log: &dyn Logger,
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
+    dbg_dump(p, matrix, b, x);
     let complex = p.logical("linear system complex") == Some(true)
         && p.logical("linear system skip complex") != Some(true);
     // The complex solves below are rank-local: in parallel each partition
