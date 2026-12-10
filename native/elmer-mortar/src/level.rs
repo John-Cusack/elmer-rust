@@ -13,10 +13,13 @@
 //! Ported: the Galerkin (weak) projector for nodal dofs of a 2D mesh, with
 //! `Projector Node Multiplier`, `Projector Max Distance`, `Mortar BC
 //! Scaling` and `Level Projector Eliminate Redundant Nodes`, also on a
-//! rotational interface (repeating, anti-repeating or a full circle). Refused: the
-//! strong (node-to-segment) projector, edge dofs, p-elements, biorthogonal
-//! or dual bases, Nitsche, `Level Projector Condition` and the 3D surface
-//! integrator (`AddProjectorWeakGeneric`).
+//! rotational interface (repeating, anti-repeating or a full circle), and
+//! the strong (node-to-segment) projector of nodal dofs
+//! (`AddNodalProjectorStrongGeneric`). Refused: the strong projector with
+//! edge dofs, the
+//! conforming strong one, p-elements, biorthogonal or dual bases of the weak
+//! projector and Nitsche. The 3D surface integrator
+//! (`AddProjectorWeakGeneric`) is [`crate::generic`]'s.
 
 use std::collections::BTreeMap;
 
@@ -573,6 +576,11 @@ pub struct LevelOptions<'a> {
     /// In a parallel run, the parent mesh's elements of other partitions:
     /// only the slave elements of the partition's own give rows.
     pub halo: Option<&'a [bool]>,
+    /// The boundary condition's keywords at element nodes, for `Level
+    /// Projector Condition`.
+    pub bc_values: Option<crate::projector::BcNodeValues<'a>>,
+    /// `This`: the 1-based boundary condition of the slave side.
+    pub bc_index: usize,
 }
 
 /// `LevelProjector( BMesh1, BMesh2, .FALSE., .FALSE., .FALSE., 1, DoNodes,
@@ -598,18 +606,23 @@ pub fn level_projector(
         Some(g) => g,
         None => !bc.logical("level projector strong").unwrap_or(true),
     };
-    let strong_nodes = bc.logical("level projector nodes strong").unwrap_or(!weak);
-    if strong_nodes || flag(bc, "level projector conforming nodes strong") {
-        return Err(MortarError::Unsupported("the strong (node-to-segment) level projector".into()));
+    let strong_nodes = o.do_nodes && bc.logical("level projector nodes strong").unwrap_or(!weak);
+    if o.do_nodes && flag(bc, "level projector conforming nodes strong") {
+        return Err(MortarError::Unsupported("Level Projector Conforming Nodes Strong".into()));
     }
     let solver_flag = |k: &str| o.solver.is_some_and(|s| flag(s, k));
+    // `Use Biorthogonal Basis`, by default `Eliminate Linear Constraints`
+    // without `Create Dual Projector`: it changes only the weak projector
+    // (the `Use Transpose Values` it adds to the solver only gives a
+    // message). With strong nodes and no edges nothing is left weak
+    // (`SomethingUndone`).
     let biorth = flag(bc, "use biorthogonal basis")
         || (bc.get("create dual projector").is_none() && solver_flag("eliminate linear constraints"));
-    if biorth || flag(bc, "create dual projector") {
+    if flag(bc, "create dual projector") || (biorth && !(strong_nodes && o.edges.is_none())) {
         return Err(MortarError::Unsupported("biorthogonal or dual level projectors".into()));
     }
-    if bc.get("level projector condition").is_some() {
-        return Err(MortarError::Unsupported("Level Projector Condition".into()));
+    if strong_nodes && o.edges.is_some() {
+        return Err(MortarError::Unsupported("the strong (node-to-segment) level projector with edge dofs".into()));
     }
     let mut mesh_dim = o.mesh_dim;
     if mesh_dim == 3 && b1.n_bulk() > 0 && b1.element(ElemId(0)).etype.family() == 2 {
@@ -653,6 +666,28 @@ pub fn level_projector(
         if m > 0 {
             log.info(CALLER, &format!("Eliminating redundant nodes from projector: {m}"), 10);
         }
+    }
+    // MortarUtils.F90:3599-3620: `Level Projector Condition` at the slave
+    // elements' parent nodes; a node with a negative value leaves.
+    if o.do_nodes && bc.get("level projector condition").is_some() {
+        let eval = o.bc_values.ok_or_else(|| {
+            MortarError::Unsupported("Level Projector Condition where keywords cannot be evaluated".into())
+        })?;
+        let mut m = 0;
+        for e in 0..b1.n_bulk() {
+            let parent = b1.parent(e);
+            let cond = eval(o.bc_index, "level projector condition", parent)
+                .map_err(|m| MortarError::Fatal(format!("{CALLER}: {m}")))?
+                .ok_or_else(|| MortarError::Fatal(format!("{CALLER}: Level Projector Condition not found")))?;
+            for &(k, c) in &cond {
+                let k = k as usize;
+                if node_perm[k] != 0 && c < 0.0 {
+                    m += 1;
+                    node_perm[k] = 0;
+                }
+            }
+        }
+        log.info(CALLER, &format!("Eliminated nodes with negative condition: {m}"), 10);
     }
     let mut m = 0usize;
     for p in node_perm.iter_mut() {
@@ -744,7 +779,10 @@ pub fn level_projector(
             360.0 / p.max(1) as f64
         };
     }
-    if mesh_dim == 2 {
+    if strong_nodes {
+        let tol = StrongTol { xtol, ytol, arc_coeff, xrange };
+        strong_generic(b1, b2, o, node_coeff, max_distance, &tol, &node_perm, &mut inv_perm, &mut list, log)?;
+    } else if mesh_dim == 2 {
         if !o.do_nodes {
             return Err(MortarError::Unsupported("Projector Skip Nodes in a 2D level projector".into()));
         }
@@ -808,6 +846,186 @@ pub fn level_projector(
         diag: None,
         active: None,
     })
+}
+
+/// `XTol`, `YTol`, `ArcCoeff` and `XRange` of the level projector.
+struct StrongTol {
+    xtol: f64,
+    ytol: f64,
+    arc_coeff: f64,
+    xrange: f64,
+}
+
+/// `AddNodalProjectorStrongGeneric` (MortarUtils.F90:3955-4159): each slave
+/// node's row is the node itself
+/// (`NodeCoeff`, the projector being `P = I - Q`) less the basis of the
+/// master element it lies in at the master nodes (`NodeScale * NodeCoeff`
+/// times them, below 1e-8 dropped). The master element is the first of the
+/// `y` and `x` tolerances whose smallest basis value at the node is at
+/// least -1e-12, else the one with the largest smallest value, if that is
+/// above -1e-6; a node without one gets an empty row. On a rotational
+/// interface `x` is an angle, times `ArcCoeff`; a full circle maps the left
+/// half (`LeftCircle`) to [0, 360] to take away the jump at 180 degrees, and a
+/// repeating one shifts the master element by whole periods (an anti-repeating
+/// one without a sign change: the Fortran has none here).
+#[allow(clippy::too_many_arguments)]
+fn strong_generic(
+    b1: &InterfaceMesh,
+    b2: &InterfaceMesh,
+    o: &LevelOptions<'_>,
+    node_coeff: f64,
+    max_distance: Option<f64>,
+    tol: &StrongTol,
+    node_perm: &[usize],
+    inv_perm: &mut [u32],
+    list: &mut [BTreeMap<u32, f64>],
+    log: &dyn Logger,
+) -> Result<(), MortarError> {
+    const CALLER: &str = "AddNodalProjectorStrongGeneric";
+    log.info(CALLER, "Creating strong (node-to-surface) generic projector for nodal dofs", 10);
+    let mut node_perm = node_perm.to_vec();
+    let mut st = MetricStatus::default();
+    let mut be = BasisEval::default();
+    let mut n_undefined = 0usize;
+    let arc = tol.arc_coeff;
+    let arc_tol = arc * tol.xtol;
+    let arc_range = arc * tol.xrange;
+    let extent = |nodes: &[[f64; 3]]| {
+        let xmax = nodes.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+        let xmin = nodes.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+        (xmax, xmin)
+    };
+    // The projector of style P x + Q x = 0 (`SelfProject`).
+    let sgn0 = -1.0f64;
+    for ind in 0..b1.coords.len() {
+        let parent = b1.inv_perm[ind];
+        let nrow = node_perm[parent as usize];
+        if nrow == 0 {
+            continue;
+        }
+        node_perm[parent as usize] = 0;
+        inv_perm[nrow - 1] = parent;
+        let mut x1 = arc * b1.coords[ind][0];
+        let y1 = b1.coords[ind][1];
+        let z1 = if max_distance.is_some() { b1.coords[ind][2] } else { 0.0 };
+        // x is in [-180,180] and the right part of the circle is [-90,90].
+        let left_circle = o.full_circle && x1.abs() > arc * 90.0;
+        if left_circle && x1 < 0.0 {
+            x1 += arc * 360.0;
+        }
+        let mut found = false;
+        let mut max_min_basis = -f64::MAX;
+        let mut coeff: Vec<f64> = Vec::new();
+        let mut coeffi: Vec<u32> = Vec::new();
+        for indm in 0..b2.n_bulk() {
+            let elm = b2.element(ElemId(indm as u32));
+            if let Some(md) = max_distance {
+                let dz = elm.nodes.iter().map(|&k| (b2.coords[k as usize][2] - z1).abs()).fold(f64::INFINITY, f64::min);
+                if dz > md {
+                    continue;
+                }
+            }
+            let ymaxm = elm.nodes.iter().map(|&k| b2.coords[k as usize][1]).fold(f64::NEG_INFINITY, f64::max);
+            let yminm = elm.nodes.iter().map(|&k| b2.coords[k as usize][1]).fold(f64::INFINITY, f64::min);
+            if (y1 - ymaxm).max(yminm - y1) > tol.ytol {
+                continue;
+            }
+            // NodesM: x and y of the master element, z zero.
+            let mut nodes_m: Vec<[f64; 3]> =
+                elm.nodes.iter().map(|&k| [arc * b2.coords[k as usize][0], b2.coords[k as usize][1], 0.0]).collect();
+            if left_circle {
+                // The master nodes are all on the right.
+                if nodes_m.iter().all(|c| c[0].abs() - arc * 90.0 < arc_tol) {
+                    continue;
+                }
+                for c in nodes_m.iter_mut().filter(|c| c[0] < 0.0) {
+                    c[0] += arc * 360.0;
+                }
+            }
+            let (mut xmaxm, mut xminm) = extent(&nodes_m);
+            // An element over the +180/-180 jump could give a faulty hit.
+            if o.full_circle && !left_circle && xmaxm - xminm > arc * 180.0 {
+                continue;
+            }
+            let mut second_range = false;
+            if o.repeating {
+                let nrange = ((xmaxm - x1) / arc_range).floor();
+                if nrange != 0.0 {
+                    nodes_m.iter_mut().for_each(|c| c[0] -= nrange * arc_range);
+                    (xmaxm, xminm) = extent(&nodes_m);
+                }
+                // There may be a hit in the next period as well.
+                second_range = xminm + arc_range < x1 + arc_tol;
+            }
+            loop {
+                if (x1 - xmaxm).max(xminm - x1) < tol.xtol {
+                    let def = element_type(elm.etype.0).map_err(fe)?;
+                    let shape = Shape::get(elm.etype.0)
+                        .ok_or_else(|| MortarError::Unsupported(format!("level projector on element type {}", elm.etype.0)))?;
+                    let uvw = global_to_local(shape, &nodes_m, [x1, y1, z1], o.coord_dim);
+                    element_info(def, &nodes_m, uvw, o.coord_dim, &mut st, &mut be).map_err(fe)?;
+                    let nm = elm.nodes.len();
+                    let min_basis = be.basis[..nm].iter().copied().fold(f64::INFINITY, f64::min);
+                    if min_basis > max_min_basis {
+                        max_min_basis = min_basis;
+                        coeff = be.basis[..nm].to_vec();
+                        coeffi = elm.nodes.to_vec();
+                        found = max_min_basis >= -1.0e-12;
+                    }
+                }
+                if found || !second_range {
+                    break;
+                }
+                second_range = false;
+                nodes_m.iter_mut().for_each(|c| c[0] += arc_range);
+                (xmaxm, xminm) = extent(&nodes_m);
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            if max_min_basis > -1.0e-6 {
+                found = true;
+            } else {
+                n_undefined += 1;
+                if max_distance.is_none() {
+                    log.warn(
+                        CALLER,
+                        &format!(
+                            "Problematic node: {:>8}{:>8}{}{}{}",
+                            ind + 1,
+                            0,
+                            elmer_solver::fortran_fmt::es(x1, 15, 6),
+                            elmer_solver::fortran_fmt::es(y1, 15, 6),
+                            elmer_solver::fortran_fmt::es(max_min_basis, 15, 6)
+                        ),
+                    );
+                }
+            }
+        }
+        if found {
+            let row = &mut list[nrow - 1];
+            *row.entry(parent).or_insert(0.0) += node_coeff;
+            for (c, &k) in coeff.iter().zip(&coeffi) {
+                let val = sgn0 * c;
+                // Too small entries skipped: the weights sum to one.
+                if val.abs() < 1.0e-8 {
+                    continue;
+                }
+                *row.entry(b2.inv_perm[k as usize]).or_insert(0.0) += o.node_scale * node_coeff * val;
+            }
+        }
+    }
+    if n_undefined > 0 {
+        let msg = format!("Nodes could not be found in any element: {n_undefined}");
+        if max_distance.is_some() {
+            log.info(CALLER, &msg, 4);
+        } else {
+            log.warn(CALLER, &msg);
+        }
+    }
+    Ok(())
 }
 
 /// The `x` coordinates of an element of an interface mesh.
@@ -1018,4 +1236,111 @@ fn weak_1d(
         8,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::{NullLogger, ParamMap};
+
+    /// A slave line at x = 0, 1, 2 (parent nodes 0..2) over a master line at
+    /// x = -0.5, 1, 2.5 (parent nodes 3..5): each slave node's row is the
+    /// node less the master basis at it, the zero entry at the shared
+    /// master node dropped.
+    #[test]
+    fn strong_level_projector_takes_the_master_basis_at_each_node() {
+        let line = |xs: [f64; 3], parents: Vec<u32>| {
+            InterfaceMesh::from_elements(
+                xs.iter().map(|&x| [x, 0.0, 0.0]).collect(),
+                parents,
+                &[(202, vec![0, 1]), (202, vec![1, 2])],
+            )
+        };
+        let b1 = line([0.0, 1.0, 2.0], vec![0, 1, 2]);
+        let b2 = line([-0.5, 1.0, 2.5], vec![3, 4, 5]);
+        let mut bc = ParamMap::new();
+        bc.insert("galerkin projector", Value::Logical(false));
+        let sim = ParamMap::new();
+        let o = LevelOptions {
+            bc: &bc,
+            simulation: &sim,
+            solver: None,
+            mesh_dim: 2,
+            n_nodes: 6,
+            coord_dim: 2,
+            node_scale: 1.0,
+            repeating: false,
+            anti_repeating: false,
+            full_circle: false,
+            radius: 1.0,
+            periods: None,
+            do_nodes: true,
+            edges: None,
+            halo: None,
+            naxial: 0,
+            bc_index: 1,
+            bc_values: None,
+        };
+        let p = level_projector(&b1, &b2, &o, &NullLogger).unwrap();
+        assert_eq!(p.inv_perm, vec![0, 1, 2]);
+        let want: [&[(u32, f64)]; 3] =
+            [&[(0, 1.0), (3, -2.0 / 3.0), (4, -1.0 / 3.0)], &[(1, 1.0), (4, -1.0)], &[(2, 1.0), (4, -1.0 / 3.0), (5, -2.0 / 3.0)]];
+        for (i, w) in want.iter().enumerate() {
+            let row: Vec<(u32, f64)> = p.row(i).collect();
+            assert_eq!(row.len(), w.len(), "row {i}: {row:?}");
+            for ((c, v), (wc, wv)) in row.iter().zip(w.iter()) {
+                assert_eq!(c, wc);
+                assert!((v - wv).abs() < 1e-14, "row {i}: {v} vs {wv}");
+            }
+        }
+    }
+
+    /// The strong projector of a rotational interface is refused.
+    #[test]
+    fn strong_level_projector_of_a_full_circle() {
+        // Angles in degrees: the slave nodes 170 and -170 lie in the master
+        // element from 160 to -160, over the jump at 180.
+        let at = |a: f64| [a, 0.0, 0.0];
+        let b = InterfaceMesh::from_elements(vec![at(170.0), at(-170.0), at(45.0)], vec![0, 1, 2], &[(202, vec![0, 1]), (202, vec![1, 2])]);
+        let b2 = InterfaceMesh::from_elements(
+            vec![at(0.0), at(90.0), at(160.0), at(-160.0), at(-90.0)],
+            vec![3, 4, 5, 6, 7],
+            &[(202, vec![0, 1]), (202, vec![1, 2]), (202, vec![2, 3]), (202, vec![3, 4]), (202, vec![4, 0])],
+        );
+        let mut bc = ParamMap::new();
+        bc.insert("galerkin projector", Value::Logical(false));
+        bc.insert("rotational projector", Value::Logical(true));
+        let sim = ParamMap::new();
+        let o = LevelOptions {
+            bc: &bc,
+            simulation: &sim,
+            solver: None,
+            mesh_dim: 2,
+            n_nodes: 8,
+            coord_dim: 2,
+            node_scale: 1.0,
+            repeating: false,
+            anti_repeating: false,
+            full_circle: true,
+            radius: 1.0,
+            periods: None,
+            do_nodes: true,
+            edges: None,
+            halo: None,
+            naxial: 0,
+            bc_index: 1,
+            bc_values: None,
+        };
+        let p = level_projector(&b, &b2, &o, &NullLogger).unwrap();
+        let want: [&[(u32, f64)]; 3] =
+            [&[(0, 1.0), (5, -0.75), (6, -0.25)], &[(1, 1.0), (5, -0.25), (6, -0.75)], &[(2, 1.0), (3, -0.5), (4, -0.5)]];
+        for (i, w) in want.iter().enumerate() {
+            let row: Vec<(u32, f64)> = p.row(i).collect();
+            assert_eq!(row.len(), w.len(), "row {i}: {row:?}");
+            for ((c, v), (wc, wv)) in row.iter().zip(w.iter()) {
+                assert_eq!(c, wc);
+                assert!((v - wv).abs() < 1e-13, "row {i}: {v} vs {wv}");
+            }
+        }
+    }
 }

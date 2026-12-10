@@ -9,6 +9,7 @@ mod support;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use elmer_core::{
@@ -18,7 +19,7 @@ use elmer_core::{
 use elmer_expr::MatcEngine;
 use elmer_solver::backend::LinearSolverChoice;
 use elmer_solver::linsys::elmer_registry;
-use elmer_solver::{ElementAssembly, Model, Simulation, SolverCtx, SolverError, SolverRegistry};
+use elmer_solver::{ElementAssembly, Model, ParMatrixVector, Simulation, SolverCtx, SolverError, SolverRegistry};
 use support::mesh::FileMesh;
 use support::poisson::poisson;
 use support::{i, r, s, sec, Capture};
@@ -172,6 +173,37 @@ fn residual_mode_gives_the_plain_solution() {
     for (a, b) in potential(&want).iter().zip(potential(&relaxed)) {
         assert!((a - b).abs() <= 1e-13 * a.abs().max(1.0), "{a} vs {b}");
     }
+}
+
+/// A partitioned run's matrix product on one rank: `A x - b`, counted.
+struct CountedProduct(Arc<AtomicUsize>);
+
+impl ParMatrixVector for CountedProduct {
+    fn owned_residual(&self, a: &CsrMatrix<f64>, x: &[f64], b: &[f64]) -> Result<Vec<f64>, SolverError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let mut y = vec![0.0; a.nrows];
+        elmer_solver::crs_matrix_vector_multiply(a, 1, x, &mut y);
+        Ok(y.iter().zip(b).map(|(y, b)| y - b).collect())
+    }
+}
+
+/// LinearSystemResidual (SolveCore.F90:3004-3011): a partitioned run takes
+/// the residual from the split matrix's product, with `b - A x`'s sign.
+#[test]
+fn residual_mode_uses_the_parallel_product() {
+    // Two steady iterations: the second one's x0 is not zero.
+    let model = || {
+        let mut m = poisson_model(false, &[("Linear System Residual Mode", Value::Logical(true))]);
+        m.simulation.insert("Steady State Min Iterations", i(&[2]));
+        m
+    };
+    let serial = run(model(), |_| {});
+    let calls = Arc::new(AtomicUsize::new(0));
+    let product = CountedProduct(Arc::clone(&calls));
+    let parallel = run(model(), move |sim| sim.backends.matvec = Some(Box::new(product)));
+    assert_eq!(parallel.slots[0].times_visited, 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(potential(&serial), potential(&parallel));
 }
 
 /// `n x n` tridiagonal `[-0.5, 4, -0.5]`: diagonally dominant, and its

@@ -710,6 +710,21 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
 
     let sim = &mut *ctx.sim;
     let slot = &mut sim.slots[ix];
+    // As DefaultSolve's: the preconditioner of a matrix's first solve is
+    // computed whatever `Linear System Precondition Recompute` and friends
+    // say, and the inner solves below keep it. A later eigen solve would
+    // reuse the earlier matrix's, which stays refused.
+    // ArpackEigenSolve and ArpackStabEigenSolve (EigenSolve.F90:335-341,
+    // :955-959): an iterative solve clears a `No Precondition Recompute` an
+    // earlier eigen solve left set, so its first inner solve factors anew.
+    let iterative_arpack = par_eigen.is_none() && !complex_system && kind == "iterative";
+    let mut p = p;
+    if iterative_arpack && p.logical("no precondition recompute") == Some(true) {
+        p.insert("No Precondition Recompute", elmer_core::Value::Logical(false));
+        slot.params.insert("No Precondition Recompute", elmer_core::Value::Logical(false));
+    }
+    let p = if slot.linear_solves == 0 && crate::linsys::precond_reuse(&p) { crate::linsys::without_precond_reuse(&p) } else { p };
+    slot.linear_solves += 1;
     let id = slot.variable.ok_or_else(|| SolverError::fatal(CALLER, "solver has no variable"))?;
     let sys = slot.system.as_mut().ok_or_else(|| SolverError::fatal(CALLER, "no assembled system"))?;
     let mut mass = sys.mass.take().ok_or_else(|| SolverError::fatal(CALLER, "no mass matrix (DefaultUpdateMass)"))?;
@@ -923,6 +938,13 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         &format!("Repointing {} eigenvalue components for: {}", var.dofs, var.name),
         3,
     );
+    // EigenSolve.F90:450-457 (:1014-1019): after the first inner solve an
+    // iterative solve sets `No Precondition Recompute` in the solver's
+    // section, and nothing takes it away again. (A direct one sets `Linear
+    // System Refactorize = False` instead, restored at :459-463.)
+    if iterative_arpack {
+        sim.slots[ix].params.insert("No Precondition Recompute", elmer_core::Value::Logical(true));
+    }
     Ok(norm)
 }
 
