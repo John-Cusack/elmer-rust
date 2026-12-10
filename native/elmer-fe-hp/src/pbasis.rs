@@ -49,8 +49,9 @@ pub struct PElementSpec {
     pub scalar_face_order: bool,
     /// Evaluate as the scalar `ElementInfo` does (PElementBase.F90 and
     /// `ElementMetric`) instead of `ElementInfoVec` (H1Basis.F90 and
-    /// `ElementMetricVec`); see `scalar.rs`. Triangles and quads
-    /// (both schemes) have the scalar path so far; other elements ignore it.
+    /// `ElementMetricVec`); see `scalar.rs`. Lines, triangles, quads and
+    /// bricks (both schemes) and tetrahedra have the scalar path so far;
+    /// wedges and pyramids ignore it.
     pub scalar_element_info: bool,
 }
 
@@ -681,11 +682,12 @@ impl PElementBasis {
         Ok(dd)
     }
 
-    /// The scalar `ElementInfo` of a line, a triangle or a quad: the
-    /// functions `scalar.rs` ports from PElementBase.F90, H1Basis values for
-    /// the rest, geometry from `ElementMetric`.
+    /// The scalar `ElementInfo` of a line, a triangle, a quad or a brick: the
+    /// functions `scalar.rs` and `scalar_brick.rs` take from
+    /// PElementBase.F90, H1Basis values for the rest, geometry from
+    /// `ElementMetric`.
     #[allow(clippy::too_many_arguments)]
-    fn eval_scalar_2d(
+    fn eval_scalar(
         &self,
         ecode: u16,
         nodal_xyz: &[[f64; 3]],
@@ -695,9 +697,14 @@ impl PElementBasis {
         nb: usize,
         out: &mut BasisEval,
     ) -> Result<(), String> {
-        let nn = self.scalar_2d_reference(ecode, uvw, &mut val, &mut grad, nb);
-        let dim = if ecode == 202 { 1 } else { 2 };
-        let cdim = if nodal_xyz[..nn].iter().all(|x| x[2] == 0.0) {
+        let (nn, dim) = match ecode {
+            808 => {
+                crate::scalar_brick::brick_reference(&self.spec, uvw, &mut val, &mut grad, nb)?;
+                (8, 3)
+            }
+            _ => (self.scalar_2d_reference(ecode, uvw, &mut val, &mut grad, nb), if ecode == 202 { 1 } else { 2 }),
+        };
+        let cdim = if dim < 3 && nodal_xyz[..nn].iter().all(|x| x[2] == 0.0) {
             2
         } else {
             3
@@ -1024,8 +1031,8 @@ impl ElementBasis for PElementBasis {
             out.dbasis_dx.extend_from_slice(&t.dbasis_dx);
             return Ok(());
         }
-        if self.spec.scalar_element_info && matches!(etype.0, 202 | 303 | 404) {
-            return self.eval_scalar_2d(etype.0, nodal_xyz, uvw, val, grad, nb, out);
+        if self.spec.scalar_element_info && matches!(etype.0, 202 | 303 | 404 | 808) {
+            return self.eval_scalar(etype.0, nodal_xyz, uvw, val, grad, nb, out);
         }
         let dim = match etype.family() {
             2 => 1,
