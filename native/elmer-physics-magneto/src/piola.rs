@@ -137,6 +137,7 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
                 | "current density name"
                 | "use nodal coilcurrent"
                 | "use elemental coilcurrent"
+                | "calculate magnetic norm"
         ) {
             continue;
         }
@@ -1368,6 +1369,51 @@ pub struct ConstantSystem {
     nodal: std::collections::HashMap<u32, usize>,
 }
 
+/// `Calculate Magnetic Norm` (WhitneyAVSolver.F90:1349-1401, AddLocalBNorm
+/// :3344-3388): the volume average of `|B|^2`, its root stored as
+/// `res: magnetic norm`.
+fn magnetic_norm(ctx: &mut SolverCtx<'_>, active: &[ElemId], degree: u8, nodal: &std::collections::HashMap<u32, usize>) -> Result<(), SolverError> {
+    let values = ctx.primary().map(|v| v.values.to_vec()).ok_or_else(|| SolverError::fatal(CALLER, "no solution"))?;
+    let (mut binteg, mut vinteg, mut bmin, mut bmax) = (0.0f64, 0.0f64, f64::MAX, -f64::MAX);
+    let mut slots = Vec::new();
+    for &e in active {
+        ctx.element_slots(e, &mut slots);
+        let flips = ctx.conforming_flips(e).unwrap_or_default();
+        let aloc: Vec<f64> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| if flips.get(i).copied().unwrap_or(false) { -values[k as usize] } else { values[k as usize] })
+            .collect();
+        let np = nodal.get(&e.0).copied().unwrap_or(0);
+        let el = ctx.mesh.element(e);
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
+        let rule = rule(el.etype.0, degree)?;
+        for t in 0..rule.len() {
+            let (ev, _, _) = edge_info(el.etype, &xyz, &gindex, [rule.u[t], rule.v[t], rule.w[t]], degree)?;
+            let (b, _) = crate::local::b_at_point(&aloc[np..], &ev.curl[..ev.dofs]);
+            let b2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+            bmin = bmin.min(b2);
+            bmax = bmax.max(b2);
+            binteg += b2 * ev.det * rule.s[t];
+            vinteg += ev.det * rule.s[t];
+        }
+    }
+    if ctx.comm.size() > 1 {
+        let (mut s, mut m) = ([binteg, vinteg], [-bmin, bmax]);
+        ctx.comm.sum_f64(&mut s);
+        ctx.comm.max_f64(&mut m);
+        [binteg, vinteg] = s;
+        (bmin, bmax) = (-m[0], m[1]);
+    }
+    let bnorm = (binteg / vinteg).sqrt();
+    ctx.info(CALLER, &format!("Magnetic field norm: {bnorm:.6E}"), 4);
+    ctx.info(CALLER, &format!("Magnetic field minimum value: {:.6E}", bmin.sqrt()), 8);
+    ctx.info(CALLER, &format!("Magnetic field maximum value: {:.6E}", bmax.sqrt()), 8);
+    elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: magnetic norm", bnorm);
+    Ok(())
+}
+
 /// The Piola `WhitneyAVSolver`, steady or (first order) transient.
 pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<ConstantSystem>) -> Result<(), SolverError> {
     let sp = ctx.params().clone();
@@ -1628,6 +1674,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             }
         }
         ctx.default_solve()?;
+        if sp.logical("calculate magnetic norm") == Some(true) {
+            magnetic_norm(ctx, &active, degree, &nodal)?;
+        }
         if ctx.default_converged() && i >= min_iter {
             break;
         }
