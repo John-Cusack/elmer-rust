@@ -322,6 +322,7 @@ impl Solver for WhitneyAv {
         let block_solver = ctx.block_linear_solver();
         let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode || block_solver { Some(&block) } else { None };
         let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
+        let flux = flux_density_loads(ctx)?;
         // The variable as it stands (`GetScalarLocalSolution(Aloc)` and the
         // iterative solver's initial guess `x % Values`): before the first
         // solve it holds what `SetInitialConditions` wrote, the Dirichlet
@@ -340,9 +341,13 @@ impl Solver for WhitneyAv {
             source_term: source_term.as_deref(),
             fixing_term: fixing_term.as_ref().map(|(p, v)| (&p[..], &v[..])),
             prev: Some(&prev),
+            flux_density: flux.as_ref(),
             ..Default::default()
         };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
+        if let Some((total, tree)) = s.flux_edges {
+            ctx.info("WhitneyAVSolver", &format!("Boundary tree edges: {tree} of total: {total}"), 5);
+        }
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
@@ -478,6 +483,46 @@ fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Op
             let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
             map.insert((lo, hi), v);
         }
+    }
+    Ok(Some(map))
+}
+
+/// `Magnetic Flux Density 1..3` and `Magnetic Flux Density {n}` at the nodes
+/// of the boundary elements of a BC giving one (`DirichletAfromB`,
+/// WhitneyAVSolver.F90:3079-3100). `None` without any.
+fn flux_density_loads(ctx: &SolverCtx<'_>) -> Result<Option<crate::fluxbc::FluxLoads>, SolverError> {
+    use crate::fluxbc::KEY;
+    if !ctx.sim.model.boundary_conditions.iter().any(|bc| crate::case::has_prefix(bc, KEY)) {
+        return Ok(None);
+    }
+    // `TreeEdges` is SAVEd: from the second visit on GaugeTreeFluxBC returns
+    // at once and the tree edges are not set to zero again.
+    if ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited > 0) {
+        return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' at a later visit of the solver")));
+    }
+    let nb = ctx.mesh.n_bulk() as u32;
+    let mut map = crate::fluxbc::FluxLoads::new();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let normal = format!("{KEY} {{n}}");
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        if !crate::case::has_prefix(bc, KEY) || matches!(ctx.mesh.element(b).etype.0 / 100, 1 | 2) {
+            continue;
+        }
+        let known = |k: &str| k == KEY || k == normal || (1..=3).any(|c| k == format!("{KEY} {c}"));
+        if let Some(k) = bc.0.keys().find(|k| k.starts_with(KEY) && !known(k)) {
+            return Err(SolverError::Unsupported(format!("boundary condition '{k}'")));
+        }
+        let v = crate::piola::nodal_vector(ctx, bc, KEY, b)?;
+        let n = ctx.real_at_nodes(bc, &normal, b)?;
+        let nn = ctx.mesh.element(b).nodes.len();
+        let load = (0..nn)
+            .map(|k| {
+                let l = v.as_ref().map_or([0.0; 3], |v| v[k]);
+                [l[0], l[1], l[2], n.as_ref().map_or(0.0, |n| n[k])]
+            })
+            .collect();
+        map.insert((b.0 - nb) as usize, load);
     }
     Ok(Some(map))
 }
@@ -695,6 +740,9 @@ fn solve_nonlinear(
                 // The precomputed terms are refused in the nonlinear solve.
                 source_term: None,
                 fixing_term: None,
+                // `TreeEdges` is SAVEd, so a second `DoSolve` sets other
+                // values: refused in the nonlinear solve.
+                flux_density: None,
             };
             crate::steady::solve_steady_ext(case, id, order, &inputs)?
         };

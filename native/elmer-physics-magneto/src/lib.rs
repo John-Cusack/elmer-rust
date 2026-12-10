@@ -42,6 +42,7 @@ pub mod direction;
 pub mod emport;
 pub mod emwave;
 pub mod error;
+pub mod fluxbc;
 pub mod fourierloss;
 pub mod harmonic;
 pub mod harmonic_signals;
