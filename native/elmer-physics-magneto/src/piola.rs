@@ -1218,7 +1218,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     } else {
         None
     };
-    let (max_iter, min_iter) = if nonlinear {
+    // The loop runs for `Nonlinear Post Solvers` too, which change the
+    // solution between the iterations (the Helmholtz projection of
+    // mgdyn_faraday_wheel).
+    let (max_iter, min_iter) = if nonlinear || sp.get("nonlinear post solvers").is_some() {
         (
             sp.integer("nonlinear system max iterations").unwrap_or(1),
             sp.integer("nonlinear system min iterations").unwrap_or(1),
@@ -1249,12 +1252,19 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     let newton_tol = ctx.creal(&sp, "nonlinear system newton after tolerance")?.unwrap_or(0.0);
     // `newton_eps = 1.0e-3`, a default-kind literal.
     let newton_eps = ctx.creal(&sp, "newton epsilon")?.unwrap_or(1.0e-3_f32 as f64);
+    // `Edge Basis`: `Linear System Refactorize = False` after the first
+    // iteration (WhitneyAVSolver.F90:702). With linear materials every
+    // iteration assembles the same matrix, so that the kept preconditioner
+    // is the one computed afresh (checked below).
+    let mut keeps_prec = false;
     if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
         let pre = sp.string("linear system preconditioning").map(elmer_core::normalize_key);
-        if pre.as_deref() != Some("none") {
+        keeps_prec = pre.as_deref() != Some("none");
+        if keeps_prec && nonlinear {
             return Err(unsupported("'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"));
         }
     }
+    let mut first_matrix: Option<Vec<f64>> = None;
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
             Some(b) => b,
@@ -1365,6 +1375,18 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
         ctx.default_dirichlet_after(&fixed)?;
         constrain_unused(ctx)?;
+        if keeps_prec {
+            let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix.values;
+            match &first_matrix {
+                None => first_matrix = Some(a.clone()),
+                Some(f) if f == a => {}
+                Some(_) => {
+                    return Err(unsupported(
+                        "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
+                    ))
+                }
+            }
+        }
         ctx.default_solve()?;
         if ctx.default_converged() && i >= min_iter {
             break;
