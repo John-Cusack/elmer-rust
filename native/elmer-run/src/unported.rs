@@ -57,7 +57,8 @@ fn check_solver_mesh(i: usize, s: &ParamMap) -> Result<(), SolverError> {
 
 /// DefaultSolve's BlockSolveExt (`Linear System Block Mode`): ported for
 /// the blocks of `Block Solvers`, the other solvers' matrices, and for the
-/// split of the solver's own matrix by component, by horizontal and
+/// split of the solver's own matrix by component, by node and edge dofs
+/// (`Block A-V System`), by horizontal and
 /// vertical edges, by edge order, and as the (1,1) block with the
 /// constraint rows (`elmer_solver`'s block mode, which refuses what it does
 /// not reach at run time). The other splittings of the own matrix are not
@@ -67,7 +68,6 @@ fn check_block_mode(i: usize, s: &ParamMap) -> Result<(), SolverError> {
         return Ok(());
     }
     for (k, what) in [
-        ("block a-v system", "Block A-V System"),
         ("block hdiv system", "Block Hdiv System"),
         ("block re-im system", "Block Re-Im System"),
         ("block nodal system", "Block Nodal System"),
@@ -252,9 +252,9 @@ mod tests {
         // splittings are refused here.
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(true))])], ..Model::default() };
         assert!(check(&model).is_ok());
-        let av = [("linear system block mode", Value::Logical(true)), ("block a-v system", Value::Logical(true))];
-        let model = Model { solvers: vec![heat(&av)], ..Model::default() };
-        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("Block A-V System")));
+        let hdiv = [("linear system block mode", Value::Logical(true)), ("block hdiv system", Value::Logical(true))];
+        let model = Model { solvers: vec![heat(&hdiv)], ..Model::default() };
+        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("Block Hdiv System")));
         let model = Model { solvers: vec![heat(&[("linear system block mode", Value::Logical(false))])], ..Model::default() };
         assert!(check(&model).is_ok());
         let with_slaves = [("linear system block mode", Value::Logical(true)), ("block solvers", Value::Integer(vec![1, 2]))];

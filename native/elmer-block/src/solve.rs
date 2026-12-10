@@ -154,6 +154,7 @@ const UNPORTED_KEYS: &[(&str, &str)] = &[
 /// The splittings and settings a caller splitting the solver's own matrix
 /// handles itself ([`BlockOptions::own`]).
 const OWN_SPLIT_KEYS: &[&str] = &[
+    "block a-v system",
     "block hcurl system",
     "block quadratic hcurl system",
     "block hor-ver system",
@@ -372,10 +373,16 @@ fn check_supported(params: &ParamMap, opts: &BlockOptions, comm: &dyn Communicat
         return Err(BlockError::Unsupported("parallel block linear systems".into()));
     }
     refuse_unported(params, opts.sections.is_some(), opts.own)?;
-    if opts.own && (opts.sections.is_some() || opts.schur.is_some() || opts.outer_scaling.is_some()) {
+    if opts.own && (opts.sections.is_some() || opts.schur.is_some()) {
         return Err(BlockError::fatal(
             "BlockSolveInt",
-            "the solver's own matrix split with other solvers' blocks, a Schur matrix or an outer scaling",
+            "the solver's own matrix split with other solvers' blocks or a Schur matrix",
+        ));
+    }
+    if opts.own && opts.outer_scaling.is_some() && opts.prec.is_some_and(|p| p.iter().any(Option::is_some)) {
+        // DoPrecScaling (BlockSolve.F90:3934-3961) of a picked block.
+        return Err(BlockError::Unsupported(
+            "tailored preconditioning matrices in the scaled system of a solver's own matrix".into(),
         ));
     }
     if opts.own {
