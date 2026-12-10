@@ -1032,6 +1032,7 @@ impl ShellSolver {
         opts: &KernelOpts,
         iter: usize,
         bulk_rhs: &mut [f64],
+        mass: bool,
     ) -> Result<(), SolverError> {
         let nd = pe.slots.len();
         let mut sol = vec![0.0f64; M * nd];
@@ -1066,6 +1067,12 @@ impl ShellSolver {
         let pressure = at_nodes(ctx, bp.and_then(|b| b.body_force), "normal pressure", e)?
             .map(|v| in_order(ctx, e, &pe.order, v))
             .transpose()?;
+        // ShellSolver.F90:7051-7054.
+        let mass_data = if mass {
+            Some((need("density")?, get("rayleigh damping alpha")?.unwrap_or_else(|| vec![0.0; pe.order.len()])))
+        } else {
+            None
+        };
         let el = ctx.mesh.element(e);
         let out = crate::cartesian::shell_local_matrix_cartesian(
             surface,
@@ -1081,10 +1088,15 @@ impl ShellSolver {
                 youngs: &youngs,
                 pressure: pressure.as_deref(),
                 local_sol: &sol,
+                mass: mass_data.as_ref().map(|(r, d)| (&r[..], &d[..])),
             },
             ld,
             opts.nonlinear_bending,
         )?;
+        if let Some((m, d)) = &out.mass {
+            ctx.default_update_mass(m, e)?;
+            ctx.default_update_damp(d, e)?;
+        }
         let ls = LocalSystem {
             n: M * nd,
             stiff: out.stiff,
@@ -1147,17 +1159,23 @@ impl Solver for ShellSolver {
         let p = ctx.params();
         // A p element definition switches to the Cartesian components
         // formulation unless `Cartesian Formulation` is given.
-        if pversion(p) && p.get("cartesian formulation").is_some() {
-            return Err(unsupported("Cartesian Formulation with a p element definition"));
+        let cartesian = p.logical("cartesian formulation");
+        if pversion(p) && cartesian == Some(false) {
+            return Err(unsupported("Cartesian Formulation = False with a p element definition"));
+        }
+        if !pversion(p) && cartesian == Some(true) {
+            return Err(unsupported("Cartesian Formulation without a p element definition"));
+        }
+        // ShellSolver.F90:3561-3565: `UseBubbles = Bubbles .AND. .NOT.
+        // LargeDeflection`, of ShellLocalMatrix only.
+        if flag(p, "bubbles") && !pversion(p) && !flag(p, "large deflection") {
+            return Err(unsupported("Bubbles in a linear analysis"));
         }
         if flag(p, "skip surface reconstruction") && !pversion(p) {
             return Err(unsupported("skip surface reconstruction without p elements"));
         }
         for k in [
-            "cartesian formulation",
             "mesh reparametrization",
-            "rotate dofs",
-            "bubbles",
             "principal axes output",
             "harmonic mode",
             "harmonic analysis",
@@ -1168,12 +1186,18 @@ impl Solver for ShellSolver {
                 return Err(unsupported(k));
             }
         }
-        for k in [
-            "strain reduction operator",
-            "membrane strain reduction operator",
-        ] {
-            if p.get(k).is_some() {
-                return Err(unsupported(k));
+        // ShellSolver.F90:355-367: every operator but `NoStrainReduction`
+        // (0) is the automated choice; the membrane's defaults to the other
+        // one. ShellLocalMatrixCartesian reads neither.
+        let bending = p.integer("strain reduction operator");
+        let membrane = p.integer("membrane strain reduction operator").or(bending);
+        for (k, v) in [("Strain Reduction Operator", bending), ("Membrane Strain Reduction Operator", membrane)] {
+            match v {
+                Some(v) if !(0..=4).contains(&v) => {
+                    return Err(SolverError::fatal("ListGetInteger", format!("{k} = {v} is not in 0..4")));
+                }
+                Some(0) if !pversion(p) => return Err(unsupported(&format!("{k} = 0 (no strain reduction)"))),
+                _ => {}
             }
         }
         if p.integer("variable dofs").unwrap_or(6) != 6 {
@@ -1242,6 +1266,7 @@ impl Solver for ShellSolver {
             stretch_alpha: ctx.creal(&p, "stretch relaxation alpha")?.unwrap_or(0.0),
             benchmark: !ld && flag(&p, "benchmark problem"),
             drilling: None,
+            rotate: flag(&p, "rotate dofs"),
         };
         // ShellSolver.F90:310-318, 333-334: `Drilling DOFs` and its
         // `Drilling Stabilization Parameter` (default 1).
@@ -1293,16 +1318,9 @@ impl Solver for ShellSolver {
         if pv && shells.iter().any(|&e| ctx.mesh.element(e).etype.0 / 100 == 3) {
             return Err(unsupported("triangles with p elements (ShellLocalMatrixCartesian)"));
         }
-        if opts.drilling.is_some() && pv {
-            return Err(unsupported("Drilling DOFs with p elements (ShellLocalMatrixCartesian)"));
-        }
         // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
-        // (transient and harmonic systems are refused at init). The p
-        // element does not assemble its mass here.
+        // (transient and harmonic systems are refused at init).
         let mass_assembly = flag(&p, "eigen analysis");
-        if mass_assembly && pv {
-            return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
-        }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
         let directors = match p.string("mesh director file") {
@@ -1360,7 +1378,7 @@ impl Solver for ShellSolver {
                         Some(g) => crate::cartesian::Surface::Patch(&g.frame),
                         None => chart(ctx, e, flag(&p, "benchmark problem")),
                     };
-                    self.p_element(ctx, e, &pelems[&e.0], surface, &total, ld, &opts, iter, &mut bulk_rhs)?;
+                    self.p_element(ctx, e, &pelems[&e.0], surface, &total, ld, &opts, iter, &mut bulk_rhs, mass_assembly)?;
                     continue;
                 }
                 let nodes = ctx.mesh.element(e).nodes.to_vec();
@@ -1458,7 +1476,7 @@ impl Solver for ShellSolver {
                         }
                     }
                 }
-                let (k, f, rhs, mass) = beam_matrix(ctx, e, ld, &sol, opts.drilling.is_none(), mass_assembly)?;
+                let (k, f, rhs, mass) = beam_matrix(ctx, e, ld, &sol, !opts.rotate && opts.drilling.is_none(), mass_assembly)?;
                 if let Some(m) = &mass {
                     ctx.default_update_mass(m, e)?;
                 }

@@ -273,6 +273,8 @@ pub(crate) struct CartesianInput<'a> {
     pub pressure: Option<&'a [f64]>,
     /// `LocalSol(k, j)` at `local_sol[j * M + k]`.
     pub local_sol: &'a [f64],
+    /// `MassAssembly`: the nodal `Density` and `Rayleigh Damping Alpha`.
+    pub mass: Option<(&'a [f64], &'a [f64])>,
 }
 
 /// The local system: `Stiff` (row-major), `Force` and the load part
@@ -281,11 +283,13 @@ pub(crate) struct CartesianOutput {
     pub stiff: Vec<f64>,
     pub force: Vec<f64>,
     pub rhs_force: Vec<f64>,
+    /// `Mass` and `Damp` of `MassAssembly` (already in global components).
+    pub mass: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 /// `ShellLocalMatrixCartesian( BGElement, n, nd, 6, LocalSol, ... )` after
 /// the reparametrization (`SkipBlending = .FALSE.`), without the 3D
-/// material law and the mass matrix.
+/// material law.
 pub(crate) fn shell_local_matrix_cartesian(
     surface: Surface<'_>,
     inp: &CartesianInput<'_>,
@@ -297,6 +301,7 @@ pub(crate) fn shell_local_matrix_cartesian(
     let mut stiff = vec![0.0f64; dofs * dofs];
     let mut force = vec![0.0f64; dofs];
     let mut rhs_force = vec![0.0f64; dofs];
+    let mut mass = inp.mass.map(|_| (vec![0.0f64; dofs * dofs], vec![0.0f64; dofs * dofs]));
     let mut ev = BasisEval::default();
     let sum_n = |a: &[f64], b: &[f64]| {
         let mut s = 0.0;
@@ -371,11 +376,26 @@ pub(crate) fn shell_local_matrix_cartesian(
             traction,
         };
         add_point(&pt, inp.local_sol, large_deflection, nonlinear_bending, &mut stiff, &mut force, &mut rhs_force);
+        if let (Some((rho, damping)), Some((mm, dd))) = (inp.mass, mass.as_mut()) {
+            let data = crate::kernel::MassPoint {
+                basis,
+                h,
+                rho: sum_n(rho, basis),
+                damp: sum_n(damping, basis),
+                a11,
+                a22,
+                sqrt_det_a,
+                det_j: ev.det_j,
+                sq: qp.weight,
+            };
+            data.add(mm, dd, false);
+        }
     }
     Ok(CartesianOutput {
         stiff,
         force,
         rhs_force,
+        mass,
     })
 }
 
@@ -982,5 +1002,56 @@ mod tests {
             }
             assert!(nodes[4][k].abs() < 1e-12);
         }
+    }
+
+    /// The mass of one point on the sphere chart of radius 10 at latitude 0
+    /// (a11 = a22 = 100, sqrt(det a) = 100) with one basis function of value
+    /// 1: `h rho` in the tangential components (100/100), `100 h rho` along
+    /// the normal, the rotations `h^2/12` of that, and the damping alpha times
+    /// the translations (ShellSolver.F90:7578-7602).
+    #[test]
+    fn cartesian_mass_of_one_point() {
+        struct One;
+        impl ElementBasis for One {
+            fn eval(&self, _: ElementType, _: &[[f64; 3]], _: [f64; 3], out: &mut BasisEval) -> Result<(), String> {
+                out.basis = vec![1.0];
+                out.dbasis_dx = vec![[0.0; 3]];
+                out.det_j = 1.0;
+                Ok(())
+            }
+        }
+        let run = |mass| {
+            shell_local_matrix_cartesian(
+                Surface::Chart { spherical: true, cylindrical: false, benchmark: false },
+                &CartesianInput {
+                    etype: ElementType(404),
+                    n: 1,
+                    nd: 1,
+                    basis: &One,
+                    rule: &[QuadPoint { uvw: [0.0; 3], weight: 1.0 }],
+                    nodes: &[[0.0; 3]],
+                    thickness: &[0.6],
+                    poisson: &[0.3],
+                    youngs: &[1.0],
+                    pressure: None,
+                    local_sol: &[0.0; M],
+                    mass,
+                },
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        let (m, d) = run(Some((&[5.0][..], &[0.5][..]))).mass.unwrap();
+        // h rho = 3, h^2/12 = 0.03.
+        let want = [3.0, 3.0, 300.0, 0.09, 0.09, 9.0];
+        for r in 0..M {
+            for c in 0..M {
+                let (wm, wd) = if r != c { (0.0, 0.0) } else { (want[r], if r < 3 { 0.5 * want[r] } else { 0.0 }) };
+                assert!((m[r * M + c] - wm).abs() < 1e-11, "{r} {c}");
+                assert!((d[r * M + c] - wd).abs() < 1e-11, "{r} {c}");
+            }
+        }
+        assert!(run(None).mass.is_none());
     }
 }
