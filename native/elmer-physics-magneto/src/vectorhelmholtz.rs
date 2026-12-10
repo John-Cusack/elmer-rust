@@ -981,7 +981,8 @@ impl Solver for VectorHelmholtz {
         ctx.default_dirichlet_prec()?;
         ctx.set_wave_flux(boundary_wave_flux);
         ctx.default_solve()?;
-        Ok(())
+        // VectorHelmholtz.F90:380.
+        ctx.default_finish()
     }
 }
 
@@ -1346,14 +1347,14 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         let absorb = bc.logical("absorbing bc") == Some(true);
         for t in 0..rule.len() {
             let pt = point_for(fcode, &xyz, &fnodes, [rule.u[t], rule.v[t], rule.w[t]], basis)?;
+            if pt.w.len() != e_local.len() {
+                return Err(SolverError::fatal(FLUX, format!("{} face DOFs for {} edge basis functions", e_local.len(), pt.w.len())));
+            }
             let weight = rule.s[t] * pt.det;
             let (bcoef, mut l) = if absorb {
                 (im * rob0 * (epsr / mur).sqrt(), [zero; 3])
             } else {
                 let bcoef = complex_at(ctx, Some(bc), "electric robin coefficient", b, &fnodes, &pt.basis)?.unwrap_or(zero);
-            if pt.w.len() != e_local.len() {
-                return Err(SolverError::fatal(FLUX, format!("{} face DOFs for {} edge basis functions", e_local.len(), pt.w.len())));
-            }
                 let mag = complex3_at(ctx, Some(bc), "magnetic boundary load", b, &fnodes, &pt.basis)?;
                 let esc = complex3_at(ctx, Some(bc), "electric surface current", b, &fnodes, &pt.basis)?;
                 let a = im * omega / muinv;
@@ -1371,11 +1372,6 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
             area += weight;
         }
     }
-    let zimp = 1.0 / trans;
-    if int_norm.norm() < 1.0e-20 {
-        println!(" int_norm:{}{}{}", list_complex(int_norm), list_g(area), list_g(f64::EPSILON));
-        ctx.warn(FLUX, "Source seems to be close to zero!");
-    }
     // ParallelReduction of area, trans, int_el and int_norm
     // (LumpingUtils.F90:1889-1917).
     if ctx.comm.size() > 1 {
@@ -1385,6 +1381,11 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         trans = C::new(s[1], s[2]);
         int_el = C::new(s[3], s[4]);
         int_norm = C::new(s[5], s[6]);
+    }
+    let zimp = 1.0 / trans;
+    if int_norm.norm() < 1.0e-20 {
+        println!(" int_norm:{}{}{}", list_complex(int_norm), list_g(area), list_g(f64::EPSILON));
+        ctx.warn(FLUX, "Source seems to be close to zero!");
     }
     println!(
         " LumpedCurr e:{}{}{}{}{}{}",
