@@ -61,6 +61,11 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
     // Equilibration` before the scaling method.
     opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
+    // The row sums of the assembled matrix instead of the partitions' own
+    // parts (MatrixScaling.F90:542-551).
+    if opts.row_equilibration && p.logical("row equilibration use m-v") == Some(true) {
+        return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
+    }
     opts.scaling = opts.row_equilibration || (scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal"));
     Ok(opts)
 }
