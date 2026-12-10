@@ -2252,6 +2252,7 @@ impl Simulation {
             n_nodes: mesh.n_nodes(),
             node_owned: self.node_owned.as_deref(),
             row_owned: slot.owned_rows.as_deref(),
+            limited: slot.limiter.as_ref().and_then(|l| l.active_mask()),
             log,
             comm,
         };

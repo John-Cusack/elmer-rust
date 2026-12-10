@@ -3,7 +3,7 @@
 //! nonlinear (`NS`) and steady-state/coupled (`SS`) levels.
 //!
 //! Not ported yet (they return [`SolverError::Unsupported`] when asked
-//! for): soft-limiter-aware relaxation, a weight variable for
+//! for): a weight variable for
 //! `Set Average Solution`, and parallel residual measures. The convergence
 //! monitor file is not written.
 
@@ -41,6 +41,9 @@ pub struct ChangeEnv<'a> {
     /// owned by their element's partition, not by a node); used in place of
     /// `node_owned` when present.
     pub row_owned: Option<&'a [bool]>,
+    /// The dofs at a soft limit (`Var % LowerLimitActive` or `Var %
+    /// UpperLimitActive`), which the steady-state relaxation leaves alone.
+    pub limited: Option<Vec<bool>>,
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
 }
@@ -349,8 +352,13 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
         poffset = (1.0 - relaxation) * dpsum / nsum;
     }
 
+    // LimitRelax (SolverBasics.F90:3639, 3833-3841, 3855-3859).
+    let limited = if env.steady { env.limited.as_deref() } else { None };
     let relax_now = |x: &mut [f64], x0: Option<&[f64]>| {
         for i in 0..n {
+            if limited.is_some_and(|l| l.get(i) == Some(&true)) {
+                continue;
+            }
             let a = x0.map_or(x[i], |v| v[i]);
             x[i] = (1.0 - relaxation) * a + relaxation * x[i];
         }
@@ -737,8 +745,36 @@ mod tests {
         assert_eq!(consistent_rows(&compacted, Some(&perm), vec![true, false, false]), vec![true, false]);
     }
 
+    /// `Steady State Relaxation Factor` leaves the dofs at a soft limit at
+    /// their limits.
+    #[test]
+    fn steady_relaxation_skips_limited_dofs() {
+        let mut p = ParamMap::new();
+        p.insert("Steady State Relaxation Factor", elmer_core::Value::real(0.5));
+        let mut var = Variable::new("t", elmer_core::FieldKind::Nodal, 1, None, vec![4.0, 4.0]);
+        var.steady_values = Some(vec![2.0, 2.0]);
+        let sim = ParamMap::new();
+        let env = ChangeEnv {
+            params: &p,
+            simulation: &sim,
+            steady: true,
+            iter_no: 2,
+            nsize: None,
+            matrix: None,
+            rhs: None,
+            n_nodes: 2,
+            node_owned: None,
+            row_owned: None,
+            limited: Some(vec![false, true]),
+            log: &elmer_core::NullLogger,
+            comm: &elmer_core::SerialComm,
+        };
+        compute_change(&env, &mut var, &mut SolverState::default()).unwrap();
+        assert_eq!(var.values, vec![3.0, 4.0]);
+    }
+
     /// Rank 0 of two; each sum reduced adds the other rank's next value.
-    struct Other(std::cell::Cell<usize>, [f64; 2]);
+    struct Other(std::sync::atomic::AtomicUsize, [f64; 2]);
     impl Communicator for Other {
         fn rank(&self) -> usize {
             0
@@ -747,8 +783,7 @@ mod tests {
             2
         }
         fn sum_f64(&self, buf: &mut [f64]) {
-            buf[0] += self.1[self.0.get()];
-            self.0.set(self.0.get() + 1);
+            buf[0] += self.1[self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)];
         }
         fn max_f64(&self, _: &mut [f64]) {}
         fn barrier(&self) {}
@@ -765,7 +800,7 @@ mod tests {
         aitken_relaxation(&p, 2, &mut serial, 0.5, &a, &x, &x0, &dx, 1, None, &elmer_core::SerialComm, &elmer_core::NullLogger);
         assert_eq!(serial, -0.5 * (4.0 * -2.0 + 7.0 * -2.0) / 8.0);
         let mut r = 1.0;
-        let comm = Other(std::cell::Cell::new(0), [-14.0, 4.0]);
+        let comm = Other(std::sync::atomic::AtomicUsize::new(0), [-14.0, 4.0]);
         aitken_relaxation(&p, 2, &mut r, 0.5, &a, &x, &x0, &dx, 1, Some(&[true, false]), &comm, &elmer_core::NullLogger);
         assert_eq!(r, serial);
     }
