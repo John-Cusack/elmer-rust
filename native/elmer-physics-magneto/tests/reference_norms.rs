@@ -160,3 +160,31 @@ fn mgdyn_thinsheet_harmonic_solver1_norm() {
     let reference = 1.22780291e-03;
     assert!((tight.norm - reference).abs() / reference < REL_TOL, "converged norm {}", tight.norm);
 }
+
+/// `LocalMatrixBC`'s matrices are swapped in its call (WhitneyAVSolver.F90
+/// :1130 and :2691): in a steady state the transfer coefficients do nothing,
+/// and the perfect conductor's `1d5 <A, eta>` is stiffness, as `Outflow BC`'s
+/// `<A, eta> / Wave speed`.
+#[test]
+fn steady_edge_mass_boundary_terms() {
+    use elmer_core::Value;
+    let norm = |kv: &[(&str, Value)]| {
+        let mut case = load("mgdyn_airgap", "airgap.sif");
+        // `Flux`, the boundary without a condition of its own.
+        let bc = case.bcs[3].as_mut().unwrap();
+        for (k, v) in kv {
+            bc.insert(k, v.clone());
+        }
+        solve_steady(&case, 1).unwrap().norm
+    };
+    let plain = norm(&[]);
+    let transfer = norm(&[
+        ("Magnetic Transfer Coefficient", Value::real(1.0e6)),
+        ("Electric Transfer Coefficient", Value::real(1.0e6)),
+    ]);
+    assert_eq!(plain, transfer);
+    let pec = norm(&[("Perfect Electric Conductor", Value::Logical(true))]);
+    let outflow = norm(&[("Outflow BC", Value::Logical(true)), ("Wave speed", Value::real(1.0e-5))]);
+    assert!((pec - plain).abs() > 1e-3 * plain, "{pec} {plain}");
+    assert!((pec - outflow).abs() < 1e-8 * pec, "{pec} {outflow}");
+}

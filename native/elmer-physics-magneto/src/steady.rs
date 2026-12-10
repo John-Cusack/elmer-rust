@@ -86,6 +86,30 @@ pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "normal-tangential",
 ];
 
+/// The boundary terms [`edge_mass_coefficient`] takes.
+const EDGE_MASS_BCS: [&str; 2] = ["perfect electric conductor", "outflow bc"];
+
+/// The coefficient of `<A, eta>` a steady state's stiffness matrix gets from
+/// `LocalMatrixBC`. The call (WhitneyAVSolver.F90:1130) passes `STIFF, MASS`
+/// where the routine (2691) declares `MASS, STIFF`, so the routine's `MASS`
+/// terms, `1d5` of `Perfect Electric Conductor` and `1 / Wave speed` of
+/// `Outflow BC`, are assembled as stiffness, and its `STIFF` terms, the
+/// magnetic and electric transfer coefficients and the conductor's
+/// `<grad V, eta>`, go to DefaultUpdateMass, which a steady state does not
+/// use.
+fn edge_mass_coefficient(bc: &ParamMap) -> Result<f64, MagnetoError> {
+    let mut c = 0.0;
+    if bc.logical(EDGE_MASS_BCS[0]) == Some(true) {
+        c += 1.0e5;
+    }
+    if bc.logical(EDGE_MASS_BCS[1]) == Some(true) {
+        let speed = const_real(bc, "wave speed")?
+            .ok_or_else(|| MagnetoError::Input("'Outflow BC' without 'Wave speed'".into()))?;
+        c += 1.0 / speed;
+    }
+    Ok(c)
+}
+
 /// `Nonlinear System Relaxation Factor = 1`: ComputeChange relaxes only
 /// when the factor differs from one, so the keyword is then inert.
 pub(crate) fn inert(k: &str, v: &elmer_core::Value) -> bool {
@@ -140,8 +164,9 @@ fn check_solver(case: &Case, sp: &ParamMap, flux: bool) -> Result<(), MagnetoErr
     }
     for bc in case.bcs.iter().flatten() {
         for k in REFUSED_BC_PREFIXES {
-            // Taken from [`SteadyInputs`].
-            if has_prefix(bc, k) && !(flux && *k == crate::fluxbc::KEY) {
+            // The flux density is taken from [`SteadyInputs`], the other two
+            // are boundary terms of this assembly ([`edge_mass_coefficient`]).
+            if has_prefix(bc, k) && !(flux && *k == crate::fluxbc::KEY) && !EDGE_MASS_BCS.contains(k) {
                 return Err(MagnetoError::unsupported(format!("boundary condition '{k}'")));
             }
         }
@@ -464,11 +489,11 @@ pub fn solve_steady_ext(
             continue;
         }
         let h = const_vector(bc, "magnetic field strength")?;
-        let transfer = const_real(bc, "magnetic transfer coefficient")?;
+        // The transfer coefficients have no effect in a steady state.
+        let edge_mass = edge_mass_coefficient(bc)?;
         let jn = const_real(bc, "electric current density")?;
-        let etc = const_real(bc, "electric transfer coefficient")?;
         let gap = const_real(bc, "air gap length")?;
-        let any = h.is_some() || transfer.is_some() || jn.is_some() || etc.is_some();
+        let any = h.is_some() || jn.is_some() || edge_mass != 0.0;
         if gap.is_none() && !any {
             continue;
         }
@@ -493,8 +518,8 @@ pub fn solve_steady_ext(
         } else {
             let h = h.unwrap_or([0.0; 3]);
             let co = BcCoeffs {
-                transfer: vec![transfer.unwrap_or(0.0); nn],
-                load: vec![[h[0], h[1], h[2], jn.unwrap_or(0.0), etc.unwrap_or(0.0)]; nn],
+                transfer: vec![edge_mass; nn],
+                load: vec![[h[0], h[1], h[2], jn.unwrap_or(0.0), 0.0]; nn],
             };
             local::bc_matrix(b.code, &xyz, &gindex, np, &co)?
         };
