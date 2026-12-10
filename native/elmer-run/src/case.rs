@@ -1227,7 +1227,7 @@ impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
             want.sort_unstable();
             dofs.element_faces(parent)?.into_iter().find_map(|(f, mut nodes)| {
                 nodes.sort_unstable();
-                (nodes == want).then(|| (f, dofs.face_bdofs(f)))
+                (nodes == want).then(|| (f, dofs.face_bdofs(f as usize)))
             })
         };
         // `EdgeElementStyle` of the solver's section: face dofs come with

@@ -156,7 +156,7 @@ fn nitsche_add_matrix(
         }
         m.row_ptr.push(m.values.len());
     }
-    Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n] })
+    Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n], row_owner: Vec::new() })
 }
 
 impl MortarSolver {
