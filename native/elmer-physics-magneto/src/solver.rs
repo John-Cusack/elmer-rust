@@ -449,6 +449,7 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
             complex_matrix: ctx.sim.slots[ix].matrix_complex,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        check_converged(ctx, &s.stats.status)?;
         // SolveLinearSystem (SolveCore.F90:1254-1261) with `Linear System
         // Complex` True, which `_Init` adds (WhitneyAVHarmonicSolver.F90:77;
         // False is refused): set unless `Linear System Skip Complex`.
@@ -974,6 +975,29 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
         }
     }
     Ok(())
+}
+
+/// The end of `IterSolver` (IterSolve.F90:1650-1662): a diverged solve is a
+/// NumericalError, one that ran out of iterations too unless `Linear System
+/// Abort Not Converged = False`; a halted one goes on with a warning.
+fn check_converged(ctx: &SolverCtx<'_>, status: &elmer_core::SolveStatus) -> Result<(), SolverError> {
+    use elmer_core::SolveStatus;
+    let msg = match status {
+        SolveStatus::Converged => return Ok(()),
+        SolveStatus::Breakdown(_) => {
+            ctx.warn("IterSolve", "Iteration halted due to problem in algorithm, trying to continue");
+            return Ok(());
+        }
+        SolveStatus::Diverged => "System diverged over maximum tolerance.",
+        SolveStatus::MaxIterations => {
+            if ctx.params().logical("linear system abort not converged") == Some(false) {
+                ctx.info("IterSolve", "Linear iteration did not converge to tolerance", 6);
+                return Ok(());
+            }
+            "Too many iterations were needed."
+        }
+    };
+    elmer_solver::change::numerical_error(&ctx.sim.model.simulation, "IterSolve", msg, None, ctx.log)
 }
 
 #[cfg(test)]

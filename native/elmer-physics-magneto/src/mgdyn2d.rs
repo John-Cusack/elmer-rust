@@ -982,7 +982,7 @@ impl MagnetoDynamics2DHarmonic {
             ctx.comm.sum_f64(&mut a);
             let mut parts: Vec<f64> = u.iter().flat_map(|z| [z.re, z.im]).collect();
             ctx.comm.sum_f64(&mut parts);
-            for (z, p) in u.iter_mut().zip(parts.chunks_exact(2)) {
+            for (z, p) in u.iter_mut().zip(parts.as_chunks::<2>().0) {
                 *z = Complex64::new(p[0], p[1]);
             }
         }

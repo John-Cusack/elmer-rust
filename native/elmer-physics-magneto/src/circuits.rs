@@ -3291,10 +3291,10 @@ mod tests {
     /// expression: the default-kind `REAL()`s are single precision.
     #[test]
     fn foil_dof_factors_round_to_single() {
-        assert_eq!(foil_dof_factor_transient(100.0, 0.01, 3), -3.33333320617675791e-3);
-        assert_eq!(foil_dof_factor_transient(32.3, 0.01, 1), -3.22999992370605469e1);
+        assert_eq!(foil_dof_factor_transient(100.0, 0.01, 3), -3.333_333_206_176_758e-3);
+        assert_eq!(foil_dof_factor_transient(32.3, 0.01, 1), -3.229_999_923_706_055e1);
         let one = Complex64::new(1.0, 0.0);
-        assert_eq!(foil_dof_factor(one, 32.3, 0.01, 1).re, -3.22999992370605469e1);
+        assert_eq!(foil_dof_factor(one, 32.3, 0.01, 1).re, -3.229_999_923_706_055e1);
         // The harmonic quotient is a double one.
         assert_eq!(foil_dof_factor(one, 100.0, 0.01, 3).re, -100.0 / 3.0 * (0.01 * 0.01));
     }
