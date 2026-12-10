@@ -3535,6 +3535,50 @@ pub fn line_edge_element_info(nodes: &[[f64; 3]; 2], u: f64, reverse: bool) -> R
     Ok(LineEdgeEval { basis, dbasis, edge, det: det_j })
 }
 
+#[path = "edge_second.rs"]
+mod second;
+
+/// The reference basis of the second kind and degree 2 (`b`, `Curl b`
+/// before the Piola transformation) on the p reference triangle (12
+/// functions) or tetrahedron (30).
+fn second_reference(code: u16, gindex: &[i64], uvw: [f64; 3]) -> Result<EdgeEval, String> {
+    let n = (code % 100) as usize;
+    if gindex.len() < n {
+        return Err("gindex shorter than the node count".into());
+    }
+    let [u, v, w] = uvw;
+    match code {
+        303 => Ok(second::triangle(u, v, gindex)),
+        504 => Ok(second::tetra(u, v, w, gindex)),
+        _ => Err(format!("Second Kind Basis on element type {code}")),
+    }
+}
+
+/// `EdgeElementInfo( ..., SecondFamily = .TRUE., BasisDegree = 2,
+/// ApplyPiolaTransform = .TRUE. )` (ElemInfo.F90:4198) on a 303 or 504
+/// element: the Nedelec basis of the second kind and its curl after the
+/// Piola transformation, with the p-reference nodal `Basis` and `dBasisdx`
+/// as [`edge_element_info_nodal`] returns them.
+pub fn edge_element_info_second(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    cdim: usize,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let code = etype.0;
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    if cdim < element_dim(code) {
+        return Err("coordinate dimension smaller than the element dimension".into());
+    }
+    let ev = second_reference(code, gindex, uvw)?;
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    piola_transform(code, &nodes[..n], cdim, ev, basis, dl)
+}
+
 /// Number of H(curl) basis functions of `EdgeElementInfo` (`DOFs`).
 pub fn edge_dofs(etype: ElementType, degree: u8) -> Result<usize, String> {
     let second = match degree {
@@ -3763,7 +3807,86 @@ fn edge_element_info_geometry_v(
     if cdim < dim {
         return Err("coordinate dimension smaller than the element dimension".into());
     }
-    let mut ev = edge_basis_reference_v(etype, degree, gradient, gindex, uvw)?;
+    let ev = edge_basis_reference_v(etype, degree, gradient, gindex, uvw)?;
+    piola_transform(code, nodes, cdim, ev, basis, dl)
+}
+
+/// `EdgeElementInfo( ..., ApplyPiolaTransform = .TRUE., ReadyEdgeBasis =,
+/// ReadyRotBasis = )` (ElemInfo.F90:4707-4711): the pretabulated reference
+/// basis `ready` (`EdgeBasis`, `CurlBasis` of the reference element in the
+/// element's own ordering and signs) Piola-transformed onto the physical
+/// element of the linear type `etype`, with the p-reference nodal basis.
+pub fn edge_element_info_ready(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    uvw: [f64; 3],
+    cdim: usize,
+    ready: EdgeEval,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let code = etype.0;
+    if !supported(code) {
+        return Err(format!("edge element type {code} is not supported"));
+    }
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    piola_transform(code, &nodes[..n], cdim, ready, basis, dl)
+}
+
+/// `ReorderingAndSignReversionsData` (ElemInfo.F90:8741-8860): for the
+/// element of linear type `etype` with global node numbers `gindex`,
+/// `PermVec` (0-based here) and `SignVec` that take the basis of the
+/// reference element's default orientation to this element's: `Ready(
+/// PermVec(i) ) = Table(i)`, then `Ready(i) = SignVec(i) * Ready(i)`.
+/// Tetrahedra, pyramids, prisms and bricks of the lowest-order Piola family.
+pub fn reordering_and_sign_reversions(etype: ElementType, gindex: &[i64]) -> Result<(Vec<usize>, Vec<f64>), String> {
+    let fam = etype.0 / 100;
+    let (edges, faces): (usize, &[[usize; 4]]) = match fam {
+        5 => (6, &[]),
+        6 => (8, &[[1, 2, 3, 4]]),
+        7 => (9, &[[1, 2, 5, 4], [2, 3, 6, 5], [3, 1, 4, 6]]),
+        8 => (12, &[[1, 2, 3, 4], [5, 6, 7, 8], [1, 2, 6, 5], [2, 3, 7, 6], [4, 3, 7, 8], [1, 4, 8, 5]]),
+        _ => return Err("ElementDescription::ReorderingAndSignReversionsData: Unsupported element type".into()),
+    };
+    let n = (etype.0 % 100) as usize;
+    if gindex.len() < n {
+        return Err("gindex shorter than the node count".into());
+    }
+    let size = edges + 2 * faces.len() + if fam == 8 { 3 } else { 0 };
+    let mut perm: Vec<usize> = (0..size).collect();
+    let mut sign = vec![1.0f64; size];
+    for (k, &[i, j]) in get_edge_map(fam).iter().enumerate().take(edges) {
+        if gindex[j - 1] < gindex[i - 1] {
+            sign[k] = -1.0;
+        }
+    }
+    for (k, f) in faces.iter().enumerate() {
+        let ind: [i64; 4] = std::array::from_fn(|q| gindex[f[q] - 1]);
+        let (i1, i2, d1, d2) = square_face_dofs_ordering(&ind);
+        let i = edges + 2 * k;
+        perm[i] = i + i1 - 1;
+        perm[i + 1] = i + i2 - 1;
+        sign[i] = d1;
+        sign[i + 1] = d2;
+    }
+    Ok((perm, sign))
+}
+
+/// `EdgeElementInfo`'s Piola transformation of the reference basis `ev`
+/// (PiolaTransformationData, ElemInfo.F90), with the nodal basis and its
+/// global derivatives.
+fn piola_transform(
+    code: u16,
+    nodes: &[[f64; 3]],
+    cdim: usize,
+    mut ev: EdgeEval,
+    basis: Vec<f64>,
+    dl: Vec<[f64; 3]>,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let n = nodes.len();
+    let dim = element_dim(code);
     let dofs = ev.dofs;
 
     // PiolaTransformationData
@@ -3853,6 +3976,76 @@ fn edge_element_info_geometry_v(
         }
     }
     Ok((ev, basis, dbasis))
+}
+
+/// `EdgeElementInfo(..., ApplyPiolaTransform=.TRUE., TangentialTrMapping=
+/// .TRUE.)` of a surface element in 3-D (`dim = 2`, `cdim = 3`,
+/// ElemInfo.F90:8324-8350): the reference basis `b` turned to `b x n`
+/// (`(b_2, -b_1)`), then `B = F (b x n) / DetJ` with `F = [a1 a2]` and
+/// `DetJ` of `ElementMetric`. Returns the transformed basis (`det` is
+/// `DetJ`, `curl` the reference one), the p-reference nodal `Basis` and
+/// the surface tangents `a1`, `a2` (the columns of `F`).
+pub fn edge_element_info_trace(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    degree: u8,
+) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let code = etype.0;
+    if !supported(code) || element_dim(code) != 2 {
+        return Err(format!("edge element type {code} has no tangential trace mapping"));
+    }
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let ev = edge_basis_reference(etype, degree, gindex, uvw)?;
+    trace_map(code, nodes, uvw, ev)
+}
+
+/// [`edge_element_info_trace`] of the degree-2 Nedelec basis of the second
+/// kind on a triangle (`SecondFamily = .TRUE.`, `BasisDegree = 2`), as
+/// `SolveLocalFaceDOFs` (DefUtils.F90:7395) asks for it.
+pub fn edge_element_info_trace_second(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let code = etype.0;
+    if code != 303 {
+        return Err(format!("edge element type {code} has no second-kind tangential trace mapping"));
+    }
+    if nodes.len() < 3 {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    let ev = second_reference(code, gindex, uvw)?;
+    trace_map(code, nodes, uvw, ev)
+}
+
+/// The tangential trace mapping of [`edge_element_info_trace`] applied to
+/// the reference basis `ev` of a surface element.
+fn trace_map(code: u16, nodes: &[[f64; 3]], uvw: [f64; 3], mut ev: EdgeEval) -> Result<(EdgeEval, Vec<f64>, [[f64; 3]; 2]), String> {
+    let n = (code % 100) as usize;
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    let mut lf = [[0.0f64; 3]; 2];
+    for (i, col) in lf.iter_mut().enumerate() {
+        for (c, x) in col.iter_mut().enumerate() {
+            *x = sum_xd(&nodes[..n].iter().map(|p| p[c]).collect::<Vec<_>>(), &dl, i, n);
+        }
+    }
+    let (_m, det_j, _lg) = element_metric(2, 3, &nodes[..n], n, &dl).ok_or_else(|| "degenerate element".to_string())?;
+    for e in ev.edge.iter_mut() {
+        let t = [e[1], -e[0]];
+        let mut b = [0.0f64; 3];
+        for (k, bk) in b.iter_mut().enumerate() {
+            *bk = (lf[0][k] * t[0] + lf[1][k] * t[1]) / det_j;
+        }
+        *e = b;
+    }
+    ev.det = det_j;
+    Ok((ev, basis, lf))
 }
 
 // ---------------------------------------------------------------------------

@@ -33,6 +33,7 @@ use crate::benchmark_shell;
 use crate::block_lin_elast;
 use crate::bentonite;
 use crate::edge_element_test;
+use crate::edge_element_solve;
 use crate::edge_fe_interpolation;
 use crate::hooks::{BlockPoissonBulk, PoissonBoundary, PoissonBulk};
 use crate::hrot;
@@ -46,6 +47,9 @@ use crate::compute_error;
 use crate::face_fe_interpolation;
 use crate::count_solver;
 use crate::linear_forms_assembly;
+use crate::calculate_fraction;
+use crate::cylinder_normal;
+use crate::difference;
 use crate::keyword_compare;
 use crate::sun_angle;
 use crate::mesh_colour;
@@ -81,6 +85,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircX", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_x))),
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircY", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_y))),
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
+    // `OptimizeSimplexFourHeaters/CostFunction.f90`: the FindOptimum cost.
+    ("OptimizeSimplexFourHeaters", "CostFunction", "CostFunction", |m| {
+        Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
+    }),
     // `OptimizeSimplexFourHeatersInt/CostFunction.f90`: the Run Control cost.
     ("OptimizeSimplexFourHeatersInt", "CostFunction", "CostFunction", |m| {
         Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
@@ -130,6 +138,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("fsi_beam", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
+    // `Motion.f90`: the pump's displacement, of its argument (`Time`).
+    ("ArteryOutlet", "./Motion", "Motion", |_| {
+        Udf::Node(Arc::new(|_, t| crate::udf::artery_motion(t.first().copied().unwrap_or(0.0))))
+    }),
     // Its argument `cpar` exists only through `Apply Explicit Control`,
     // which `elmer-run` refuses by name until it is implemented; with it
     // missing, `elmer-expr` would evaluate the argument as zero.
@@ -498,6 +510,12 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
         "BestApproximationSolver",
         Hook::Solver(edge_fe_interpolation::factory),
     ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        Hook::Solver(edge_fe_interpolation::factory),
+    ),
     ("FaceElement2D_BCs", "FaceFEInterpolationTest", "BestApproximationSolver", Hook::Solver(face_fe_interpolation::factory)),
     // fem/src/modules/SunAngle.F90, built into the case as `./SunAngle`.
     ("SunAngle", "./SunAngle", "SunAngleSolver", Hook::Solver(sun_angle::factory)),
@@ -521,6 +539,14 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // on `nd + nb` functions and `LCondensate` of the non-global bubbles.
     ("pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("SD_pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    // `EdgeElementInterpolation/EdgeElementSolve.f90`.
+    ("EdgeElementInterpolation", "EdgeElementSolve", "EdgeElementSolver", Hook::Solver(edge_element_solve::factory)),
+    // `ParticleFallingBlock/CalculateFraction.F90`.
+    ("ParticleFallingBlock", "CalculateFraction", "CalculateFraction", Hook::Solver(calculate_fraction::factory)),
+    // `Shell_With_NormalSolver/CylinderNormalSolver.F90`.
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", Hook::Solver(cylinder_normal::factory)),
+    // `L2norm/Difference.f90`.
+    ("L2norm", "./Difference", "DifferenceSolver", Hook::Solver(difference::factory)),
     ("1sttime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::first_factory)),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::second_factory)),
 ];
@@ -531,6 +557,8 @@ type SectionInit = fn(&mut ParamMap);
 /// `<Proc>_init` routines that only edit their solver section, before its
 /// variable exists: `(case, library, entry, edit)`.
 const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
+    ("L2norm", "Difference", "DifferenceSolver", difference::init_section),
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", cylinder_normal::init_section),
     ("ElementUnitTest_h1", "SingleElements", "SingleElements", single_elements::init_section),
     ("SunAngle", "SunAngle", "SunAngleSolver", sun_angle::init_section),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", time_integrate::init_second),
@@ -544,6 +572,12 @@ const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
     ("ElementUnitTest_edge_quadratic", "SingleEdgeElements", "SingleEdgeElements", single_edge_elements::init_section),
     (
         "SecondOrderEdgeElement2D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        edge_fe_interpolation::init_section,
+    ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
         "EdgeFEInterpolationTest",
         "BestApproximationSolver",
         edge_fe_interpolation::init_section,

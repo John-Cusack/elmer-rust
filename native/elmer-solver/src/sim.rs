@@ -38,6 +38,9 @@ pub enum ExecWhen {
     /// the timestep's ahead-of-time solvers, the corrector with the
     /// after-time ones.
     PredCorr,
+    /// `when created` (`SOLVER_EXEC_WHENCREATED`): run once by AddSolvers
+    /// as it is set up (ElmerSolver.F90:1601-1652), never again.
+    WhenCreated,
 }
 
 impl ExecWhen {
@@ -53,7 +56,8 @@ impl ExecWhen {
                 "before saving" => ExecWhen::BeforeSaving,
                 "after saving" => ExecWhen::AfterSaving,
                 "predictor-corrector" => ExecWhen::PredCorr,
-                "when created" | "after control" => {
+                "when created" => ExecWhen::WhenCreated,
+                "after control" => {
                     return Err(SolverError::Unsupported(format!("Exec Solver = {s}")))
                 }
                 _ => return Err(SolverError::fatal("AddExecWhenFlag", format!("Unknown \"exec solver\" flag: {s}"))),
@@ -74,6 +78,8 @@ impl ExecWhen {
             ExecWhen::AfterSaving
         } else if flag("predictor-corrector") {
             ExecWhen::PredCorr
+        } else if flag("when created") {
+            ExecWhen::WhenCreated
         } else {
             ExecWhen::Always
         })
@@ -142,19 +148,27 @@ pub struct LocalStore {
     pub inv: std::collections::HashMap<u32, usize>,
     /// `(K, F)` by active index, `K` row-major.
     pub systems: Vec<Option<(Vec<f64>, Vec<f64>)>>,
+    /// `LocalSystem(i) % eind`: the active index whose system element `i`
+    /// uses, `None` (Elmer's 0) for its own.
+    pub source: Vec<Option<usize>>,
 }
 
 impl LocalStore {
-    pub fn new(active: &[ElemId]) -> Self {
+    /// DefUtils.F90:4047-4067: with `identical` (`Local Matrix
+    /// Identical`) every element takes the first active element's system.
+    pub fn new(active: &[ElemId], identical: bool) -> Self {
         LocalStore {
             inv: active.iter().enumerate().map(|(i, e)| (e.0, i)).collect(),
             systems: vec![None; active.len()],
+            source: vec![identical.then_some(0); active.len()],
         }
     }
 
-    /// `GetLocalMatrixStorage`: the stored `(K, F)` of element `e`.
+    /// `GetLocalMatrixStorage` (MatrixAssembly.F90:529): the stored `(K, F)`
+    /// of element `e`, or of the element it copies.
     pub fn get(&self, e: ElemId) -> Option<(&[f64], &[f64])> {
         let i = *self.inv.get(&e.0)?;
+        let i = self.source[i].unwrap_or(i);
         self.systems[i].as_ref().map(|(k, f)| (k.as_slice(), f.as_slice()))
     }
 }
@@ -512,17 +526,11 @@ pub struct Simulation {
     /// curved boundary ([`crate::follow_p::follow_p_curvature`]) and a p
     /// MeshSolve adds its displacement to them (`DisplaceMesh`).
     pub p_coords: Option<Vec<[f64; 3]>>,
-    /// `Element % hK` and `Element % StabilizationMK` are stored: computed
-    /// at mesh load and again only by a `DisplaceMesh` that moves the nodes
-    /// forward with `StabRecomp`, for the bulk elements all of whose nodes
-    /// it moves. A bulk element whose nodes moved since without that keeps
-    /// here the coordinates they were last computed at
-    /// ([`Simulation::displace_stab`], [`Simulation::stab_coords`]).
-    stab_frozen: std::collections::HashMap<u32, Vec<[f64; 3]>>,
     /// `StoreCyclicSolution`'s saved `Sols`, by solver id.
     pub(crate) cyclic: std::collections::HashMap<usize, crate::cyclic::CyclicSol>,
-    /// The elements whose `Element % hK` and `StabilizationMK` were copied
-    /// from another mesh's element ([`StabSource`]).
+    /// The elements of the first mesh whose `Element % hK` and
+    /// `StabilizationMK` were copied from another mesh's element
+    /// ([`StabSource`]).
     stab_source: std::collections::HashMap<u32, StabSource>,
     /// The mesh-wide p dofs of the p solvers ([`SolverDofs::ndeg_parts`],
     /// their maxima): what makes a nodal solver's `Ndeg` exceed the nodes.
@@ -536,6 +544,9 @@ pub struct Simulation {
     pub(crate) adaptive: crate::remesh::AdaptiveMeshes,
     /// Solver-specific meshes and their variable lists ([`crate::multimesh`]).
     pub(crate) meshes: crate::multimesh::Meshes,
+    /// `Element % hK` and `Element % StabilizationMK` of each mesh (index 0
+    /// the first, `m` solver mesh `m`), [`crate::stab`].
+    pub(crate) stab: Vec<crate::stab::MeshStab>,
     /// Set by a caller that runs [`crate::restart`] after [`Self::setup`]:
     /// the Dirichlet initialisation of `SetInitialConditions` then waits for
     /// the restart (InitCond, Restart, then the boundary values), so a
@@ -673,35 +684,6 @@ impl Simulation {
         self.stab_source = sources;
     }
 
-    /// The coordinates bulk element `e`'s stored `hK` and `StabilizationMK`
-    /// were computed at, in the element's node order, when its nodes have
-    /// moved since; `None` when they are the current ones.
-    pub fn stab_coords(&self, e: ElemId) -> Option<&[[f64; 3]]> {
-        self.stab_frozen.get(&e.0).map(|v| v.as_slice())
-    }
-
-    /// The stored stabilization parameters across a `DisplaceMesh`
-    /// (MeshBasics.F90:5680) moving the nodes from `old` to `new`. With
-    /// `recompute` (`sgn == 1` and `StabRecomp`) a bulk element whose
-    /// nodes all have a slot (`recompute(node)`) gets them anew from `new`;
-    /// any other bulk element whose nodes move keeps the ones it had.
-    pub fn displace_stab(
-        &mut self,
-        mesh: &dyn MeshView,
-        old: &[[f64; 3]],
-        new: &[[f64; 3]],
-        recompute: Option<&dyn Fn(u32) -> bool>,
-    ) {
-        for e in 0..mesh.n_bulk() as u32 {
-            let nodes = mesh.element(ElemId(e)).nodes;
-            if recompute.is_some_and(|has| nodes.iter().all(|&k| has(k))) {
-                self.stab_frozen.remove(&e);
-            } else if !self.stab_frozen.contains_key(&e) && nodes.iter().any(|&k| old[k as usize] != new[k as usize]) {
-                self.stab_frozen.insert(e, nodes.iter().map(|&k| old[k as usize]).collect());
-            }
-        }
-    }
-
     pub fn new(model: Model) -> Self {
         let mut vars = VariableStore::new();
         for g in GLOBALS {
@@ -724,7 +706,6 @@ impl Simulation {
             reference: ReferenceTally::default(),
             dg_indexes: None,
             p_coords: None,
-            stab_frozen: Default::default(),
             cyclic: Default::default(),
             stab_source: Default::default(),
             prev_sizes: vec![0.0; 5],
@@ -749,6 +730,7 @@ impl Simulation {
             p_element_nodes: None,
             adaptive: Default::default(),
             meshes: Default::default(),
+            stab: Vec::new(),
             restart_follows: false,
             defer_reference: false,
             circuits: Default::default(),
@@ -1046,13 +1028,29 @@ impl Simulation {
         if n_ext > 0 {
             log.info(MAP, &format!("\"Default External BC\" count: {}", crate::fortran_fmt::i2s(n_ext as i64)), 6);
         }
+        // MeshStabParams of every mesh at load (ModelDescription.F90:3444-3448).
+        self.stab = (0..=self.solver_meshes().len())
+            .map(|m| {
+                let mr = self.mesh_ref(m, mesh);
+                self.mesh_stab_params(m, mr.get())
+            })
+            .collect::<Result<_, _>>()?;
         // `Restart Before Initial Conditions`: the initial conditions and
         // the Dirichlet initialisation wait for the restart
         // ([`Simulation::initial_conditions_after_restart`]).
         let after_restart = self.model.simulation.logical("restart before initial conditions") == Some(true);
         // AddSolvers: each solver on its mesh (`Solver % Mesh`), with that
-        // mesh's variable list.
-        for i in 0..self.model.solvers.len() {
+        // mesh's variable list. The `Exec Solver = when created` ones come
+        // first, each set up and run at once by `SingleSolver( Model,
+        // Solver, 0.0_dp, .FALSE. )` before the others are set up
+        // (ElmerSolver.F90:1601-1652).
+        let created = |p: &ParamMap| matches!(ExecWhen::from_params(p), Ok(ExecWhen::WhenCreated));
+        let n_solvers = self.model.solvers.len();
+        let order: Vec<usize> = (0..n_solvers)
+            .filter(|&i| created(&self.model.solvers[i]))
+            .chain((0..n_solvers).filter(|&i| !created(&self.model.solvers[i])))
+            .collect();
+        for i in order {
             let m = self.mesh_index_of(&self.model.solvers[i].clone())?;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -1063,10 +1061,27 @@ impl Simulation {
                     return Err(SolverError::Unsupported("Transient Restart of a solver on its own mesh".into()));
                 }
                 slot.mesh_ix = m;
+                let when_created = slot.exec_when == ExecWhen::WhenCreated;
                 self.slots.push(slot);
+                if when_created {
+                    let ix = self.slots.len() - 1;
+                    self.enter_mesh(m);
+                    let r = self.init_slot(ix, mr.get(), log, comm);
+                    self.enter_mesh(0);
+                    r?;
+                    // The Fortran's `Level=5` sits inside the string, so the
+                    // message goes out at Info's default level 4 with it.
+                    log.info("AddSolvers", &format!("Executing solver {} immediately when created!,Level=5", i + 1), 4);
+                    self.solver_activate(ix, 0.0, false, mesh, log, comm)?;
+                }
             }
         }
+        // The slots in solver order again.
+        self.slots.sort_by_key(|s| s.id);
         for ix in 0..self.slots.len() {
+            if self.slots[ix].exec_when == ExecWhen::WhenCreated {
+                continue;
+            }
             let m = self.slots[ix].mesh_ix;
             let mr = self.mesh_ref(m, mesh);
             self.enter_mesh(m);
@@ -1305,7 +1320,7 @@ impl Simulation {
                 let mut v = Variable::new(&spec.name, FieldKind::Nodal, spec.dofs, Some(perm.into()), values);
                 v.output = spec.output;
                 self.vars.add_with_components(v, &spec.components)?;
-                self.add_exported_velocity(slot, &spec.name)?;
+                self.add_exported_velocity(&slot.params, &spec.name)?;
                 continue;
             }
             if mask.is_some() && !matches!(spec.kind, FieldKind::Elemental | FieldKind::Ip | FieldKind::Dg) {
@@ -1391,21 +1406,21 @@ impl Simulation {
                 }
                 k => return Err(SolverError::Unsupported(format!("{k:?} exported variable {}", spec.name))),
             }
-            self.add_exported_velocity(slot, &spec.name)?;
+            self.add_exported_velocity(&slot.params, &spec.name)?;
         }
         Ok(())
     }
 
     /// `<name> Transient` (else `<name> Calculate Velocity`, `<name>
-    /// Calculate Acceleration`) of an exported variable (MainUtils.F90:2124):
-    /// two previous values, and with `<name> Calculate Velocity`
-    /// (CreateTimeDerivativeVariables) a `<name> Velocity` of the same
-    /// kind, size and permutation. The previous values only change at a new
-    /// time step, so a steady run keeps them zero; transient runs and the
-    /// acceleration are refused.
-    fn add_exported_velocity(&mut self, slot: &SolverSlot, name: &str) -> Result<(), SolverError> {
+    /// Calculate Acceleration`) of an exported variable (MainUtils.F90:2124-2145):
+    /// two previous values, zero, which [`initialize_timestep`]
+    /// (Self::initialize_timestep) advances, and with `<name> Calculate
+    /// Velocity` (CreateTimeDerivativeVariables, MainUtils.F90:2204-2259) a
+    /// `<name> Velocity` of the same kind, size and permutation. The
+    /// acceleration, `Nonlinear Calculate Velocity` and `Transient Restart`
+    /// of an exported variable are refused.
+    fn add_exported_velocity(&mut self, p: &ParamMap, name: &str) -> Result<(), SolverError> {
         let key = |k: &str| format!("{name} {k}");
-        let p = &slot.params;
         let transient_var = match p.logical(&key("transient")) {
             Some(t) => t,
             None => match p.logical(&key("calculate velocity")) {
@@ -1416,16 +1431,19 @@ impl Simulation {
         if !transient_var {
             return Ok(());
         }
-        if p.logical(&key("calculate acceleration")) == Some(true) {
-            return Err(SolverError::Unsupported(format!("{name} Calculate Acceleration")));
+        for k in ["calculate acceleration", "nonlinear calculate velocity", "transient restart"] {
+            if p.logical(&key(k)) == Some(true) {
+                return Err(SolverError::Unsupported(format!("{name} {k} of an exported variable")));
+            }
         }
-        if self.model.simulation.string("simulation type").is_some_and(|t| normalize_key(t) == "transient") {
-            return Err(SolverError::Unsupported(format!("time derivatives of the exported variable {name} in a transient run")));
+        let Some(id) = self.vars.id(name) else { return Ok(()) };
+        let v = self.vars.by_id_mut(id);
+        if v.prev_values.is_empty() {
+            v.prev_values = vec![vec![0.0; v.values.len()]; 2];
         }
         if p.logical(&key("calculate velocity")) != Some(true) {
             return Ok(());
         }
-        let Some(id) = self.vars.id(name) else { return Ok(()) };
         let v = self.vars.by_id(id);
         let vel = format!("{name} velocity");
         if self.vars.id(&vel).is_some() {
@@ -1437,26 +1455,43 @@ impl Simulation {
         Ok(())
     }
 
-    /// `DerivateExportedVariables` (SolverBasics.F90:6909) at the end of a
-    /// steady visit: `<name> Velocity = (Values - PrevValues(:,1)) / dt`
-    /// for the exported variables that keep previous values (zero in a
-    /// steady run) and ask for their velocity.
-    fn derivate_exported_variables(&mut self, ix: usize) {
-        let dt = self.vars.scalar("timestep size").unwrap_or(1.0);
+    /// [`add_exported_velocity`](Self::add_exported_velocity) for a field
+    /// that slot `ix`'s `_init` made itself and listed as its `Exported
+    /// Variable n`, as FluxSolver_Init does.
+    pub fn add_exported_time_derivatives(&mut self, ix: usize, name: &str) -> Result<(), SolverError> {
         let p = self.slots[ix].params.clone();
+        self.add_exported_velocity(&p, name)
+    }
+
+    /// The exported variables of slot `ix` (`Exported Variable n`, after
+    /// `VariableNameParser`) that exist.
+    fn exported_ids(&self, ix: usize) -> Vec<(String, VarId)> {
+        let p = &self.slots[ix].params;
+        let mut out = Vec::new();
         for l in 1.. {
             let Some(text) = p.string(&format!("exported variable {l}")) else { break };
             let Ok(spec) = parse_variable_spec(text, p.integer(&format!("exported variable {l} dofs"))) else { continue };
-            let name = spec.name;
-            let transient_var = match p.logical(&format!("{name} transient")) {
-                Some(t) => t,
-                None => p.logical(&format!("{name} calculate velocity")).unwrap_or(false),
-            };
-            if !transient_var || p.logical(&format!("{name} calculate velocity")) != Some(true) {
+            if let Some(id) = self.vars.id(&spec.name) {
+                out.push((spec.name, id));
+            }
+        }
+        out
+    }
+
+    /// `DerivateExportedVariables` (SolverBasics.F90:6909-6984) at the end
+    /// of a steady visit: `<name> Velocity = (Values - PrevValues(:,1)) /
+    /// dt` for the exported variables that keep previous values and ask for
+    /// their velocity.
+    fn derivate_exported_variables(&mut self, ix: usize) {
+        let dt = self.vars.scalar("timestep size").unwrap_or(1.0);
+        for (name, src) in self.exported_ids(ix) {
+            let v = self.vars.by_id(src);
+            let Some(prev) = v.prev_values.first() else { continue };
+            if self.slots[ix].params.logical(&format!("{name} calculate velocity")) != Some(true) {
                 continue;
             }
-            let (Some(src), Some(dst)) = (self.vars.id(&name), self.vars.id(&format!("{name} velocity"))) else { continue };
-            let vals: Vec<f64> = self.vars.by_id(src).values.iter().map(|&x| (x - 0.0) / dt).collect();
+            let Some(dst) = self.vars.id(&format!("{name} velocity")) else { continue };
+            let vals: Vec<f64> = v.values.iter().zip(prev).map(|(&x, &p)| (x - p) / dt).collect();
             let d = self.vars.by_id_mut(dst);
             if d.values.len() == vals.len() {
                 d.values.copy_from_slice(&vals);
@@ -2122,25 +2157,65 @@ impl Simulation {
     /// `InitializeTimestep` history commit for a first-order solver
     /// (SolverBasics.F90:2758-2770, 2786-2797): shift
     /// `PrevValues(:,Order..2)` down by one, then `PrevValues(:,1) = Values`,
-    /// with `Order = min(DoneTime, Solver % Order)`. `true` when the
+    /// with `Order = min(DoneTime, Solver % Order)`. Then the exported
+    /// variables with previous values advance (:2816-2843). `true` when the
     /// history was committed, `false` at the routine's early returns.
+    ///
+    /// A solver of a mesh of its own commits its mesh's variables (`Solver %
+    /// Variable` and `Solver % Mesh % Variables`).
     pub fn initialize_timestep(&mut self, ix: usize) -> Result<bool, SolverError> {
+        if self.meshes.is_empty() {
+            return self.initialize_timestep_on(ix);
+        }
+        let prev = self.meshes.active;
+        self.enter_mesh(self.slots[ix].mesh_ix);
+        let r = self.initialize_timestep_on(ix);
+        self.enter_mesh(prev);
+        r
+    }
+
+    fn initialize_timestep_on(&mut self, ix: usize) -> Result<bool, SolverError> {
         let slot = &mut self.slots[ix];
         slot.done_time += 1;
         let Some(id) = slot.variable else { return Ok(false) };
-        if slot.time_order == 0 {
+        // :2645: `TimeOrder <= 0` returns. Fortran's TimeOrder is at least 1
+        // in a transient run without eigen or harmonic analysis
+        // (AddEquationSolution, MainUtils.F90:2496-2501), also where `Time
+        // Derivative Order = 0` left `time_order` 0 here (FluxSolver_Init):
+        // such a solver keeps no history of its own but still advances its
+        // exported variables.
+        let p = &slot.params;
+        if p.logical("eigen analysis") == Some(true) || p.logical("harmonic analysis") == Some(true) {
             return Ok(false);
         }
-        if slot
-            .params
-            .string("timestepping method")
-            .is_some_and(|m| normalize_key(m) == "none")
-        {
+        if p.string("timestepping method").is_some_and(|m| normalize_key(m) == "none") {
             return Ok(false);
         }
+        let committed = slot.time_order != 0 && self.advance_primary(ix, id)?;
+        // :2816-2843: `PrevValues(:,n..2)` down by one, `PrevValues(:,1) =
+        // Values`.
+        for (_, eid) in self.exported_ids(ix) {
+            let v = self.vars.by_id_mut(eid);
+            let n = v.prev_values.len();
+            if n == 0 {
+                continue;
+            }
+            for i in (1..n).rev() {
+                let (lo, hi) = v.prev_values.split_at_mut(i);
+                hi[0].copy_from_slice(&lo[i - 1]);
+            }
+            v.prev_values[0].copy_from_slice(&v.values);
+        }
+        Ok(committed)
+    }
+
+    /// The primary variable's part of [`initialize_timestep`](Self::initialize_timestep):
+    /// `false` when it has no previous values.
+    fn advance_primary(&mut self, ix: usize, id: VarId) -> Result<bool, SolverError> {
         if self.model.simulation.logical("timestep extrapolation") == Some(true) {
             return Err(SolverError::Unsupported("Timestep Extrapolation".into()));
         }
+        let slot = &self.slots[ix];
         let order = slot.done_time.min(slot.order);
         let second = slot.time_order == 2;
         let v = self.vars.by_id_mut(id);
@@ -2285,10 +2360,6 @@ impl Simulation {
             let eps = params.real("derivative eps");
             self.store_derivative(id, steady, eps, dx, log);
         }
-        // UpdateDependentObjects(Solver, .TRUE.): the exported velocities.
-        if steady {
-            self.derivate_exported_variables(ix);
-        }
         // UpdateDependentObjects(Solver, .FALSE.) (SolverBasics.F90:4242).
         if !steady && self.slots[ix].params.logical("nonlinear update exported variables") == Some(true) {
             self.update_exported_variables(ix, mesh, log)?;
@@ -2341,7 +2412,7 @@ impl Simulation {
     ) -> Result<(), SolverError> {
         self.sync_prev_value_variables();
         if self.meshes.is_empty() {
-            return self.solver_activate_on(ix, dt, transient, mesh, log, comm);
+            return self.solver_activate_on(ix, dt, transient, mesh, mesh, log, comm);
         }
         // A solver of its own mesh (`mesh` is the run's first mesh): that
         // mesh's variables, with the other meshes' fields it reads
@@ -2351,8 +2422,8 @@ impl Simulation {
         let mr = self.mesh_ref(m, mesh);
         self.enter_mesh(m);
         let r = self
-            .refresh_mesh_copies(mr.get(), mesh, log)
-            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), log, comm))
+            .refresh_mesh_copies_for(mr.get(), mesh, log, Some(ix))
+            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), mesh, log, comm))
             .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log, comm));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
@@ -2361,6 +2432,8 @@ impl Simulation {
         r
     }
 
+    /// `first` is the run's first mesh, which `mesh` is unless the solver
+    /// has a mesh of its own.
     #[allow(clippy::too_many_arguments)]
     fn solver_activate_on(
         &mut self,
@@ -2368,6 +2441,7 @@ impl Simulation {
         dt: f64,
         transient: bool,
         mesh: &dyn MeshView,
+        first: &dyn MeshView,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2434,7 +2508,7 @@ impl Simulation {
         // every list until it is popped.
         let namespace = if auxiliary { None } else { p.string("namespace").map(str::to_string) };
         let overlay = namespace.as_deref().map(|ns| self.push_namespace(ns, log));
-        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, log, comm);
+        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, first, log, comm);
         if let Some(o) = overlay {
             self.pop_namespace(o);
         }
@@ -2499,6 +2573,7 @@ impl Simulation {
         time_derivative_active: bool,
         auxiliary: bool,
         mesh: &dyn MeshView,
+        first: &dyn MeshView,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2511,13 +2586,8 @@ impl Simulation {
                 SolverError::fatal("SolverActivate", "> Scanning Loops < should be an integer")
             })?),
         };
-        if loops.is_some() {
-            if p.logical("save scanning modes") == Some(true) {
-                return Err(SolverError::Unsupported("Save Scanning Modes".into()));
-            }
-            if self.vars.scalar("scan").is_none() {
-                return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
-            }
+        if loops.is_some() && self.vars.scalar("scan").is_none() {
+            return Err(SolverError::fatal("SolverActivate", "For scanning we should have scanning variable!"));
         }
         self.slots[ix].dt = dts * dt;
         // MainUtils.F90:1392, 1518: `Block Solver` runs BlockSolver around
@@ -2567,16 +2637,35 @@ impl Simulation {
                         comm,
                     )
                 } else {
-                    inst.solve(
-                        &mut SolverCtx::new(self, ix, mesh, log, comm),
-                        dts * dt,
-                        time_derivative_active,
-                    )
+                    let mut ctx = SolverCtx::new(self, ix, mesh, log, comm);
+                    ctx.first = Some(first);
+                    inst.solve(&mut ctx, dts * dt, time_derivative_active)
                 };
                 self.slots[ix].instance = Some(inst);
                 // The `res:` results of user functions the solver evaluated.
                 self.apply_live_results();
                 r?;
+            }
+            // MainUtils.F90:5879-5900: `Save Scanning Modes` keeps the
+            // field of scan `s` as mode `s` with eigenvalue `s`; the modes
+            // are allocated for all `Scanning Loops` on the first scan.
+            if let Some(n_loops) = loops {
+                if self.slots[ix].params.logical("save scanning modes") == Some(true) {
+                    if let Some(id) = self.slots[ix].variable {
+                        let var = self.vars.by_id_mut(id);
+                        let n = var.values.len();
+                        let n_loops = usize::try_from(n_loops).unwrap_or(0);
+                        if var.eigen_values.len() != n_loops || var.eigen_vectors.iter().any(|v| v.len() != n) {
+                            var.eigen_values = vec![num_complex::Complex64::new(0.0, 0.0); n_loops];
+                            var.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); n]; n_loops];
+                        }
+                        let s = scan as usize - 1;
+                        var.eigen_values[s] = num_complex::Complex64::new(f64::from(scan), 0.0);
+                        for (z, &v) in var.eigen_vectors[s].iter_mut().zip(&var.values) {
+                            *z = num_complex::Complex64::new(v, 0.0);
+                        }
+                    }
+                }
             }
             // `Pre Solvers` and `Post Solvers` run from DefaultStart and
             // DefaultFinish; a procedure that calls neither would skip them.
@@ -2600,6 +2689,8 @@ impl Simulation {
             if let Some(Value::Integer(list)) = self.slots[ix].params.get("update components").cloned() {
                 self.update_dependent_components(&list, mesh, log, comm)?;
             }
+            // ... and the exported velocities (SolverBasics.F90:3548-3554).
+            self.derivate_exported_variables(ix);
             self.slots[ix].times_visited += 1;
         }
         Ok(())
@@ -4071,6 +4162,38 @@ mod tests {
         sim.vars.get_mut("u").unwrap().values[0] = 3.0;
         sim.initialize_timestep(0).unwrap();
         assert_eq!(prev(&sim), vec![vec![3.0], vec![2.0]]);
+    }
+
+    /// `<name> Calculate Velocity` of an exported variable: two previous
+    /// values that InitializeTimestep advances also for a solver with no
+    /// history of its own, and `<name> Velocity = (x - x_prev) / dt`.
+    #[test]
+    fn exported_velocity_follows_the_time_steps() {
+        let mut sim = Simulation::new(Model::default());
+        let mut p = ParamMap::new();
+        p.insert("Exported Variable 1", Value::Str("f".into()));
+        p.insert("f Calculate Velocity", Value::Logical(true));
+        let mut slot = SolverSlot::new(1, p.clone()).unwrap();
+        slot.variable = Some(sim.vars.add(Variable::new("own", FieldKind::Nodal, 1, None, vec![0.0])).unwrap());
+        sim.vars.add(Variable::new("f", FieldKind::Nodal, 1, None, vec![0.0, 0.0])).unwrap();
+        sim.add_exported_velocity(&p, "f").unwrap();
+        sim.slots.push(slot);
+        sim.vars.set_scalar("timestep size", 0.5);
+        assert_eq!(sim.vars.get("f").unwrap().prev_values, vec![vec![0.0, 0.0]; 2]);
+        let step = |sim: &mut Simulation, x: [f64; 2]| {
+            sim.initialize_timestep(0).unwrap();
+            sim.vars.get_mut("f").unwrap().values.copy_from_slice(&x);
+            sim.derivate_exported_variables(0);
+            sim.vars.get("f velocity").unwrap().values.clone()
+        };
+        assert_eq!(step(&mut sim, [1.0, 2.0]), vec![2.0, 4.0]);
+        assert_eq!(step(&mut sim, [2.0, 2.0]), vec![2.0, 0.0]);
+        assert_eq!(sim.vars.get("f").unwrap().prev_values, vec![vec![1.0, 2.0], vec![0.0, 0.0]]);
+        // The acceleration is refused.
+        let mut q = ParamMap::new();
+        q.insert("g Calculate Acceleration", Value::Logical(true));
+        sim.vars.add(Variable::new("g", FieldKind::Nodal, 1, None, vec![0.0])).unwrap();
+        assert!(matches!(sim.add_exported_velocity(&q, "g"), Err(SolverError::Unsupported(_))));
     }
 }
 

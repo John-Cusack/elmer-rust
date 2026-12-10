@@ -344,6 +344,13 @@ pub fn without_precond_reuse(p: &ParamMap) -> ParamMap {
     q
 }
 
+/// `p` with `No Precondition Recompute` on.
+pub(crate) fn with_precond_kept(p: &ParamMap) -> ParamMap {
+    let mut q = p.clone();
+    q.insert("No Precondition Recompute", elmer_core::Value::Logical(true));
+    q
+}
+
 /// IterSolve.F90:1050-1100 for the CRS preconditioners: `diagonal`,
 /// `ilut` (`Linear System ILUT Tolerance`), `ilu[n]` (`Linear System ILU
 /// Order` first, else the digit in the name, out of 0..9 -> 0), and incomplete

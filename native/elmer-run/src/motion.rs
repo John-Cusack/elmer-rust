@@ -31,16 +31,43 @@ impl CurrentCoords {
     }
 }
 
-/// `mesh` with its node coordinates in a [`SharedCoords`].
+/// `mesh` with its node coordinates in a [`SharedCoords`], and those of
+/// the run's solver meshes ([`solver_mesh`](Self::solver_mesh)).
 pub struct MovableMesh<'a> {
     mesh: &'a dyn MeshView,
     coords: Arc<SharedCoords>,
+    /// Solver mesh `m`'s coordinates at `m - 1`.
+    solver: Arc<RwLock<Vec<Arc<SharedCoords>>>>,
+}
+
+/// The coordinates a node mover sets: those of the mesh the running solver
+/// is on ([`elmer_solver::node_mover::active_mesh`]); nothing for a solver
+/// mesh that is not movable.
+fn set_active(first: &SharedCoords, solver: &RwLock<Vec<Arc<SharedCoords>>>, x: &[[f64; 3]]) {
+    match elmer_solver::node_mover::active_mesh() {
+        0 => first.set_coords(x),
+        m => {
+            let list = solver.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(c) = list.get(m - 1) {
+                c.set_coords(x);
+            }
+        }
+    }
 }
 
 impl<'a> MovableMesh<'a> {
     pub fn new(mesh: &'a dyn MeshView) -> Self {
         let coords = (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect();
-        MovableMesh { mesh, coords: Arc::new(SharedCoords::new(coords)) }
+        MovableMesh { mesh, coords: Arc::new(SharedCoords::new(coords)), solver: Arc::default() }
+    }
+
+    /// Solver mesh `mesh` (the next one added to the run) with movable
+    /// coordinates: `Displace Mesh` of a solver on it moves its nodes.
+    pub fn solver_mesh(&self, mesh: Box<dyn MeshView>) -> Arc<dyn MeshView> {
+        let coords: Arc<SharedCoords> = Arc::new(SharedCoords::new((0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect()));
+        self.solver.write().unwrap_or_else(PoisonError::into_inner).push(coords.clone());
+        let m: Box<dyn MeshView> = Box::new(SolverMovable { mesh, coords });
+        Arc::from(m)
     }
 
     pub(crate) fn coords(&self) -> Arc<SharedCoords> {
@@ -51,21 +78,20 @@ impl<'a> MovableMesh<'a> {
     /// guard drops.
     pub fn install(&self) -> MotionGuard {
         let coords: Arc<dyn MeshMotion> = self.coords.clone();
+        let mv = || {
+            let (c, s) = (self.coords.clone(), self.solver.clone());
+            move |x: &[[f64; 3]]| set_active(&c, &s, x)
+        };
         // FlowSolve's free surfaces move the same coordinates.
-        let c = self.coords.clone();
-        let mover: free_surface::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        let mover: free_surface::NodeMover = Arc::new(mv());
         // StressSolve's `DisplaceMesh` too.
-        let c = self.coords.clone();
-        let elastic: elmer_physics_elastic::motion::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        let elastic: elmer_physics_elastic::motion::NodeMover = Arc::new(mv());
         // And ShellSolver's.
-        let c = self.coords.clone();
-        let shell: elmer_physics_shell::motion::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        let shell: elmer_physics_shell::motion::NodeMover = Arc::new(mv());
         // And DefaultInitialize's for mortar contact.
-        let c = self.coords.clone();
-        let contact: elmer_mortar::contact::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        let contact: elmer_mortar::contact::NodeMover = Arc::new(mv());
         // And DefaultInitialize's `Displace Mesh At Init` for the n-t normals.
-        let c = self.coords.clone();
-        let init: elmer_solver::node_mover::NodeMover = Arc::new(move |x: &[[f64; 3]]| c.set_coords(x));
+        let init: elmer_solver::node_mover::NodeMover = Arc::new(mv());
         MotionGuard(
             motion::install(Some(coords)),
             free_surface::install_node_mover(Some(mover)),
@@ -74,6 +100,42 @@ impl<'a> MovableMesh<'a> {
             elmer_mortar::contact::install_node_mover(Some(contact)),
             elmer_solver::node_mover::install_node_mover(Some(init)),
         )
+    }
+}
+
+/// A solver mesh with its node coordinates in a [`SharedCoords`].
+struct SolverMovable {
+    mesh: Box<dyn MeshView>,
+    coords: Arc<SharedCoords>,
+}
+
+impl MeshView for SolverMovable {
+    fn dim(&self) -> usize {
+        self.mesh.dim()
+    }
+    fn n_nodes(&self) -> usize {
+        self.mesh.n_nodes()
+    }
+    fn coord(&self, node: u32) -> [f64; 3] {
+        self.coords.get(node)
+    }
+    fn n_bulk(&self) -> usize {
+        self.mesh.n_bulk()
+    }
+    fn n_boundary(&self) -> usize {
+        self.mesh.n_boundary()
+    }
+    fn element(&self, e: ElemId) -> ElementRef<'_> {
+        self.mesh.element(e)
+    }
+    fn element_edges(&self, e: ElemId) -> Option<&[u32]> {
+        self.mesh.element_edges(e)
+    }
+    fn element_faces(&self, e: ElemId) -> Option<&[u32]> {
+        self.mesh.element_faces(e)
+    }
+    fn edge_order(&self) -> Option<&[u64]> {
+        self.mesh.edge_order()
     }
 }
 

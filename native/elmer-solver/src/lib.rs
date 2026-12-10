@@ -79,6 +79,7 @@ pub mod restart;
 pub mod results;
 pub mod sim;
 pub mod solver;
+pub mod stab;
 pub mod stl;
 pub mod time;
 pub mod variable;
@@ -87,6 +88,7 @@ pub mod zirka;
 pub use assembly::ElmerAssembly;
 /// Elmer's file formats and Fortran edit descriptors, for the run's writers.
 pub use elmer_saveio;
+pub use elmer_interp;
 /// User functions and the current element they see, for solver crates.
 pub use elmer_expr;
 pub use restart::{load_restart, restart, restart_partitioned};

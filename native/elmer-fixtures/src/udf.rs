@@ -394,3 +394,16 @@ pub fn wall_profile_fn(model: Arc<dyn ModelView>, fixed_area: bool, left: bool) 
         f
     })
 }
+
+/// `ArteryOutlet/Motion.f90`: the pump's displacement at time `t`, rising
+/// as `umax/2 (sin((2 t - tpulse/2)/tpulse pi) + 1)` to `umax = 0.05` over
+/// the first half of `tpulse = 0.6`, then held. The node's `x`, which the
+/// Fortran reads, is unused.
+pub fn artery_motion(t: f64) -> f64 {
+    let (umax, tpulse) = (0.05_f64, 0.6_f64);
+    if t < tpulse / 2.0 {
+        (umax / 2.0) * (((2.0 * t - tpulse / 2.0) / tpulse * std::f64::consts::PI).sin() + 1.0)
+    } else {
+        umax
+    }
+}

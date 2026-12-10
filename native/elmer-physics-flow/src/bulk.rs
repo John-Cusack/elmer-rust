@@ -786,7 +786,7 @@ pub fn sst_viscosity(sst: &SstViscosity<'_>, phi: &[f64], grad: &[[f64; 3]; 3], 
 /// `EffectiveViscosity` for `power law` in cartesian coordinates: replaces
 /// `mu` (the interpolated `Viscosity`) by the effective viscosity and
 /// returns its derivative `muder` with respect to `s`.
-fn power_law(pl: &PowerLaw<'_>, phi: &[f64], grad: &[[f64; 3]; 3], mu: &mut f64) -> f64 {
+pub(crate) fn power_law(pl: &PowerLaw<'_>, phi: &[f64], grad: &[[f64; 3]; 3], mu: &mut f64) -> f64 {
     let at_ip = |v: &[f64]| (0..phi.len()).fold(0.0, |acc, k| acc + phi[k] * v[k]);
     // SecondInvariant (Cartesian): sum of (dV(i,j) + dV(j,i))^2.
     let mut sec = 0.0;

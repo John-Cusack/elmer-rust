@@ -12,7 +12,7 @@
 //! periodic BCs, body-force and point (`Target Nodes`/`Target
 //! Coordinates`) Dirichlet values, `Passive` BCs, edge/face DOFs, mass and
 //! damping zeroing for eigen/harmonic analysis, block off-diagonal
-//! matrices, and the `row equilibration`/`constant` scaling methods.
+//! matrices, and the `constant` scaling method.
 
 use elmer_core::{CsrMatrix, ElemId, LinalgError, MeshView};
 
@@ -29,6 +29,12 @@ pub enum DirichletScaling {
     /// Method `diagonal` (the default): the diagonal stays (to rounding)
     /// `|a_kk|`, computed as Elmer does through `1/sqrt|a_kk|`.
     Diagonal,
+    /// `Linear System Row Equilibration` (which `ScaleLinearSystem` takes
+    /// before any `Scaling Method`): `RowEquilibration` with `ApplyScaling
+    /// = .FALSE.` (MatrixScaling.F90) gives `DiagScaling = 1/sum|a_kj|`
+    /// (1 for a zero row), and `ScalingMethod = 2` writes `s = 1 /
+    /// DiagScaling(k)` (BoundaryConditionUtils.F90, EnforceDirichletConditions).
+    RowEquilibration,
 }
 
 /// Matrix-side options of `EnforceDirichletConditions`.
@@ -197,6 +203,7 @@ pub fn apply_dirichlet(
     let scaling = match mode.scaling {
         DirichletScaling::None => None,
         DirichletScaling::Diagonal => Some(diagonal_scaling(a, &diag_pos)),
+        DirichletScaling::RowEquilibration => Some(row_sum_scaling(a)),
     };
 
     if mode.symmetric {
@@ -220,6 +227,7 @@ pub fn apply_dirichlet(
         }
         let s = match &scaling {
             None => 1.0,
+            Some(d) if mode.scaling == DirichletScaling::RowEquilibration => 1.0 / d[k],
             Some(d) => {
                 let mut s = d[k];
                 if s.abs() <= f64::MIN_POSITIVE {
@@ -233,6 +241,25 @@ pub fn apply_dirichlet(
         b[k] = s * set.values[k];
     }
     Ok(())
+}
+
+/// `RowEquilibration`'s `DiagScaling` of a real serial matrix: the absolute
+/// row sums, summed left to right, inverted (1 where a sum is not above
+/// `TINY`).
+fn row_sum_scaling(a: &CsrMatrix<f64>) -> Vec<f64> {
+    (0..a.nrows)
+        .map(|i| {
+            let mut tmp = 0.0f64;
+            for v in &a.values[a.row_ptr[i]..a.row_ptr[i + 1]] {
+                tmp += v.abs();
+            }
+            if tmp > f64::MIN_POSITIVE {
+                1.0 / tmp
+            } else {
+                1.0
+            }
+        })
+        .collect()
 }
 
 fn diagonal_positions(a: &CsrMatrix<f64>) -> Vec<Option<usize>> {
@@ -307,6 +334,20 @@ mod tests {
             vec![1.0, 0.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 4.0]
         );
         assert_eq!(b, vec![5.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn row_equilibration_writes_the_absolute_row_sum() {
+        let mut a = full3([4.0, -1.0, 0.5, -1.0, 4.0, -1.0, 0.0, -1.0, 4.0]);
+        let mut b = vec![1.0, 2.0, 3.0];
+        let mode = DirichletMode {
+            symmetric: false,
+            scaling: DirichletScaling::RowEquilibration,
+        };
+        apply_dirichlet(&mut a, &mut b, &[(0, 2.0)], mode).unwrap();
+        let s = 1.0 / (1.0 / 5.5);
+        assert_eq!(a.values[..3], [s, 0.0, 0.0]);
+        assert_eq!(b, vec![s * 2.0, 2.0, 3.0]);
     }
 
     #[test]

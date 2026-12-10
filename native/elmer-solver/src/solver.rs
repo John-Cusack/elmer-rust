@@ -143,6 +143,9 @@ pub struct SolverCtx<'a> {
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
     pub(crate) slot: usize,
+    /// The run's first mesh (`Model % Meshes`' head) when the solver runs
+    /// on a mesh of its own ([`SolverCtx::first_mesh`]).
+    pub(crate) first: Option<&'a dyn MeshView>,
 }
 
 /// A local system of `n` rows over `slots` slots: `dofs` rows per slot.
@@ -162,7 +165,25 @@ impl<'a> SolverCtx<'a> {
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
     ) -> Self {
-        Self { sim, mesh, log, comm, slot }
+        Self { sim, mesh, log, comm, slot, first: None }
+    }
+
+    /// The run's first mesh, the one a solver of a mesh of its own reaches
+    /// as `Model % Meshes` (or another solver's `Solver % Mesh`): `mesh`
+    /// itself when the solver runs on it. `None` when this context was made
+    /// without it for a solver of another mesh.
+    pub fn first_mesh(&self) -> Option<&'a dyn MeshView> {
+        if self.sim.meshes.active == 0 || self.sim.meshes.is_empty() {
+            return Some(self.mesh);
+        }
+        self.first
+    }
+
+    /// The variables of the run's first mesh (`Mesh % Variables` of
+    /// [`first_mesh`](Self::first_mesh)): the active list when the solver
+    /// runs on it, the parked one otherwise.
+    pub fn first_mesh_vars(&self) -> Option<&crate::variable::VariableStore> {
+        self.sim.mesh_vars(0)
     }
 
     /// 1-based Elmer solver id.
@@ -209,6 +230,35 @@ impl<'a> SolverCtx<'a> {
     /// component names or `"<name> i"`; empty for a scalar or no variable.
     pub fn component_names(&self) -> Vec<String> {
         self.sim.slots[self.slot].variable.map(|id| self.sim.vars.component_names(id)).unwrap_or_default()
+    }
+
+    /// Where `Element % hK` and `Element % StabilizationMK` of element `e`
+    /// of the solver's mesh come from ([`crate::stab`]).
+    pub fn element_stab_source(&self, e: ElemId) -> Result<crate::stab::StabOrigin<'_>, SolverError> {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        let stab = self
+            .sim
+            .stab
+            .get(m)
+            .filter(|s| s.n_elements() == self.mesh.n_bulk() + self.mesh.n_boundary())
+            .ok_or_else(|| SolverError::fatal("MeshStabParams", "no stabilization parameters for the solver's mesh"))?;
+        stab.source(e)
+            .ok_or_else(|| SolverError::fatal("MeshStabParams", format!("element {} beyond the solver's mesh", e.0)))
+    }
+
+    /// `DisplaceMesh( Solver % Mesh, .., 1, Perm, .. )`'s recomputation of
+    /// `Element % hK` and `Element % StabilizationMK` ([`crate::stab`]),
+    /// after the caller moved the nodes; `perm` `None` for every node.
+    pub fn stab_after_displace(&mut self, perm: Option<&[u32]>) {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        self.sim.stab_displaced(m, self.mesh, perm);
+    }
+
+    /// `MoveBoundary`'s `StabParam` on every bulk element of the solver's
+    /// mesh after the caller moved the nodes ([`crate::stab`]).
+    pub fn stab_after_free_surface(&mut self) {
+        let m = self.sim.slots[self.slot].mesh_ix;
+        self.sim.stab_free_surface(m, self.mesh);
     }
 
     pub fn primary(&self) -> Option<FieldRef<'_>> {
@@ -726,21 +776,30 @@ impl<'a> SolverCtx<'a> {
     }
 
     /// What the stored stabilization parameters (`Element % hK`,
-    /// `Element % StabilizationMK`) of bulk element `e` were computed from:
-    /// the input element for a copy made by MeshExtrude
-    /// ([`Simulation::stab_source`]), else the element itself, at the
-    /// coordinates it was last computed at ([`Simulation::stab_coords`]) or
-    /// its present ones, in `dim` dimensions.
+    /// `Element % StabilizationMK`) of element `e` were computed from: the
+    /// input element for a copy made by MeshExtrude
+    /// ([`Simulation::stab_source`]), else the element itself in `dim`
+    /// dimensions, at the coordinates they were last computed at
+    /// ([`crate::stab`]), or its present ones where no computation ran.
     pub fn stab_element(&self, e: ElemId, dim: usize) -> crate::sim::StabSource {
-        if let Some(s) = self.sim.stab_source(e) {
+        if let Some(s) = self.copied_stab(e) {
             return s.clone();
         }
         let el = self.mesh.element(e);
-        let xyz = match self.sim.stab_coords(e) {
-            Some(c) => c.to_vec(),
-            None => el.nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
+        let xyz = match self.element_stab_source(e) {
+            Ok(crate::stab::StabOrigin::Computed { coords, .. }) => el.nodes.iter().map(|&k| coords[k as usize]).collect(),
+            _ => el.nodes.iter().map(|&k| self.mesh.coord(k)).collect(),
         };
         crate::sim::StabSource { etype: el.etype, xyz, cdim: dim }
+    }
+
+    /// [`Simulation::stab_source`] for a solver on the run's first mesh,
+    /// whose elements those are.
+    pub fn copied_stab(&self, e: ElemId) -> Option<&crate::sim::StabSource> {
+        if self.sim.slots[self.slot].mesh_ix != 0 {
+            return None;
+        }
+        self.sim.stab_source(e)
     }
 
     /// Makes `e` the `Model % CurrentElement` user functions see
@@ -1031,12 +1090,17 @@ impl<'a> SolverCtx<'a> {
                     let base: Vec<[f64; 3]> = (0..self.mesh.n_nodes() as u32).map(|n| self.mesh.coord(n)).collect();
                     let x = crate::node_mover::displaced(&base, &values, 1.0, &perm, dofs);
                     m(&x);
+                    // DisplaceMesh(.., 1, ..) recomputes Element % hK.
+                    self.stab_after_displace(Some(&perm));
                     Some((m, x, values, perm, dofs))
                 }
                 None if values.iter().any(|&v| v != 0.0) => {
                     return Err(SolverError::Unsupported("Displace Mesh At Init without the runner's node mover".into()));
                 }
-                None => None,
+                None => {
+                    self.stab_after_displace(Some(&perm));
+                    None
+                }
             }
         } else {
             None
@@ -1098,6 +1162,13 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        self.update_damp_at(damp, &idx)
+    }
+
+    /// [`default_update_damp`](Self::default_update_damp) at the slots
+    /// given (`DefaultUpdateDamp(B, UElement=Face)` of a mesh face whose
+    /// DOFs the solver gathered from the parent).
+    pub fn update_damp_at(&mut self, damp: &[f64], idx: &[u32]) -> Result<(), SolverError> {
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1126,7 +1197,7 @@ impl<'a> SolverCtx<'a> {
             z
         });
         let mut rhs = vec![0.0; d.nrows];
-        backend.add_local(d, &mut rhs, &idx, &local);
+        backend.add_local(d, &mut rhs, idx, &local);
         Ok(())
     }
 
@@ -1481,20 +1552,42 @@ impl<'a> SolverCtx<'a> {
         if slot.params.logical("local matrix storage") != Some(true) {
             return Ok(None);
         }
-        for k in ["local matrix identical", "local matrix identical bodies"] {
-            if slot.params.logical(k) == Some(true) {
-                return Err(SolverError::Unsupported(format!("Local Matrix Storage with {k}")));
-            }
+        let identical = slot.params.logical("local matrix identical") == Some(true);
+        if !identical && slot.params.logical("local matrix identical bodies") == Some(true) {
+            return Err(SolverError::Unsupported("Local Matrix Storage with local matrix identical bodies".into()));
         }
         if slot.local_store.is_none() {
             self.log.info("DefaultStart", &format!("Allocating local storage of size: {}", slot.active.len()), 7);
-            slot.local_store = Some(crate::sim::LocalStore::new(&slot.active));
+            if identical {
+                self.log.info("DefaultStart", "Assuming all elements to be identical!", 4);
+            }
+            slot.local_store = Some(crate::sim::LocalStore::new(&slot.active, identical));
         }
         let store = slot.local_store.as_mut().expect("allocated");
         let Some(&ix) = store.inv.get(&e.0) else { return Ok(None) };
-        store.systems[ix] = Some((local.stiff.clone(), local.force.clone()));
+        // MatrixAssembly.F90:422-441: an element saves its own system, or
+        // takes that of the element it copies (`Local Matrix Identical`).
+        let copied = match store.source[ix] {
+            Some(src) if src != ix => {
+                let (k, f) = store.systems[src].as_ref().ok_or_else(|| {
+                    SolverError::fatal(CALLER, "the element a local matrix is copied from has not been assembled")
+                })?;
+                if k.len() != local.stiff.len() || f.len() != local.force.len() {
+                    return Err(SolverError::fatal(CALLER, "a copied local matrix differs in size"));
+                }
+                let mut out = local.clone();
+                out.stiff.copy_from_slice(k);
+                out.force.copy_from_slice(f);
+                Some(out)
+            }
+            _ => {
+                store.source[ix] = Some(ix);
+                store.systems[ix] = Some((local.stiff.clone(), local.force.clone()));
+                None
+            }
+        };
         let Some(name) = slot.params.string("matrix multiplier name").map(str::to_string) else {
-            return Ok(None);
+            return Ok(copied);
         };
         let invert = slot.params.logical("matrix multiplier invert") == Some(true);
         let rhs_name = slot.params.string("rhs multiplier name").map(str::to_string);
@@ -1514,7 +1607,7 @@ impl<'a> SolverCtx<'a> {
             };
             Ok(v.values.get(slot).copied())
         };
-        let mut out = local.clone();
+        let mut out = copied.unwrap_or_else(|| local.clone());
         if let Some(c) = factor(&self.sim.vars, &name)? {
             let c = if invert { 1.0 / c } else { c };
             for k in &mut out.stiff {
@@ -2921,8 +3014,33 @@ impl<'a> SolverCtx<'a> {
         } else {
             p
         };
-        let kept_ilu = if keep_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
+        // A solve that recomputes it (`No Precondition Recompute = False`, set
+        // between the solves) leaves its ILU for such a later one.
+        let refill = !keep_ilu
+            && self.comm.size() == 1
+            && p.get("no precondition recompute").is_some()
+            && crate::linsys::keeps_ilu(&crate::linsys::with_precond_kept(p));
+        let kept_ilu = if keep_ilu || refill { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
+        if let Some(k) = kept_ilu.as_ref().filter(|_| refill) {
+            *k.borrow_mut() = None;
+        }
         slot.linear_solves += 1;
+        // Only a factorized (ILU) preconditioner is kept; the diagonal one
+        // reads the matrix at each application, so `No Precondition
+        // Recompute` changes nothing for it.
+        let factorized = p.string("linear system preconditioning").is_some_and(|m| normalize_key(m).starts_with("ilu"));
+        let p_unkept;
+        let p = if !factorized && p.logical("no precondition recompute") == Some(true) {
+            let mut q = p.clone();
+            q.0.remove("no precondition recompute");
+            if p.string("linear system solver").is_some_and(|m| normalize_key(m) == "iterative") {
+                q.0.remove("linear system refactorize");
+            }
+            p_unkept = q;
+            &p_unkept
+        } else {
+            p
+        };
         for k in [
             "nonlinear system acceleration scaled",
             "nonlinear system compute change in scaled system",
@@ -3235,6 +3353,9 @@ impl<'a> SolverCtx<'a> {
             sim.slots[slot_ix].anderson = anderson;
             sim.update_2nd_order(slot_ix, n)?;
             sim.publish_live();
+            if let Some(k) = kept_ilu {
+                sim.slots[slot_ix].kept_ilu = k;
+            }
             sim.run_slave_solvers(slot_ix, "Nonlinear Post Solvers", mesh, log, comm)?;
             return Ok(0.0);
         }
@@ -3252,7 +3373,7 @@ impl<'a> SolverCtx<'a> {
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
-        if kept_ilu.is_some() && (ca.is_some() || eliminate || block_plan.is_some() || mg.is_some()) {
+        if keep_ilu && (ca.is_some() || eliminate || block_plan.is_some() || mg.is_some()) {
             return Err(SolverError::Unsupported(
                 "a kept ILU (Linear System Refactorize = False) with linear constraints, EliminateDirichlet, a block or multigrid solve".into(),
             ));

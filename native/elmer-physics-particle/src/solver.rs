@@ -120,7 +120,7 @@ fn check_groups(ctx: &SolverCtx<'_>, p: &ParamMap) -> Result<(), SolverError> {
     if n == 0 {
         return Ok(());
     }
-    for k in ["set particle group by domain", "set particle group by condition", "particle save group"] {
+    for k in ["set particle group by condition", "particle save group"] {
         if p.get(k).is_some_and(|v| *v != Value::Logical(false)) {
             return Err(unsupported(k));
         }
@@ -156,6 +156,8 @@ struct ActiveField {
     oper: u8,
     var: String,
     particle_var: Option<String>,
+    /// `ActiveGroups(i)`: only the particles of this group (0 all).
+    group: i32,
 }
 
 /// The solver's `SAVE`d state and `GlobalParticles`.
@@ -175,6 +177,9 @@ pub struct ParticleDynamics {
     pot_var: Option<String>,
     pot2_var: Option<String>,
     b_var: Option<String>,
+    /// `Velocity Variable Name` and `Velocity Gradient Correction`.
+    velo_var: Option<String>,
+    grad_velo: bool,
     fields: Vec<ActiveField>,
     prev_dtime: f64,
     // GetParticleTimeStep
@@ -336,7 +341,6 @@ impl Solver for ParticleDynamics {
             "runge kutta",
             "reinitialize particles",
             "particle lift",
-            "velocity gradient correction",
             "source gradient correction",
             "source time correction",
             "particle accurate at face",
@@ -355,8 +359,6 @@ impl Solver for ParticleDynamics {
         }
         for k in [
             "output interval",
-            "velocity variable name",
-            "velocity variable",
             "velocity condition variable name",
             "velocity condition variable",
             "coordinate condition variable name",
@@ -437,15 +439,34 @@ impl Solver for ParticleDynamics {
                 self.field_reset = flag(&p, "particle to field reset");
             }
             let n = groups(&p);
-            if n > 0 {
-                // `Default Group` and the group-by-domain/condition branches
-                // are refused in `check_groups`.
+            if n > 0 && flag(&p, "set particle group by domain") {
+                // ParticleDynamics.F90:557-568: the group of each particle
+                // is the body of its element.
+                let group = int_of(&p, "default group").unwrap_or(1) as i32;
+                self.initialize_particles(ctx, &p, false, group)?;
+                ctx.info(CALLER, "Setting particle group by domain", 9);
+                for i in 0..self.particles.number {
+                    if self.particles.element[i] == 0 {
+                        self.locate(ctx, &p);
+                    }
+                    let j = self.particles.element[i];
+                    if j == 0 {
+                        return Err(SolverError::fatal(CALLER, "a particle outside the mesh has no domain"));
+                    }
+                    self.particles.group[i] = ctx.mesh.element(ElemId((j - 1) as u32)).tag;
+                }
+            } else if n > 0 {
+                // The group-by-condition branch is refused in `check_groups`.
                 for g in 1..=n {
                     ctx.info(CALLER, &format!("Initializing particles in group {g}"), 5);
-                    self.initialize_particles(ctx, &group_namespace(&p, g), true)?;
+                    self.initialize_particles(ctx, &group_namespace(&p, g), true, g as i32)?;
                 }
             } else {
-                self.initialize_particles(ctx, &p, false)?;
+                self.initialize_particles(ctx, &p, false, 0)?;
+            }
+            for g in 1..=n as i32 {
+                let j = self.particles.group[..self.particles.number].iter().filter(|&&x| x == g).count();
+                ctx.info(CALLER, &format!("Group {g} particles: {j}"), 5);
             }
             self.located = false;
             if flag(&p, "particle distance") {
@@ -545,6 +566,7 @@ impl ParticleDynamics {
         ctx: &SolverCtx<'_>,
         p: &ParamMap,
         append: bool,
+        group: i32,
     ) -> Result<(), SolverError> {
         const C: &str = "InitializeParticles";
         let dim = self.particles.dim;
@@ -661,6 +683,10 @@ impl ParticleDynamics {
         }
         for s in pt.status[offset..last].iter_mut() {
             *s = PARTICLE_INITIATED;
+        }
+        // `Particles % Group(Offset+1:LastParticle) = Group`.
+        for g in pt.group[offset..last].iter_mut() {
+            *g = group;
         }
         pt.prev_coord = pt.coord.clone();
         let model = &ctx.sim.model;
@@ -812,6 +838,14 @@ impl ParticleDynamics {
                     }
                 }
             }
+            // ParticleDynamics.F90:1014-1024.
+            if let Some(n) = var_name("velocity variable name", "velocity variable") {
+                if ctx.sim.vars.get(&n).is_none() {
+                    return Err(SolverError::fatal(C, format!("Velocity field variable does not exist: {n}")));
+                }
+                self.velo_var = Some(n);
+                self.grad_velo = flag(p, "velocity gradient correction");
+            }
             if self.particle_to_field {
                 if p.get("particle to field mode").is_some() {
                     return Err(SolverError::fatal(
@@ -846,11 +880,31 @@ impl ParticleDynamics {
                     if p.logical(&format!("field normalize {i}")) == Some(true) {
                         return Err(unsupported("Field Normalize with Particle Nodal Weights"));
                     }
-                    let var = particle_var
-                        .clone()
-                        .unwrap_or_else(|| format!("particle {mode}"));
+                    // `Group i` / `Group Name i` (ParticleDynamics.F90:1107-1124):
+                    // the field of one group, `Particle <mode> <group name>`.
+                    let mut group = 0;
+                    if groups(p) > 0 {
+                        group = int_of(p, &format!("group {i}")).unwrap_or(0) as i32;
+                    }
+                    let var = if group > 0 {
+                        if groups(p) < 2 {
+                            // CurrGroup is set only with more than one group.
+                            return Err(unsupported("Group i fields with one particle group"));
+                        }
+                        let key = format!("group name {i}");
+                        let gname = p
+                            .string(&key)
+                            .ok_or_else(|| SolverError::fatal(C, format!("Unfound keyword: Group Name {i}")))?;
+                        format!("particle {mode} {}", elmer_core::normalize_key(gname))
+                    } else {
+                        particle_var.clone().unwrap_or_else(|| format!("particle {mode}"))
+                    };
                     if ctx.sim.vars.get(&var).is_none() {
-                        ctx.info(C, &format!("Creating variable: {var}"), 4);
+                        let shown = match var.strip_prefix("particle ") {
+                            Some(r) if particle_var.is_none() => format!("Particle {r}"),
+                            _ => var.clone(),
+                        };
+                        ctx.info(C, &format!("Creating variable: {shown}"), 4);
                         let n = ctx.mesh.n_nodes();
                         ctx.sim.vars.add(Variable::new(
                             &var,
@@ -864,6 +918,7 @@ impl ParticleDynamics {
                         oper,
                         var,
                         particle_var,
+                        group,
                     });
                 }
                 ctx.info(
@@ -899,7 +954,13 @@ impl ParticleDynamics {
         }
         let (mass, charge) = (mass.unwrap_or(0.0), charge.unwrap_or(0.0));
         let time_order = self.particles.time_order;
-        let got_field = self.particle_to_field || got_pot || self.b_var.is_some();
+        let drag = ctx.creal(p, "particle drag coefficient")?;
+        if self.velo_var.is_some() && drag.is_none() {
+            return Err(SolverError::fatal(C, "> Particle Drag Coefficient < required with velocity!"));
+        }
+        let drag = drag.unwrap_or(0.0);
+        let n_groups = groups(p);
+        let got_field = self.particle_to_field || self.velo_var.is_some() || got_pot || self.b_var.is_some();
         let mut adds: Vec<(usize, u32, f64)> = Vec::new();
         for no in 0..self.particles.number {
             let status = self.particles.status[no];
@@ -924,6 +985,7 @@ impl ParticleDynamics {
                 }
             }
             let mut pot_at = 0.0;
+            let mut velo_at = [0.0f64; 3];
             let mut basis: Vec<f64> = Vec::new();
             if got_field {
                 let Some(ev) = particle_element_info(ctx, e1, coord)? else {
@@ -950,6 +1012,43 @@ impl ParticleDynamics {
                         None => 0.0,
                     }
                 };
+                // GetVectorFieldInMesh of the velocity, `MIN(3, Dofs)`
+                // components, zero unless every node has a dof (no
+                // `Interface Nodes`), with the gradient correction
+                // (ParticleDynamics.F90:1330-1349).
+                if let Some(vn) = &self.velo_var {
+                    let var = ctx.sim.vars.get(vn).expect("checked");
+                    let dofs = var.dofs.min(3);
+                    let mut grad = [[0.0f64; 3]; 3];
+                    for k in 0..dofs {
+                        if let Some(f) = nodal(var, nodes, var.dofs, k) {
+                            velo_at[k] = sum_basis(&basis, &f);
+                            for j in 0..dim {
+                                let mut g = 0.0;
+                                for (a, b) in ev.dbasis_dx[..n].iter().zip(&f) {
+                                    g += a[j] * b;
+                                }
+                                grad[k][j] = g;
+                            }
+                        }
+                    }
+                    if self.grad_velo {
+                        for i in 0..dim {
+                            let mut s = 0.0;
+                            for j in 0..dim {
+                                s += grad[i][j] * velo[j];
+                            }
+                            velo_at[i] += 0.5 * s * dtime;
+                        }
+                    }
+                    for d in 0..3 {
+                        if time_order == 2 {
+                            force[d] += drag * (velo_at[d] - velo[d]);
+                        } else {
+                            force[d] += drag * velo_at[d];
+                        }
+                    }
+                }
                 if let Some(pv) = &self.pot_var {
                     pot_at = scalar(pv, &mut force);
                 }
@@ -983,7 +1082,11 @@ impl ParticleDynamics {
             if set_fields {
                 let nodes = ctx.mesh.element(ElemId((e1 - 1) as u32)).nodes;
                 let val_coeff = user_coeff * 1.0;
+                let curr_group = self.particles.group[no];
                 for f in &self.fields {
+                    if f.group > 0 && n_groups > 1 && curr_group != f.group {
+                        continue;
+                    }
                     let mut v2 = 0.0;
                     for d in 0..dim {
                         v2 += velo[d].powi(2);
@@ -1001,8 +1104,13 @@ impl ParticleDynamics {
                         4 => mass * gc,
                         5 => charge * pot_at,
                         6 => charge,
-                        // SQRT( SUM( VeloAtPoint(1:dim)**2 ) ): no velocity field.
-                        7 => 0.0,
+                        7 => {
+                            let mut s = 0.0;
+                            for d in 0..dim {
+                                s += velo_at[d].powi(2);
+                            }
+                            s.sqrt()
+                        }
                         8 => {
                             let mut s = 0.0;
                             for d in 0..dim {
