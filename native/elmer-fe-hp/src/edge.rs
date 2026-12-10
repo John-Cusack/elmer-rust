@@ -3535,6 +3535,50 @@ pub fn line_edge_element_info(nodes: &[[f64; 3]; 2], u: f64, reverse: bool) -> R
     Ok(LineEdgeEval { basis, dbasis, edge, det: det_j })
 }
 
+#[path = "edge_second.rs"]
+mod second;
+
+/// The reference basis of the second kind and degree 2 (`b`, `Curl b`
+/// before the Piola transformation) on the p reference triangle (12
+/// functions) or tetrahedron (30).
+fn second_reference(code: u16, gindex: &[i64], uvw: [f64; 3]) -> Result<EdgeEval, String> {
+    let n = (code % 100) as usize;
+    if gindex.len() < n {
+        return Err("gindex shorter than the node count".into());
+    }
+    let [u, v, w] = uvw;
+    match code {
+        303 => Ok(second::triangle(u, v, gindex)),
+        504 => Ok(second::tetra(u, v, w, gindex)),
+        _ => Err(format!("Second Kind Basis on element type {code}")),
+    }
+}
+
+/// `EdgeElementInfo( ..., SecondFamily = .TRUE., BasisDegree = 2,
+/// ApplyPiolaTransform = .TRUE. )` (ElemInfo.F90:4198) on a 303 or 504
+/// element: the Nedelec basis of the second kind and its curl after the
+/// Piola transformation, with the p-reference nodal `Basis` and `dBasisdx`
+/// as [`edge_element_info_nodal`] returns them.
+pub fn edge_element_info_second(
+    etype: ElementType,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+    cdim: usize,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let code = etype.0;
+    let n = (code % 100) as usize;
+    if nodes.len() < n {
+        return Err("fewer nodal coordinates than element nodes".into());
+    }
+    if cdim < element_dim(code) {
+        return Err("coordinate dimension smaller than the element dimension".into());
+    }
+    let ev = second_reference(code, gindex, uvw)?;
+    let (basis, dl) = p_ref_nodal(code, uvw[0], uvw[1], uvw[2]);
+    piola_transform(code, &nodes[..n], cdim, ev, basis, dl)
+}
+
 /// Number of H(curl) basis functions of `EdgeElementInfo` (`DOFs`).
 pub fn edge_dofs(etype: ElementType, degree: u8) -> Result<usize, String> {
     let second = match degree {
@@ -3762,7 +3806,23 @@ fn edge_element_info_geometry_v(
     if cdim < dim {
         return Err("coordinate dimension smaller than the element dimension".into());
     }
-    let mut ev = edge_basis_reference_v(etype, degree, gradient, gindex, uvw)?;
+    let ev = edge_basis_reference_v(etype, degree, gradient, gindex, uvw)?;
+    piola_transform(code, nodes, cdim, ev, basis, dl)
+}
+
+/// `EdgeElementInfo`'s Piola transformation of the reference basis `ev`
+/// (PiolaTransformationData, ElemInfo.F90), with the nodal basis and its
+/// global derivatives.
+fn piola_transform(
+    code: u16,
+    nodes: &[[f64; 3]],
+    cdim: usize,
+    mut ev: EdgeEval,
+    basis: Vec<f64>,
+    dl: Vec<[f64; 3]>,
+) -> Result<(EdgeEval, Vec<f64>, Vec<[f64; 3]>), String> {
+    let n = nodes.len();
+    let dim = element_dim(code);
     let dofs = ev.dofs;
 
     // PiolaTransformationData

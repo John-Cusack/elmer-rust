@@ -127,6 +127,8 @@ impl<'a> HarmonicInner<'a> {
                 precond: ilu.then_some(&kept.ilu),
                 prec_values: None,
                 limits: None,
+                p_degrees: None,
+                vanka: None,
             };
             let q = crate::linsys::without_precond_reuse(p);
             let converged = crate::solver::solve_linear(self.linear, &env, &q, a, b, x, bnorm, nullify, self.log, self.comm)?;
