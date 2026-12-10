@@ -399,24 +399,25 @@ fn live_rotation(
 }
 
 /// `BeamStiffnessMatrix( BGElement, 2, 3, 1, ..., CombineWithShell=.TRUE.,
-/// ApplyRotation=.TRUE. )` of a beam section.
+/// ApplyRotation=.NOT.RotateDOFs, DrillingDOFs )` of a beam section:
+/// `Stiff`, `Force`, `RHSForce` and, with `mass`, the mass matrix.
+#[allow(clippy::type_complexity)]
 fn beam_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
     ld: bool,
     prev: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SolverError> {
+    rotate: bool,
+    mass: bool,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let bp = ctx.body_params(e);
     let mat = bp
         .and_then(|b| b.material)
         .ok_or_else(|| SolverError::fatal("BeamStiffnessMatrix", "no material"))?;
-    for k in ["beam axis offset 2", "beam axis offset 3"] {
-        if mat.get(k).is_some() {
-            return Err(unsupported("Beam Axis Offset"));
-        }
-    }
-    let inp = crate::beam::beam_input(ctx, e, mat, bp.and_then(|b| b.body_force), false)?;
+    let offset = [ctx.creal(mat, "beam axis offset 2")?, ctx.creal(mat, "beam axis offset 3")?];
+    let offset = offset.iter().any(|o| o.is_some()).then(|| offset.map(|o| o.unwrap_or(0.0)));
+    let inp = crate::beam::beam_input(ctx, e, mat, bp.and_then(|b| b.body_force), mass)?;
     let xyz = [ctx.mesh.coord(el.nodes[0]), ctx.mesh.coord(el.nodes[1])];
     let fe = ctx
         .sim
@@ -453,11 +454,11 @@ fn beam_matrix(
         ))
     };
     let opts = crate::beam::BeamOpts {
-        combine_with_shell: true,
+        combine_with_shell: Some(crate::beam::ShellSection { offset, rotate }),
         large_deflection: ld,
     };
     let out = crate::beam::beam_stiffness(xyz, &inp, &points, &basis, &opts, prev)?;
-    Ok((out.stiff, out.force, out.rhs))
+    Ok((out.stiff, out.force, out.rhs, out.mass))
 }
 
 /// `SetSolidCouplingBCs`: on the `Structure Interface` boundaries, the
@@ -1292,22 +1293,15 @@ impl Solver for ShellSolver {
         if pv && shells.iter().any(|&e| ctx.mesh.element(e).etype.0 / 100 == 3) {
             return Err(unsupported("triangles with p elements (ShellLocalMatrixCartesian)"));
         }
-        if opts.drilling.is_some() && (pv || !beams.is_empty()) {
-            return Err(unsupported(
-                "Drilling DOFs with p elements or beam sections (ShellLocalMatrixCartesian, BeamStiffnessMatrix)",
-            ));
+        if opts.drilling.is_some() && pv {
+            return Err(unsupported("Drilling DOFs with p elements (ShellLocalMatrixCartesian)"));
         }
         // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
-        // (transient and harmonic systems are refused at init). Only the
-        // lines-of-curvature shell element assembles its mass here.
+        // (transient and harmonic systems are refused at init). The p
+        // element does not assemble its mass here.
         let mass_assembly = flag(&p, "eigen analysis");
-        if mass_assembly {
-            if pv {
-                return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
-            }
-            if !beams.is_empty() {
-                return Err(unsupported("eigen analysis with beam sections (BeamStiffnessMatrix mass)"));
-            }
+        if mass_assembly && pv {
+            return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
         }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
@@ -1464,7 +1458,10 @@ impl Solver for ShellSolver {
                         }
                     }
                 }
-                let (k, f, rhs) = beam_matrix(ctx, e, ld, &sol)?;
+                let (k, f, rhs, mass) = beam_matrix(ctx, e, ld, &sol, opts.drilling.is_none(), mass_assembly)?;
+                if let Some(m) = &mass {
+                    ctx.default_update_mass(m, e)?;
+                }
                 let ls = LocalSystem {
                     n: f.len(),
                     stiff: k,
