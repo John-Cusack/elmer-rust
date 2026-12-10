@@ -1372,6 +1372,16 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         println!(" int_norm:{}{}{}", list_complex(int_norm), list_g(area), list_g(f64::EPSILON));
         ctx.warn(FLUX, "Source seems to be close to zero!");
     }
+    // ParallelReduction of area, trans, int_el and int_norm
+    // (LumpingUtils.F90:1889-1917).
+    if ctx.comm.size() > 1 {
+        let mut s = [area, trans.re, trans.im, int_el.re, int_el.im, int_norm.re, int_norm.im];
+        ctx.comm.sum_f64(&mut s);
+        area = s[0];
+        trans = C::new(s[1], s[2]);
+        int_el = C::new(s[3], s[4]);
+        int_norm = C::new(s[5], s[6]);
+    }
     println!(
         " LumpedCurr e:{}{}{}{}{}{}",
         list_complex(int_el),
