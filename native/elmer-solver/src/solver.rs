@@ -3002,11 +3002,26 @@ impl<'a> SolverCtx<'a> {
             // LinearSystemResidual (SolveCore.F90:2991-3015): the product is
             // MatrixVectorMultiply's, CRS_MatrixVectorMultiply for the
             // system's `A % ndeg` (its dofs).
-            let mut r = vec![0.0; n];
-            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
-            for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
-                *ri = bi - *ri;
-            }
+            let r = match &sim.backends.matvec {
+                // In parallel (:3004-3006) the owned rows take the split
+                // matrix's product off the rhs summed over the copies
+                // (ParallelInitSolve's ExchangeRHSIf adds them into b
+                // itself), and a copy's row its own rhs off itself
+                // (SParUpdateResult hands it `A % RHS`): zero.
+                Some(mv) => {
+                    let mut r = mv.owned_residual(&sys.matrix, &x0, &sys.rhs[..n])?;
+                    r.iter_mut().for_each(|ri| *ri = 0.0 - *ri);
+                    r
+                }
+                None => {
+                    let mut r = vec![0.0; n];
+                    crate::matvec::crs_matrix_vector_multiply(&sys.matrix, var.dofs, &x0, &mut r);
+                    for (ri, bi) in r.iter_mut().zip(&sys.rhs[..n]) {
+                        *ri = bi - *ri;
+                    }
+                    r
+                }
+            };
             var.values[..n].iter_mut().for_each(|x| *x = 0.0);
             Some(r)
         } else {
