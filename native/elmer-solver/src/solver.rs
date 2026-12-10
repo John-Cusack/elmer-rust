@@ -4037,6 +4037,18 @@ pub fn solve_other_matrix(
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
     x.iter_mut().for_each(|v| *v = 0.0);
+    // A partitioned run's backend keeps its own preconditioner of the matrix:
+    // once `precond` has seen a solve, the later ones ask for it by the
+    // keyword NodalProjectorBegin sets (Stress.F90:2529, IterSolve.F90:1108).
+    let pr;
+    let p = if comm.size() > 1 && precond.is_some_and(|c| c.borrow().is_some()) {
+        let mut q = p.clone();
+        q.insert("Linear System Refactorize", elmer_core::Value::Logical(false));
+        pr = q;
+        &pr
+    } else {
+        p
+    };
     solve_given_matrix(linear, simulation, p, matrix, b, x, precond, log, comm)
 }
 
