@@ -216,7 +216,7 @@ fn tensor_coefficient_applies_to_the_gradient() {
 }
 
 #[test]
-fn dense_lu_pivots_like_lapack() {
+fn dense_lu_solves_with_column_interchanges() {
     // A zero leading entry and several later interchanges.
     let n = 4;
     let a = vec![
