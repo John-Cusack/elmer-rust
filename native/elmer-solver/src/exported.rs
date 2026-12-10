@@ -1289,4 +1289,32 @@ mod tests {
         slot.variable = None;
         assert!(matches!(masked_perm(&sim, &mesh, &slot, &params, "exported variable 1"), Err(SolverError::Unsupported(_))));
     }
+
+    /// `VariableType = Solver % Variable % TYPE` (MainUtils.F90:1944): the
+    /// untyped exported field of a DG solver is a DG field on its
+    /// permutation, `-nodal` is not; AverageBodyFields then reduces it.
+    #[test]
+    fn untyped_export_of_a_dg_solver_is_dg() {
+        let mesh = Line { elems: vec![(202, vec![0, 1], 1), (202, vec![1, 2], 1), (101, vec![2], 1), (101, vec![0], 2)] };
+        let mut body = ParamMap::new();
+        body.insert("Target Bodies", Value::Integer(vec![1]));
+        let model = Model { bodies: vec![body], ..Model::default() };
+        let mut sim = Simulation::new(model);
+        sim.ensure_dg_indexes(&mesh);
+        let perm: Arc<[u32]> = Arc::from(vec![0u32, 1, 2, 3]);
+        let mut p = Variable::new("cf_dummy", FieldKind::Dg, 1, Some(perm.clone()), vec![0.0; 4]);
+        p.output = false;
+        let id = sim.vars.add(p).unwrap();
+        let mut params = ParamMap::new();
+        params.insert("Exported Variable 1", Value::Str("B E[B re E:1 B im E:1]".into()));
+        let mut slot = SolverSlot::new(1, params).unwrap();
+        slot.perm = Some(perm);
+        slot.variable = Some(id);
+        sim.add_exported_variables(&slot, &mesh, true).unwrap();
+        let b = sim.vars.id("b e").unwrap();
+        assert_eq!((sim.vars.by_id(b).kind, sim.vars.by_id(b).values.len()), (FieldKind::Dg, 8));
+        sim.vars.by_id_mut(b).values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        assert_eq!(sim.average_body_fields(&mesh).unwrap(), 2);
+        assert_eq!(sim.vars.by_id(b).values, vec![1.0, 2.0, 4.0, 5.0, 4.0, 5.0, 7.0, 8.0]);
+    }
 }
