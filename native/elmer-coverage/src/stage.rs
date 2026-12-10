@@ -140,17 +140,20 @@ fn substitute(arg: &str, nprocs: u32, source: &Path) -> String {
         .replace("${CMAKE_CURRENT_BINARY_DIR}", ".")
 }
 
+/// A CMake command: its lowercased name and its arguments.
+type Call = (String, Vec<String>);
+
 /// Macros and functions a `runtest.cmake` defines: the lowercased name, the
 /// parameters and the commands of the body.
-type Macros = HashMap<String, (Vec<String>, Vec<(String, Vec<String>)>)>;
+type Macros = HashMap<String, (Vec<String>, Vec<Call>)>;
 
 /// [`calls`] with the script's own macros (and functions) replaced by the
 /// commands of their bodies, the parameters and `${ARGN}` filled in. An
 /// argument that is just `${ARGN}` becomes one argument for each item.
-fn expanded_calls(text: &str) -> Vec<(String, Vec<String>)> {
+fn expanded_calls(text: &str) -> Vec<Call> {
     let mut macros = Macros::new();
     let mut top = Vec::new();
-    let mut open: Option<(String, Vec<String>, Vec<(String, Vec<String>)>)> = None;
+    let mut open: Option<(String, Vec<String>, Vec<Call>)> = None;
     for (name, args) in calls(text) {
         match (name.as_str(), &mut open) {
             ("macro" | "function", None) if !args.is_empty() => {
@@ -171,7 +174,7 @@ fn expanded_calls(text: &str) -> Vec<(String, Vec<String>)> {
 
 /// Appends `cmds` to `out`, expanding calls of `macros` (to a fixed depth,
 /// as a recursive macro has no end here).
-fn expand(cmds: &[(String, Vec<String>)], macros: &Macros, depth: usize, out: &mut Vec<(String, Vec<String>)>) {
+fn expand(cmds: &[Call], macros: &Macros, depth: usize, out: &mut Vec<Call>) {
     for (name, args) in cmds {
         let Some((params, body)) = macros.get(name).filter(|_| depth < 16) else {
             out.push((name.clone(), args.clone()));
@@ -188,7 +191,7 @@ fn expand(cmds: &[(String, Vec<String>)], macros: &Macros, depth: usize, out: &m
             }
             vec![a]
         };
-        let filled: Vec<(String, Vec<String>)> =
+        let filled: Vec<Call> =
             body.iter().map(|(n, a)| (n.clone(), a.iter().flat_map(fill).collect())).collect();
         expand(&filled, macros, depth + 1, out);
     }
