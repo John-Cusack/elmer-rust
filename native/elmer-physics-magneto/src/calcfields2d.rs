@@ -2401,8 +2401,11 @@ fn edge_points(
                 ef[0][c] = -g[c];
             }
         }
-        // `E = E + CrossProduct(rot_velo, B)` (CalcFields.F90:1576-1584).
-        if motion.omega.is_some() || motion.lorentz.is_some() {
+        // `E = E + CrossProduct(rot_velo, B)` outside a coil: of a harmonic
+        // target (CalcFields.F90:1555-1584), of a real one in steady state
+        // with the nodal V (:1660-1681).
+        let moving = hcoil.is_none() && (vdofs == 2 || (dt.is_none() && np > 0));
+        if moving && (motion.omega.is_some() || motion.lorentz.is_some()) {
             let v = motion.velocity(&pt.basis[..n], &xyz);
             for k in 0..vdofs {
                 let c = crate::local::cross(&v, &b[k]);
