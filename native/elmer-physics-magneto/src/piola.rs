@@ -227,8 +227,9 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         }
     }
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
-    // MortarSolver) take the `Mortar BC` boundaries.
-    let mortar = sp.logical("apply mortar bcs") == Some(true);
+    // MortarSolver) take the `Mortar BC` boundaries. With an explicit False
+    // this solver leaves them to others (the auxiliary space solvers).
+    let mortar = sp.logical("apply mortar bcs").is_some();
     for bc in &model.boundary_conditions {
         for k in crate::steady::REFUSED_BC_PREFIXES.iter().chain(BC_TERMS) {
             if mortar && *k == "mortar bc" {
@@ -1369,6 +1370,48 @@ pub struct ConstantSystem {
     nodal: std::collections::HashMap<u32, usize>,
 }
 
+/// `CreateEdgeSkipMask` (SolveCore.F90:1054-1135) of the lowest-order basis:
+/// the edge dofs of the boundary elements whose BC sets `Edge Skip Mask`.
+fn edge_skip_mask(ctx: &SolverCtx<'_>, ix: usize, degree: u8) -> Result<Vec<bool>, SolverError> {
+    let model = &ctx.sim.model;
+    if degree != 0 || model.solvers.iter().any(|s| s.logical("use piola transform") == Some(true)) {
+        return Err(unsupported("'Linear System Skip Mask' with the Piola transform"));
+    }
+    if !ctx.params().string("linear system preconditioning").is_some_and(|s| elmer_core::normalize_key(s) == "auxiliary space solver") {
+        return Err(unsupported("'Linear System Skip Mask' without the auxiliary space preconditioner"));
+    }
+    // The mask is numbered by the first solver with `Edge Basis`.
+    let first = model.solvers.iter().position(|s| s.logical("edge basis") == Some(true)).map(|k| k + 1);
+    if first != Some(ctx.sim.slots[ix].id) {
+        return Err(unsupported("'Linear System Skip Mask' of another solver than the first with 'Edge Basis'"));
+    }
+    let n = ctx.primary().map_or(0, |v| v.values.len());
+    let mut mask = vec![false; n];
+    let nb = ctx.mesh.n_bulk();
+    let mut slots = Vec::new();
+    for b in ctx.boundary_elements() {
+        if ctx.bc_params(b).and_then(|bc| bc.logical("edge skip mask")) != Some(true) {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else { continue };
+        let pel = ctx.mesh.element(parent);
+        let map = edge_map(pel.etype.0 / 100);
+        ctx.element_slots(parent, &mut slots);
+        let np = slots.len().saturating_sub(map.len());
+        for (l, &[i, j]) in map.iter().enumerate() {
+            if el.nodes.contains(&pel.nodes[i]) && el.nodes.contains(&pel.nodes[j]) {
+                if let Some(m) = slots.get(np + l).and_then(|&s| mask.get_mut(s as usize)) {
+                    *m = true;
+                }
+            }
+        }
+    }
+    let count = mask.iter().filter(|&&m| m).count();
+    ctx.info("CreateEdgeSkipMask", &format!("Mask includes edges on BC: {count}"), 7);
+    Ok(mask)
+}
+
 /// `Calculate Magnetic Norm` (WhitneyAVSolver.F90:1349-1401, AddLocalBNorm
 /// :3344-3388): the volume average of `|B|^2`, its root stored as
 /// `res: magnetic norm`.
@@ -1543,6 +1586,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         return Err(unsupported("Constant System with the AMS matrices of the 'Prec Solvers'"));
     }
     let mut first_matrix: Option<Vec<f64>> = None;
+    if sp.logical("linear system skip mask") == Some(true) && ctx.sim.slots[ix].skip_mask.is_none() {
+        let mask = edge_skip_mask(ctx, ix, degree)?;
+        ctx.sim.slots[ix].skip_mask = Some(mask);
+    }
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
             Some(b) => b,

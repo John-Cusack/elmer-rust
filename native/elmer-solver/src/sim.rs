@@ -226,6 +226,9 @@ pub struct SolverSlot {
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
     pub(crate) own_constraints: Option<crate::constraints::ConstraintMatrix>,
+    /// `A % SkipMask` (`Linear System Skip Mask`): the rows a solve leaves
+    /// out of its products, norms and smoothing.
+    pub skip_mask: Option<Vec<bool>>,
     /// `Matrix % AddMatrix`: rows a circuit solver adds to this solver's
     /// system, merged in by `default_solve` ([`crate::circuits`]).
     pub add_matrix: Option<crate::circuits::AddMatrix>,
@@ -340,6 +343,7 @@ impl SolverSlot {
             harmonic: None,
             constraints: None,
             own_constraints: None,
+            skip_mask: None,
             add_matrix: None,
             dofs: None,
             robin_projectors: Default::default(),
