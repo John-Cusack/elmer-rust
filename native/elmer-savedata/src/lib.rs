@@ -143,6 +143,7 @@ fn names_meta() -> fn() -> NamesMeta {
 /// `("ReloadData", "ReloadSolution")` and `("TransientCost",
 /// "TransientCost")`.
 pub fn register(registry: &mut SolverRegistry) {
+    timing::mark_start();
     registry.register("ReloadData", "ReloadSolution", reload_factory);
     registry.register(SAVE_SCALARS.0, SAVE_SCALARS.1, scalars_factory);
     registry.register(SAVE_LINE.0, SAVE_LINE.1, line_factory);

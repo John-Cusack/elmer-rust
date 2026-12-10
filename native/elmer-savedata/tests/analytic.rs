@@ -528,3 +528,142 @@ fn elemental_fields_integrate_by_element() {
     near(skipped[0], 2.0);
     near(skipped[1], 2.0);
 }
+
+/// Two ranks holding the same mesh: every sum doubles.
+struct TwinRanks;
+
+impl elmer_core::Communicator for TwinRanks {
+    fn rank(&self) -> usize {
+        0
+    }
+    fn size(&self) -> usize {
+        2
+    }
+    fn sum_f64(&self, buf: &mut [f64]) {
+        buf.iter_mut().for_each(|x| *x *= 2.0);
+    }
+    fn max_f64(&self, _: &mut [f64]) {}
+    fn barrier(&self) {}
+}
+
+/// `Parallel Reduce`: the boundary and flux integrals sum over the ranks
+/// (OperToParOperMap, SaveScalars.F90:1581), the means, rms and variance
+/// reduce their integrals inside BulkIntegrals (:2378-2417) and keep their
+/// names.
+#[test]
+fn parallel_reduce_of_the_integrals() {
+    let mut c = Case::new(two_cell(), model());
+    c.field("Temperature", 1, |x| vec![2.0 * x[0] + 3.0 * x[1] + 1.0]);
+    let ops = ["boundary int", "area", "diffusive flux", "int mean", "int rms", "boundary max", "int variance"];
+    let sections = |reduce: bool| {
+        let mut s = sec(&[("Variable 1", st("temperature")), ("Parallel Reduce", elmer_core::Value::Logical(reduce))]);
+        for (i, op) in ops.iter().enumerate() {
+            s.insert(&format!("Operator {}", i + 1), st(op));
+            s.insert(&format!("Mask Name {}", i + 1), st("Save This"));
+        }
+        s
+    };
+    let serial = c.hook("SaveScalars", sections(false)).unwrap();
+    c.visit(serial, false).unwrap();
+    let get = |c: &Case, k: &str| c.sim.model.simulation.real(k).unwrap_or_else(|| panic!("{k}"));
+    let local: Vec<f64> = ["boundary int: temperature over bc 1", "area:  over bc 1", "diffusive flux: temperature over bc 1"]
+        .iter()
+        .map(|k| c.sim.model.simulation.real(k).unwrap_or(f64::NAN))
+        .collect();
+    let means: Vec<(String, f64)> = ["int mean", "int rms", "int variance"]
+        .iter()
+        .map(|o| format!("{o}: temperature mask save this"))
+        .map(|k| (k.clone(), get(&c, &k)))
+        .collect();
+    let ix = c.hook("SaveScalars", sections(true)).unwrap();
+    c.visit_with(ix, &TwinRanks).unwrap();
+    near(get(&c, "boundary int: temperature over bc 1 : mpi_sum"), 2.0 * local[0]);
+    near(get(&c, "diffusive flux: temperature over bc 1 : mpi_sum"), 2.0 * local[2]);
+    assert!(c.sim.model.simulation.real("min diffusive flux:  : mpi_min").is_some());
+    for (k, v) in means {
+        near(get(&c, &k), v);
+    }
+}
+
+/// CheckNormalDirection (ElementGeometry.F90:451-568): on a boundary
+/// between two bodies the flux normal points out of the body with the
+/// larger id, whichever parent the gradient is taken in, or into the body
+/// of `Normal Target Body`.
+#[test]
+fn flux_normal_between_two_bodies_points_into_the_lower_body() {
+    for (target, want) in [(None, -1.0), (Some(2), 1.0), (Some(1), -1.0)] {
+        let mut mesh = two_cell();
+        let line = support::meshio::Elem { etype: elmer_core::ElementType(202), nodes: vec![1, 4], tag: 5 };
+        mesh.boundary.push(line);
+        let mut m = model();
+        let mut bc = sec(&[("Target Boundaries", ints(&[5])), ("Inner", yes())]);
+        if let Some(t) = target {
+            bc.insert("Normal Target Body", ints(&[t]));
+        }
+        m.boundary_conditions[1].insert("Flux Integrate", elmer_core::Value::Logical(false));
+        m.boundary_conditions.push(bc);
+        let mut c = Case::new(mesh, m);
+        c.field("Temperature", 1, |x| vec![x[0]]);
+        let ix = c
+            .hook(
+                "SaveScalars",
+                sec(&[("Variable 1", st("temperature")), ("Operator 1", st("diffusive flux")), ("Mask Name 1", st("Inner"))]),
+            )
+            .unwrap();
+        c.visit(ix, false).unwrap();
+        near(c.sim.model.simulation.real("diffusive flux: temperature over bc 5").unwrap(), want);
+    }
+}
+
+/// `Moving Mesh`: the closest node of a save coordinate is searched again
+/// at every visit (SaveScalars.F90:206, 383).
+#[test]
+fn moving_mesh_searches_the_save_coordinates_again() {
+    for (moving, want) in [(false, 1), (true, 4)] {
+        let mut c = Case::new(two_cell(), model());
+        c.field("Temperature", 1, |x| vec![x[0]]);
+        let ix = c
+            .hook(
+                "SaveScalars",
+                sec(&[("Save Coordinates", array(1, 2, &[0.0, 0.0])), ("Moving Mesh", elmer_core::Value::Logical(moving))]),
+            )
+            .unwrap();
+        c.visit(ix, false).unwrap();
+        for x in &mut c.mesh.mesh.coords {
+            x[1] -= 1.0;
+        }
+        c.sim.model.simulation = sec(&[("Coordinate System", st("Cartesian 2D"))]);
+        c.visit(ix, false).unwrap();
+        assert!(c.sim.model.simulation.real(&format!("value: temperature at node {want}")).is_some(), "moving {moving}");
+    }
+}
+
+/// `Simulation Timing` of the Simulation section adds the two elapsed times
+/// before the `res:` scalars (SaveScalars.F90:1215-1222).
+#[test]
+fn simulation_timing_adds_two_columns() {
+    let out = tmp("an-timing");
+    let mut m = model();
+    m.simulation.insert("Simulation Timing", yes());
+    m.simulation.insert("res: thing", real(4.0));
+    let mut c = Case::new(two_cell(), m);
+    c.field("Temperature", 1, |x| vec![x[0]]);
+    let ix = c.hook("SaveScalars", scalars(&out, &[("temperature", "max")])).unwrap();
+    c.visit(ix, false).unwrap();
+    assert_eq!(names(&out, "s.dat")[1..], ["simulation: cpu time (s)", "simulation: real time (s)", "res: thing"]);
+    assert!(row(&out, "s.dat")[2] >= 0.0);
+}
+
+/// Elmer tabulates the eigenvectors of a variable that has them at the save
+/// points (SaveScalars.F90:1011), and crashes on `volume` without a variable.
+#[test]
+fn eigenvectors_at_points_and_volume_without_a_variable_are_refused() {
+    let mut c = Case::new(two_cell(), model());
+    let ix = c.hook("SaveScalars", sec(&[("Operator 1", st("volume"))])).unwrap();
+    assert!(c.visit(ix, false).unwrap_err().to_string().contains("without a Variable"));
+    c.field("Temperature", 1, |x| vec![x[0]]);
+    let id = c.sim.vars.id("temperature").unwrap();
+    c.sim.vars.by_id_mut(id).eigen_vectors = vec![vec![Default::default(); 6]];
+    let ix = c.hook("SaveScalars", sec(&[("Save Points", ints(&[1]))])).unwrap();
+    assert!(c.visit(ix, false).unwrap_err().to_string().contains("eigenvectors"));
+}

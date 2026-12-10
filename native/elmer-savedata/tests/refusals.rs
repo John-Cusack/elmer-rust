@@ -55,7 +55,6 @@ fn keywords_that_are_not_implemented_are_refused_by_name() {
         ("Polyline Coordinates", Value::Real { rows: 2, cols: 2, data: vec![0.0, 0.0, 1.0, 1.0] }),
         ("Save Coordinate Elements", Value::Integer(vec![1])),
         ("Save Coordinate Indexes", Value::Integer(vec![1])),
-        ("Simulation Timing", yes()),
         ("Json Format", yes()),
         ("Filename Numbering", yes()),
         ("Run Control Numbering", yes()),
@@ -152,8 +151,8 @@ fn mpi_runs_need_parallel_reduce_and_reducible_operators() {
             other => panic!("{other:?}"),
         }
     }
-    // An operator whose reduction is not implemented (the bulk integrals
-    // reduce since a9b9e9c).
+    // Elmer's parallel deviation and rms divide the global sum by the
+    // rank's own count.
     let mut p = with_oper("deviation");
     p.insert("Parallel Reduce", yes());
     let ix = c.hook("SaveScalars", p).unwrap();
@@ -220,8 +219,8 @@ impl Communicator for TwinRanks {
 }
 
 /// OperToParOperMap: the counts sum over the ranks; the iteration and
-/// timing values stay as each rank has them; the bounding box (its own
-/// min/max per extent) is still refused.
+/// timing values stay as each rank has them; the bounding box takes its own
+/// min/max per extent.
 #[test]
 fn parallel_reduce_sums_the_counts() {
     let m = mesh();
@@ -253,10 +252,10 @@ fn parallel_reduce_sums_the_counts() {
     let mut p = with_oper("bounding box");
     p.insert("Parallel Reduce", yes());
     let ix = c.hook("SaveScalars", p).unwrap();
-    match c.visit_with(ix, &TwinRanks) {
-        Err(SolverError::Unsupported(m)) => assert!(m.contains("bounding box in parallel"), "{m}"),
-        other => panic!("{other:?}"),
-    }
+    c.visit_with(ix, &TwinRanks).unwrap();
+    let s = &c.sim.model.simulation;
+    assert_eq!(s.real("bounding box min x : mpi_min"), Some(0.0));
+    assert!(s.real("bounding box max y : mpi_max").is_some());
 }
 
 /// With `Polyline Divisions` the points along the line are located and
@@ -385,4 +384,26 @@ fn polylines_without_divisions_accumulate_the_position() {
     );
     let norm = c.sim.vars.get("line_var").unwrap().conv.norm;
     assert_eq!(norm, 10.0);
+}
+
+/// `Show Norm Index` of SaveLine keeps the sign of the sum (SaveLine.F90:378);
+/// a field with eigenvectors is refused.
+#[test]
+fn saveline_norm_keeps_its_sign_and_eigenvectors_are_refused() {
+    let out = tmp("saveline-norm");
+    let mut c = Case::bare(mesh(), mesh_model());
+    c.field("Temperature", 1, |_| vec![-2.0]);
+    let section = sec(&[
+        ("Equation", st("lines")),
+        ("Variable 1", st("temperature")),
+        ("Show Norm Index", ints(&[7])),
+        ("Output Directory", dir_str(&out)),
+    ]);
+    let ix = c.hook("SaveLine", section).unwrap();
+    c.visit(ix, false).unwrap();
+    let norm = c.sim.vars.get("lines_var").unwrap().conv.norm;
+    assert!(norm < 0.0, "{norm}");
+    let id = c.sim.vars.id("temperature").unwrap();
+    c.sim.vars.by_id_mut(id).eigen_vectors = vec![vec![Default::default(); 6]];
+    assert!(c.visit(ix, false).unwrap_err().to_string().contains("eigenvectors"));
 }

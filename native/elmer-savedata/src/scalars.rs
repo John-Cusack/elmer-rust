@@ -23,7 +23,7 @@ use crate::integrals::{
     vector_statistics, BulkRequest, Fe,
 };
 use crate::plan::{parse_operator, MaskKind, OperKind, PseudoNorm, ScalarPlan};
-use crate::view::{component_name, resolve, resolve_bulk, resolve_values, Resolved};
+use crate::view::{component_name, resolve, resolve_bulk, resolve_values, Resolved, VarView};
 
 const CALLER: &str = "SaveScalars";
 
@@ -51,12 +51,37 @@ struct SaveList {
 
 /// `OperToParOperMap` (SaveScalars.F90:1581) for the operators reduced in
 /// parallel here.
-fn oper_to_par_oper(oper: &str) -> &'static str {
-    match oper {
-        "max" | "max abs" => "max",
-        "min" | "min abs" => "min",
-        _ => "none",
+///
+/// `None`: refused. `VectorStatistics` gives `rms` the global sum over the
+/// rank's own count (SaveScalars.F90:1977 leaves it out of the reduced
+/// counts) and `VectorMeanDeviation` does the same with its second count
+/// (:2143-2147), so Elmer's value depends on the partitioning; `range` has
+/// no reduction.
+fn oper_to_par_oper(oper: &str) -> Option<&'static str> {
+    Some(match oper {
+        "max" | "max abs" | "boundary max" | "boundary max abs" => "max",
+        "min" | "min abs" | "boundary min" | "boundary min abs" => "min",
+        "sum" | "sum square" | "sum abs" => "sum",
+        "boundary int" | "area" | "diffusive flux" | "convective flux" => "sum",
+        // Reduced inside VectorStatistics.
+        "mean" | "mean abs" | "mean square" | "variance" => "none",
+        _ => return None,
+    })
+}
+
+/// The permutation entries of `view` this rank counts in `VectorStatistics`
+/// of `name` in a partitioned run: `NeighbourList(j) % Neighbours(1) ==
+/// MyPE` of the variable's solver's matrix (SaveScalars.F90:1940-1948). That
+/// list is indexed by matrix dof, yet `j` is the node's slot, so it is the
+/// node's owner only for a one-dof solver; the other cases are refused.
+fn owned_entries(ctx: &SolverCtx<'_>, name: &str, oper: &str, view: &VarView<'_>) -> Result<Option<Vec<bool>>, SolverError> {
+    let Some(owned) = ctx.node_owned() else { return Ok(None) };
+    if !solver_variable(ctx, name) || view.ncomp != 1 || view.stride != 1 || view.n_perm() > owned.len() {
+        return Err(SolverError::Unsupported(format!(
+            "SaveScalars: operator {oper} of '{name}' in parallel (only for the nodal one-dof variable of a solver with a matrix)"
+        )));
     }
+    Ok(Some(owned.to_vec()))
 }
 
 /// `OperToParOperMap` for the mesh and meta operators: the counts sum over
@@ -90,6 +115,8 @@ fn count_par_oper(oper: &str) -> Option<&'static str> {
 fn bulk_par_oper(oper: &str) -> &'static str {
     match oper {
         "int" | "int square" | "int abs" | "volume" | "potential energy" | "convective energy" | "diffusive energy" => "sum",
+        // The means, the rms and the variance are reduced inside
+        // BulkIntegrals.
         _ => "none",
     }
 }
@@ -425,6 +452,11 @@ impl SaveScalars {
             if op.mask != MaskKind::None && !any_mask(ctx, op.mask, &mask_name) {
                 ctx.warn(CALLER, &format!("Masked operators require mask: {mask_name}"));
             }
+            if matches!(op.oper.as_str(), "area" | "volume") && !have_var {
+                // SaveScalars.F90:700 lets both pass without a variable, then
+                // reads `Var % Perm` and `Var % Solver` of none.
+                return Err(SolverError::Unsupported(format!("SaveScalars: Operator {n} = {} without a Variable", op.oper)));
+            }
             if op.kind != OperKind::Mesh && !have_var {
                 ctx.warn(CALLER, &format!("Operator > {} < requires variable", op.oper));
                 continue;
@@ -460,7 +492,18 @@ impl SaveScalars {
                 // `OperToParOperMap`: the sums over the ranks; each rank
                 // counts the nodes it owns (BoundaryStatistics).
                 list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| "sum".to_string(), normalize_key));
-            } else if list.reduce && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk) {
+            } else if list.reduce
+                && (matches!(op.oper.as_str(), "boundary max" | "boundary max abs" | "boundary min" | "boundary min abs")
+                    || (matches!(op.oper.as_str(), "boundary int" | "area" | "diffusive flux" | "convective flux")
+                        && ctx.sim.halo_elements().is_none()))
+            {
+                // Each rank integrates its own boundary elements.
+                let map = oper_to_par_oper(&op.oper).unwrap_or("none");
+                list.par_oper = Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
+            } else if list.reduce
+                && op.oper != "bounding box"
+                && !matches!(op.kind, OperKind::Statistic | OperKind::Deviation | OperKind::Bulk)
+            {
                 return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
             }
             match op.kind {
@@ -474,17 +517,14 @@ impl SaveScalars {
                     list.par_oper = None;
                 }
                 OperKind::Statistic | OperKind::Deviation => {
-                    // Reduced in parallel: the extrema, which every rank can
-                    // take over all its nodes, ghosts included.
                     if list.reduce {
-                        if op.kind != OperKind::Statistic || oper_to_par_oper(&op.oper) == "none" {
-                            return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
+                        let map = match op.kind {
+                            OperKind::Statistic => oper_to_par_oper(&op.oper),
+                            _ => None,
                         }
-                        list.par_oper = Some(
-                            p.string(&format!("parallel operator {n}"))
-                                .map(normalize_key)
-                                .unwrap_or_else(|| oper_to_par_oper(&op.oper).to_string()),
-                        );
+                        .ok_or_else(|| SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)))?;
+                        list.par_oper =
+                            Some(p.string(&format!("parallel operator {n}")).map_or_else(|| map.to_string(), normalize_key));
                     }
                     let val = {
                         let view = match resolve_values(&ctx.sim.vars, &variable)? {
@@ -502,10 +542,24 @@ impl SaveScalars {
                         }
                         let mask = (op.mask != MaskKind::None)
                             .then(|| node_mask(ctx, op.mask, &mask_name, view.n_perm()));
+                        // The extrema are the same over all of the rank's
+                        // nodes, shared ones included.
+                        let owned = match op.oper.as_str() {
+                            "max" | "max abs" | "min" | "min abs" | "range" => None,
+                            o => owned_entries(ctx, &variable, o, &view)?,
+                        };
                         if op.kind == OperKind::Deviation {
-                            vector_mean_deviation(&view, mask.as_deref())
+                            vector_mean_deviation(&view, mask.as_deref(), owned.as_deref())
                         } else {
-                            vector_statistics(&view, &op.oper, got_nodal.then_some(nodal_oper), mask.as_deref(), n_nodes)
+                            vector_statistics(
+                                &view,
+                                &op.oper,
+                                got_nodal.then_some(nodal_oper),
+                                mask.as_deref(),
+                                n_nodes,
+                                owned.as_deref(),
+                                list.reduce.then_some(ctx.comm),
+                            )
                         }
                     };
                     list.add(&plan, ctx, &save_name, val, false)?;
@@ -519,7 +573,7 @@ impl SaveScalars {
                             .string(&format!("parallel operator {n}"))
                             .map(normalize_key)
                             .unwrap_or_else(|| bulk_par_oper(&op.oper).to_string());
-                        if par != "sum" || ctx.sim.halo_elements().is_some() {
+                        if ctx.sim.halo_elements().is_some() {
                             return Err(SolverError::Unsupported(format!("SaveScalars: operator {} in parallel", op.oper)));
                         }
                         list.par_oper = Some(par);
@@ -536,6 +590,7 @@ impl SaveScalars {
                             mask_name: &mask_name,
                             passive,
                             coeff: coeff.as_deref(),
+                            reduce: list.reduce,
                         };
                         bulk_integral(ctx, self.fe()?, &view, &req)?
                     };
@@ -556,7 +611,7 @@ impl SaveScalars {
                             Some(Resolved::Components { first, .. }) => first,
                             _ => return Err(SolverError::Unsupported(format!("SaveScalars: {} of a global variable", op.oper))),
                         };
-                        boundary_statistics(ctx, &view, &op.oper, &mask_name)
+                        boundary_statistics(ctx, &view, &op.oper, &mask_name)?
                     };
                     if op.oper == "boundary mean" && count > 0 {
                         val /= count as f64;
@@ -632,9 +687,12 @@ impl SaveScalars {
                         && plan.section.logical("save flux range").unwrap_or(true)
                     {
                         let var = list.variable_name.clone();
+                        list.par_oper = list.reduce.then(|| "min".to_string());
                         list.add(&plan, ctx, &format!("min {}: {var}", op.oper), totals.range.0, false)?;
+                        list.par_oper = list.reduce.then(|| "max".to_string());
                         list.add(&plan, ctx, &format!("max {}: {var}", op.oper), totals.range.1, false)?;
                     }
+                    list.par_oper = None;
                 }
             }
         }
@@ -642,6 +700,13 @@ impl SaveScalars {
 
         self.eigen_values(ctx, list, &plan)?;
         self.point_values(ctx, list, &plan)?;
+
+        // `Simulation Timing`: the time since the start (SaveScalars.F90:1215).
+        if ctx.simulation_params().logical("simulation timing") == Some(true) {
+            let (ct, rt) = crate::timing::since_start();
+            list.add(&plan, ctx, "simulation: cpu time (s)", ct, false)?;
+            list.add(&plan, ctx, "simulation: real time (s)", rt, false)?;
+        }
 
         // Scalars other solvers left in the Simulation section.
         let prefix: String = plan.results_prefix.chars().take(4).collect();
@@ -679,7 +744,7 @@ impl SaveScalars {
         // `Save Component Results` (default: whenever there are components):
         // the components' own result scalars.
         let comps = ctx.sim.model.components.clone();
-        if params.logical("save component results").unwrap_or(!comps.is_empty()) {
+        if plan.results_prefix.len() <= 4 && params.logical("save component results").unwrap_or(!comps.is_empty()) {
             for (i, c) in comps.iter().enumerate() {
                 for (k, v) in &c.0 {
                     let head: String = k.chars().take(4).collect();
@@ -748,7 +813,10 @@ impl SaveScalars {
                 }
                 let ndim = if ctx.mesh.dim() > 2 { 3 } else { 2 };
                 for (d, axis) in ["x", "y", "z"].iter().enumerate().take(ndim) {
+                    // MinOper and MaxOper, whatever `Parallel Operator n` says.
+                    list.par_oper = list.reduce.then(|| "min".to_string());
                     list.add(plan, ctx, &format!("{oper} min {axis}"), lo[d], false)?;
+                    list.par_oper = list.reduce.then(|| "max".to_string());
                     list.add(plan, ctx, &format!("{oper} max {axis}"), hi[d], false)?;
                 }
                 Ok(())
@@ -818,6 +886,17 @@ impl SaveScalars {
                 return Err(SolverError::fatal(CALLER, format!("Save Points: node {l} is not in the mesh")));
             }
             nodes.push(l as usize);
+        }
+        // `Moving Mesh`: the points are searched again at every visit
+        // (SaveScalars.F90:206, 355, 383).
+        if plan.section.logical("moving mesh") == Some(true) {
+            self.closest = None;
+            self.closest_elements = None;
+        }
+        // Elmer tabulates the eigenvectors of a variable that has them, not
+        // its values (SaveScalars.F90:1011-1058).
+        if let Some((_, v)) = ctx.sim.vars.iter().find(|(_, v)| v.output && v.kind != FieldKind::Global && !v.eigen_vectors.is_empty()) {
+            return Err(SolverError::Unsupported(format!("SaveScalars: point values of the eigenvectors of '{}'", v.name)));
         }
         if self.closest.is_none() && !exact {
             let mesh = ctx.mesh;
