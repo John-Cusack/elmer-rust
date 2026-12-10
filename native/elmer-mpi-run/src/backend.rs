@@ -63,6 +63,10 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     if opts.row_equilibration && p.logical("row equilibration use m-v") == Some(true) {
         return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
     }
+    // IterSolve.F90:1126-1133 relaxes the diagonal for the factorization.
+    if p.real("linear system ilu factor").is_some_and(|f| f > f64::EPSILON) && !matches!(opts.precond, DistPrecond::None | DistPrecond::Diagonal) {
+        return Err(SolverError::Unsupported("Linear System ILU Factor in parallel".into()));
+    }
     opts.scaling = opts.row_equilibration || (scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal"));
     Ok(opts)
 }
@@ -396,7 +400,14 @@ impl IterativeSolver<f64> for DistIterative {
                 self.diag = diag;
                 stats
             }
-            Some(cfg) => itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?,
+            Some(cfg) => {
+                let mut kept = ctx.take_kept(&self.a);
+                let r = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg, &mut kept, self.reuse);
+                ctx.put_kept(&self.a, kept);
+                let (stats, diag) = r?;
+                self.diag = diag;
+                stats
+            }
         };
         // What a status other than converged means is `lin_converged`'s.
         Ok(stats)
@@ -425,7 +436,11 @@ impl IterativeSolver<f64> for DistIterative {
 /// `dist_solve` with an IterativeMethods.F90 method in place of HUTI: the
 /// zero-rhs shortcut, `ScaleLinearSystem` with the summed diagonal and rhs
 /// scaling, the split matrix and block-local preconditioner, the method on
-/// owned dofs, then back-scaling and the ghost update. Collective.
+/// owned dofs, then back-scaling and the ghost update. The preconditioner
+/// stays in `kept`; with `reuse` the one already there is applied
+/// (IterSolve.F90:1108-1118). Also returns the scaling for the round trip,
+/// as `dist_solve_kept`. Collective.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn itermethod_solve(
     ex: &dyn Exchange,
     layout: &DofLayout,
@@ -434,7 +449,9 @@ pub(crate) fn itermethod_solve(
     x: &mut [f64],
     opts: &DistSolveOptions,
     cfg: &IterMethodsConfig,
-) -> Result<SolveStats, LinalgError> {
+    kept: &mut KeptPrecond,
+    reuse: bool,
+) -> Result<(SolveStats, Option<elmer_dist::solve::Scaling>), LinalgError> {
     let n = layout.n_local();
     if b.len() != n || x.len() != n || a.nrows != n {
         return Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)));
@@ -444,7 +461,7 @@ pub(crate) fn itermethod_solve(
     ex.sum_f64(&mut bb);
     if bb[0].sqrt() <= f64::MIN_POSITIVE {
         x.fill(0.0);
-        return Ok(SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged });
+        return Ok((SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged }, None));
     }
 
     let mut a = a.clone();
@@ -460,15 +477,19 @@ pub(crate) fn itermethod_solve(
     let m = DistCsr::from_local(ex, layout, &a).map_err(to_linalg)?.with_ndeg(opts.ndeg);
     let b_own = layout.sum_to_owned(ex, &b);
     let mut x_own = layout.gather_owned(x);
-    let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
-        DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
-        DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
-        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
-        DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
-    };
+    if !(reuse && kept.is_some()) {
+        let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
+            DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
+            DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
+            DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
+            DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
+        };
+        *kept = Some(prec);
+    }
+    let prec = kept.as_deref().expect("set above");
     let mut solver = cfg.build_real(m.inside())?;
     let comm: &dyn elmer_core::Communicator = ex;
-    let stats = solver.solve(&m.operator(ex), prec.as_ref(), &b_own, &mut x_own, comm)?;
+    let stats = solver.solve(&m.operator(ex), prec, &b_own, &mut x_own, comm)?;
     layout.owned_to_local(ex, &x_own, x);
     // ReverseRowEquilibration leaves x as it is.
     if !opts.row_equilibration {
@@ -477,7 +498,7 @@ pub(crate) fn itermethod_solve(
             *xi = *xi * di * rhs_scaling;
         }
     }
-    Ok(stats)
+    Ok((stats, opts.scaling.then_some((d, rhs_scaling))))
 }
 
 /// `ScaleLinearSystem` (MatrixScaling.F90:84-350) of a rank's piece:
@@ -687,6 +708,55 @@ mod tests {
         p.insert("Linear System Max Iterations", Value::Integer(vec![200]));
         p.insert("Linear System Residual Output", Value::Integer(vec![0]));
         p
+    }
+
+    /// `No Precondition Recompute` in a distributed BiCGStab(l): the second
+    /// solve applies the ILU of the first one's matrix (IterSolve.F90:1108),
+    /// and the scaling comes back for the round trip of matrix and rhs.
+    #[test]
+    fn itermethod_solve_keeps_the_preconditioner() {
+        let p = params("bicgstabl");
+        let opts = dist_options(&p).unwrap();
+        let cfg = IterMethodsConfig::from_params(&p).unwrap();
+        elmer_dist::ThreadComm::run(2, |c| {
+            let r = c.rank();
+            let (a, b) = rank_system(r);
+            let n = a.nrows;
+            let first = if r == 0 { 0 } else { 12 };
+            let layout = DofLayout::new(c, (first..first + n as u64).collect(), vec![r; n]).unwrap();
+            let mut a2 = a.clone();
+            a2.diag.clone().unwrap().iter().enumerate().for_each(|(i, &k)| a2.values[k] *= 1.0 + 0.5 * (i % 3) as f64);
+            let solve = |a: &CsrMatrix<f64>, kept: &mut KeptPrecond, reuse: bool| {
+                let mut x = vec![0.0; n];
+                let (stats, diag) = itermethod_solve(c, &layout, a, &b, &mut x, &opts, &cfg, kept, reuse).unwrap();
+                assert_eq!(stats.status, SolveStatus::Converged);
+                assert!(diag.is_some_and(|(d, _)| d.len() == n));
+                x
+            };
+            let mut kept = None;
+            solve(&a, &mut kept, false);
+            let applied = |k: &KeptPrecond| {
+                let mut z = vec![0.0; n];
+                k.as_ref().unwrap().apply(&b, &mut z);
+                z
+            };
+            let first_ilu = applied(&kept);
+            solve(&a2, &mut kept, true);
+            assert_eq!(applied(&kept), first_ilu);
+            solve(&a2, &mut kept, false);
+            assert_ne!(applied(&kept), first_ilu);
+        });
+    }
+
+    #[test]
+    fn ilu_factor_is_refused() {
+        let mut p = params("bicgstabl");
+        p.insert("Linear System ILU Factor", Value::real(0.0));
+        assert!(dist_options(&p).is_ok());
+        p.insert("Linear System ILU Factor", Value::real(0.1));
+        assert!(matches!(dist_options(&p), Err(SolverError::Unsupported(_))));
+        p.insert("Linear System Preconditioning", Value::Str("none".into()));
+        assert!(dist_options(&p).is_ok());
     }
 
     /// With no dof shared, each rank runs the serial IterSolver on its own
