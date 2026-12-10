@@ -55,6 +55,9 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     } else {
         DistSolveOptions::from_params(p)?
     };
+    if opts.null_edges.is_some() {
+        opts.null_edges = Some(p.integer(elmer_solver::linsys::EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize));
+    }
     // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
     // Equilibration` before the scaling method.
     opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
@@ -477,7 +480,7 @@ pub(crate) fn itermethod_solve(
     let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
         DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
         DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
-        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
+        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(&opts.ilu_matrix(layout, m.inside()), *k))?),
         DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
     };
     let mut solver = cfg.build_real(m.inside())?;
@@ -611,7 +614,7 @@ fn unshared_solve(
             let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
                 DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
                 DistPrecond::Diagonal => Box::new(Ilu::diagonal(&a)),
-                DistPrecond::Ilu(k) => Box::new(Ilu::ilu_n(&a, *k)?),
+                DistPrecond::Ilu(k) => Box::new(Ilu::ilu_n(&opts.ilu_matrix(layout, &a), *k)?),
                 DistPrecond::Ilut(tol) => Box::new(Ilu::ilut(&a, *tol)?),
             };
             *kept = Some(prec);

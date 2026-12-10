@@ -25,7 +25,7 @@ pub mod save;
 pub mod scalar;
 pub mod scaling;
 
-pub use ilu::Ilu;
+pub use ilu::{null_edges_matrix, Ilu};
 pub use ops::{
     add_to_element, contains, find_diag, find_entry, from_triplets, get_element, glue_local,
     glue_local_into, row_sum, row_sum_abs, set_element, sort_rows, spmv, spmv_blocked,

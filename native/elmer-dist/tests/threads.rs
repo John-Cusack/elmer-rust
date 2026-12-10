@@ -33,6 +33,7 @@ fn opts(method: HutiMethod, precond: DistPrecond) -> DistSolveOptions {
         scaling: true,
         row_equilibration: false,
         ndeg: 0,
+        null_edges: None,
     }
 }
 

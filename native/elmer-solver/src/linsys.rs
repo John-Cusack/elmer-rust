@@ -387,7 +387,7 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
     // the extra (constraint) rows and columns.
     if p.logical("edge basis") == Some(true) {
         let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
-        return Ok(Box::new(Ilu::ilu_n(&null_edges_matrix(a, extra), level as usize)?));
+        return Ok(Box::new(Ilu::ilu_n(&elmer_sparse::null_edges_matrix(a, extra), level as usize)?));
     }
     if p.logical("linear system symmetric ilu") == Some(true) {
         let retry = if p.logical("linear system cholesky retry") == Some(true) {
@@ -660,45 +660,6 @@ impl Preconditioner<Complex64> for CircuitPrecComplex {
             }
         }
     }
-}
-
-/// The `PrecMat` of IterSolve.F90:1244-1258 (`NullEdges`, no
-/// `ConstraintMatrix`): rows from last to first, the diagonal 1 on the
-/// first `n - extra` rows (an index only on the others), then the row's
-/// entries in an extra row or column, as the list matrix accumulates them.
-fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
-    let n = a.nrows;
-    let k = n.saturating_sub(extra);
-    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
-    for i in (0..n).rev() {
-        if i >= k {
-            rows[i].entry(i as u32).or_insert(0.0);
-        } else {
-            *rows[i].entry(i as u32).or_insert(0.0) += 1.0;
-        }
-        for j in (a.row_ptr[i]..a.row_ptr[i + 1]).rev() {
-            let c = a.col_idx[j] as usize;
-            if i >= k || c >= k {
-                *rows[i].entry(c as u32).or_insert(0.0) += a.values[j];
-            }
-        }
-    }
-    let mut out = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
-    let mut diag = Vec::with_capacity(n);
-    for (i, r) in rows.into_iter().enumerate() {
-        let mut d = None;
-        for (c, v) in r {
-            if c as usize == i {
-                d = Some(out.values.len());
-            }
-            out.col_idx.push(c);
-            out.values.push(v);
-        }
-        diag.push(d);
-        out.row_ptr.push(out.values.len());
-    }
-    out.diag = diag.into_iter().collect();
-    out
 }
 
 /// Complex systems (`Linear System Complex`): the solve on the native
