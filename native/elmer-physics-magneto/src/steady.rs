@@ -253,6 +253,27 @@ pub struct SteadyInputs<'a> {
     pub flux_density: Option<&'a crate::fluxbc::FluxLoads>,
 }
 
+/// SetDirichletBoundaries' pointwise conditions (BoundaryConditionUtils.F90:
+/// 803-834), set after those of the boundary elements: a condition with
+/// `name` and `Target Nodes` (or `Target Coordinates`) fixes `name` at those
+/// nodes. The 0-based nodes and the constant values, in the order set.
+pub(crate) fn point_values(case: &Case, name: &str) -> Result<Vec<(u32, f64)>, MagnetoError> {
+    let mut out = Vec::new();
+    for bc in case.bcs.iter().flatten() {
+        if bc.get(name).is_none() {
+            continue;
+        }
+        let Some(nodes) = elmer_solver::solver::target_nodes_of(&case.mesh, bc) else { continue };
+        if bc.get(&format!("{name} condition")).is_some() {
+            return Err(MagnetoError::unsupported(format!("'{name} Condition' on target nodes")));
+        }
+        if let Some(v) = const_real(bc, name)? {
+            out.extend(nodes.into_iter().map(|i| (i, v)));
+        }
+    }
+    Ok(out)
+}
+
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
 pub fn solve_steady_ext(
     case: &Case,
@@ -532,6 +553,15 @@ pub fn solve_steady_ext(
         }
     }
 
+    if with_v {
+        for (i, v) in point_values(case, &var)? {
+            let s = lay.node_slot[i as usize];
+            if s != u32::MAX {
+                fixed[s as usize] = Some(v);
+            }
+        }
+    }
+
     if let Some(order) = order {
         a = crate::layout::permute_matrix(&a, order);
         rhs = crate::layout::to_order(&rhs, order);
@@ -626,4 +656,41 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
     elmer_solver::solve_given_matrix(&registry, &ParamMap::default(), sp, a, b, x, None, &NullLogger, &SerialComm)
         .map(|_| ())
         .map_err(MagnetoError::Solver)
+}
+
+#[cfg(test)]
+mod point_tests {
+    use super::*;
+    use elmer_core::Value;
+
+    #[test]
+    fn target_nodes_give_point_values() {
+        let real = |v: f64| Value::Real { data: vec![v], rows: 1, cols: 1 };
+        let section = |kv: &[(&str, Value)]| {
+            let mut p = ParamMap::new();
+            for (k, v) in kv {
+                p.insert(k, v.clone());
+            }
+            Some(p)
+        };
+        let mut case = Case {
+            mesh: elmer_mesh::Mesh { nodes: vec![[0.0; 3]; 3], ..Default::default() },
+            simulation: ParamMap::new(),
+            constants: ParamMap::new(),
+            bodies: Vec::new(),
+            materials: Vec::new(),
+            body_forces: Vec::new(),
+            equations: Vec::new(),
+            bcs: vec![
+                section(&[("P", real(2.0))]),
+                section(&[("Target Nodes", Value::Integer(vec![3, 1])), ("P", real(0.5))]),
+                section(&[("Target Nodes", Value::Integer(vec![2]))]),
+            ],
+            solvers: Vec::new(),
+            components: Vec::new(),
+        };
+        assert_eq!(point_values(&case, "p").unwrap(), vec![(2, 0.5), (0, 0.5)]);
+        case.bcs[1].as_mut().unwrap().insert("P Condition", real(1.0));
+        assert!(point_values(&case, "p").is_err());
+    }
 }
