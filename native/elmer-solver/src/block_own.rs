@@ -824,7 +824,7 @@ struct OwnInner<'a> {
 }
 
 /// A [`SolverError`] of an inner solve as the block solve reports it.
-fn to_block_error(e: SolverError) -> elmer_block::BlockError {
+pub(crate) fn to_block_error(e: SolverError) -> elmer_block::BlockError {
     match e {
         SolverError::Fatal { caller, msg } => elmer_block::BlockError::Fatal { caller, msg },
         SolverError::Numerical { caller, msg } => elmer_block::BlockError::Numerical { caller, msg },

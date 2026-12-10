@@ -291,7 +291,7 @@ pub fn direct_solver(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, 
 /// `Linear System Direct Method`, default `banded` (DirectSolve.F90).
 /// `umfpack` / `big umfpack` run the bit-exact UMFPACK 4.4 port
 /// (`elmer-umfpack`), the other sparse LU methods faer's LU.
-fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
+pub(crate) fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
     let method = p.string("linear system direct method").unwrap_or("banded");
     if elmer_umfpack::is_umfpack_method(method) {
         return Ok(Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new()))));
@@ -807,6 +807,23 @@ pub fn solve_complex_iterative(
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
     complex_backward_error(p)?;
+    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
+    let precond = complex_precond(p, prec_src, log)?;
+    solve_complex_with(p, op, &*precond, b, x, log, comm)
+}
+
+/// [`solve_complex_iterative`] with a preconditioner already made
+/// ([`complex_precond`]), as one kept over several solves is.
+pub(crate) fn solve_complex_with(
+    p: &ParamMap,
+    op: &dyn elmer_core::LinearOperator<Complex64>,
+    precond: &dyn Preconditioner<Complex64>,
+    b: &[Complex64],
+    x: &mut [Complex64],
+    log: &dyn elmer_core::Logger,
+    comm: &dyn Communicator,
+) -> Result<elmer_core::SolveStats, SolverError> {
+    complex_backward_error(p)?;
     let m = p
         .string("linear system iterative method")
         .map(normalize_key)
@@ -828,9 +845,7 @@ pub fn solve_complex_iterative(
         }
         _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
     };
-    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
-    let precond = complex_precond(p, prec_src, log)?;
-    Ok(solver.solve(op, &*precond, b, x, comm)?)
+    Ok(solver.solve(op, precond, b, x, comm)?)
 }
 
 /// IterSolve.F90:894-923 for a complex system: the componentwise backward
@@ -857,11 +872,11 @@ fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
-fn complex_precond(
+pub(crate) fn complex_precond(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     log: &dyn elmer_core::Logger,
-) -> Result<Box<dyn Preconditioner<Complex64>>, SolverError> {
+) -> Result<Box<dyn Preconditioner<Complex64> + Send>, SolverError> {
     if p.logical("no precondition recompute") == Some(true)
         || p.integer("linear system precondition recompute").is_some_and(|n| n > 1)
         || p.logical("linear system refactorize") == Some(false)

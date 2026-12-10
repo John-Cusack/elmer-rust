@@ -23,6 +23,7 @@ use num_complex::Complex64;
 use elmer_core::{CsrMatrix, ParamMap, Params};
 
 use crate::error::SolverError;
+use crate::sim::LinearSystem;
 use crate::solver::SolverCtx;
 
 const CALLER: &str = "SolveHarmonicSystem";
@@ -126,17 +127,40 @@ pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverEr
     Ok(())
 }
 
+/// The harmonic system ChangeToHarmonicSystem puts in place of a solver's
+/// real one (`Solver % Matrix => Aharm`, `Solver % Variable => HarmVar`).
+#[derive(Clone, Debug)]
+pub(crate) struct HarmonicSystem {
+    pub system: LinearSystem,
+    pub info: HarmonicInfo,
+}
+
+/// What a [`HarmonicSystem`] is besides its matrix and right-hand side.
+#[derive(Clone, Debug)]
+pub(crate) struct HarmonicInfo {
+    /// Twice the dofs of the solver's variable: real and imaginary
+    /// components interleaved (`HarmVar % Dofs`).
+    pub dofs: usize,
+    /// `Aharm % COMPLEX`.
+    pub complex: bool,
+    /// `Aharm`'s Dirichlet rows and values (`ConstrainedDOF`).
+    pub fixed: Vec<(u32, f64)>,
+}
+
+/// The name of the imaginary part's variable (not parsed names).
+fn im_name(name: &str) -> String {
+    format!("{name} im")
+}
+
 /// `ChangeToHarmonicSystem(Solver)` (SolveCore.F90:4811-5169) outside an
-/// eigen analysis, `SolveSystem` on the harmonic system, then the change
-/// back: the real system's rows interleaved with their imaginary twins.
-/// With `Time Derivative Order` 2 each entry is `K - omega**2 M` on both
-/// parts and `-/+ omega D` between them (zero without DampValues); first
-/// order, `K` and `-/+ omega M`. The Dirichlet dofs of the real parts get
-/// zero imaginary twins. `Linear System Complex` defaults to true. The real
-/// parts go back to the variable, the imaginary ones to `<name> im`.
-pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
+/// eigen analysis: the real system's rows interleaved with their imaginary
+/// twins. With `Time Derivative Order` 2 each entry is `K - omega**2 M` on
+/// both parts and `-/+ omega D` between them (zero without DampValues);
+/// first order, `K` and `-/+ omega M`. The Dirichlet dofs of the real parts
+/// get zero imaginary twins. `Linear System Complex` defaults to true.
+fn change_to_harmonic(ctx: &mut SolverCtx<'_>) -> Result<HarmonicSystem, SolverError> {
     const CALLER: &str = "ChangeToHarmonicSystem";
-    let (log, comm, ix, mesh) = (ctx.log, ctx.comm, ctx.slot, ctx.mesh);
+    let (comm, ix) = (ctx.comm, ctx.slot);
     if comm.size() > 1 {
         return Err(SolverError::Unsupported("Harmonic Mode in parallel".into()));
     }
@@ -210,27 +234,87 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
         let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
         backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
     }
-    // The harmonic variable's values are the initial guess: the real parts
-    // from the variable, the imaginary ones from `<name> im`.
-    let im_name = format!("{vname} im");
+    Ok(HarmonicSystem { system: LinearSystem { matrix: a, rhs: b, mass: None, damp: None }, info: HarmonicInfo { dofs: 2 * dofs, complex, fixed: fixed2 } })
+}
+
+/// `HarmVar % Values` of `n` complex dofs: the real parts are the
+/// variable's values, the imaginary ones `<name> im`'s.
+pub(crate) fn harmonic_values(vars: &crate::variable::VariableStore, id: crate::VarId, n: usize) -> Vec<f64> {
     let mut x = vec![0.0f64; 2 * n];
-    {
-        let var = sim.vars.by_id(id);
-        for k in 0..n.min(var.values.len()) {
-            x[2 * k] = var.values[k];
-        }
-        if let Some(iv) = sim.vars.get(&im_name) {
-            for k in 0..n.min(iv.values.len()) {
-                x[2 * k + 1] = iv.values[k];
-            }
+    let var = vars.by_id(id);
+    for k in 0..n.min(var.values.len()) {
+        x[2 * k] = var.values[k];
+    }
+    if let Some(iv) = vars.get(&im_name(&var.name)) {
+        for k in 0..n.min(iv.values.len()) {
+            x[2 * k + 1] = iv.values[k];
         }
     }
+    x
+}
+
+/// `<name> im` of the variable `id`, made of zeros when missing.
+fn imaginary_variable(vars: &mut crate::variable::VariableStore, id: crate::VarId) -> Result<crate::VarId, SolverError> {
+    let var = vars.by_id(id);
+    let name = im_name(&var.name);
+    if let Some(im) = vars.id(&name) {
+        return Ok(im);
+    }
+    let (dofs, perm, len) = (var.dofs, var.perm.clone(), var.values.len());
+    vars.add(crate::Variable::new(&name, elmer_core::FieldKind::Nodal, dofs, perm, vec![0.0; len]))
+}
+
+/// The harmonic solution `x` as `HarmVar % Values`: the real parts go to
+/// the variable, the imaginary ones to `<name> im`, made when missing.
+pub(crate) fn store_harmonic_values(vars: &mut crate::variable::VariableStore, id: crate::VarId, x: &[f64]) -> Result<(), SolverError> {
+    let var = vars.by_id_mut(id);
+    for (v, z) in var.values.iter_mut().zip(x.chunks_exact(2)) {
+        *v = z[0];
+    }
+    var.values_changed = true;
+    let im_id = imaginary_variable(vars, id)?;
+    let iv = vars.by_id_mut(im_id);
+    for (v, z) in iv.values.iter_mut().zip(x.chunks_exact(2)) {
+        *v = z[1];
+    }
+    iv.values_changed = true;
+    Ok(())
+}
+
+/// DefaultSolve's `Harmonic Mode` with `Linear System Solver Disabled`
+/// (DefUtils.F90:4535-4548): the harmonic system stays in place of the real
+/// one until the solver's next DefaultStart or DefaultInitialize, for the
+/// block solve of another solver ([`crate::block_mode`]).
+pub(crate) fn harmonic_mode_disabled(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let h = change_to_harmonic(ctx)?;
+    let ix = ctx.slot;
+    let id = ctx.sim.slots[ix].variable.expect("checked by change_to_harmonic");
+    // The imaginary field is there from here on.
+    imaginary_variable(&mut ctx.sim.vars, id)?;
+    ctx.sim.slots[ix].harmonic = Some(h);
+    Ok(())
+}
+
+/// DefaultSolve with `Harmonic Mode` outside an eigen analysis:
+/// [`change_to_harmonic`], `SolveSystem` on the harmonic system, then the
+/// change back.
+pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
+    const CALLER: &str = "ChangeToHarmonicSystem";
+    let h = change_to_harmonic(ctx)?;
+    let (log, comm, ix, mesh) = (ctx.log, ctx.comm, ctx.slot, ctx.mesh);
+    let HarmonicSystem { system: LinearSystem { matrix: mut a, rhs: mut b, .. }, info: HarmonicInfo { dofs, complex, .. } } = h;
+    let n = a.nrows / 2;
+    let sim = &mut *ctx.sim;
+    let id = sim.slots[ix].variable.expect("checked by change_to_harmonic");
+    // The harmonic variable's values are the initial guess.
+    let mut x = harmonic_values(&sim.vars, id, n);
+    let slot = &mut sim.slots[ix];
     if crate::block_mode::active(&slot.params) {
         // SolveSystem's BlockMode on the harmonic system (SolveCore.F90:3242).
         if slot.params.get("block solvers").is_some() {
             return Err(SolverError::Unsupported("Harmonic Mode with Block Solvers".into()));
         }
-        crate::block_own::solve_harmonic(sim, ix, mesh, &a, &b, &mut x, 2 * dofs, complex, log, comm)?;
+        crate::block_own::solve_harmonic(sim, ix, mesh, &a, &b, &mut x, dofs, complex, log, comm)?;
         crate::block_own::mark_block_matrix(sim, ix);
     } else {
         let mut cp = slot.params.clone();
@@ -241,26 +325,9 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
         }
     }
     let slot = &mut sim.slots[ix];
-    let spec = crate::norm::NormSpec::from_params(&slot.params, 2 * dofs);
+    let spec = crate::norm::NormSpec::from_params(&slot.params, dofs);
     let norm = crate::norm::compute_norm(&spec, &x, 2 * n, comm);
-    let (vperm, vlen) = {
-        let v = sim.vars.by_id(id);
-        (v.perm.clone(), v.values.len())
-    };
-    if sim.vars.get(&im_name).is_none() {
-        sim.vars.add(crate::Variable::new(&im_name, elmer_core::FieldKind::Nodal, dofs, vperm, vec![0.0; vlen]))?;
-    }
-    {
-        let var = sim.vars.by_id_mut(id);
-        for k in 0..n.min(var.values.len()) {
-            var.values[k] = x[2 * k];
-        }
-    }
-    let im_id = sim.vars.id(&im_name).ok_or_else(|| SolverError::fatal(CALLER, "imaginary variable missing"))?;
-    let iv = sim.vars.by_id_mut(im_id);
-    for k in 0..n.min(iv.values.len()) {
-        iv.values[k] = x[2 * k + 1];
-    }
+    store_harmonic_values(&mut sim.vars, id, &x)?;
     log.info(CALLER, "Changing the harmonic results back to real system!", 6);
     sim.vars.by_id_mut(id).conv.norm = norm;
     Ok(norm)

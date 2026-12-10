@@ -207,6 +207,9 @@ pub struct SolverSlot {
     /// assemblies: the last `DefaultFinishBulkAssembly` snapshot (`Constant
     /// Bulk System` and friends reuse it).
     pub(crate) saved_bulk: Option<(Vec<f64>, Vec<f64>)>,
+    /// The harmonic system a disabled `Harmonic Mode` solver leaves in place
+    /// of its real one, for the block solve of another solver.
+    pub(crate) harmonic: Option<crate::harmonic::HarmonicSystem>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -289,6 +292,7 @@ impl SolverSlot {
             instance: None,
             asm: Default::default(),
             saved_bulk: None,
+            harmonic: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,

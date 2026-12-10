@@ -908,6 +908,8 @@ impl<'a> SolverCtx<'a> {
         self.sim.run_slave_solvers(self.slot, "Nonlinear Pre Solvers", mesh, log, comm)?;
         self.sim.publish_live();
         self.sim.slots[self.slot].asm = Default::default();
+        // ChangeToHarmonicSystem( Solver, .TRUE. ) (DefUtils.F90:3907).
+        self.sim.slots[self.slot].harmonic = None;
         // MakeListMatrix's elements: the halo ones too.
         let graph = self.sim.halo_elements().is_some().then(|| self.sim.active_with_halo(&self.sim.slots[self.slot], mesh));
         let sim = &mut *self.sim;
@@ -2639,6 +2641,13 @@ impl<'a> SolverCtx<'a> {
             ));
         }
         if self.params().logical("linear system solver disabled") == Some(true) {
+            // ChangeToHarmonicSystem (DefUtils.F90:4535) comes first.
+            if self.params().logical("harmonic mode") == Some(true)
+                && self.params().logical("harmonic mode real") != Some(true)
+                && self.params().logical("eigen analysis") != Some(true)
+            {
+                crate::harmonic::harmonic_mode_disabled(self)?;
+            }
             self.info("DefaultSolve", "Solver disabled, exiting early!", 10);
             return Ok(self.convergence().map_or(0.0, |c| c.norm));
         }

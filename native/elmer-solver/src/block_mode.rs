@@ -12,11 +12,15 @@
 //! written back into every block solver's variable. Without `Block
 //! Solvers` the solver's own matrix is split ([`crate::block_own`]).
 //!
+//! A slave with `Harmonic Mode` and its own solve disabled stands with the
+//! harmonic system ChangeToHarmonicSystem left in its place
+//! ([`crate::harmonic::HarmonicSystem`]); the inner solves are then those
+//! of [`crate::block_harmonic`], complex where the block's `A % COMPLEX` is.
+//!
 //! Refused: parallel runs, linear constraints and AddMatrices, the residual
-//! mode, constraint modes, `Before/After Linsolve`, eigen and harmonic
-//! systems, nested block systems (`Linear System Solver = Block` of a
-//! block), the fluid-structure couplings (`FsiCouplingBlocks`) and every
-//! block strategy `elmer-block` does not port.
+//! mode, constraint modes, `Before/After Linsolve`, a harmonic system other
+//! than a disabled slave's, nested block systems (`Linear System Solver =
+//! Block` of a block) and every block strategy `elmer-block` does not port.
 
 use elmer_core::{ParamMap, Params, Value};
 
@@ -24,6 +28,7 @@ use crate::coupling_assembly::{
     fsi_coupling_assembly, read_directors, structure_coupling_assembly, FsiInput, Side, StructureInput, StructureKind,
 };
 use crate::error::SolverError;
+use crate::harmonic::{HarmonicInfo, HarmonicSystem};
 use crate::sim::LinearSystem;
 use crate::solver::SolverCtx;
 
@@ -108,7 +113,15 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
                 "constraint or add matrices in a Linear System Block Mode system".into(),
             ));
         }
+        let harmonic = ix != master && s.harmonic.is_some();
+        if harmonic && s.params.logical("eigen analysis") == Some(true) {
+            return Err(SolverError::Unsupported(format!("Solver {}: an eigen analysis of a harmonic block system", s.id)));
+        }
         for k in ["harmonic mode", "harmonic analysis", "eigen analysis"] {
+            // The harmonic system the disabled slave left in place.
+            if k == "harmonic mode" && harmonic {
+                continue;
+            }
             // A slave's `Eigen Analysis` makes it assemble its mass matrix
             // for the master's monolithic eigen system.
             if k == "eigen analysis" && (eigen || ix == master) {
@@ -145,7 +158,8 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
                 }
             }
             for k in ["calculate loads", "calculate residual", "linear system complex"] {
-                if q.logical(k) == Some(true) {
+                // A harmonic system has its `A % COMPLEX` from the key.
+                if q.logical(k) == Some(true) && !(harmonic && k == "linear system complex") {
                     return Err(SolverError::Unsupported(format!(
                         "Solver {}: {k} of a block solver in Linear System Block Mode",
                         s.id
@@ -153,6 +167,21 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
                 }
             }
         }
+    }
+    let any_harmonic = slots.iter().any(|&ix| ix != master && sim.slots[ix].harmonic.is_some());
+    if any_harmonic {
+        for k in ["block monolithic", "structure-structure coupling"] {
+            if p.logical(k) == Some(true) {
+                return Err(SolverError::Unsupported(format!("{k} of a harmonic block system")));
+            }
+        }
+        if eigen || sim.slots[master].asm.prec.is_some() {
+            return Err(SolverError::Unsupported(
+                "an eigen analysis or A % PrecValues with a harmonic block system".into(),
+            ));
+        }
+    } else if p.logical("linear system complex") == Some(true) {
+        return Err(SolverError::Unsupported("a complex block system of other solvers without a harmonic block".into()));
     }
     let nb = slots.len();
     log.info(CALLER, "---------------------------------------", 5);
@@ -163,19 +192,29 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
 
     // The block systems and variables, taken out of their slots for the
     // solve and put back after it.
-    let mut systems: Vec<LinearSystem> = slots.iter().map(|&ix| sim.slots[ix].system.take().expect("checked")).collect();
+    let (mut systems, harmonics): (Vec<LinearSystem>, Vec<Option<HarmonicInfo>>) = slots
+        .iter()
+        .map(|&ix| match sim.slots[ix].harmonic.take().filter(|_| ix != master) {
+            Some(h) => (h.system, Some(h.info)),
+            None => (sim.slots[ix].system.take().expect("checked"), None),
+        })
+        .unzip();
+    // `HarmVar` of a harmonic block has both parts of every value.
+    let parts = |i: usize| -> usize { if harmonics[i].is_some() { 2 } else { 1 } };
     let r = (|| -> Result<(), SolverError> {
         let var_ids: Vec<_> = slots.iter().map(|&ix| sim.slots[ix].variable.expect("checked")).collect();
         for (i, &id) in var_ids.iter().enumerate() {
             let v = sim.vars.by_id(id);
-            log.info("BlockInitMatrix", &format!("Using existing variable > {} <", v.name), 4);
+            let complex = if harmonics[i].is_some() { " complex" } else { "" };
+            log.info("BlockInitMatrix", &format!("Using existing variable > {}{complex} <", v.name), 4);
+            let size = parts(i) * v.values.len();
             let a = &systems[i].matrix;
-            if a.nrows != a.ncols || a.nrows != v.values.len() || systems[i].rhs.len() < a.nrows {
+            if a.nrows != a.ncols || a.nrows != size || systems[i].rhs.len() < a.nrows {
                 return Err(SolverError::Unsupported(format!(
                     "block {}: a matrix of {} rows for a variable of {} values",
                     i + 1,
                     a.nrows,
-                    v.values.len()
+                    size
                 )));
             }
         }
@@ -185,7 +224,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         if p.logical("structure-structure coupling") == Some(true) {
             structure_coupling_blocks(sim, &p, &slots, &var_ids, &mut systems, &mut blocks, &mut block_mass, mesh, log)?;
         } else {
-            fsi_coupling_blocks(sim, &p, &slots, &var_ids, &systems, &mut blocks, mesh, log)?;
+            fsi_coupling_blocks(sim, &p, &slots, &var_ids, &systems, &harmonics, &mut blocks, mesh, log)?;
         }
         log.info("BlockPrecMatrix", "Checking for tailored preconditioning matrices", 6);
         for (i, sys) in systems.iter().enumerate() {
@@ -197,7 +236,9 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         // coupling blocks come from List_ToCRSMatrix (`ndeg` -1). The
         // products in BlockMatrixVectorProd, the Gauss-Seidel updates and
         // the inner solves (CRS_MatrixVectorMultiply) sum in that order.
-        let ndeg: Vec<usize> = var_ids.iter().map(|&id| sim.vars.by_id(id).dofs).collect();
+        // So does a harmonic system (CRS_CreateChildMatrix).
+        let ndeg: Vec<usize> =
+            var_ids.iter().zip(&harmonics).map(|(&id, h)| if h.is_some() { 0 } else { sim.vars.by_id(id).dofs }).collect();
         for (i, &d) in ndeg.iter().enumerate() {
             bsys.set_ndeg(i, i, d);
         }
@@ -206,7 +247,11 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         for (i, &id) in var_ids.iter().enumerate() {
             let n = systems[i].matrix.nrows;
             b.extend_from_slice(&systems[i].rhs[..n]);
-            x.extend_from_slice(&sim.vars.by_id(id).values);
+            if harmonics[i].is_some() {
+                x.extend(crate::harmonic::harmonic_values(&sim.vars, id, n / 2));
+            } else {
+                x.extend_from_slice(&sim.vars.by_id(id).values);
+            }
         }
         // CheckLinearSolverOptions (MainUtils.F90:164-183, called for every
         // solver with a matrix at :1727): a serial direct solve
@@ -224,13 +269,21 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         let p_inner = crate::linsys::serial_direct_default(&p, comm).unwrap_or_else(|| p.clone());
         let sim_p = &sim.model.simulation;
         let global_abort = sim_p.logical("global abort not converged").unwrap_or(true);
+        // `A % COMPLEX` as CreateBlockMatrixScaling finds it: the solver's
+        // own matrix gets it from its first SolveLinearSystem (SolveCore.
+        // F90:1260), which the first block solve has not reached yet.
+        let own_complex = p.logical("linear system complex") == Some(true);
+        let scaling_complex: Vec<bool> = harmonics
+            .iter()
+            .map(|h| h.as_ref().map_or(own_complex && sim.slots[master].block_matrix, |h| h.complex))
+            .collect();
         let opts = elmer_block::BlockOptions {
             additive_namespaces: sim_p.logical("additive namespaces") == Some(true),
             outer_scaling: None,
             global_abort,
             schur: None,
             sections: Some(&sections),
-            complex: None,
+            complex: any_harmonic.then_some(&scaling_complex[..]),
             own: false,
             prec: None,
         };
@@ -265,13 +318,24 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
             let (mut a, mut b) = elmer_block::block_monolithic_system(&p, &bsys, &b, &opts, log, comm)
                 .map_err(crate::solver::block_error)?;
             monolithic_solve(sim, &p, &mut a, &mut b, &mut x, log, comm)?;
+        } else if any_harmonic {
+            let complex = harmonics.iter().map(|h| h.as_ref().map_or(own_complex, |h| h.complex)).collect();
+            let inner = crate::block_harmonic::HarmonicInner::new(&sim.backends.linear, sim_p, log, comm, global_abort, ndeg, complex);
+            elmer_block::block_solve_system(&p_inner, &bsys, &b, &mut x, &opts, Box::new(inner), log, comm)
+                .map_err(crate::solver::block_error)?;
         } else {
             let inner = elmer_block::ElmerInner::new(log, comm, global_abort).with_ndeg(ndeg);
             elmer_block::block_solve_system(&p_inner, &bsys, &b, &mut x, &opts, Box::new(inner), log, comm)
                 .map_err(crate::solver::block_error)?;
         }
         let mut off = 0;
-        for &id in &var_ids {
+        for (&id, h) in var_ids.iter().zip(&harmonics) {
+            if h.is_some() {
+                let n = 2 * sim.vars.by_id(id).values.len();
+                crate::harmonic::store_harmonic_values(&mut sim.vars, id, &x[off..off + n])?;
+                off += n;
+                continue;
+            }
             let v = sim.vars.by_id_mut(id);
             let n = v.values.len();
             v.values.copy_from_slice(&x[off..off + n]);
@@ -280,8 +344,11 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         }
         Ok(())
     })();
-    for (&ix, sys) in slots.iter().zip(systems) {
-        sim.slots[ix].system = Some(sys);
+    for ((&ix, sys), h) in slots.iter().zip(systems).zip(harmonics) {
+        match h {
+            Some(info) => sim.slots[ix].harmonic = Some(HarmonicSystem { system: sys, info }),
+            None => sim.slots[ix].system = Some(sys),
+        }
     }
     r?;
     log.info(CALLER, "All done", 4);
@@ -490,6 +557,7 @@ fn fsi_coupling_blocks(
     slots: &[usize],
     var_ids: &[crate::VarId],
     systems: &[LinearSystem],
+    harmonics: &[Option<HarmonicInfo>],
     blocks: &mut [Option<elmer_core::CsrMatrix<f64>>],
     mesh: &dyn elmer_core::MeshView,
     log: &dyn elmer_core::Logger,
@@ -559,7 +627,8 @@ fn fsi_coupling_blocks(
     let (si, fj) = (i as usize - 1, j as usize - 1);
     let constrained = |b: usize, n: usize| -> Vec<bool> {
         let mut c = vec![false; n];
-        for &(k, _) in &sim.slots[slots[b]].asm.constrained {
+        let rows = harmonics[b].as_ref().map_or(&sim.slots[slots[b]].asm.constrained, |h| &h.fixed);
+        for &(k, _) in rows {
             if let Some(x) = c.get_mut(k as usize) {
                 *x = true;
             }
@@ -569,7 +638,7 @@ fn fsi_coupling_blocks(
     let sv = sim.vars.by_id(var_ids[si]);
     let fv = sim.vars.by_id(var_ids[fj]);
     if !(is_ns || is_pres) {
-        is_pres = fv.dofs <= 2;
+        is_pres = harmonics[fj].as_ref().map_or(fv.dofs, |h| h.dofs) <= 2;
         is_ns = !is_pres;
     }
     let _ = is_pres;
@@ -580,16 +649,22 @@ fn fsi_coupling_blocks(
         .fe
         .as_ref()
         .ok_or_else(|| SolverError::NotWired("basis and quadrature for FsiCouplingAssembly (elmer-fe)".into()))?;
-    let constrained_f = constrained(fj, fv.values.len());
-    let constrained_s = constrained(si, sv.values.len());
+    // `HarmVar` of a harmonic system in place of the solver's variable.
+    let side = |b: usize, v: &crate::Variable| match &harmonics[b] {
+        Some(h) => (h.dofs, 2 * v.values.len()),
+        None => (v.dofs, v.values.len()),
+    };
+    let ((f_dofs, f_n), (s_dofs, s_n)) = (side(fj, fv), side(si, sv));
+    let constrained_f = constrained(fj, f_n);
+    let constrained_s = constrained(si, s_n);
     let inp = FsiInput {
         mesh,
         log,
         fe,
         model: &sim.model,
         master_params: p,
-        f: Side { perm: &f_perm, dofs: fv.dofs, n: fv.values.len() },
-        s: Side { perm: &s_perm, dofs: sv.dofs, n: sv.values.len() },
+        f: Side { perm: &f_perm, dofs: f_dofs, n: f_n },
+        s: Side { perm: &s_perm, dofs: s_dofs, n: s_n },
         is_plate,
         is_shell,
         is_ns,
