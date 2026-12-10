@@ -205,7 +205,7 @@ fn element_matrix(
     };
     let xyz = [ctx.mesh.coord(el.nodes[0]), ctx.mesh.coord(el.nodes[1])];
     let opts = BeamOpts {
-        combine_with_shell: false,
+        combine_with_shell: None,
         large_deflection: false,
     };
     let out = beam_stiffness(xyz, &inp, &points, &basis, &opts, &[])?;
