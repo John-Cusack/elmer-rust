@@ -1006,6 +1006,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     }
                     0.5 * (t1 + t2)
                 };
+                // `w_dens = IntegrateCurve(...)` of an H-B curve
+                // (CalcFields.F90:1711, used at :1813).
+                let w_dens = hb_w.unwrap_or(w_dens);
                 for (k, nfk) in nf_ip.iter_mut().enumerate() {
                     let d = ip.db[k];
                     for l in 0..3 {
