@@ -583,3 +583,61 @@ impl Solver for Remover {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(pairs: &[(&str, Value)]) -> ParamMap {
+        let mut p = ParamMap::default();
+        for (k, v) in pairs {
+            p.insert(k, v.clone());
+        }
+        p
+    }
+
+    fn model(entry: &str) -> elmer_solver::Model {
+        let zero = Value::Real { rows: 1, cols: 1, data: vec![0.0] };
+        elmer_solver::Model {
+            solvers: vec![
+                section(&[
+                    ("Equation", text("MGDynamics")),
+                    ("Procedure", Value::Str(format!("\"MagnetoDynamics\" \"{entry}\""))),
+                    ("Variable", text("AV[AV re:1 AV im:1]")),
+                    ("Helmholtz Projection", Value::Logical(true)),
+                    ("HelmholtzProjector: Linear System Save", Value::Logical(true)),
+                    ("RemoveKernelComponent: Linear System Max Iterations", Value::Integer(vec![7])),
+                ]),
+                section(&[("Equation", text("other"))]),
+            ],
+            equations: vec![section(&[("Active Solvers", Value::Integer(vec![1, 2]))]), section(&[("Active Solvers", Value::Integer(vec![2]))])],
+            boundary_conditions: vec![section(&[("AV re {e}", zero.clone())]), section(&[("AV {e}", zero)])],
+            ..Default::default()
+        }
+    }
+
+    /// `_Init0` of the two WhitneyAV solvers: two sections at the end, run
+    /// as the host's `Post Solvers`, and the projector's zero conditions.
+    #[test]
+    fn helmholtz_projection_adds_its_two_solvers() {
+        for (entry, t, var, with_zero) in [("WhitneyAVHarmonicSolver", "", "pd", 0), ("WhitneyAVSolver", "T", "p", 1)] {
+            let mut m = model(entry);
+            init_model(&mut m);
+            assert_eq!(m.solvers.len(), 4);
+            assert_eq!(m.solvers[0].get("post solvers"), Some(&Value::Integer(vec![3, 4])));
+            let procedure = |i: usize| elmer_solver::solver::procedure_of(&m.solvers[i]).unwrap().1;
+            assert_eq!(procedure(2), format!("HelmholtzProjector{t}"));
+            assert_eq!(procedure(3), format!("RemoveKernelComponent{t}"));
+            assert_eq!(m.solvers[2].logical("linear system save"), Some(true));
+            // `RemoveKernelComponent:` keywords come after the defaults.
+            assert_eq!(m.solvers[3].integer("linear system max iterations"), Some(7));
+            assert_eq!(m.solvers[3].string("element"), Some("n:0 e:1"));
+            assert_eq!(m.solvers[3].string("potential variable"), Some("AV"));
+            assert_eq!(m.equations[0].logical("hp"), Some(true));
+            assert_eq!(m.equations[1].logical("hp"), None);
+            for (i, bc) in m.boundary_conditions.iter().enumerate() {
+                assert_eq!(bc.get(var).is_some(), i == with_zero, "{entry} {i}");
+            }
+        }
+    }
+}
