@@ -440,8 +440,10 @@ fn norm(x: &[f64]) -> f64 {
     dot(x, x).sqrt()
 }
 
-fn matvec(a: &elmer_core::CsrMatrix<f64>, x: &[f64], y: &mut [f64]) {
-    elmer_solver::crs_matrix_vector_multiply(a, 0, x, y);
+/// `Mymv` (ParStokes.F90:1749): `CRS_MatrixVectorMultiply` of the Stokes
+/// matrix, whose `A % ndeg` is the `dofs` of its variable (`dim + 1`).
+fn matvec(a: &elmer_core::CsrMatrix<f64>, dofs: usize, x: &[f64], y: &mut [f64]) {
+    elmer_solver::crs_matrix_vector_multiply(a, dofs, x, y);
 }
 
 /// The GCR state carried over the rounds.
@@ -457,6 +459,7 @@ impl Gcr {
     fn update(
         &mut self,
         a: &elmer_core::CsrMatrix<f64>,
+        dofs: usize,
         x: &mut [f64],
         b: &[f64],
         r: &mut [f64],
@@ -468,7 +471,7 @@ impl Gcr {
         let n = x.len();
         let j = if round.is_multiple_of(mparam) { mparam } else { round % mparam };
         if j == 1 {
-            matvec(a, x, r);
+            matvec(a, dofs, x, r);
             for i in 0..n {
                 r[i] = b[i] - r[i];
             }
@@ -481,7 +484,7 @@ impl Gcr {
         }
         let mut t1 = snew.to_vec();
         let mut t2 = vec![0.0; n];
-        matvec(a, &t1, &mut t2);
+        matvec(a, dofs, &t1, &mut t2);
         for i in 0..j - 1 {
             let beta = dot(&self.v[i], &t2);
             for k in 0..n {
@@ -774,7 +777,7 @@ impl Solver for ParStokes {
             };
             let mut x: Vec<f64> = ctx.primary().expect("checked above").values[..nrows].to_vec();
             let mut residual = vec![0.0; nrows];
-            matvec(&a, &x, &mut residual);
+            matvec(&a, c, &x, &mut residual);
             for i in 0..nrows {
                 residual[i] = b[i] - residual[i];
             }
@@ -793,7 +796,7 @@ impl Solver for ParStokes {
             let mut snew = vec![0.0; nrows];
             let ppermv: Vec<u32> = ctx.primary().and_then(|v| v.perm.map(|p| p.to_vec())).unwrap_or_default();
             for round in 1..=max_iterations {
-                matvec(&a, &x, &mut residual);
+                matvec(&a, c, &x, &mut residual);
                 for i in 0..nrows {
                     residual[i] = b[i] - residual[i];
                 }
@@ -826,7 +829,7 @@ impl Solver for ParStokes {
                     temps[c * (i + 1) - 1] = pvals[i];
                 }
                 let mut tempres = vec![0.0; nrows];
-                matvec(&a, &temps, &mut tempres);
+                matvec(&a, c, &temps, &mut tempres);
                 {
                     let mut vc = SolverCtx::new(&mut *ctx.sim, vix, mesh, log, comm);
                     let vs = vc.system_mut().expect("checked above");
@@ -853,7 +856,7 @@ impl Solver for ParStokes {
                         }
                     }
                 }
-                let res = gcr.update(&a, &mut x, &b, &mut residual, &snew, round, restart, ctx);
+                let res = gcr.update(&a, c, &mut x, &b, &mut residual, &snew, round, restart, ctx);
                 if res < min_tol {
                     break;
                 }

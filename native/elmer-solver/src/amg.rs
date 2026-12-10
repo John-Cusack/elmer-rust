@@ -896,8 +896,8 @@ impl elmer_core::Preconditioner<f64> for AmgPrecond {
 }
 
 /// The algebraic multigrid preconditioner of `a` with `dofs` components
-/// per node.
-pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize) -> Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> {
+/// per node and `A % ndeg = ndeg`.
+pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize, ndeg: usize) -> Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> {
     let levels = p
         .integer("mg levels")
         .or_else(|| p.integer("multigrid levels"))
@@ -927,7 +927,8 @@ pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize) -> R
         post: ints("mg post smoothing iterations").unwrap_or_else(|| vec![1]),
         smoother,
     };
-    let h = build(a, p, dofs, levels, None)?;
+    let mut h = build(a, p, dofs, levels, None)?;
+    h.ndeg = ndeg;
     Ok(Box::new(AmgPrecond { h, opts }))
 }
 

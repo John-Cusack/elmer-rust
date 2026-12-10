@@ -372,7 +372,10 @@ fn poisson_solve(
                 Some(f) => f(&p, &a)?,
                 None => Box::new(elmer_core::IdentityPrecond),
             };
-            solver.solve(&a, &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
+            // IterSolver's CRS_MatrixVectorProd (FreeSurface.F90:926,
+            // IterSolve.F90:1325) of a matrix CreateMatrix( ..., 1, ... )
+            // made (:845).
+            solver.solve(&elmer_solver::ElmerMatvec::new(&a, 1), &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
         }
         LinearSolverChoice::Direct(_) => return Err(SolverError::fatal("PoissonSolve", "CGS selected a direct solver")),
     }

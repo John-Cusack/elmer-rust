@@ -601,6 +601,8 @@ fn check_params(p: &ParamMap) -> Result<(), SolverError> {
         ("relative integration order", "Relative Integration Order"),
         ("bulk relative integration order", "Bulk Relative Integration Order"),
         ("friction newton relaxation factor", "friction laws"),
+        // `ViscDerVec = NewtonRelax * ViscDerVec` (HydrostaticNS.F90:226, 509).
+        ("viscosity newton relaxation factor", "Viscosity Newton Relaxation Factor"),
         ("normal vector name", "Normal Vector Name"),
     ] {
         if p.get(key).is_some() {

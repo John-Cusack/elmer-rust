@@ -27,7 +27,7 @@ pub fn crs_matrix_vector_multiply(a: &CsrMatrix<f64>, ndeg: usize, u: &[f64], v:
 
 /// `A` with Elmer's product. `ndeg` is the matrix's `A % ndeg` (0 when it
 /// has none).
-pub(crate) struct ElmerMatvec<'a> {
+pub struct ElmerMatvec<'a> {
     a: &'a CsrMatrix<f64>,
     /// The `ndeg` the product uses: 1 (the unrolled-by-four default) unless
     /// the matrix holds whole blocks.
@@ -35,7 +35,8 @@ pub(crate) struct ElmerMatvec<'a> {
 }
 
 impl<'a> ElmerMatvec<'a> {
-    pub(crate) fn new(a: &'a CsrMatrix<f64>, ndeg: usize) -> Self {
+    /// `a` with the product its `ndeg` selects.
+    pub fn new(a: &'a CsrMatrix<f64>, ndeg: usize) -> Self {
         let step = match ndeg {
             5 | 10 => 5,
             4 | 8 => 4,
@@ -91,46 +92,87 @@ impl LinearOperator<f64> for ElmerMatvec<'_> {
     }
 }
 
-/// The complex product of a complex system whose child matrix keeps `ndeg =
-/// -1` (`CreateChildMatrix` of `ChangeToHarmonicSystem`): the default
-/// branch of `CRS_ComplexMatrixVectorMultiply` (CRSMatrix.F90), which is
-/// also the loop of `CRS_BlockComplexMatrixVectorMultiply`, the product
-/// IterSolver takes over the block view of such a matrix: four accumulators
-/// over each row's entries taken four at a time, the rest into the first,
-/// `r1 + r2 + r3 + r4` at the end.
+/// The default branch of `CRS_ComplexMatrixVectorMultiply` (CRSMatrix.F90:2774)
+/// for a complex matrix whose `A % ndeg` names no block (`ndeg` -1, 1 or 2),
+/// which is also the loop of `CRS_BlockComplexMatrixVectorMultiply`
+/// (CRSMatrix.F90:2610), the product IterSolver takes over the block view of
+/// any complex matrix: four accumulators over each row's entries taken four
+/// at a time, the rest into the first, `r1 + r2 + r3 + r4` at the end.
 pub fn crs_complex_matrix_vector_multiply(a: &CsrMatrix<Complex64>, u: &[Complex64], v: &mut [Complex64]) {
+    complex_rows::<4>(a, u, v);
+}
+
+/// Each row's entries taken `N` at a time into `N` accumulators, a tail into
+/// the first, the accumulators added in order.
+fn complex_rows<const N: usize>(a: &CsrMatrix<Complex64>, u: &[Complex64], v: &mut [Complex64]) {
     for i in 0..a.nrows {
         let (s, e) = (a.row_ptr[i], a.row_ptr[i + 1]);
         let term = |j: usize| a.values[j] * u[a.col_idx[j] as usize];
-        let mut r = [Complex64::new(0.0, 0.0); 4];
+        let mut r = [Complex64::new(0.0, 0.0); N];
         let mut j = s;
-        while j + 4 <= e {
+        while j + N <= e {
             for (q, rq) in r.iter_mut().enumerate() {
                 *rq += term(j + q);
             }
-            j += 4;
+            j += N;
         }
         while j < e {
             r[0] += term(j);
             j += 1;
         }
-        v[i] = r[0] + r[1] + r[2] + r[3];
+        v[i] = r[1..].iter().fold(r[0], |t, &x| t + x);
     }
 }
 
 /// A complex matrix as Elmer's complex Krylov methods apply it
-/// ([`crs_complex_matrix_vector_multiply`]).
-pub struct ElmerComplexMatvec<'a>(pub &'a CsrMatrix<Complex64>);
+/// (`CRS_ComplexMatrixVectorProd`, CRSMatrix.F90:5610).
+pub struct ElmerComplexMatvec<'a> {
+    a: &'a CsrMatrix<Complex64>,
+    /// Accumulators per row: 2, 3 or 5 for a matrix of such blocks, else 4.
+    sums: usize,
+}
+
+impl<'a> ElmerComplexMatvec<'a> {
+    /// `a` through its block view (`Linear System Block CRS`, on by
+    /// default), or a matrix without `A % ndeg`:
+    /// [`crs_complex_matrix_vector_multiply`].
+    pub fn new(a: &'a CsrMatrix<Complex64>) -> Self {
+        ElmerComplexMatvec { a, sums: 4 }
+    }
+
+    /// `a` without the block view: `CRS_ComplexMatrixVectorMultiply`
+    /// (CRSMatrix.F90:2663) steps through a row by the `ndeg / 2` complex
+    /// entries of a node when `ndeg`, the real dofs, is even and above 2,
+    /// with one accumulator per entry (10, 8 and 6 entries take two steps).
+    /// A row without whole blocks is Elmer's Fatal (:2703); it gets the
+    /// default loop here, as in [`ElmerMatvec`].
+    pub fn without_block_view(a: &'a CsrMatrix<Complex64>, ndeg: usize) -> Self {
+        let m = if ndeg > 2 && ndeg.is_multiple_of(2) { ndeg / 2 } else { 0 };
+        let sums = match m {
+            5 | 10 => 5,
+            3 | 6 => 3,
+            2 => 2,
+            _ => 4,
+        };
+        let whole = sums == 4 || (0..a.nrows).all(|i| (a.row_ptr[i + 1] - a.row_ptr[i]).is_multiple_of(m));
+        ElmerComplexMatvec { a, sums: if whole { sums } else { 4 } }
+    }
+}
 
 impl LinearOperator<Complex64> for ElmerComplexMatvec<'_> {
     fn nrows(&self) -> usize {
-        self.0.nrows
+        self.a.nrows
     }
     fn ncols(&self) -> usize {
-        self.0.ncols
+        self.a.ncols
     }
     fn apply(&self, x: &[Complex64], y: &mut [Complex64]) {
-        crs_complex_matrix_vector_multiply(self.0, x, y);
+        match self.sums {
+            2 => complex_rows::<2>(self.a, x, y),
+            3 => complex_rows::<3>(self.a, x, y),
+            5 => complex_rows::<5>(self.a, x, y),
+            _ => crs_complex_matrix_vector_multiply(self.a, x, y),
+        }
     }
 }
 
@@ -258,4 +300,31 @@ mod tests {
         assert_ne!(v[0], plain);
     }
 
+    /// `ndeg` 4: the two complex entries of a node have a sum each. The
+    /// block view and a row of three entries keep the default four.
+    #[test]
+    fn complex_product_without_the_block_view_sums_by_node() {
+        let c = |re: f64| Complex64::new(re, 0.0);
+        let row = |v: &[f64]| CsrMatrix {
+            nrows: 1,
+            ncols: v.len(),
+            row_ptr: vec![0, v.len()],
+            col_idx: (0..v.len() as u32).collect(),
+            values: v.iter().map(|&x| c(x)).collect(),
+            diag: None,
+        };
+        let u = [c(1.0); 4];
+        let sum = |op: ElmerComplexMatvec<'_>| {
+            let mut v = vec![c(0.0)];
+            op.apply(&u[..op.ncols()], &mut v);
+            v[0]
+        };
+        let a = row(&[1.0e16, 1.0, -1.0e16, 1.0]);
+        // (1e16 - 1e16) + (1 + 1), against ((1e16 + 1) - 1e16) + 1.
+        assert_eq!(sum(ElmerComplexMatvec::without_block_view(&a, 4)), c(2.0));
+        assert_eq!(sum(ElmerComplexMatvec::without_block_view(&a, 2)), c(1.0));
+        assert_eq!(sum(ElmerComplexMatvec::new(&a)), c(1.0));
+        let three = row(&[1.0e16, 1.0, -1.0e16]);
+        assert_eq!(sum(ElmerComplexMatvec::without_block_view(&three, 4)), sum(ElmerComplexMatvec::new(&three)));
+    }
 }

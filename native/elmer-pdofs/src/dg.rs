@@ -363,6 +363,10 @@ impl SolverDofs for DgPDofs {
         SolverDofs::element_rule_np(&self.p, e, np)
     }
 
+    fn element_rule_rel(&self, e: ElemId, rel: i32) -> Result<Vec<QuadPoint>, String> {
+        SolverDofs::element_rule_rel(&self.p, e, rel)
+    }
+
     fn element_nodes(&self, e: ElemId) -> Vec<u32> {
         SolverDofs::element_nodes(&self.p, e)
     }

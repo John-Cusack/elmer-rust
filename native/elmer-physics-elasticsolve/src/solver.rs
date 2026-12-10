@@ -1105,7 +1105,8 @@ impl ElasticSolver {
         }
         let mut viscosity = props::scalar_nodes(ctx, mat, "viscosity", fe_id)?.unwrap_or_else(|| vec![0.0; fel.nodes.len()]);
         let compressible = mat.get("compressibility model").is_some();
-        if let Some(c) = bc.real("fsi drag multiplier") {
+        // ListGetCReal (ElasticSolve.F90:2622).
+        if let Some(c) = ctx.creal(bc, "fsi drag multiplier")? {
             viscosity.iter_mut().for_each(|m| *m *= c);
         }
         let table = node_uvw(fel.etype).ok_or_else(|| unsupported(&format!("FSI flow element type {}", fel.etype.0)))?;
@@ -1858,6 +1859,7 @@ impl Solver for ElasticSolver {
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
                     fsi,
+                    p_element: ctx.solver_dofs().is_some_and(|d| d.is_p_element(e)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match &pb {

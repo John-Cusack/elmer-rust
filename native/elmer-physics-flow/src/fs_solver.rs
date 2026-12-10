@@ -587,7 +587,9 @@ impl FreeSurfaceSolver {
         let x = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?.values.to_vec();
         let sys = ctx.system().expect("checked above");
         let mut r = vec![0.0; sys.rhs.len()];
-        elmer_core::LinearOperator::apply(&sys.matrix, &x, &mut r);
+        // CRS_MatrixVectorMultiply (FreeSurfaceSolver.F90:888) of a one-dof
+        // variable's matrix.
+        elmer_solver::crs_matrix_vector_multiply(&sys.matrix, 1, &x, &mut r);
         for (ri, bi) in r.iter_mut().zip(&sys.rhs) {
             *ri -= bi;
         }

@@ -1145,7 +1145,9 @@ impl Solver for CalcFields {
             let xx = ctx.sim.vars.by_id(pvar).values.to_vec();
             let sys = ctx.sim.slots[pix].system.as_ref().ok_or_else(|| SolverError::fatal(CALC_CALLER, "the primary solver has no matrix"))?;
             let mut tv = vec![0.0; sys.matrix.nrows];
-            elmer_core::LinearOperator::apply(&sys.matrix, &xx[..sys.matrix.ncols], &mut tv);
+            // MatrixVectorMultiply (VectorHelmholtz.F90:1821), `A % ndeg` 2:
+            // the real and the imaginary columns in a partial sum each.
+            elmer_solver::crs_matrix_vector_multiply(&sys.matrix, 2, &xx[..sys.matrix.ncols], &mut tv);
             let (mut re, mut im) = (0.0, 0.0);
             for i in 0..xx.len() / 2 {
                 re = re + xx[2 * i] * tv[2 * i] - xx[2 * i + 1] * tv[2 * i + 1];

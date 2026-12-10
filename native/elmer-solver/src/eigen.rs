@@ -56,13 +56,26 @@ use crate::solver::{solve_linear, BlockEnv, PrecondCache, SolverCtx};
 
 const CALLER: &str = "EigenSolve";
 
-/// `CRS_ZeroRow` / `CRS_SetSymmDirichlet` on `Matrix % MassValues`: the
-/// mass rows of the Dirichlet dofs are zero, and with `Linear System
-/// Symmetric` their columns as well.
-pub(crate) fn dirichlet_mass(m: &mut CsrMatrix<f64>, fixed: &[(u32, f64)], params: &ParamMap) -> Result<(), SolverError> {
+/// `CRS_ZeroRow` / `CRS_ElimSymmDirichlet` on `Matrix % MassValues`: with
+/// `Linear System Symmetric` the mass columns of the Dirichlet dofs are zero
+/// (CRSMatrix.F90:1386-1421); their rows only in an eigen analysis that is
+/// not `Eigen System Damped`, or a `Harmonic Analysis`, both with
+/// `NOFEigenValues > 0` (CRS_ZeroRow, CRSMatrix.F90:128-165). A `Harmonic
+/// Mode` system keeps them, and its `K - omega**2 M` keeps the mass on the
+/// Dirichlet diagonal.
+pub(crate) fn dirichlet_mass(
+    m: &mut CsrMatrix<f64>,
+    fixed: &[(u32, f64)],
+    params: &ParamMap,
+    nof_eigen: usize,
+) -> Result<(), SolverError> {
     if fixed.is_empty() {
         return Ok(());
     }
+    let eigen = nof_eigen > 0 && params.logical("eigen analysis") == Some(true);
+    let damped = eigen && params.logical("eigen system damped") == Some(true);
+    let harmonic = nof_eigen > 0 && params.logical("harmonic analysis") == Some(true);
+    let zero_rows = !damped && (eigen || harmonic);
     let symmetric = crate::assembly::dirichlet_mode(params)?.symmetric;
     let mut on = vec![false; m.nrows];
     for &(r, _) in fixed {
@@ -73,7 +86,9 @@ pub(crate) fn dirichlet_mass(m: &mut CsrMatrix<f64>, fixed: &[(u32, f64)], param
     for r in 0..m.nrows {
         let row = m.row_ptr[r]..m.row_ptr[r + 1];
         if on[r] {
-            m.values[row].fill(0.0);
+            if zero_rows {
+                m.values[row].fill(0.0);
+            }
         } else if symmetric {
             for k in row {
                 if on[m.col_idx[k] as usize] {
@@ -261,7 +276,7 @@ fn arpack_eigen_solve(
     }
     let residuals = cfg
         .compute_residuals
-        .then(|| elmer_eigen::check_residuals(k, Mass::Consistent(mass), &values, &vectors));
+        .then(|| check_residuals(k, &mass.values, dofs, &values, &vectors));
     Ok(elmer_eigen::EigenResult {
         values,
         vectors,
@@ -270,6 +285,27 @@ fn arpack_eigen_solve(
         converged: iparam_out[4].max(0) as usize,
         residuals,
     })
+}
+
+/// `CheckResiduals` (EigenSolve.F90:774): the norm of `(K - Re(lambda) M)
+/// Re(x)` per mode. `K % Values` takes the mass off and gets it back for
+/// every mode, with the rounding that leaves, and the product is
+/// `CRS_MatrixVectorMultiply` of a matrix of `A % ndeg = dofs`.
+fn check_residuals(k: &mut CsrMatrix<f64>, mass: &[f64], dofs: usize, values: &[Complex64], vectors: &[Vec<Complex64>]) -> Vec<f64> {
+    let mut y = vec![0.0; k.nrows];
+    let mut norms = Vec::with_capacity(values.len());
+    for (lam, v) in values.iter().zip(vectors) {
+        for (kv, mv) in k.values.iter_mut().zip(mass) {
+            *kv -= lam.re * mv;
+        }
+        let x: Vec<f64> = v.iter().map(|z| z.re).collect();
+        crate::matvec::crs_matrix_vector_multiply(k, dofs, &x, &mut y);
+        for (kv, mv) in k.values.iter_mut().zip(mass) {
+            *kv += lam.re * mv;
+        }
+        norms.push(y.iter().map(|r| r * r).sum::<f64>().sqrt());
+    }
+    norms
 }
 
 /// `ArpackStabEigenSolve` (EigenSolve.F90:803), the eigen solve of a
@@ -1182,17 +1218,30 @@ mod tests {
         assert_eq!(k.values, k0.values);
     }
 
-    /// Dirichlet dof 1: its mass row is zero; with `Linear System
-    /// Symmetric` its column too (`CRS_SetSymmDirichlet`).
+    /// Dirichlet dof 1 of an eigen analysis: its mass row is zero; with
+    /// `Linear System Symmetric` its column too (`CRS_ElimSymmDirichlet`).
+    /// Outside an eigen or harmonic analysis, or with `Eigen System Damped`,
+    /// the row stays (`CRS_ZeroRow`).
     #[test]
     fn dirichlet_rows_and_symmetric_columns_of_the_mass_are_zero() {
+        let mut eig = ParamMap::new();
+        eig.insert("Eigen Analysis", Value::Logical(true));
         let mut m = full3();
-        dirichlet_mass(&mut m, &[(1, 0.5)], &ParamMap::new()).unwrap();
+        dirichlet_mass(&mut m, &[(1, 0.5)], &eig, 2).unwrap();
         assert_eq!(m.values, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         let mut m = full3();
-        let mut p = ParamMap::new();
+        let mut p = eig.clone();
         p.insert("Linear System Symmetric", Value::Logical(true));
-        dirichlet_mass(&mut m, &[(1, 0.5)], &p).unwrap();
+        dirichlet_mass(&mut m, &[(1, 0.5)], &p, 2).unwrap();
         assert_eq!(m.values, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]);
+        let mut m = full3();
+        dirichlet_mass(&mut m, &[(1, 0.5)], &ParamMap::new(), 0).unwrap();
+        assert_eq!(m.values, full3().values);
+        let mut m = full3();
+        let mut p = eig.clone();
+        p.insert("Eigen System Damped", Value::Logical(true));
+        p.insert("Linear System Symmetric", Value::Logical(true));
+        dirichlet_mass(&mut m, &[(1, 0.5)], &p, 2).unwrap();
+        assert_eq!(m.values, [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0]);
     }
 }

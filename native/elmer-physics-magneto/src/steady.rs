@@ -579,7 +579,12 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
                 Some(f) => f(sp, a)?,
                 None => Box::new(elmer_core::IdentityPrecond),
             };
-            solver.solve(a, &*m, b, x, &comm).map(|_| ())
+            // `CRS_MatrixVectorMultiply` (CRSMatrix.F90:1717, 1781-1799): the
+            // matrix of a one-dof variable (`ndeg` 1: AV, Jfix, the
+            // CalcFields components) takes the default loop, four partial
+            // sums per row added at the end.
+            let op = elmer_solver::ElmerMatvec::new(a, 1);
+            solver.solve(&op, &*m, b, x, &comm).map(|_| ())
         }
     };
     if let Some(rs) = scaling {
@@ -587,4 +592,39 @@ pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mu
     }
     solved?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::Value;
+
+    /// One CG step from zero with `b = 1` is `x = 8 / SUM(A b)`, so it
+    /// shows how `A b` was summed: the first row gives 3 in four partial
+    /// sums, as `CRS_MatrixVectorMultiply` adds it, and 0 left to right
+    /// (`SUM(A b)` 10 and 7).
+    #[test]
+    fn solve_linear_sums_a_row_in_four_parts() {
+        let n = 8usize;
+        let mut a = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0, n], col_idx: vec![], values: vec![], diag: None };
+        a.col_idx.extend(0..n as u32);
+        a.values.extend([1e16, 1.0, 1.0, 1.0, -1e16, 0.0, 0.0, 0.0]);
+        for i in 1..n {
+            a.col_idx.push(i as u32);
+            a.values.push(1.0);
+            a.row_ptr.push(a.values.len());
+        }
+        a.diag = Some((0..n).map(|i| if i == 0 { 0 } else { n + i - 1 }).collect());
+        let mut sp = ParamMap::default();
+        sp.insert("linear system solver", Value::Str("Iterative".into()));
+        sp.insert("linear system iterative method", Value::Str("CG".into()));
+        sp.insert("linear system preconditioning", Value::Str("none".into()));
+        sp.insert("linear system max iterations", Value::Integer(vec![1]));
+        sp.insert("linear system convergence tolerance", Value::real(1.0e-30));
+        sp.insert("linear system abort not converged", Value::Logical(false));
+        sp.insert("linear system scaling", Value::Logical(false));
+        let mut x = vec![0.0; n];
+        solve_linear(&sp, &mut a, &mut vec![1.0; n], &mut x).unwrap();
+        assert_eq!(x, vec![0.8; n]);
+    }
 }

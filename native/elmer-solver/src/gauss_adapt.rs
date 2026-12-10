@@ -41,16 +41,19 @@ struct Adapt {
 }
 
 impl Adapt {
-    fn read(params: &ParamMap) -> Option<Self> {
-        let var = params.string("adaptive integration variable")?.to_string();
+    /// `creal` is `ListGetCReal` of a limit: it may follow `time` or MATC.
+    fn read(params: &ParamMap, creal: &dyn Fn(&str) -> Result<Option<f64>, SolverError>) -> Result<Option<Self>, SolverError> {
+        let Some(var) = params.string("adaptive integration variable") else { return Ok(None) };
+        let var = var.to_string();
+        let limit = |key: &str| creal(key).map(|v| v.unwrap_or(0.0));
         let split = params.logical("adaptive integration split") == Some(true);
         let (min, max) = if split {
-            let l = params.real("adaptive integration split limit").unwrap_or(0.0);
+            let l = limit("adaptive integration split limit")?;
             (l, l)
         } else {
             (
-                params.real("adaptive integration lower limit").unwrap_or(0.0),
-                params.real("adaptive integration upper limit").unwrap_or(0.0),
+                limit("adaptive integration lower limit")?,
+                limit("adaptive integration upper limit")?,
             )
         };
         let np = params.integer("adaptive integration points").filter(|&n| n > 0).map_or(0, |n| n as usize);
@@ -59,7 +62,7 @@ impl Adapt {
         } else {
             params.integer("adaptive integration order").unwrap_or(1)
         };
-        Some(Adapt { var, split, min, max, np, order })
+        Ok(Some(Adapt { var, split, min, max, np, order }))
     }
 }
 
@@ -107,7 +110,7 @@ impl Simulation {
             if let Some(&k) = rules.get(etype.family() as usize).filter(|&&k| k > 0) {
                 np = k;
             }
-        } else if let Some(a) = Adapt::read(params) {
+        } else if let Some(a) = Adapt::read(params, &|k| self.creal(params, k, mesh))? {
             rel = 0;
             np = 0;
             let var = self
@@ -297,17 +300,18 @@ mod tests {
 
     #[test]
     fn adaptive_order_defaults_to_one_and_points_take_over() {
+        let read = |p: &ParamMap| Adapt::read(p, &|k| Ok(p.real(k))).unwrap().expect("adaptive");
         let mut p = ParamMap::new();
         p.insert("adaptive integration variable", elmer_core::Value::Str("field".into()));
         p.insert("adaptive integration lower limit", elmer_core::Value::real(-0.5));
         p.insert("adaptive integration upper limit", elmer_core::Value::real(0.5));
-        let a = Adapt::read(&p).expect("adaptive");
+        let a = read(&p);
         assert_eq!((a.min, a.max, a.order, a.np, a.split), (-0.5, 0.5, 1, 0, false));
         p.insert("adaptive integration points", elmer_core::Value::Integer(vec![9]));
-        assert_eq!(Adapt::read(&p).expect("adaptive").np, 9);
+        assert_eq!(read(&p).np, 9);
         p.insert("adaptive integration split", elmer_core::Value::Logical(true));
         p.insert("adaptive integration split limit", elmer_core::Value::real(0.25));
-        let a = Adapt::read(&p).expect("adaptive");
+        let a = read(&p);
         assert_eq!((a.min, a.max, a.split), (0.25, 0.25, true));
     }
 }
