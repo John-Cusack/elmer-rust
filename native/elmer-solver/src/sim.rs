@@ -213,6 +213,9 @@ pub struct SolverSlot {
     /// that InitializeTimestep makes of them and the last solution.
     pub(crate) nlts_bulk: Option<(Vec<f64>, Vec<f64>)>,
     pub(crate) bulk_residual: Option<Vec<f64>>,
+    /// The harmonic system a disabled `Harmonic Mode` solver leaves in place
+    /// of its real one, for the block solve of another solver.
+    pub(crate) harmonic: Option<crate::harmonic::HarmonicSystem>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -326,6 +329,7 @@ impl SolverSlot {
             saved_bulk: None,
             nlts_bulk: None,
             bulk_residual: None,
+            harmonic: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
