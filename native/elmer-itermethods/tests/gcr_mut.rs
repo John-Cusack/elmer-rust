@@ -127,11 +127,14 @@ fn configs() -> [IterMethodsConfig; 3] {
 }
 
 /// The bits of `solve` before the delegation (recorded on 6a485c90's
-/// GCR): real restarted, real pseudo-complex restarted, complex.
+/// GCR): real restarted, real pseudo-complex restarted, complex. The
+/// complex bits are those of the norm that sums squared components
+/// (`dznrm2`); with it the complex GCR iterates of
+/// VectorHelmholtzWaveguide4 equal Elmer's bit for bit.
 const PINNED: [(u64, u64, usize); 3] = [
     (231038102510895447, 3750125910307843450, 65),
     (17020353898345675505, 2034475942483506328, 110),
-    (8424391215080163384, 13722829793256548801, 30),
+    (8598610678794896640, 18046716324351999135, 30),
 ];
 
 #[test]
