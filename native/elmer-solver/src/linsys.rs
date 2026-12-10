@@ -443,6 +443,12 @@ impl Preconditioner<f64> for UnfactoredLu {
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
 pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
 
+/// Set for the solve of a collection matrix in a partitioned run: its
+/// `A % ndeg` is AllocateMatrix's -1 (CRSMatrix.F90:3186), whatever the base
+/// matrix's is. A rank without constraint rows has the base matrix's own
+/// pattern, so the parallel solve cannot tell the two apart by itself.
+pub const COLLECTION_KEY: &str = "__linear system collection";
+
 /// `A % ParallelDOFs` of a collection matrix with an `AddMatrix`: the rows
 /// the circuit block of the Circuit preconditioner spans.
 pub(crate) const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";

@@ -3217,6 +3217,15 @@ impl<'a> SolverCtx<'a> {
             } else {
                 p
             };
+            let pc;
+            let p = if sim.backends.collection.is_some() {
+                let mut q = p.clone();
+                q.insert(crate::linsys::COLLECTION_KEY, elmer_core::Value::Logical(true));
+                pc = q;
+                &pc
+            } else {
+                p
+            };
             sim.slots[slot_ix].lin_converged = solve_linear(&sim.backends.linear, &env, p, a, b, x, bnorm, nullify, log, comm)?;
             // ComputeChange over the collection solution, multipliers
             // included; then 'Picking solution from collection solution'.

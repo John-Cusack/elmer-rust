@@ -287,7 +287,8 @@ fn dist_iterative(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeS
     // IterSolve.F90:1108: `No Precondition Recompute` (and friends) keep
     // the matrix's preconditioner from its earlier solve.
     let reuse = elmer_solver::linsys::precond_reuse(p);
-    Ok(Box::new(DistIterative { opts, itermethod, a: a.clone(), reuse, diag: None }))
+    let collection = p.logical(elmer_solver::linsys::COLLECTION_KEY) == Some(true);
+    Ok(Box::new(DistIterative { opts, itermethod, a: a.clone(), reuse, collection, diag: None }))
 }
 
 /// One distributed solve of the matrix it was built from: HUTI through
@@ -298,6 +299,8 @@ struct DistIterative {
     a: CsrMatrix<f64>,
     /// Solve with the preconditioner kept from the matrix's earlier solve.
     reuse: bool,
+    /// The matrix is a collection matrix, which has no `ndeg`.
+    collection: bool,
     /// The diagonal and rhs scaling the HUTI solve applied, for
     /// [`after_solve`](IterativeSolver::after_solve).
     diag: Option<(Vec<f64>, f64)>,
@@ -325,7 +328,7 @@ impl IterativeSolver<f64> for DistIterative {
         // The split inside matrix inherits the matrix's ndeg (its variable's
         // dofs, as the serial product, `BlockEnv::ndeg`).
         let mut opts = self.opts.clone();
-        opts.ndeg = ctx.dofs_of(&self.a);
+        opts.ndeg = if self.collection { 0 } else { ctx.dofs_of(&self.a) };
         let stats = match &self.itermethod {
             None => {
                 let mut kept = ctx.take_kept(&self.a);
