@@ -234,3 +234,36 @@ fn single_mesh_writes_partition_pieces() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `Linear System Solver = feti` on the same case, standard and total, the
+/// kernel removed by pinned dofs or by Lagrange coefficients, with CPG at
+/// 1e-11: the norm of the pristine serial solve to 1e-9 at np = 2..=4.
+#[test]
+fn feti_schemes() {
+    let dir = stage("feti");
+    let case = std::fs::read_to_string(dir.join("case.sif")).unwrap();
+    let feti = "Linear System Solver = Feti\n  Linear System Direct Method = umfpack\n  Feti Preconditioning = True\n  \
+                Feti CPG Projection Iterative = True\n  Linear System Iterative Method = CPG\n";
+    for (total, coefficients) in [(false, false), (false, true), (true, false), (true, true)] {
+        let sif = case
+            .replace(
+                "Linear System Solver = Iterative\n  Linear System Iterative Method = CG\n",
+                &format!("{feti}  Total Feti = Logical {total}\n  Feti Fixing Using L.C. = Logical {coefficients}\n"),
+            )
+            .replace("Linear System Convergence Tolerance = 1.0e-8", "Linear System Convergence Tolerance = 1.0e-11")
+            .replace("Reference Norm Tolerance = Real 1e-12", "Reference Norm Tolerance = Real 1e-9");
+        assert!(sif.contains("CPG") && sif.contains("1.0e-11") && sif.contains("1e-9"));
+        std::fs::write(dir.join("feti.sif"), sif).unwrap();
+        for np in 2..=4 {
+            let name = dir.join(format!("TEST.PASSED_{np}"));
+            let _ = std::fs::remove_file(&name);
+            let Some(out) = mpirun(np, &dir, "feti.sif") else { return };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let what = format!("np={np}, total {total}, coefficients {coefficients}");
+            assert!(out.status.success(), "{what}:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            let verdict = std::fs::read_to_string(&name).unwrap_or_else(|e| panic!("{what}: {e}\n{stdout}"));
+            assert_eq!(verdict.trim(), "1", "{what}:\n{stdout}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
