@@ -20,6 +20,7 @@ use elmer_core::{normalize_key, BasisEval, CsrMatrix, ElemId, FieldKind, LocalSy
 use crate::error::SolverError;
 use crate::sim::LinearSystem;
 use crate::solver::{procedure_value, ElementAssembly, Solver, SolverCtx, SolverRegistry};
+use crate::step_size::check_step_size;
 use crate::variable::{VarId, Variable};
 
 const CALLER: &str = "CoupledSolver";
@@ -139,21 +140,33 @@ impl Solver for AssemblySolver {
         if p.logical("eigen analysis") == Some(true) || p.logical("harmonic analysis") == Some(true) {
             return Err(SolverError::Unsupported("eigen/harmonic analysis in an assembly solver".into()));
         }
-        if p.logical("nonlinear system linesearch") == Some(true) {
-            return Err(SolverError::Unsupported("Nonlinear System Linesearch in an assembly solver".into()));
-        }
+        let robust = p.logical("nonlinear system linesearch") == Some(true);
         let iterations = p.integer("nonlinear system max iterations").unwrap_or(1);
         let tol = ctx.creal(ctx.params(), "nonlinear system convergence tolerance")?.unwrap_or(0.0);
 
         ctx.info(CALLER, LONG_RULE, 5);
+        let mut step = None;
         for iter in 1..=iterations {
             // WRITE(Message,'(A,T35,I5)') 'Coupled iteration:',iter
             ctx.info(CALLER, &format!("{:<34}{:>5}", "Coupled iteration:", iter), 5);
-            ctx.default_initialize()?;
-            self.assemble(ctx, dt, transient)?;
-            ctx.default_dirichlet()?;
+            loop {
+                ctx.default_initialize()?;
+                self.assemble(ctx, dt, transient)?;
+                ctx.default_dirichlet()?;
+                // MainUtils.F90:3894-3901: a rejected step is assembled
+                // again (`GOTO 100`) with the shorter one.
+                if !robust || !check_step_size(ctx, &mut step, iter == 1)? {
+                    break;
+                }
+            }
+            if robust && ctx.convergence().is_some_and(|c| c.nonlin_converged > 0) {
+                break;
+            }
             ctx.default_solve()?;
             ctx.info(CALLER, LONG_RULE, 5);
+            if robust {
+                continue;
+            }
             let change = ctx.convergence().map_or(0.0, |c| c.nonlin_change);
             if change < tol {
                 break;
