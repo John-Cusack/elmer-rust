@@ -37,6 +37,87 @@ const CALLER: &str = "SaveLine";
 struct Column<'a> {
     name: String,
     view: VarView<'a>,
+    edge: Option<EdgeField>,
+}
+
+/// A variable `SaveLine` treats as living in H(curl): four or three value
+/// columns, the field in the edge basis and, for a solver with nodal dofs
+/// too, the nodal part after it.
+struct EdgeField {
+    dofs: std::sync::Arc<dyn elmer_solver::SolverDofs>,
+    /// `EdgeElementStyle`: the Piola transform and the degree.
+    style: (bool, u8),
+    /// `AVBasis`.
+    nodal: bool,
+}
+
+impl EdgeField {
+    /// SaveLine.F90:289-300: the variable's solver has `Hcurl Basis` and
+    /// dofs past the nodes.
+    fn of(ctx: &SolverCtx<'_>, v: &VarView<'_>) -> Result<Option<Self>, SolverError> {
+        let Some(perm) = v.perm.filter(|_| !v.dg && !v.elemental) else { return Ok(None) };
+        let n = ctx.mesh.n_nodes();
+        let used = |p: &[u32]| p.iter().any(|&s| s != elmer_core::NO_DOF);
+        if perm.len() <= n || !used(&perm[n..]) {
+            return Ok(None);
+        }
+        let Some(ix) = (0..ctx.sim.slots.len()).find(|&ix| {
+            ctx.sim.slots[ix].variable.and_then(|id| ctx.sim.vars.by_id(id).perm.as_deref()).is_some_and(|p| std::ptr::eq(p, perm))
+        }) else {
+            return Ok(None);
+        };
+        let sp = &ctx.sim.slots[ix].params;
+        let on = |k: &str| sp.logical(k) == Some(true);
+        if !on("hcurl basis") {
+            return Ok(None);
+        }
+        let Some(dofs) = ctx.sim.slot_dofs(ix) else { return Ok(None) };
+        if on("second kind basis") || on("gradient basis functions") || on("simplicial mesh") {
+            return Err(SolverError::Unsupported(format!("{CALLER}: a field in the second-kind or gradient edge basis")));
+        }
+        let quadratic = on("quadratic approximation");
+        let style = (quadratic || on("use piola transform"), if quadratic { 2 } else { 1 });
+        Ok(Some(EdgeField { dofs, style, nodal: used(&perm[..n]) }))
+    }
+
+    /// `EvaluateVariableAtGivenPoint` (ElementUtils.F90:3960-4040).
+    fn eval(&self, ctx: &SolverCtx<'_>, e: ElemId, uvw: [f64; 3], v: &VarView<'_>, out: &mut Vec<f64>) -> Result<(), SolverError> {
+        let (w, basis) = self
+            .dofs
+            .element_edge_basis(ctx.mesh, e, uvw, self.style, ctx.sim.node_gids())
+            .map_err(|m| SolverError::Unsupported(format!("{CALLER}: element {}: {m}", e.0 + 1)))?;
+        let mut slots = Vec::new();
+        self.dofs.element_slots(e, &mut slots);
+        let np = if self.nodal { ctx.mesh.element(e).nodes.len() } else { 0 };
+        if slots.len() < np || slots.len() - np > w.len() || basis.len() < np {
+            return Err(SolverError::Unsupported(format!("{CALLER}: {} dofs of element {} in the edge basis", slots.len(), e.0 + 1)));
+        }
+        // The dofs number the variable's own values, whatever its `Dofs`.
+        let at = |s: u32| if v.ncomp == 1 { v.at(s as usize, 0) } else { v.values[s as usize] };
+        let known = |s: &[u32]| s.iter().all(|&s| s != elmer_core::NO_DOF);
+        let (nodes, edges) = slots.split_at(np);
+        for j in 0..3 {
+            let sum = || edges.iter().zip(&w).fold(0.0, |a, (&s, w)| a + w[j] * at(s));
+            out.push(if known(edges) { sum() } else { 0.0 });
+        }
+        if self.nodal {
+            let sum = || nodes.iter().zip(&basis).fold(0.0, |a, (&s, b)| a + b * at(s));
+            out.push(if known(nodes) { sum() } else { 0.0 });
+        }
+        Ok(())
+    }
+}
+
+impl Column<'_> {
+    /// `SaveVariableNames` (SaveLine.F90:2224).
+    fn names(&self) -> Vec<String> {
+        let Some(edge) = &self.edge else { return vec![self.name.clone()] };
+        let mut n: Vec<String> = (1..=3).map(|k| format!("{} {{e}} {k}", self.name)).collect();
+        if edge.nodal {
+            n.push(format!("{} nodal", self.name));
+        }
+        n
+    }
 }
 
 /// Nodes of the saved line in file order, each with the boundary condition
@@ -157,9 +238,17 @@ fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>
                     i + 1
                 )))
             }
+            // A variable of an edge solver, through its first component when
+            // it was given by components.
+            Some(Resolved::Field(v) | Resolved::Components { first: v, .. }) if EdgeField::of(ctx, &v)?.is_some() => cols.push(Column {
+                name: name.clone(),
+                edge: EdgeField::of(ctx, &v)?,
+                view: v,
+            }),
             Some(Resolved::Field(v)) if v.ncomp == 1 => cols.push(Column {
                 name: name.clone(),
                 view: v,
+                edge: None,
             }),
             Some(Resolved::Field(v)) => {
                 for k in 0..v.ncomp {
@@ -170,6 +259,7 @@ fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>
                             ncomp: 1,
                             ..v
                         },
+                        edge: None,
                     });
                 }
             }
@@ -179,7 +269,7 @@ fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>
                     let Some(Resolved::Field(v)) = resolve_line(&ctx.sim.vars, &alias)? else {
                         return Err(SolverError::fatal(CALLER, format!("component {alias} vanished")));
                     };
-                    cols.push(Column { name: alias, view: v });
+                    cols.push(Column { name: alias, view: v, edge: None });
                 }
             }
         }
@@ -463,6 +553,10 @@ fn polyline_rows(
                     values.push(acc);
                 }
                 for (c, ps) in cols.iter().zip(&psolver) {
+                    if let Some(edge) = &c.edge {
+                        edge.eval(ctx, e, probe.uvw, &c.view, &mut values)?;
+                        continue;
+                    }
                     // A p field (`pElem`): the p basis at the point in the p
                     // reference element (`ConvertToPReference`), over the
                     // element's dofs, 0 unless all of them have a value.
@@ -900,6 +994,17 @@ impl Solver for SaveLine {
                 )));
             }
         }
+        if let Some(c) = cols.iter().find(|c| c.edge.is_some()) {
+            if !line.nodes.is_empty() {
+                return Err(SolverError::fatal(
+                    "EvaluteVariableAtGivenPoint",
+                    format!("No recipe to evaluate variable without local coordinates: {}", c.name),
+                ));
+            }
+            if !plan.polylines.is_empty() && plan.divisions.is_empty() {
+                return Err(SolverError::Unsupported(format!("{CALLER}: edge-intersection values of the H(curl) field '{}'", c.name)));
+            }
+        }
         let mut text = String::new();
         let mut found_nan = 0usize;
         // WriteFieldsAtElement's ParNode: in parallel the label is the node's
@@ -984,7 +1089,7 @@ impl Solver for SaveLine {
             meta.simulation_comment = ctx.simulation_params().string("comment").map(str::to_string);
             meta.comment = plan.section.string("comment").map(str::to_string);
             let mut names = vec!["coordinate 1".to_string(), "coordinate 2".into(), "coordinate 3".into()];
-            names.extend(cols.iter().map(|c| c.name.clone()));
+            names.extend(cols.iter().flat_map(Column::names));
             let counts = LineNodeCounts {
                 bc: line.nodes.len(),
                 polyline: poly_count,

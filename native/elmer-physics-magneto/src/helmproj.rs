@@ -100,6 +100,17 @@ fn var_name(spec: &str) -> String {
     name.join(" ")
 }
 
+/// AddEquationBasics (MainUtils.F90:1529): the variable of a section with
+/// `Variable Output = False` stays out of the saved fields.
+fn no_output(p: &mut ParamMap) {
+    if p.logical("variable output") != Some(false) {
+        return;
+    }
+    if let Some(v) = p.string("variable").filter(|v| !v.contains("-nooutput")).map(|v| format!("-nooutput {v}")) {
+        p.insert("Variable", text(&v));
+    }
+}
+
 /// `Element` of `RemoveKernelComponent_Init0`: the edge part of the
 /// potential's definition (`style`'s section).
 fn edge_element(style_of: &ParamMap) -> &'static str {
@@ -153,6 +164,7 @@ pub fn init_model(model: &mut elmer_solver::Model) {
                     }
                     Kind::RealT => {}
                 }
+                no_output(p);
             }
             Some((_, false, kind)) => {
                 let p = &mut model.solvers[i];
@@ -167,6 +179,7 @@ pub fn init_model(model: &mut elmer_solver::Model) {
                     add_new(p, "Hcurl Basis", Value::Logical(true));
                     add_new(p, "Variable Output", Value::Logical(false));
                 }
+                no_output(p);
             }
             None => {}
         }
@@ -242,6 +255,8 @@ fn add_solvers(model: &mut elmer_solver::Model, i: usize, harmonic: bool) {
     cg_ilu(&mut rmc);
     rmc.insert("Hcurl Basis", Value::Logical(true));
     copy_prefixed(&host, &mut rmc, "removekernelcomponent:");
+    no_output(&mut hp);
+    no_output(&mut rmc);
     model.solvers.push(hp);
     model.solvers.push(rmc);
 }
