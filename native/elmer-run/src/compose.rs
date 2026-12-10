@@ -42,6 +42,7 @@ pub fn solver_registry() -> SolverRegistry {
     elmer_savedata::register(&mut reg);
     crate::elec_force::register(&mut reg);
     crate::fluidic_force::register(&mut reg);
+    crate::compressibility_scale::register(&mut reg);
     crate::saveprojection::register(&mut reg);
     crate::gmsh_reader::register(&mut reg);
     crate::openfoam::register(&mut reg);

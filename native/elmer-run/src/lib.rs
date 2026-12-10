@@ -43,6 +43,7 @@ pub mod matc;
 pub mod mesh_db;
 pub mod mortar;
 mod motion;
+mod compressibility_scale;
 mod elec_force;
 mod fluidic_force;
 mod flow_amr;
