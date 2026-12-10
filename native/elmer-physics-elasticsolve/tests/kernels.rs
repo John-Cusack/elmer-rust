@@ -289,6 +289,7 @@ fn incompressible_maxwell_is_the_linear_solvers() {
             geometric: None,
             incompressible: true,
             maxwell: maxwell(&new_a),
+            displacement: None,
         };
         stress_bulk_local(&P1Basis, &Gauss, &inp, &mut lin).unwrap();
         let mut mine = LocalSystem::zeros(0);
