@@ -241,6 +241,97 @@ fn small_strain_stiffness_is_the_linear_one() {
     }
 }
 
+/// `Incompressible` with a Maxwell material (ElasticSolve.F90:4284-4310,
+/// :4398): the element system and the new lag stress are StressSolve's
+/// (`ViscoElasticLoad`), the residual form of the force cancelling the
+/// current iterate.
+#[test]
+fn incompressible_maxwell_is_the_linear_solvers() {
+    use elmer_physics_elastic::bulk::{sym_tensor_components, Maxwell};
+    use elmer_physics_elastic::{stress_bulk_local, StressBulkInput};
+    use std::cell::RefCell;
+    for (etype, xyz, cdim) in [(303, TRI.to_vec(), 2), (404, QUAD.to_vec(), 2), (808, HEX.to_vec(), 3)] {
+        let n = xyz.len();
+        let law = iso(n);
+        let (density, load) = (vec![1.0; n], vec![[0.2, -0.1, 0.0]; n]);
+        let disp = displacement(n, cdim);
+        let visc: Vec<f64> = (0..n).map(|k| 2.0 + 0.1 * k as f64).collect();
+        let pres: Vec<f64> = (0..n).map(|k| 0.5 + 0.1 * k as f64).collect();
+        let pres0: Vec<f64> = (0..n).map(|k| 0.3 - 0.05 * k as f64).collect();
+        let points = Gauss.gauss_points(ElementType(etype), None);
+        let nlag = sym_tensor_components(cdim, false) * points.len();
+        let lag: Vec<f64> = (0..nlag).map(|k| 0.1 * ((k * 7) % 5) as f64 - 0.2).collect();
+        let (new_a, new_b) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let maxwell = |new_lag| {
+            Some(Maxwell { viscosity: &visc, dt: 0.5, lag: &lag, new_lag, disp: &disp, pressure: Some((&pres, &pres0)) })
+        };
+        let mut lin = LocalSystem::zeros(0);
+        let inp = StressBulkInput {
+            etype: ElementType(etype),
+            xyz: &xyz,
+            cdim,
+            coord: CoordSystem::Cartesian,
+            plane_stress: false,
+            law: &law,
+            density: &density,
+            damping: None,
+            load: &load,
+            pressure_load: None,
+            stress_load: None,
+            gpa: None,
+            strain_load: None,
+            temperature: None,
+            heat_expansion: None,
+            want_mass: false,
+            np: None,
+            ip: None,
+            geometric: None,
+            incompressible: true,
+            maxwell: maxwell(&new_a),
+        };
+        stress_bulk_local(&P1Basis, &Gauss, &inp, &mut lin).unwrap();
+        let mut mine = LocalSystem::zeros(0);
+        let inp = BulkInput {
+            etype: ElementType(etype),
+            xyz: &xyz,
+            cdim,
+            coord: CoordSystem::Cartesian,
+            plane_stress: false,
+            large_deflection: false,
+            law: &law,
+            disp: &disp,
+            density: &density,
+            damping: None,
+            load: &load,
+            inertial: None,
+            pressure_load: None,
+            stress_load: None,
+            gpa: None,
+            strain_load: None,
+            temperature: None,
+            heat_expansion: None,
+            want_mass: false,
+            np: None,
+            ip: None,
+            geometric: None,
+            incompressible: true,
+            pstab: None,
+            maxwell: maxwell(&new_b),
+        };
+        elastic_bulk_local(&P1Basis, &Gauss, &inp, &mut mine).unwrap();
+        let close = |a: &[f64], b: &[f64], what: &str| {
+            assert_eq!(a.len(), b.len());
+            let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-11 * scale, "{etype} {what}: {x} vs {y}");
+            }
+        };
+        close(&lin.stiff, &mine.stiff, "stiffness");
+        close(&lin.force, &mine.force, "force");
+        close(&new_a.borrow(), &new_b.borrow(), "new lag stress");
+    }
+}
+
 #[test]
 fn neo_hookean_mixed_tangent_is_consistent() {
     for (etype, xyz, cdim, coord) in [

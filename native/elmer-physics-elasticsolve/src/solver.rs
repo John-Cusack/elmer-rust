@@ -1268,11 +1268,15 @@ impl Solver for ElasticSolver {
             if model.large {
                 return Err(fatal("\"Maxwell material\" is implemented for small strain only, as in StressSolve"));
             }
-            if model.incompressible {
-                return Err(unsupported("a Maxwell material with \"Incompressible\""));
+            // ElasticSolver_Init (ElasticSolve.F90:160).
+            if model.incompressible && axi {
+                return Err(fatal("Maxwell material with \"Incompressible\" is not supported in axisymmetric coordinates"));
             }
-            if lumping || cs || cbs || cbm || geometric || ctx.solver_dofs().is_some() {
-                return Err(unsupported("a Maxwell material with Model Lumping, the Constant keywords, geometric stiffness or p elements"));
+            if lumping || cs || cbs || cbm || geometric {
+                return Err(unsupported("a Maxwell material with Model Lumping, the Constant keywords or geometric stiffness"));
+            }
+            if ctx.solver_dofs().is_some() && !model.incompressible {
+                return Err(unsupported("a compressible Maxwell material on p elements"));
             }
             let v = ctx
                 .sim
@@ -1464,6 +1468,29 @@ impl Solver for ElasticSolver {
                         None => None,
                     };
                     let new_lag = std::cell::RefCell::new(Vec::new());
+                    // `LocalDisplacement(DOFs,1:n)` and `PrevLocalDispl(DOFs,1:n)`
+                    // (PrevValues(:,1), ElasticSolve.F90:1578): the pressure now
+                    // and at the previous timestep, on the corner nodes.
+                    let pressures = (model.incompressible && maxwell_lag.is_some()).then(|| {
+                        let name = ctx.variable_name();
+                        let prev = name.and_then(|nm| ctx.sim.vars.get(nm)).and_then(|v| v.prev_values.first());
+                        let slot = |k: usize| -> Option<usize> {
+                            let s = match &pe {
+                                Some((slots, _, _)) => slots.get(k).copied(),
+                                None => match field.perm {
+                                    Some(p) => p.get(nodes[k] as usize).copied(),
+                                    None => Some(nodes[k]),
+                                },
+                            };
+                            s.filter(|&s| s != elmer_core::NO_DOF).map(|s| s as usize * field.dofs + cdim)
+                        };
+                        let of = |v: &[f64], linear: bool| -> Vec<f64> {
+                            (0..nodes.len())
+                                .map(|k| slot(k).filter(|_| !linear).and_then(|s| v.get(s)).copied().unwrap_or(0.0))
+                                .collect()
+                        };
+                        (of(field.values, model.linear_model), prev.map_or_else(|| vec![0.0; nodes.len()], |v| of(v, false)))
+                    });
                     let inp = BulkInput {
                         etype: el.etype,
                         xyz: &xyz,
@@ -1500,7 +1527,7 @@ impl Solver for ElasticSolver {
                             lag: &self.ve_prev.as_deref().expect("allocated")[nve * lo..nve * hi],
                             new_lag: &new_lag,
                             disp: &disp,
-                            pressure: None,
+                            pressure: pressures.as_ref().map(|(p, p0)| (&p[..], &p0[..])),
                         }),
                     };
                     match &pe {
