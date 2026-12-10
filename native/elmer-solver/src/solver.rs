@@ -4040,6 +4040,13 @@ pub(crate) fn solve_linear(
         };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
+            // Elmer scales and back-scales `A % Values` and `b` themselves:
+            // their rounding stays for the next use of the matrix.
+            rs.round_trip_interleaved(matrix);
+            for (k, z) in bc.iter().enumerate() {
+                b[2 * k] = z.re;
+                b[2 * k + 1] = z.im;
+            }
         }
         for (k, z) in xc.iter().enumerate() {
             x[2 * k] = z.re;
