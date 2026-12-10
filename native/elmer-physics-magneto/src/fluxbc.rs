@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use elmer_core::CsrMatrix;
+use elmer_core::{CsrMatrix, Params};
 
 use crate::case::{has_prefix, Case};
 use crate::error::MagnetoError;
