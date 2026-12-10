@@ -4059,7 +4059,7 @@ pub(crate) fn solve_linear(
                 LinearSolverChoice::Direct(d) => d,
                 _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
             };
-            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, direct)?;
+            let m = crate::pmg::complex_preconditioner(p, &ar, block.ndeg, degrees, direct)?;
             let op = crate::matvec::ElmerComplexMatvec(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
         } else if crate::vanka::wanted(p) {
