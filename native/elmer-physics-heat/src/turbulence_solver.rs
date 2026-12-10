@@ -1286,7 +1286,7 @@ impl KoSolver {
             let omega = local_solution(ctx, "kinetic dissipation", &nodes);
             let supg = if stabilize {
                 let (m_k, h_k) =
-                    elmer_fe::stab_param(el.etype, &xyz, dim, long_edge).map_err(|m| SolverError::fatal(KO, m.to_string()))?;
+                    { let st = ctx.stab_element(e, dim); elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge) }.map_err(|m| SolverError::fatal(KO, m.to_string()))?;
                 Some((h_k, m_k))
             } else {
                 None
