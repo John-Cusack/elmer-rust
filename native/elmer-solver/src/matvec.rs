@@ -313,7 +313,7 @@ mod tests {
             values: v.iter().map(|&x| c(x)).collect(),
             diag: None,
         };
-        let u = vec![c(1.0); 4];
+        let u = [c(1.0); 4];
         let sum = |op: ElmerComplexMatvec<'_>| {
             let mut v = vec![c(0.0)];
             op.apply(&u[..op.ncols()], &mut v);
