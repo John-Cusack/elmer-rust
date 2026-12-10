@@ -237,7 +237,15 @@ pub fn apply_dirichlet(
         }
         let s = match &scaling {
             None => 1.0,
-            Some(d) if mode.scaling != DirichletScaling::Diagonal => 1.0 / d[k],
+            // `ScalingMethod = 2`: only the row equilibrations.
+            Some(d)
+                if matches!(
+                    mode.scaling,
+                    DirichletScaling::RowEquilibration | DirichletScaling::RowEquilibrationComplex
+                ) =>
+            {
+                1.0 / d[k]
+            }
             Some(d) => {
                 let mut s = d[k];
                 if s.abs() <= f64::MIN_POSITIVE {
