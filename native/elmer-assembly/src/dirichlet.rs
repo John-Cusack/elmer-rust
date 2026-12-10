@@ -12,7 +12,7 @@
 //! periodic BCs, body-force and point (`Target Nodes`/`Target
 //! Coordinates`) Dirichlet values, `Passive` BCs, edge/face DOFs, mass and
 //! damping zeroing for eigen/harmonic analysis, block off-diagonal
-//! matrices, and the `row equilibration`/`constant` scaling methods.
+//! matrices, and the `constant` scaling method.
 
 use elmer_core::{CsrMatrix, ElemId, LinalgError, MeshView};
 
@@ -33,6 +33,14 @@ pub enum DirichletScaling {
     /// interleaved system of a complex one, scaled pairwise by the modulus
     /// of the complex diagonal (MatrixScaling.F90:138-153, 167-182).
     ComplexDiagonal,
+    /// `Linear System Row Equilibration`, or method `row equilibration` /
+    /// `rowsum`: the diagonal is the row's absolute sum, computed as Elmer
+    /// does through its inverse (MatrixScaling.F90:488-608, `ScalingMethod
+    /// = 2`).
+    RowSum,
+    /// [`DirichletScaling::RowSum`] with `A % COMPLEX` set: the sum of the
+    /// complex moduli, per pair of rows.
+    ComplexRowSum,
 }
 
 /// Matrix-side options of `EnforceDirichletConditions`.
@@ -202,7 +210,10 @@ pub fn apply_dirichlet(
         DirichletScaling::None => None,
         DirichletScaling::Diagonal => Some(diagonal_scaling(a, &diag_pos)),
         DirichletScaling::ComplexDiagonal => Some(complex_diagonal_scaling(a, &diag_pos)?),
+        DirichletScaling::RowSum => Some(row_sum_scaling(a)),
+        DirichletScaling::ComplexRowSum => Some(complex_row_sum_scaling(a)?),
     };
+    let row_sum = matches!(mode.scaling, DirichletScaling::RowSum | DirichletScaling::ComplexRowSum);
 
     if mode.symmetric {
         for r in 0..n {
@@ -225,6 +236,7 @@ pub fn apply_dirichlet(
         }
         let s = match &scaling {
             None => 1.0,
+            Some(d) if row_sum => 1.0 / d[k],
             Some(d) => {
                 let mut s = d[k];
                 if s.abs() <= f64::MIN_POSITIVE {
@@ -322,9 +334,50 @@ fn complex_diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> R
     Ok(d)
 }
 
+/// `RowEquilibration` with `ApplyScaling=.FALSE.` (MatrixScaling.F90:
+/// 561-601): the inverse of each row's absolute sum, 1 for a sum not above
+/// `TINY`.
+fn row_sum_scaling(a: &CsrMatrix<f64>) -> Vec<f64> {
+    (0..a.nrows)
+        .map(|i| {
+            let sum = a.values[a.row_ptr[i]..a.row_ptr[i + 1]].iter().fold(0.0, |s, v| s + v.abs());
+            if sum > f64::MIN_POSITIVE { 1.0 / sum } else { 1.0 }
+        })
+        .collect()
+}
+
+/// [`row_sum_scaling`] of a complex matrix (MatrixScaling.F90:528-536,
+/// 584-593): the moduli of the odd row's pairs, for both rows of a pair.
+fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> {
+    let n = a.nrows;
+    let mut d = vec![1.0; n];
+    for i in (0..n).step_by(2) {
+        let row = &a.values[a.row_ptr[i]..a.row_ptr[i + 1]];
+        if i + 1 >= n || row.len() % 2 != 0 {
+            return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} is not made of pairs")));
+        }
+        let sum = row.chunks_exact(2).fold(0.0, |s, p| s + p[0].hypot(p[1]));
+        if sum > f64::MIN_POSITIVE {
+            d[i] = 1.0 / sum;
+            d[i + 1] = d[i];
+        }
+    }
+    Ok(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_equilibration_writes_the_absolute_row_sum() {
+        let mut a = full3([4.0, -1.0, 0.0, -2.0, 5.0, -1.0, 0.0, -3.0, 6.0]);
+        let mut b = vec![0.0; 3];
+        let mode = DirichletMode { symmetric: false, scaling: DirichletScaling::RowSum };
+        apply_dirichlet(&mut a, &mut b, &[(1, 0.5)], mode).unwrap();
+        assert_eq!(&a.values[3..6], &[0.0, 8.0, 0.0]);
+        assert_eq!(b, [0.0, 4.0, 0.0]);
+    }
 
     /// 3x3 full pattern with the given row-major values.
     fn full3(v: [f64; 9]) -> CsrMatrix<f64> {
