@@ -11,7 +11,8 @@
 //! and `... Norm`): the lumped matrix, its norm and the `res:` entry; and of
 //! `lumped.sif` (`Constraint Modes Lumped` on IntegralConstraintPoisson's
 //! mesh, boundaries 1 and 3 the modes, 2 at zero): two modes, their
-//! solves and the 2 x 2 lumped matrix.
+//! solves and the 2 x 2 lumped matrix; and of `linkage.sif` (the same with
+//! `Constraint Modes Rhs` and `... Linkage`, from the release build).
 //! HeatSolve is the test-local stand-in.
 
 mod support;
@@ -120,9 +121,21 @@ fn lumped_fluxes_matrix() {
 
 #[test]
 fn lumped_modes_one_per_boundary() {
+    lumped_case("lumped");
+}
+
+/// `lumped.sif` with `Constraint Modes Rhs` and `Constraint Modes Linkage`
+/// in place of the fluxes: the modes load their boundary and the lumped
+/// matrix holds the integrals of the temperature over each of them.
+#[test]
+fn rhs_modes_and_their_linkage() {
+    lumped_case("linkage");
+}
+
+fn lumped_case(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cmodes");
     let mesh = support::mesh::FileMesh::read(&dir.join("../intbc/poisson"), 2);
-    let model = sif_model(&dir.join("lumped.sif"));
+    let model = sif_model(&dir.join(format!("{name}.sif")));
     let mut reg = SolverRegistry::new();
     reg.register("HeatSolve", "HeatSolver", heat_nl);
     let log = Level7(Capture::default());
@@ -134,7 +147,7 @@ fn lumped_modes_one_per_boundary() {
     sim.setup(&mesh, &reg, &log, &SerialComm).unwrap();
     sim.run(&mesh, &log, &SerialComm).unwrap();
 
-    let stdout = std::fs::read_to_string(dir.join("lumped_stdout.txt")).unwrap();
+    let stdout = std::fs::read_to_string(dir.join(format!("{name}_stdout.txt"))).unwrap();
     let want: Vec<&str> = stdout.lines().collect();
     let got = log.0.lines(&[
         "SetConstraintModesBoundaries: Number",

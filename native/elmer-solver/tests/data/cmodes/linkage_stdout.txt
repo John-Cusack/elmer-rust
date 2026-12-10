@@ -1,0 +1,12 @@
+SetConstraintModesBoundaries: Number of active constraint modes boundaries: 2
+ConstraintModesDriver: Setting up constrained mode: 1
+ComputeChange: NS (ITER=1) (NRM,RELC): (  2.4454633      2.0000000     ) :: heatsolver
+StoreLumpedFluxes: Allocating lumped model of size: 2
+ConstraintModesDriver: Setting up constrained mode: 2
+ComputeChange: NS (ITER=2) (NRM,RELC): (  1.0071808     0.83314846     ) :: heatsolver
+FinalizeLumpedMatrix: Lumped Matrix
+FinalizeLumpedMatrix:   1  1  9.477359776E+00
+FinalizeLumpedMatrix:   1  2  2.996297939E+00
+FinalizeLumpedMatrix:   2  2  1.739338736E+00
+FinalizeLumpedMatrix: temperature lumped matrix norm:  1.72093E+01
+ComputeChange: SS (ITER=1) (NRM,RELC): (  1.0071808      2.0000000     ) :: heatsolver
