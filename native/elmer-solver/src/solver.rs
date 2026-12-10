@@ -3745,9 +3745,8 @@ pub(crate) fn solve_linear(
         // on the block view (`Linear System Block CRS`, on by default), which
         // is CRS_ComplexMatrixVectorMultiply's default branch bit for bit
         // whatever `A % ndeg` is. Without the view that routine takes a dense
-        // block branch for an even `ndeg` above 2, which is not ported.
-        let block_crs = p.logical("linear system block crs") != Some(false);
-        let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
+        // block branch for an even `ndeg` above 2.
+        let product = crate::linsys::ComplexProduct::from_params(p, block.ndeg);
         // `Linear System Preconditioning = multigrid` with `MG Method = p`:
         // MultigridPrec over the scaled interleaved system (`GlobalMatrix`).
         let pmg = crate::amg::wants_preconditioner(p)? == Some(crate::amg::MgPrec::PElement)
@@ -3768,10 +3767,10 @@ pub(crate) fn solve_linear(
                 _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
             };
             let m = crate::pmg::complex_preconditioner(p, &ar, degrees, block.ndeg, direct)?;
-            let op = crate::matvec::ElmerComplexMatvec(&ac);
+            let op = product.of(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
         } else {
-            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true)
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm).map(|_| true)
         };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
