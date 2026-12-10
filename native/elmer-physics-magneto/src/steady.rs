@@ -14,7 +14,6 @@
 //! iteration, the fixing potential solved then ([`SteadyInputs`]).
 
 use elmer_core::{CsrMatrix, NullLogger, ParamMap, Params, SerialComm};
-use elmer_solver::backend::LinearSolverChoice;
 
 use crate::case::{has_prefix, Case};
 use crate::error::MagnetoError;
@@ -577,53 +576,17 @@ pub fn solve_steady_ext(
     })
 }
 
-/// `SolveLinearSystem` (SolveCore.F90:1186) for a real system: the zero
-/// right-hand side shortcut, `Linear System Scaling` around the solve and
-/// the solver the section selects.
+/// `SolveLinearSystem` (SolveCore.F90:1186) for a real system this crate
+/// assembles itself: `elmer-solver`'s solve, so that the zero right-hand side
+/// shortcut, the scaling, the solver choice and the Krylov methods' product
+/// (`CRS_MatrixVectorMultiply`, CRSMatrix.F90:1648, rows unrolled by four)
+/// are Elmer's.
 pub fn solve_linear(sp: &ParamMap, a: &mut CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]) -> Result<(), MagnetoError> {
-    let log = NullLogger;
-    let comm = SerialComm;
-    let bnorm = b.iter().fold(0.0, |s, v| s + v * v).sqrt();
-    if bnorm <= f64::MIN_POSITIVE && sp.logical("skip zero rhs test") != Some(true) {
-        x.fill(0.0);
-        return Ok(());
-    }
     if sp.logical("linear system complex") == Some(true) {
         return Err(MagnetoError::unsupported("a complex linear system"));
     }
-    let scale = sp.logical("linear system skip scaling") != Some(true) && sp.logical("linear system scaling").unwrap_or(true);
-    let scaling = if scale {
-        let method = if sp.logical("linear system row equilibration") == Some(true) {
-            elmer_sparse::ScalingMethod::RowEquilibration
-        } else {
-            elmer_sparse::ScalingMethod::from_keyword(sp.string("linear system scaling method").unwrap_or("diagonal"))?
-        };
-        let opts = elmer_sparse::ScaleOptions {
-            method,
-            apply: true,
-            rhs_scaling: bnorm != 0.0,
-        };
-        Some(elmer_sparse::scale_system(a, Some(&mut *b), Some(&mut *x), &opts))
-    } else {
-        None
-    };
     let registry = elmer_solver::linsys::elmer_registry();
-    let solved = match registry.select_for(sp, a, &log)? {
-        LinearSolverChoice::Direct(mut d) => d.factor(a).and_then(|_| {
-            let mut y = b.to_vec();
-            d.solve_in_place(&mut y).map(|_| x.copy_from_slice(&y))
-        }),
-        LinearSolverChoice::Iterative { mut solver, precond } => {
-            let m: Box<dyn elmer_core::Preconditioner<f64> + Send> = match precond {
-                Some(f) => f(sp, a)?,
-                None => Box::new(elmer_core::IdentityPrecond),
-            };
-            solver.solve(a, &*m, b, x, &comm).map(|_| ())
-        }
-    };
-    if let Some(rs) = scaling {
-        rs.unscale(a, Some(b), Some(x));
-    }
-    solved?;
-    Ok(())
+    elmer_solver::solve_given_matrix(&registry, &ParamMap::default(), sp, a, b, x, None, &NullLogger, &SerialComm)
+        .map(|_| ())
+        .map_err(MagnetoError::Solver)
 }
