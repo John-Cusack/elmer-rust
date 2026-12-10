@@ -913,8 +913,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         } else {
             None
         };
-        if lorentz && !matches!(edge, Some(EdgeTarget::Whitney(..))) {
-            return Err(unsupported("velocity body forces without the lowest-order edge basis"));
+        if lorentz && edge.is_none() {
+            return Err(unsupported("velocity body forces without an edge basis"));
         }
         // A coil of a harmonic (CalcFields.F90:1472-1545) or a transient
         // (:1592-1650) edge-element target.
@@ -963,25 +963,25 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         // 1503-1510): its voltage, re and im, times `Circuit Equation
         // Voltage Factor`.
         let massive_v = if harmonic_nodal && has_coils { harmonic_nodal_coil(ctx, e, lagrange.as_deref())? } else { None };
+        // HasAngularVelocity / HasLorenzVelocity (CalcFields.F90:1351-1357).
+        let mut motion = crate::local::Motion::default();
+        if let Some(bf) = body_force.as_ref().filter(|_| lorentz) {
+            if has_prefix(bf, "angular velocity") {
+                motion.omega = Some(vector_at_nodes(ctx, bf, "angular velocity", e, n)?);
+            }
+            if has_prefix(bf, "lorentz velocity") {
+                motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
+            }
+        }
         let (ips, np) = match &edge {
             None => (
                 nodal_points(ctx, pvar, vdofs, &nodes, &xyz, etype, axi, omega, real_e.as_ref(), massive_v, model_depth, &mut status)?,
                 n,
             ),
             Some(EdgeTarget::Whitney(case, lay)) => {
-                // HasAngularVelocity / HasLorenzVelocity (CalcFields.F90:1351-1357).
-                let mut motion = crate::local::Motion::default();
-                if let Some(bf) = &body_force {
-                    if has_prefix(bf, "angular velocity") {
-                        motion.omega = Some(vector_at_nodes(ctx, bf, "angular velocity", e, n)?);
-                    }
-                    if has_prefix(bf, "lorentz velocity") {
-                        motion.lorentz = Some(vector_at_nodes(ctx, bf, "lorentz velocity", e, n)?);
-                    }
-                }
                 edge_points(ctx, pvar, vdofs, case, lay, e, omega, &motion, piola_dt, hcoil.as_ref(), &mut status)?
             }
-            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, piola_dt)?,
+            Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, &motion, piola_dt)?,
         };
         for (j, ip) in ips.iter().enumerate() {
             let (s, basis, b, ev, vp_ip, ccj) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp, ip.ccj);
@@ -2458,11 +2458,12 @@ fn p_tetra_4() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
 /// `GaussPointsPBrick(3,3,3)`, [`p_tetra_4`]),
 /// `ElementInfo(..., EdgeBasis, RotBasis, USolver=pSolver)` through
 /// [`crate::piola::edge_info`], `B = MATMUL(SOL(np+1:nd), RotWBasis)`,
-/// `E = -grad V` (zero without the nodal V). The target's DOFs are its
+/// `E = -grad V` (zero without the nodal V), with a velocity body force
+/// `+ v x B` (`motion`, steady state only). The target's DOFs are its
 /// framework layout's. Transient (`dt`): `E = -MATMUL(PSOL(np+1:nd),
 /// WBasis) - MATMUL(SOL(1:np), dBasisdx)` with `PSOL = (SOL - SOL(Tstep=-1))
 /// / dt` (CalcFields.F90:1151-1156, 1592-1600, 1663-1666).
-fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degree: u8, dt: Option<f64>) -> Result<(Vec<Ip>, usize), SolverError> {
+fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degree: u8, motion: &crate::local::Motion, dt: Option<f64>) -> Result<(Vec<Ip>, usize), SolverError> {
     let el = ctx.mesh.element(e);
     let rule = match el.etype.0 {
         c if c / 100 == 8 => p_brick_27()?,
@@ -2525,6 +2526,14 @@ fn piola_points(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, e: ElemId, degre
             let g = mv(&sol[..np], &dbasis[..np]);
             for c in 0..3 {
                 ef[0][c] = -g[c];
+            }
+            // `E = E + CrossProduct(rot_velo, MATMUL(SOL, RotWBasis))`
+            // (CalcFields.F90:1671-1680).
+            if motion.omega.is_some() || motion.lorentz.is_some() {
+                let c = crate::local::cross(&motion.velocity(&basis[..n], &xyz), &b[0]);
+                for (x, cx) in ef[0].iter_mut().zip(c) {
+                    *x += cx;
+                }
             }
         }
         let db = dbasis[..n].to_vec();
