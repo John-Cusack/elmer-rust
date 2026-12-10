@@ -115,11 +115,25 @@ impl RankContext {
     /// Records a matrix whose rows have the global dof ids `gid` and owners
     /// `owner` given directly (a DG solver's, [`MatrixParallelInfoDG`]).
     pub fn register_rows(&self, gid: Vec<u64>, owner: Vec<usize>, a: &CsrMatrix<f64>) {
+        self.push_rows(gid, owner, a, None);
+    }
+
+    /// [`register_rows`](Self::register_rows) of a collection matrix whose
+    /// last `n_global` rows are held by every rank (the circuit rows):
+    /// SetupExtraDOFs sets `GInterface` for them whatever the mesh shares
+    /// (ParallelUtils.F90:769-771), so they count in
+    /// [`nothing_shared`](Self::nothing_shared).
+    pub fn register_global_rows(&self, gid: Vec<u64>, owner: Vec<usize>, a: &CsrMatrix<f64>, n_global: usize) {
+        let shared = self.node_shared.iter().filter(|&&s| s).count();
+        self.push_rows(gid, owner, a, Some(shared + n_global));
+    }
+
+    fn push_rows(&self, gid: Vec<u64>, owner: Vec<usize>, a: &CsrMatrix<f64>, interface: Option<usize>) {
         let mut m = self.matrices.borrow_mut();
         // The dofs the matrix was created with stay.
         let dofs = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(1, |r| r.dofs);
         m.retain(|r| r.row_ptr != a.row_ptr || r.col_idx != a.col_idx);
-        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None, interface: None });
+        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), kept: None, interface });
     }
 
     /// Every holder's value of each shared mesh node summed into each copy,
@@ -203,7 +217,9 @@ impl RankContext {
     /// elements, constraint rows) all derive their `GInterface` from shared
     /// nodes, so without any shared mesh node on any rank none of them is
     /// shared; otherwise they are taken as shared, which keeps the
-    /// distributed solve for them. Collective. `a` not registered here
+    /// distributed solve for them. The circuit rows of
+    /// [`register_global_rows`](Self::register_global_rows) are on the
+    /// interface without any shared node. Collective. `a` not registered here
     /// counts as unshared on this rank.
     pub fn nothing_shared(&self, a: &CsrMatrix<f64>) -> bool {
         let local = {
@@ -334,5 +350,8 @@ mod tests {
         let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![1, 2], vec![0; 2], vec![false, false]);
         ctx.register_rows(vec![0, 1], vec![0, 0], &two());
         assert!(ctx.nothing_shared(&two()));
+        // A circuit row is, without any shared mesh node.
+        ctx.register_global_rows(vec![0, 1], vec![0, 0], &two(), 1);
+        assert!(!ctx.nothing_shared(&two()));
     }
 }
