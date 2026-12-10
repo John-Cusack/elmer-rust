@@ -31,6 +31,12 @@ pub struct PrecSettings<'a> {
     /// The section as each block's inner solve sees it (`block:` then `block
     /// NN:` pushed, with BlockMatrixPrec's own `ListAddLogical` settings).
     pub inner: Vec<ParamMap>,
+    /// [`inner`](Self::inner) from the second sweep on: BlockMatrixPrec
+    /// ends with `Linear System Refactorize = False` in the section of the
+    /// block solve (BlockSolve.F90:4207), which BlockKrylovIter sets back to
+    /// true after the iteration (:4625). A block of another solver reads
+    /// that solver's section and is the same in both.
+    pub later: Vec<ParamMap>,
     /// `passive[k][i]`: `Block Gauss-Seidel Passive ki`, the update of block
     /// `k` from block `i` is skipped.
     pub passive: Vec<Vec<bool>>,
@@ -124,6 +130,8 @@ impl<'a> BlockPreconditioner<'a> {
         let mut guard = self.sys.lock().unwrap_or_else(|e| e.into_inner());
         let sys = &mut *guard;
         let s = &self.settings;
+        // `apply` counted this sweep already.
+        let views = if st.applications > 1 { &s.later } else { &s.inner };
         let n = sys.size();
         let nb = sys.nblocks();
         u[..n].fill(0.0);
@@ -174,16 +182,16 @@ impl<'a> BlockPreconditioner<'a> {
                         *xk = *xk * dk * rhs;
                     }
                     let mut bt: Vec<f64> = b.iter().zip(d).map(|(bk, dk)| bk / dk * rhs).collect();
-                    let stats = st.inner.solve_in_place(i, &s.inner[i], matrix, &mut bt, x)?;
+                    let stats = st.inner.solve_in_place(i, &views[i], matrix, &mut bt, x)?;
                     for (xk, dk) in x.iter_mut().zip(d) {
                         *xk /= dk * rhs;
                     }
                     stats
                 }
-                (Some(matrix), _) => st.inner.solve_in_place(i, &s.inner[i], matrix, b, x)?,
+                (Some(matrix), _) => st.inner.solve_in_place(i, &views[i], matrix, b, x)?,
                 (None, _) => {
                     let a = sys.blocks[i * nb + i].as_mut().expect("checked above");
-                    st.inner.solve_in_place(i, &s.inner[i], a, b, x)?
+                    st.inner.solve_in_place(i, &views[i], a, b, x)?
                 }
             };
             // DoBlockMatrixScaling(.FALSE., i, i, b, UsePrecMat).

@@ -37,6 +37,7 @@ pub mod case;
 pub mod compose;
 pub mod engine;
 mod find_optimum;
+mod nonphysical_mesh;
 mod lagrange;
 pub mod matc;
 pub mod mesh_db;
@@ -52,6 +53,7 @@ pub mod follow;
 mod energy_release;
 pub use motion::{MotionGuard, MovableMesh};
 pub mod result_file;
+pub mod run_control;
 pub mod output;
 pub mod sif;
 mod stl;
@@ -60,6 +62,8 @@ pub mod unported;
 pub use case::{conforming_map, fixture_case, lumped_matrix_inits, run_case, run_case_with, Case, Outcome, RunEnv};
 /// The test-local plugin ports, for runners built on this crate.
 pub use elmer_fixtures;
+/// `PartitionMeshSerial`, for a run that partitions its mesh itself.
+pub use elmer_physics_meshtools::partition as mesh_partition;
 /// The p and DG dofs backend, for the partitioned runner.
 pub use elmer_pdofs;
 pub use compose::{coordinate_system, fe_backend, fe_provider, install_fe, solver_registry, solver_registry_for};

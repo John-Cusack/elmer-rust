@@ -1,6 +1,7 @@
 //! The bilinear and linear forms of Elmer's `LinearForms.F90`, in its exact
-//! summation order, so the vectorised heat kernel rounds as
-//! `LocalMatrixVec` does.
+//! summation order, so a vectorised kernel (HeatSolve's, the k-epsilon
+//! one, the `LinearFormsAssembly` test) rounds as its `LocalMatrixVec`
+//! does.
 //!
 //! Points are processed in blocks of [`BLOCK`] (`VECTOR_BLOCK_LENGTH`). A
 //! block shorter than [`SMALL`] (`VECTOR_SMALL_THRESH`) uses the plain loops,
@@ -15,9 +16,9 @@
 #![allow(clippy::needless_range_loop)]
 
 /// `VECTOR_BLOCK_LENGTH` (Types.F90).
-pub(crate) const BLOCK: usize = 128;
+pub const BLOCK: usize = 128;
 /// `VECTOR_SMALL_THRESH` (Types.F90).
-pub(crate) const SMALL: usize = 9;
+pub const SMALL: usize = 9;
 
 fn blocks(m: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..m).step_by(BLOCK).map(move |a| (a, (a + BLOCK).min(m)))
@@ -40,7 +41,7 @@ fn dgemm_tn(n: usize, a: usize, b: usize, amat: &[f64], wrk: &[f64], g: &mut [f6
 
 /// `LinearForms_GradUdotGradU(m, n, dim, GradU, weight, G, alpha)`:
 /// `G(i,j) += (alpha grad u_j, grad u_i)`.
-pub(crate) fn grad_u_dot_grad_u(
+pub fn grad_u_dot_grad_u(
     ngp: usize,
     n: usize,
     dim: usize,
@@ -87,7 +88,7 @@ pub(crate) fn grad_u_dot_grad_u(
 /// `LinearForms_GradUdotU(m, n, dim, GradU, U, weight, G, alpha, beta)`:
 /// `G(i,j) += (alpha beta.grad u_j, u_i)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn grad_u_dot_u(
+pub fn grad_u_dot_u(
     ngp: usize,
     n: usize,
     dim: usize,
@@ -131,7 +132,7 @@ pub(crate) fn grad_u_dot_u(
 /// `LinearForms_UdotV(m, n, dim, U, V, weight, G[, alpha])`, and with `v = u`
 /// `LinearForms_UdotU`, whose loops are the same: `G(i,j) += (alpha v_j, u_i)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn u_dot_v(
+pub fn u_dot_v(
     ngp: usize,
     n: usize,
     u: &[f64],
@@ -169,8 +170,22 @@ pub(crate) fn u_dot_v(
     }
 }
 
+/// `LinearForms_ProjectToU(m, n, U, F, ProjectToU)` (rank 1): `out(t) =
+/// sum_p U(t,p) F(p)` over the first `n` of the `ld` functions per point, as
+/// the reference `DGEMV('N', m, n, 1, U, .., F, 1, 0, ProjectToU, 1)`: the
+/// result zeroed, then column by column `out(t) += F(p) U(t,p)`.
+pub fn project_to_u(ngp: usize, n: usize, ld: usize, u: &[f64], f: &[f64], out: &mut [f64]) {
+    out[..ngp].iter_mut().for_each(|y| *y = 0.0);
+    for (p, &fp) in f.iter().enumerate().take(n) {
+        let temp = fp;
+        for (t, y) in out.iter_mut().enumerate().take(ngp) {
+            *y += temp * u[t * ld + p];
+        }
+    }
+}
+
 /// `LinearForms_UdotF(m, n, U, weight, F, UdotF)`: `out(i) += (f, u_i)`.
-pub(crate) fn u_dot_f(ngp: usize, n: usize, u: &[f64], weight: &[f64], f: &[f64], out: &mut [f64]) {
+pub fn u_dot_f(ngp: usize, n: usize, u: &[f64], weight: &[f64], f: &[f64], out: &mut [f64]) {
     for (a, b) in blocks(ngp) {
         if b - a < SMALL {
             for i in 0..n {
@@ -242,6 +257,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn project_to_u_takes_the_first_n_functions() {
+        // Two points, three functions per point, the first two projected.
+        let u = [1.0, 2.0, 100.0, 3.0, 4.0, 100.0];
+        let mut out = [9.0; 2];
+        project_to_u(2, 2, 3, &u, &[0.5, 0.25], &mut out);
+        assert_eq!(out, [1.0, 2.5]);
+    }
 
     type Form<'a> = &'a dyn Fn(usize, &[usize], &mut [f64]);
 

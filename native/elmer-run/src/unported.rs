@@ -37,13 +37,6 @@ const SIMULATION: &[Rule] = &[];
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
 const SOLVER: &[Rule] = &[
     flag("Adaptive Mesh Refinement", "mesh refinement is not implemented"),
-    // Global mass matrix time integration with the previous step's bulk
-    // residual (InitializeTimestep, SolverBasics.F90:2796). The non-quick
-    // NaturalConvection2 ran without it and missed its norm.
-    flag(
-        "Nonlinear Timestepping",
-        "time integration of the global matrices with the previous step's bulk residual is not implemented",
-    ),
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
@@ -270,9 +263,10 @@ mod tests {
     }
 
     #[test]
-    fn nonlinear_timestepping_is_refused() {
+    fn nonlinear_timestepping_is_accepted() {
+        // Ported in elmer-solver (the bulk residual of NewmarkBeta_CRS).
         let model = Model { solvers: vec![heat(&[("nonlinear timestepping", Value::Logical(true))])], ..Model::default() };
-        assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains("Nonlinear Timestepping")));
+        assert!(check(&model).is_ok());
     }
 
     #[test]

@@ -11,10 +11,10 @@ use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
 use crate::walls::{navier_stokes_wall_law, WallLawInput};
-use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, SstViscosity};
+use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, PressureDependent, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
-use crate::cylindric::{cylindric_bulk_local, ns_condensate, CylindricBulkInput};
+use crate::cylindric::{cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBulkInput};
 
 const CALLER: &str = "FlowSolver";
 
@@ -101,6 +101,20 @@ pub struct FlowSolver {
     /// Force` of each element's Body Force, kept from the previous element
     /// when its body has none.
     magnetic: bool,
+    /// The per-element bubble history of a transient run with condensed
+    /// bubbles (`BubbleValues` / `BubblePrevValues` of the flow variable).
+    bubble_history: Option<BubbleHistory>,
+}
+
+/// `BubbleHistoryUpdate` (MatrixAssembly.F90:1117-1137): by bulk element,
+/// the velocity bubble dofs last recovered (`cur`) and those of the previous
+/// timestep (`prev`), empty until an element writes them (zeros), and the
+/// timestep `prev` was shifted at.
+#[derive(Default)]
+struct BubbleHistory {
+    cur: Vec<Vec<f64>>,
+    prev: Vec<Vec<f64>>,
+    timestep: i64,
 }
 
 impl Default for FlowSolver {
@@ -115,6 +129,7 @@ impl Default for FlowSolver {
             compute_free: false,
             potential: None,
             magnetic: false,
+            bubble_history: None,
         }
     }
 }
@@ -155,9 +170,10 @@ fn check_stabilization(p: &ParamMap) -> Result<(), SolverError> {
         "pbubbles" => Ok(()),
         // Legacy bubbles; the solver checks the coordinates and elements.
         "bubbles" => Ok(()),
-        "p2/p1" | "p2p1" | "vms" => {
-            Err(unsupported(format!("Stabilization Method = {method}")))
-        }
+        // P2/P1 on second-order elements (NavierStokesCompose's P2P1);
+        // the solver checks the elements.
+        "p2/p1" | "p2p1" => Ok(()),
+        "vms" => Err(unsupported(format!("Stabilization Method = {method}"))),
         other => Err(SolverError::fatal(CALLER, format!("Unknown \"stabilization method\": {other}"))),
     }
 }
@@ -191,8 +207,7 @@ fn check_body(eq: Option<&ParamMap>, mat: Option<&ParamMap>, bf: Option<&ParamMa
             let c = elmer_core::normalize_key(c);
             if matches!(
                 c.as_str(),
-                "perfect gas" | "perfect gas equation 1" | "user defined" | "pressure dependent"
-                    | "artificial compressible"
+                "perfect gas" | "perfect gas equation 1" | "user defined" | "artificial compressible"
             ) {
                 return Err(unsupported(format!("Compressibility Model = {c}")));
             }
@@ -719,6 +734,28 @@ impl Solver for FlowSolver {
         }
 
         let grav = gravity(ctx);
+        // DefaultBubbleHistoryUpdate( Dofs=NSDOFs-1 ) (FlowSolve.F90:477):
+        // once per call, the recovered bubbles become the previous ones
+        // when the timestep has changed.
+        let mut prev_solution: Vec<f64> = Vec::new();
+        if transient {
+            let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i64);
+            let nb = ctx.mesh.n_bulk();
+            let h = self.bubble_history.get_or_insert_with(|| BubbleHistory {
+                cur: vec![Vec::new(); nb],
+                prev: vec![Vec::new(); nb],
+                timestep: 0,
+            });
+            if timestep != h.timestep {
+                h.prev.clone_from(&h.cur);
+                h.timestep = timestep;
+            }
+            // PrevValues(:,1) of the flow variable.
+            let id = ctx.solver_id();
+            if let Some(v) = ctx.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.variable) {
+                prev_solution = ctx.sim.vars.by_id(v).prev_values.first().cloned().unwrap_or_default();
+            }
+        }
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let var_name = ctx.variable_name().unwrap_or_default().to_string();
@@ -784,6 +821,14 @@ impl Solver for FlowSolver {
                 let thermal = mat
                     .and_then(|m| m.string("compressibility model"))
                     .is_some_and(|c| elmer_core::normalize_key(c) == "thermal");
+                // UserDefined2: Density, the flow solution's pressure and
+                // NavierStokesCompose's `drho/dp`.
+                let pressure_dependent = mat
+                    .and_then(|m| m.string("compressibility model"))
+                    .is_some_and(|c| elmer_core::normalize_key(c) == "pressure dependent");
+                if pressure_dependent && cyl {
+                    return Err(SolverError::fatal("FlowSolver", "Missing compressibility model in cylindrical coordinates"));
+                }
                 let mut density = nodal(ctx, mat, "density", e, n)?;
                 if thermal {
                     if cyl {
@@ -802,15 +847,33 @@ impl Solver for FlowSolver {
                 // NavierStokesCompose takes bubbles on a linear element of a
                 // compressible model whatever the method (and FlowSolve.F90:1128
                 // condenses them).
-                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal);
-                if bubbles {
-                    if pe.is_some() {
-                        return Err(unsupported("Bubbles on p elements (element bubbles)"));
+                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal || pressure_dependent);
+                // FlowSolve.F90:1140 turns a P2/P1 solve into bubbles from the
+                // first linear element on (StabilizeFlag stays 'bubbles').
+                let p2p1 = matches!(stabilize_flag.as_str(), "p2/p1" | "p2p1");
+                if p2p1 {
+                    if cyl || thermal || pe.is_some() {
+                        return Err(unsupported(
+                            "P2/P1 in Cylindric Symmetric coordinates, with a thermal compressibility or on p elements",
+                        ));
                     }
                     if transient {
-                        return Err(unsupported("transient legacy bubbles (NSCondensateTransientH)"));
+                        return Err(unsupported("transient P2/P1"));
+                    }
+                    if !matches!(el.etype.0, 306 | 408 | 409) {
+                        return Err(unsupported(format!(
+                            "P2/P1 on element type {} (the linear ones switch to bubbles; 3D midface pressures)",
+                            el.etype.0
+                        )));
                     }
                 }
+                if bubbles && pe.is_some() {
+                    return Err(unsupported("Bubbles on p elements (element bubbles)"));
+                }
+                // The pressure at the nodes (ReferencePressure + Pressure,
+                // the reference zero for UserDefined2).
+                let nodal_pressure: Vec<f64> = (0..n).map(|k| values[dofs[k * nsdofs + vdim] as usize]).collect();
+                let drhodp = if pressure_dependent { nodal(ctx, mat, "drho/dp", e, n)? } else { Vec::new() };
                 // ViscNonnewtonian: a `Viscosity Model`, unless the `Newtonian
                 // Viscosity Condition` holds.
                 let nonnewtonian = mat.is_some_and(|m| m.get("viscosity model").is_some()) && !newtonian;
@@ -1026,6 +1089,11 @@ impl Solver for FlowSolver {
                     lorentz: lorentz_data
                         .as_ref()
                         .map(|(f, a, m)| crate::lorentz::LorentzNodal { field: f, applied: a, permeability: m }),
+                    pressure_dependent: pressure_dependent.then_some(PressureDependent {
+                        pressure: &nodal_pressure,
+                        drhodp: &drhodp,
+                    }),
+                    p2p1,
                     power_law: power_law.then_some(PowerLaw {
                         exponent: &exponent,
                         critical: critical.as_deref(),
@@ -1041,6 +1109,32 @@ impl Solver for FlowSolver {
                     sst: sst_fields.as_ref().map(|[k, w, d]| SstViscosity { kinetic_energy: k, dissipation: w, wall_distance: d }),
                 };
                 match &pe {
+                    None if bubbles && transient => {
+                        flow_bulk_local(basis, quad, &inp, &mut self.local)?;
+                        // FlowSolve.F90:1166-1206: nb = n,
+                        // NSCondensateTransientH with this element's bubble
+                        // history, in place of Default1stOrderTime. xloc is
+                        // the current iterate, xprevloc PrevValues(:,1),
+                        // velocity and pressure.
+                        let mut x = vec![0.0; n * nsdofs];
+                        let mut xprev = vec![0.0; n * nsdofs];
+                        for k in 0..n {
+                            for i in 0..nsdofs {
+                                let d = dofs[k * nsdofs + i] as usize;
+                                x[k * nsdofs + i] = values[d];
+                                xprev[k * nsdofs + i] = prev_solution.get(d).copied().unwrap_or(0.0);
+                            }
+                        }
+                        let h = self.bubble_history.as_mut().expect("set up for a transient run");
+                        let t = e.0 as usize;
+                        let bprev = match h.prev.get(t) {
+                            Some(b) if !b.is_empty() => b.clone(),
+                            _ => vec![0.0; n * vdim],
+                        };
+                        let mut bcur = vec![0.0; n * vdim];
+                        ns_condensate_transient(n, n, vdim, dt, &mut self.local, &xprev, &x, &bprev, &mut bcur)?;
+                        h.cur[t] = bcur;
+                    }
                     None if bubbles => {
                         flow_bulk_local(basis, quad, &inp, &mut self.local)?;
                         // FlowSolve.F90:1159, 1222: nb = n, NSCondensate.
@@ -1052,7 +1146,7 @@ impl Solver for FlowSolver {
                         widen(&mut self.local, p.nd * nsdofs);
                     }
                 }
-                if transient {
+                if transient && !bubbles {
                     ctx.default_first_order_time(&mut self.local, e, dt)?;
                 }
                 ctx.default_update(&self.local, e)?;
@@ -1211,8 +1305,47 @@ impl Solver for FlowSolver {
                 }
             }
         }
+        if !cyl && matches!(stabilize_flag.as_str(), "p2/p1" | "p2p1") {
+            p2p1_pressures(ctx, &elems, dim)?;
+        }
         Ok(())
     }
+}
+
+/// FlowSolve.F90:1533-1610: the pressures left at zero at the nodes the
+/// linear pressure does not use are interpolated, for visualization: the
+/// mid-edge nodes from the ends of their edge, the centre of a 409 element
+/// from its corners. Elements are checked by the assembly (306, 408, 409).
+fn p2p1_pressures(ctx: &mut SolverCtx<'_>, elems: &[ElemId], dim: usize) -> Result<(), SolverError> {
+    let c = dim + 1;
+    for &e in elems {
+        let el = ctx.mesh.element(e);
+        let nodes = el.nodes.to_vec();
+        let fam = el.etype.family();
+        // GetEdgeMap and MidEdgeNodes.
+        let (edges, mids): (&[[usize; 2]], &[usize]) = match fam {
+            3 => (&[[0, 1], [1, 2], [2, 0]], &[3, 4, 5]),
+            4 => (&[[0, 1], [1, 2], [2, 3], [3, 0]], &[4, 5, 6, 7]),
+            f => return Err(unsupported(format!("P2/P1 pressure interpolation on family {f}"))),
+        };
+        let v = ctx.primary_mut().ok_or_else(|| SolverError::fatal(CALLER, "no flow variable"))?;
+        let perm = v.perm.ok_or_else(|| SolverError::fatal(CALLER, "no flow permutation"))?;
+        let idx = |k: usize| c * perm[nodes[k] as usize] as usize + dim;
+        let (mid_idx, end_idx): (Vec<usize>, Vec<[usize; 2]>) =
+            (mids.iter().map(|&m| idx(m)).collect(), edges.iter().map(|ed| [idx(ed[0]), idx(ed[1])]).collect());
+        let centre = (fam == 4 && nodes.len() == 9).then(|| ((0..4).map(idx).collect::<Vec<_>>(), idx(8)));
+        for (m, [i, j]) in mid_idx.into_iter().zip(end_idx) {
+            v.values[m] = 0.5 * (v.values[i] + v.values[j]);
+        }
+        if let Some((corners, m)) = centre {
+            let mut res = 0.0;
+            for i in corners {
+                res += v.values[i];
+            }
+            v.values[m] = 0.25 * res;
+        }
+    }
+    Ok(())
 }
 
 /// `SetImplicitFriction(Model, Solver, 'Implicit Friction Coefficient')`

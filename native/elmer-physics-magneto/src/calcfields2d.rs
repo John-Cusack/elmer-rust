@@ -578,9 +578,6 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         }
     }
     if nf.any() {
-        if !real {
-            return Err(unsupported("nodal forces of a harmonic target"));
-        }
         if axi {
             return Err(unsupported("nodal forces in axial symmetry"));
         }
@@ -731,10 +728,20 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
             }
         }
-        // GetCMPLXElectricConductivityTensor: a scalar on the diagonal.
+        // GetCMPLXElectricConductivityTensor (MagnetoDynamicsUtils.F90:37-126):
+        // a scalar on the diagonal, or a constant real array (a row or
+        // column on the diagonal, else the 3x3 tensor), the same at every
+        // node.
+        let c_tensor = match &material {
+            Some(mt) => match mt.get("electric conductivity") {
+                Some(Value::Real { rows, cols, .. }) if *rows * *cols != 1 => Some(crate::material::conductivity(mt)?),
+                _ => None,
+            },
+            None => None,
+        };
         let (c_re, c_im) = match &material {
             Some(mt) => (
-                scalar_at_nodes(ctx, mt, "electric conductivity", e, n)?,
+                if c_tensor.is_some() { vec![0.0; n] } else { scalar_at_nodes(ctx, mt, "electric conductivity", e, n)? },
                 scalar_at_nodes(ctx, mt, "electric conductivity im", e, n)?,
             ),
             None => (vec![0.0; n], vec![0.0; n]),
@@ -897,6 +904,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 cmat_re[k][k] = c_re_ip;
                 cmat_im[k][k] = c_im_ip;
             }
+            // `CMat_ip(k,l) = SUM( Tcoef(k,l,1:n) * Basis(1:n) )` (CalcFields.F90:1463).
+            if let Some(t) = &c_tensor {
+                for k in 0..3 {
+                    for l in 0..3 {
+                        cmat_re[k][l] = basis[..n].iter().fold(0.0, |acc, b| acc + t[k][l] * b);
+                    }
+                }
+            }
             // GetElectricConductivityTensor: a foil winding's Tcoef(1,1) = 0.
             if real_e.as_ref().is_some_and(|r| matches!(coil_kind(&r.coil), Some("foil winding"))) {
                 cmat_re[0][0] = 0.0;
@@ -964,20 +979,48 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             let mut nf_ip = vec![[0.0f64; 3]; if nf.any() { n } else { 0 }];
             if nf.any() {
                 let b0 = &b[0];
+                // HdotB and w_dens; a harmonic field adds its imaginary part
+                // (w_dens "twice the time average", CalcFields.F90:1766).
                 let mut hdotb = 0.0;
                 for k in 0..3 {
                     hdotb += nub(b0, k) * b0[k];
                 }
-                let mut wt = 0.0;
-                for k in 0..3 {
-                    wt += b0[k] * nub(b0, k);
-                }
-                let w_dens = 0.5 * wt;
+                let w_dens = if real {
+                    let mut wt = 0.0;
+                    for k in 0..3 {
+                        wt += b0[k] * nub(b0, k);
+                    }
+                    0.5 * wt
+                } else {
+                    let mut h1 = 0.0;
+                    for k in 0..3 {
+                        h1 += nub(&b[1], k) * b[1][k];
+                    }
+                    hdotb += h1;
+                    let (mut t1, mut t2) = (0.0, 0.0);
+                    for k in 0..3 {
+                        t1 += nub(b0, k) * b0[k];
+                    }
+                    for k in 0..3 {
+                        t2 += nub(&b[1], k) * b[1][k];
+                    }
+                    0.5 * (t1 + t2)
+                };
                 for (k, nfk) in nf_ip.iter_mut().enumerate() {
                     let d = ip.db[k];
                     for l in 0..3 {
                         let val = d[0] * b0[0] + d[1] * b0[1] + d[2] * b0[2];
                         nfk[l] = nfk[l] - nub(b0, l) * val + (hdotb - w_dens) * d[l];
+                    }
+                }
+                if !real {
+                    let b1 = &b[1];
+                    for (k, nfk) in nf_ip.iter_mut().enumerate() {
+                        let d = ip.db[k];
+                        let val = d[0] * b1[0] + d[1] * b1[1] + d[2] * b1[2];
+                        for (l, f) in nfk.iter_mut().enumerate() {
+                            *f -= nub(b1, l) * val;
+                        }
                     }
                 }
             }
@@ -1087,8 +1130,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                     k += 1;
                 }
                 if nf.any() {
+                    // A harmonic field's load is halved (CalcFields.F90:2174).
+                    let w = if real { s } else { 0.5 * s };
                     for c in 0..fdim {
-                        force[k + c][p] += s * nf_ip[p][c];
+                        force[k + c][p] += w * nf_ip[p][c];
                     }
                     k += fdim;
                 }

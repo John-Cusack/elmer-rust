@@ -133,6 +133,209 @@ impl ParMesh {
         Self::new(0, 1, view.dim(), nodes, elems_of(view), view.n_bulk())
     }
 
+    /// Rank `rank` of `np`'s slice of an extruded mesh (`MeshExtrudeSlices`,
+    /// MeshExtrusion.F90:1263-1407): node `j` of local layer `i` is global
+    /// node `(first_layer + i) * n + j`; the bottom layer of a rank past the
+    /// first is shared with the rank below and the top layer of a rank
+    /// before the last with the rank above, the upper rank owning both. Bulk
+    /// element `j` of local layer `i` is global element `(first_layer + i) *
+    /// nb + j` (MeshExtrusion.F90:1397-1404). The boundary elements get no
+    /// `GElementIndex` there; they are given 0, and [`elmer_run::case::extrude_slice`]
+    /// refuses radiation, which orders boundary elements by it. Every element
+    /// is this rank's.
+    pub fn from_slice(slice: &elmer_run::case::ExtrudedSlice, rank: usize, np: usize) -> Self {
+        let m = &slice.mesh;
+        let (n, nb, nl) = (slice.base_nodes, slice.base_bulk, slice.layers);
+        let first = slice.first_layer as u64;
+        let mut gid = Vec::with_capacity(m.coords.len());
+        let mut parts = Vec::with_capacity(m.coords.len());
+        for i in 0..=nl {
+            for j in 0..n {
+                gid.push((first + i as u64) * n as u64 + j as u64 + 1);
+                parts.push(if i == 0 && rank > 0 {
+                    vec![rank, rank - 1]
+                } else if i == nl && rank + 1 < np {
+                    vec![rank + 1, rank]
+                } else {
+                    vec![rank]
+                });
+            }
+        }
+        let nodes = Nodes { coords: m.coords.clone(), gid, parts };
+        let elems: Vec<Elem> = m
+            .elements
+            .iter()
+            .map(|e| Elem { etype: e.etype, nodes: e.nodes.clone(), tag: e.tag, parents: e.parents })
+            .collect();
+        let mut out = Self::new(rank, np, m.dim, nodes, elems, m.n_bulk);
+        out.elem_gid = (0..m.elements.len())
+            .map(|e| if e < m.n_bulk { (first + (e / nb) as u64) * nb as u64 + (e % nb) as u64 + 1 } else { 0 })
+            .collect();
+        out.elem_owner = vec![rank; m.elements.len()];
+        out
+    }
+
+    /// Rank `rank`'s piece of the serial mesh `self` partitioned by `part`
+    /// (`Mesh % RePartition`, 1-based, bulk then boundary), as
+    /// `RedistributeMesh` (MeshPartition.F90:2084-2182) builds it from the
+    /// pieces rank 0 sends (no halo):
+    /// - a boundary element without a partition takes its left parent's,
+    ///   else its right parent's (PackMeshPieces);
+    /// - the elements are the partition's, bulk then boundary, in serial
+    ///   order, `GElementIndex` the serial index; a boundary element's
+    ///   parents are its serial parents that are this rank's
+    ///   (UnpackMeshPieces);
+    /// - the nodes are those of the partition's elements (rank 0's own piece
+    ///   counts its boundary elements, a received piece its bulk elements),
+    ///   numbered in serial order, `GlobalDOFs` the serial index
+    ///   (LocalNumberingMeshPieces);
+    /// - a node in the bulk elements of several partitions
+    ///   (UpdateInterfaceNodeCandidates) is shared by the ranks holding it,
+    ///   in rank order, the lowest owning it (FindRepartitionInterfaces: the
+    ///   ranks holding a node touch, so the bounding-box test of
+    ///   FindMeshNeighboursGeometric keeps them).
+    pub(crate) fn redistributed(&self, part: &[i32], rank: usize, np: usize) -> Result<Self, String> {
+        let (n, nb, ne) = (self.coords.len(), self.n_bulk, self.elems.len());
+        if part.len() != ne {
+            return Err(format!("{} partitions for {ne} elements", part.len()));
+        }
+        let mut part = part.to_vec();
+        for t in nb..ne {
+            if part[t] <= 0 {
+                let [l, r] = self.elems[t].parents;
+                let p = l.or(r).ok_or("Boundary element lacking parent info")?;
+                part[t] = part[p.0 as usize];
+            }
+        }
+        if let Some(&p) = part.iter().find(|&&p| p > np as i32) {
+            return Err(format!("Partition number exceeds process number: {p}"));
+        }
+        // The ranks holding each node, and the interface candidates.
+        let mut holders: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut first = vec![0i32; n];
+        let mut iface = vec![false; n];
+        for (t, e) in self.elems.iter().enumerate() {
+            let p = part[t];
+            if p <= 0 || (t >= nb && p != 1) {
+                continue;
+            }
+            for &k in &e.nodes {
+                let k = k as usize;
+                if t < nb {
+                    if first[k] == 0 {
+                        first[k] = p;
+                    } else if first[k] != p {
+                        iface[k] = true;
+                    }
+                }
+                let r = (p - 1) as usize;
+                if !holders[k].contains(&r) {
+                    holders[k].push(r);
+                }
+            }
+        }
+        let mine = |t: usize| part[t] == rank as i32 + 1;
+        let mut local = vec![u32::MAX; n];
+        for k in 0..n {
+            if holders[k].contains(&rank) {
+                local[k] = 0;
+            }
+        }
+        let (mut coords, mut gid, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+        for k in 0..n {
+            if local[k] == u32::MAX {
+                continue;
+            }
+            local[k] = coords.len() as u32;
+            coords.push(self.coords[k]);
+            gid.push(k as u64 + 1);
+            let mut h = if iface[k] { holders[k].clone() } else { vec![rank] };
+            h.sort_unstable();
+            parts.push(h);
+        }
+        let mut elem_local = vec![None; nb];
+        let mut ids = Vec::new();
+        for t in (0..ne).filter(|&t| mine(t)) {
+            if t < nb {
+                elem_local[t] = Some(ElemId(ids.len() as u32));
+            }
+            ids.push(t);
+        }
+        let n_bulk = ids.iter().filter(|&&t| t < nb).count();
+        let mut elems = Vec::with_capacity(ids.len());
+        for &t in &ids {
+            let e = &self.elems[t];
+            let nodes = e
+                .nodes
+                .iter()
+                .map(|&k| match local[k as usize] {
+                    u32::MAX => Err(format!("element {} has a node of no bulk element of its partition", t + 1)),
+                    l => Ok(l),
+                })
+                .collect::<Result<Vec<u32>, String>>()?;
+            let parents = e.parents.map(|p| p.and_then(|p| elem_local.get(p.0 as usize).copied().flatten()));
+            if t >= nb && parents.iter().all(Option::is_none) {
+                return Err(format!("No parent for boundary element: {}", t + 1));
+            }
+            elems.push(Elem { etype: e.etype, nodes, tag: e.tag, parents });
+        }
+        let mut out = Self::new(rank, np, self.dim, Nodes { coords, gid, parts }, elems, n_bulk);
+        out.elem_gid = ids.iter().map(|&t| t as u64 + 1).collect();
+        out.elem_owner = vec![rank; ids.len()];
+        Ok(out)
+    }
+
+    /// `MeshExtrude` (MeshExtrusion.F90:425-1121) of this rank's piece
+    /// `self` as `out` ([`elmer_run::case::extrude_partition`]), with its
+    /// `ParallelInfo`: node `j` of layer `i` keeps the holders of `j` and is
+    /// global node `GlobalDOFs(j) + i * gnodes`, `gnodes` the nodes the ranks
+    /// own; bulk element `j` of layer `i` is global element
+    /// `GElementIndex(j) + i * gelements`, `gelements` the bulk elements the
+    /// ranks own. A side
+    /// boundary and a plane element copy the old element (`Elem_out =
+    /// Elem_in`), its global number and partition included. `kept` are the
+    /// old boundary elements with a BC, the ones extruded. Collective.
+    pub(crate) fn extruded(&self, comm: &dyn elmer_core::Communicator, out: &elmer_mesh_levels::Mesh, layers: usize, kept: &[usize]) -> Result<Self, String> {
+        let (n, nb) = (self.coords.len(), self.n_bulk);
+        let mut g = [
+            self.node_owner.iter().filter(|&&o| o == self.rank).count() as f64,
+            self.elem_owner[..self.elem_owner.len().min(nb)].iter().filter(|&&o| o == self.rank).count() as f64,
+        ];
+        if !self.elem_gid.is_empty() {
+            comm.sum_f64(&mut g);
+        } else {
+            g = [n as f64, nb as f64];
+        }
+        let (gnodes, gelements) = (g[0] as u64, g[1] as u64);
+        let mut gid = Vec::with_capacity(out.coords.len());
+        let mut parts = Vec::with_capacity(out.coords.len());
+        for i in 0..=layers as u64 {
+            gid.extend(self.node_gid.iter().map(|&g| g + i * gnodes));
+            parts.extend(self.node_parts.iter().cloned());
+        }
+        if gid.len() != out.coords.len() {
+            return Err(format!("MeshExtrude: {} nodes for {} layers of {n}", out.coords.len(), layers + 1));
+        }
+        let n_planes = out.elements.len() - out.n_bulk - layers * kept.len();
+        if out.n_bulk != layers * nb || !n_planes.is_multiple_of(nb.max(1)) {
+            return Err("MeshExtrude: the extruded elements do not match the partition".into());
+        }
+        let nodes = Nodes { coords: out.coords.clone(), gid, parts };
+        let elems = out
+            .elements
+            .iter()
+            .map(|e| Elem { etype: e.etype, nodes: e.nodes.clone(), tag: e.tag, parents: e.parents })
+            .collect();
+        let mut m = Self::new(self.rank, self.n_parts, out.dim, nodes, elems, out.n_bulk);
+        if !self.elem_gid.is_empty() {
+            let bulk = (0..layers as u64).flat_map(|i| (0..nb).map(move |j| (i, j))).map(|(i, j)| (self.elem_gid[j] + i * gelements, self.elem_owner[j]));
+            let sides = (0..layers).flat_map(|_| kept.iter().map(|&b| (self.elem_gid[nb + b], self.elem_owner[nb + b])));
+            let planes = (0..n_planes).map(|k| (self.elem_gid[k % nb], self.elem_owner[k % nb]));
+            (m.elem_gid, m.elem_owner) = bulk.chain(sides).chain(planes).unzip();
+        }
+        Ok(m)
+    }
+
     /// [`ParMesh::read`] from an already read partition without halo
     /// elements.
     pub fn from_partition(part: &PartitionMesh, scale: f64) -> Self {
@@ -382,6 +585,52 @@ mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/angle/angle")
     }
 
+    /// ReDistributeMesh's pieces of a serial mesh cut in two by the first
+    /// coordinate, the boundary elements' partitions inherited.
+    #[test]
+    fn redistributed_pieces_cover_the_serial_mesh() {
+        let base = ParMesh::read_serial(&fixture(), 1.0).unwrap();
+        let (n, nb, nbd) = (base.n_nodes(), base.n_bulk(), base.n_boundary());
+        let mid = {
+            let mut x: Vec<f64> = base.coords.iter().map(|c| c[0]).collect();
+            x.sort_by(f64::total_cmp);
+            x[n / 2]
+        };
+        let part: Vec<i32> = (0..nb + nbd)
+            .map(|t| {
+                if t >= nb {
+                    return 0;
+                }
+                let e = &base.elems[t];
+                let x = e.nodes.iter().map(|&k| base.coords[k as usize][0]).sum::<f64>() / e.nodes.len() as f64;
+                if x < mid { 1 } else { 2 }
+            })
+            .collect();
+        let (mut bulk, mut bdry, mut owned) = (Vec::new(), 0, 0);
+        for rank in 0..2 {
+            let m = base.redistributed(&part, rank, 2).unwrap();
+            assert!(m.node_gids().windows(2).all(|w| w[0] < w[1]));
+            for (i, p) in m.node_parts().iter().enumerate() {
+                assert!(p.windows(2).all(|w| w[0] < w[1]) && p.contains(&rank));
+                assert_eq!(m.node_owners()[i], p[0]);
+            }
+            owned += m.owned_nodes().iter().filter(|&&o| o).count();
+            let gids = m.element_gids();
+            bulk.extend_from_slice(&gids[..m.n_bulk()]);
+            for (e, &g) in gids.iter().enumerate().skip(m.n_bulk()) {
+                bdry += 1;
+                let parent = m.element(ElemId(e as u32)).parents.iter().flatten().next().copied().unwrap();
+                assert!(parent.0 < m.n_bulk() as u32);
+                assert!(g as usize > nb);
+            }
+            assert!(m.n_bulk() > 0 && m.n_bulk() < nb);
+        }
+        bulk.sort_unstable();
+        assert_eq!(bulk, (1..=nb as u64).collect::<Vec<_>>());
+        assert_eq!((bdry, owned), (nbd, n));
+        assert!(base.redistributed(&part, 0, 1).is_err());
+    }
+
     #[test]
     fn nodes_keep_the_partition_file_order() {
         for rank in 0..3 {
@@ -400,5 +649,104 @@ mod tests {
                 assert_eq!((a.etype, a.tag, a.parents, a.nodes), (b.etype, b.tag, b.parents, b.nodes));
             }
         }
+    }
+
+    /// The ranks' totals of `extruded`'s one reduction (owned nodes, owned
+    /// bulk elements), as the sum would give them.
+    struct Totals([f64; 2]);
+
+    impl elmer_core::Communicator for Totals {
+        fn rank(&self) -> usize {
+            0
+        }
+        fn size(&self) -> usize {
+            3
+        }
+        fn sum_f64(&self, buf: &mut [f64]) {
+            buf.copy_from_slice(&self.0);
+        }
+        fn max_f64(&self, _buf: &mut [f64]) {}
+        fn barrier(&self) {}
+    }
+
+    /// Three partitions extruded into three levels: every global node of
+    /// every level is owned by exactly one rank, held by the same ranks as
+    /// its base node, and the bulk elements number every layer apart.
+    #[test]
+    fn extruded_partitions_number_every_level() {
+        use elmer_core::{ParamMap, Value};
+        let parts: Vec<ParMesh> = (0..3).map(|r| ParMesh::from_partition(&PartitionMesh::read(&fixture(), r, 3).unwrap(), 1.0)).collect();
+        let owned = parts.iter().enumerate().map(|(r, m)| m.node_owners().iter().filter(|&&o| o == r).count()).sum::<usize>();
+        let gelements = parts.iter().map(|m| m.n_bulk()).sum::<usize>();
+        let comm = Totals([owned as f64, gelements as f64]);
+        let mut node_gids = Vec::new();
+        let mut elem_gids = Vec::new();
+        for (r, base) in parts.iter().enumerate() {
+            let mut model = elmer_solver::Model::default();
+            model.simulation.insert("Extruded Mesh Levels", Value::Integer(vec![3]));
+            model.bodies.push(ParamMap::new());
+            for t in 1..=2 {
+                let mut bc = ParamMap::new();
+                bc.insert("Target Boundaries", Value::Integer(vec![t]));
+                model.boundary_conditions.push(bc);
+            }
+            let ext = elmer_run::case::extrude_partition(&mut model, base, &mut |x| x).unwrap().unwrap();
+            assert_eq!(ext.layers, 2);
+            let m = base.extruded(&comm, &ext.mesh, ext.layers, &ext.kept).unwrap();
+            for (i, &g) in m.node_gids().iter().enumerate() {
+                assert_eq!(m.node_parts()[i], base.node_parts()[i % base.n_nodes()]);
+                if m.node_owners()[i] == r {
+                    node_gids.push(g);
+                }
+            }
+            elem_gids.extend_from_slice(&m.element_gids()[..m.n_bulk()]);
+            // The planes copy the base bulk elements' numbers.
+            let planes = &m.element_gids()[m.n_bulk() + 2 * ext.kept.len()..];
+            assert_eq!(planes, [&base.element_gids()[..base.n_bulk()], &base.element_gids()[..base.n_bulk()]].concat());
+        }
+        node_gids.sort_unstable();
+        assert_eq!(node_gids, (1..=3 * owned as u64).collect::<Vec<_>>());
+        elem_gids.sort_unstable();
+        assert_eq!(elem_gids, (1..=2 * gelements as u64).collect::<Vec<_>>());
+    }
+
+    /// Two ranks' slices of four layers: two layers each, the middle level
+    /// shared and owned by the upper rank, the bottom plane on the first
+    /// rank and the top plane on the last.
+    #[test]
+    fn extruded_slices_share_one_level() {
+        use elmer_core::{ParamMap, Params, Value};
+        let base = ParMesh::read_serial(&fixture(), 1.0).unwrap();
+        let (n, nb, nbd) = (base.n_nodes(), base.n_bulk(), base.n_boundary());
+        let mut owned = 0;
+        let mut bulk_gids = Vec::new();
+        for rank in 0..2 {
+            let mut model = elmer_solver::Model::default();
+            model.simulation.insert("Extruded Mesh Layers", Value::Integer(vec![4]));
+            model.simulation.insert("Extruded Mesh Slices", Value::Logical(true));
+            model.bodies.push(ParamMap::new());
+            for t in 1..=2 {
+                let mut bc = ParamMap::new();
+                bc.insert("Target Boundaries", Value::Integer(vec![t]));
+                model.boundary_conditions.push(bc);
+            }
+            let slice = elmer_run::case::extrude_slice(&mut model, &base, rank, 2).unwrap();
+            assert_eq!((slice.first_layer, slice.layers), (2 * rank, 2));
+            let m = ParMesh::from_slice(&slice, rank, 2);
+            assert_eq!(m.n_nodes(), 3 * n);
+            let first = (2 * rank * n) as u64 + 1;
+            assert_eq!(m.node_gids(), &(first..first + 3 * n as u64).collect::<Vec<_>>()[..]);
+            let shared = if rank == 0 { &m.node_parts()[2 * n] } else { &m.node_parts()[0] };
+            assert_eq!(shared, &vec![1, 0]);
+            owned += m.owned_nodes().iter().filter(|&&o| o).count();
+            // Bulk, the sides of two layers, one plane.
+            assert_eq!((m.n_bulk(), m.n_boundary()), (2 * nb, 2 * nbd + nb));
+            bulk_gids.extend_from_slice(&m.element_gids()[..m.n_bulk()]);
+            assert!(m.element_gids()[m.n_bulk()..].iter().all(|&g| g == 0));
+            assert_eq!(model.bodies[0].get("extruded child bcs"), Some(&Value::Integer(vec![3, 4])));
+        }
+        assert_eq!(owned, 5 * n);
+        bulk_gids.sort_unstable();
+        assert_eq!(bulk_gids, (1..=4 * nb as u64).collect::<Vec<_>>());
     }
 }

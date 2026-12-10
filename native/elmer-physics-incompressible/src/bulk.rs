@@ -419,7 +419,7 @@ impl Blocks {
 }
 
 /// `LinearForms_UdotV`: `G(p, q) += sum_t U(t, p) V(t, q) w(t) [alpha(t)]`.
-fn udotv(g: &mut [f64], n: usize, ngp: usize, u: &[f64], v: &[f64], w: &[f64], alpha: Option<&[f64]>) {
+pub(crate) fn udotv(g: &mut [f64], n: usize, ngp: usize, u: &[f64], v: &[f64], w: &[f64], alpha: Option<&[f64]>) {
     udotv_strided(g, n, n, ngp, u, v, w, alpha)
 }
 
@@ -486,7 +486,7 @@ fn udotv_strided(
 /// `LinearForms_UdotF`: `F(p) += sum_t U(t, p) f(t) w(t)`, a block of 9
 /// points or more as `wrk(l) = w(l) f(l)` through the reference BLAS
 /// `DGEMV('T')`: `F(p) += sum_l U(l, p) wrk(l)`.
-fn udotf(out: &mut [f64], n: usize, ngp: usize, u: &[f64], w: &[f64], f: &[f64]) {
+pub(crate) fn udotf(out: &mut [f64], n: usize, ngp: usize, u: &[f64], w: &[f64], f: &[f64]) {
     for ii in (0..ngp).step_by(VECTOR_BLOCK_LENGTH) {
         let iin = (ii + VECTOR_BLOCK_LENGTH).min(ngp);
         if iin - ii < VECTOR_SMALL_THRESH {

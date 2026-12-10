@@ -807,11 +807,19 @@ pub fn solve_complex_iterative(
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
     complex_backward_error(p)?;
+    let mut solver = complex_method(p, log)?;
+    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
+    let precond = complex_precond(p, prec_src, log)?;
+    Ok(solver.solve(op, &*precond, b, x, comm)?)
+}
+
+/// IterSolve's complex Krylov method of the section.
+pub(crate) fn complex_method(p: &ParamMap, log: &dyn elmer_core::Logger) -> Result<Box<dyn IterativeSolver<Complex64>>, SolverError> {
     let m = p
         .string("linear system iterative method")
         .map(normalize_key)
         .unwrap_or_else(|| "bicgstab".into());
-    let mut solver: Box<dyn IterativeSolver<Complex64>> = match m.as_str() {
+    let solver: Box<dyn IterativeSolver<Complex64>> = match m.as_str() {
         // IterSolve.F90:753: "The complex BiCGStab2 does not convince,
         // use BiCGStabl instead" (its `BiCGstabl polynomial degree`,
         // 2 by default).
@@ -828,15 +836,28 @@ pub fn solve_complex_iterative(
         }
         _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
     };
-    // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
-    let precond = complex_precond(p, prec_src, log)?;
-    Ok(solver.solve(op, &*precond, b, x, comm)?)
+    Ok(solver)
+}
+
+/// [`solve_complex_iterative`] with a preconditioner built by the caller
+/// (the p-multigrid one, which needs the DOF degrees).
+pub(crate) fn solve_complex_iterative_with(
+    p: &ParamMap,
+    op: &dyn elmer_core::LinearOperator<Complex64>,
+    precond: &dyn Preconditioner<Complex64>,
+    b: &[Complex64],
+    x: &mut [Complex64],
+    log: &dyn elmer_core::Logger,
+    comm: &dyn Communicator,
+) -> Result<elmer_core::SolveStats, SolverError> {
+    let mut solver = complex_method(p, log)?;
+    Ok(solver.solve(op, precond, b, x, comm)?)
 }
 
 /// IterSolve.F90:894-923 for a complex system: the componentwise backward
 /// error and the normwise one without row equilibration are fatal there;
 /// with it the criterion is `NormwiseBackwardError_Z`, which is not ported.
-fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+pub(crate) fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     if p.logical("linear system componentwise backward error") == Some(true) {
         return Err(SolverError::fatal(
             "IterSolver",

@@ -38,6 +38,33 @@ pub trait Preconditioner<T: Scalar = f64>: Sync {
     }
 }
 
+/// A preconditioner whose application may change its own state and fail:
+/// one that runs other solvers inside each step (IterSolve's
+/// `SlavePrecComplex`). Every [`Preconditioner`] is one.
+pub trait PreconditionerMut<T: Scalar = f64> {
+    /// `z = M^-1 r`.
+    fn apply_mut(&mut self, r: &[T], z: &mut [T]) -> Result<(), LinalgError>;
+}
+
+impl<T: Scalar, P: Preconditioner<T> + ?Sized> PreconditionerMut<T> for P {
+    fn apply_mut(&mut self, r: &[T], z: &mut [T]) -> Result<(), LinalgError> {
+        self.apply(r, z);
+        Ok(())
+    }
+}
+
+/// A shared [`Preconditioner`] borrowed as a [`PreconditionerMut`].
+pub struct SharedPrecond<'a, T: Scalar>(pub &'a dyn Preconditioner<T>);
+
+impl<T: Scalar> Preconditioner<T> for SharedPrecond<'_, T> {
+    fn apply(&self, r: &[T], z: &mut [T]) {
+        self.0.apply(r, z);
+    }
+    fn apply_transpose(&self, r: &[T], z: &mut [T]) -> Result<(), LinalgError> {
+        self.0.apply_transpose(r, z)
+    }
+}
+
 /// `M = I`: copies `r` into `z`.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct IdentityPrecond;
@@ -74,6 +101,19 @@ pub trait IterativeSolver<T: Scalar = f64> {
         x: &mut [T],
         comm: &dyn Communicator,
     ) -> Result<SolveStats, LinalgError>;
+
+    /// [`solve`](Self::solve) with a [`PreconditionerMut`]; only the
+    /// methods that implement it accept one.
+    fn solve_mut(
+        &mut self,
+        _a: &dyn LinearOperator<T>,
+        _m: &mut dyn PreconditionerMut<T>,
+        _b: &[T],
+        _x: &mut [T],
+        _comm: &dyn Communicator,
+    ) -> Result<SolveStats, LinalgError> {
+        Err(LinalgError::Unsupported("this iterative method with a stateful preconditioner".into()))
+    }
 
     /// Called with the system's own matrix and rhs after
     /// [`solve`](Self::solve). A solver that scaled copies of them (a

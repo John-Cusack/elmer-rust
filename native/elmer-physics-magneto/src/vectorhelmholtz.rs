@@ -7,30 +7,48 @@
 //! ```
 //!
 //! on the first-order Piola-transformed edge basis of tetrahedra
-//! (`Element = "n:0 e:1 ..."` of `_Init0`), with the Robin, magnetic
+//! (`Element = "n:0 e:1 ..."` of `_Init0`) and on the first- and
+//! second-order (`Quadratic Approximation`) bases of prisms, the latter also
+//! with `Gradient Basis Functions`, with the Robin, magnetic
 //! boundary load, surface current and absorbing conditions of
 //! `LocalMatrixBC`, and the damped preconditioning matrix (`Linear System
 //! Preconditioning Damp Coefficient`, `Mass-proportional Damping`, or
 //! `Curl-Curl Preconditioning`) that `DefaultUpdatePrec` assembles for the
 //! ILU of `A % PrecValues`.
 //!
-//! `LocalMatrixBC` assembles on `Mesh % Faces(k)`: the boundary triangle
-//! in the node order of its parent's face map (`FindMeshFaces3D`), whose
-//! edge DOFs are the parent's.
+//! `LocalMatrixBC` assembles on `Mesh % Faces(k)`: for a tetrahedron the
+//! boundary triangle in the node order of its parent's face map
+//! (`FindMeshFaces3D`), whose edge DOFs are the parent's; for a prism the
+//! mesh face (`Find_Face`) with its edges' DOFs and its own face DOFs
+//! (`-tri_face b:2 -quad_face b:4` of the second-order basis).
 //!
 //! CalcFields projects `B`, `H`, `E`, the Poynting vector, its divergence
 //! and the Joule heating onto the nodal basis (one solve per component,
 //! `GlobalSol`) and onto each element (`LocalSol`), and sums the `Energy
 //! Functional` and the integral of the divergence of the Poynting vector.
 //!
+//! The `eigenmode` port of `ElectricPortModel` (VectorHelmholtzUtils):
+//! `B = i Beta` from the BC's `Port Beta` that `EMPortSolver` set, and
+//! the load `2 B` times the port mode `Eigenfunction Index` of that solver
+//! (`Eigensolver Index`), none for a `Port Passive` one; triangular port
+//! faces. Zero `<var> re|im {e}` values fix the DOFs of first-order prism
+//! faces (`DefaultDirichletBCs`, `BCMode = 2`).
+//!
+//! `Linear System Preconditioning = auxiliary space solver`: Init0's
+//! `ams res` / `ams update` fields (`-dofs 2`, `Preconditioning Residual`
+//! / `Preconditioning Update`) for the `Prec Solvers` that
+//! `SlavePrecComplex` runs (elmer-solver's `slaveprec`).
+//!
 //! Serial only (a complex system is refused in parallel). Refused: other
 //! element types and bases, the gauge and scalar-potential options,
-//! eigen analysis, ports and S matrices, AMS preconditioners, thin sheets,
-//! good conductors, TEM potentials, dipole loads, `{e}` Dirichlet values,
-//! nonlinear iterations and the electric potential.
+//! eigen analysis, the other port types and S matrices, the AMS
+//! matrices of `AMS Vector|Scalar Solver` slaves, thin sheets, good conductors, TEM potentials, dipole
+//! loads, nonzero or tetrahedral or second-order `{e}` Dirichlet values,
+//! `{e}` values with the preconditioning matrix, nonlinear iterations and
+//! the electric potential.
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
-use elmer_fe_hp::edge::edge_element_info_nodal;
+use elmer_fe_hp::edge::edge_element_info_nodal_v;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 use num_complex::Complex64 as C;
 
@@ -74,8 +92,14 @@ fn add_new(p: &mut ParamMap, key: &str, v: Value) {
     }
 }
 
+/// `EdgeElementStyle(..., GradientVersion)`: `Gradient Basis Functions` or
+/// `Simplicial Mesh`.
+fn gradient(p: &ParamMap) -> bool {
+    p.logical("gradient basis functions") == Some(true) || p.logical("simplicial mesh") == Some(true)
+}
+
 /// `EdgeElementStyle`: (Piola, second kind, degree).
-fn style(p: &ParamMap) -> (bool, bool, u8) {
+pub(crate) fn style(p: &ParamMap) -> (bool, bool, u8) {
     let quadratic = p.logical("quadratic approximation") == Some(true);
     let second = p.logical("second kind basis") == Some(true);
     let piola = p.logical("use piola transform") == Some(true) || quadratic || second;
@@ -120,6 +144,20 @@ pub fn init_section(p: &mut ParamMap) {
     if p.logical("variable output") == Some(false) {
         if let Some(v) = p.string("variable").filter(|v| !v.contains("-nooutput")).map(|v| format!("-nooutput {v}")) {
             p.insert("Variable", Value::Str(v));
+        }
+    }
+    // Init0 (VectorHelmholtz.F90:121-135): the residual and update fields
+    // of the auxiliary space preconditioner, unless named by the user.
+    if p.string("linear system preconditioning").is_some_and(|s| elmer_core::normalize_key(s) == "auxiliary space solver") {
+        for (key, name) in [("preconditioning residual", "ams res"), ("preconditioning update", "ams update")] {
+            if p.get(key).is_none() {
+                let mut k = 1;
+                while p.get(&format!("exported variable {k}")).is_some() {
+                    k += 1;
+                }
+                p.insert(&format!("Exported Variable {k}"), Value::Str(format!("-dofs 2 {name}")));
+                p.insert(key, Value::Str(name.into()));
+            }
         }
     }
     // _Init: `ListCheckPrefix(..., 'Linear System Preconditioning Damp
@@ -295,13 +333,17 @@ fn complex3_at(ctx: &SolverCtx<'_>, m: Option<&ParamMap>, key: &str, e: ElemId, 
     Ok(out)
 }
 
-/// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., 1)`: the 3-point
-/// triangle and the 4-point tetrahedron on the p-reference elements.
-fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+/// `EdgeElementGaussPoints(family, PiolaVersion=.TRUE., degree)`
+/// (Integration.F90:3358): on the p-reference elements the 3-point
+/// triangle (6 points of degree 2), the 9-point quadrilateral, the 4-point
+/// tetrahedron and `GaussPointsWedge2(6, 3)` for the prism. The
+/// second-order tetrahedron is refused.
+fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     match code {
-        303 => {
-            let mut p = elmer_fe::quadrature::gauss_points_triangle(3).map_err(fatal)?;
+        303 | 706 => {
+            let np = if code == 706 || degree == 2 { 6 } else { 3 };
+            let mut p = elmer_fe::quadrature::gauss_points_triangle(np).map_err(fatal)?;
             let sqrt3 = 3.0f64.sqrt();
             for i in 0..p.len() {
                 let (uq, vq, sq) = (p.u[i], p.v[i], p.s[i]);
@@ -309,9 +351,25 @@ fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
                 p.v[i] = sqrt3 * vq;
                 p.s[i] = sqrt3 * 2.0 * sq;
             }
-            Ok(p)
+            if code == 303 {
+                return Ok(p);
+            }
+            // GaussPointsWedge2(6, 3, PReferenceElement=.TRUE.): the
+            // triangle's points outer, the segment's inner.
+            let seg = elmer_fe::quadrature::gauss_points(ElementType(202), Some(3)).map_err(fatal)?;
+            let mut w = elmer_fe::quadrature::GaussRule { u: Vec::new(), v: Vec::new(), w: Vec::new(), s: Vec::new() };
+            for i in 0..p.len() {
+                for j in 0..seg.len() {
+                    w.u.push(p.u[i]);
+                    w.v.push(p.v[i]);
+                    w.w.push(seg.u[j]);
+                    w.s.push(p.s[i] * seg.s[j]);
+                }
+            }
+            Ok(w)
         }
-        504 => {
+        404 => elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(fatal),
+        504 if degree == 1 => {
             let mut p = elmer_fe::quadrature::gauss_points_tetra(4).map_err(fatal)?;
             for i in 0..p.len() {
                 let (uq, vq, wq, sq) = (p.u[i], p.v[i], p.w[i], p.s[i]);
@@ -326,8 +384,9 @@ fn rule(code: u16) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     }
 }
 
-/// `ElementInfo(..., EdgeBasis, RotBasis, USolver)` of the first-order
-/// Piola basis: the edge basis, its curl, the nodal basis and `detJ`.
+/// `ElementInfo(..., EdgeBasis, RotBasis, USolver)` of the Piola basis of
+/// the solver's degree (`GradientVersion` with `Gradient Basis
+/// Functions`): the edge basis, its curl, the nodal basis and `detJ`.
 struct Point {
     w: Vec<[f64; 3]>,
     curl: Vec<[f64; 3]>,
@@ -335,9 +394,10 @@ struct Point {
     det: f64,
 }
 
-fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3]) -> Result<Point, SolverError> {
+fn point(code: u16, xyz: &[[f64; 3]], nodes: &[u32], uvw: [f64; 3], b: Basis) -> Result<Point, SolverError> {
     let gindex: Vec<i64> = nodes.iter().map(|&k| k as i64 + 1).collect();
-    let (ev, basis, _) = edge_element_info_nodal(ElementType(code), xyz, &gindex, uvw, 1, 3).map_err(|m| SolverError::fatal(CALLER, m))?;
+    let (ev, basis, _) =
+        edge_element_info_nodal_v(ElementType(code), xyz, &gindex, uvw, b.degree, b.gradient, 3).map_err(|m| SolverError::fatal(CALLER, m))?;
     Ok(Point { w: ev.edge[..ev.dofs].to_vec(), curl: ev.curl[..ev.dofs].to_vec(), basis, det: ev.det })
 }
 
@@ -394,8 +454,16 @@ fn face_of(ctx: &SolverCtx<'_>, b: ElemId) -> Option<(ElemId, Vec<u32>)> {
     })
 }
 
+/// The edge basis: `EdgeElementStyle`'s degree and `GradientVersion`.
+#[derive(Clone, Copy)]
+struct Basis {
+    degree: u8,
+    gradient: bool,
+}
+
 /// The solver's options.
 struct Opts {
+    basis: Basis,
     omega: f64,
     mu0inv: f64,
     eps0: f64,
@@ -416,11 +484,10 @@ const REFUSED_SOLVER: &[&str] = &[
     "calculate s matrix",
     "constraint modes analysis",
     "second kind basis",
-    "quadratic approximation",
+    "cubic approximation",
 ];
 
 const REFUSED_BC: &[&str] = &[
-    "port ",
     "constraint mode",
     "s matrix port",
     "good conductor bc",
@@ -438,13 +505,21 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     if !piola {
         return Err(unsupported("the basis without the Piola transform"));
     }
-    for k in ["prec solvers", "dipole coordinates", "circulation bc"] {
+    for k in ["dipole coordinates", "circulation bc"] {
         if sp.get(k).is_some() {
             return Err(unsupported(format!("'{k}'")));
         }
     }
-    if sp.string("linear system preconditioning").is_some_and(|s| elmer_core::normalize_key(s) == "auxiliary space solver") {
-        return Err(unsupported("the auxiliary space solver"));
+    // GetAuxSolverInfo (VectorHelmholtz.F90:396-439): the nodal AMS
+    // matrices assembled on the side for `AMS Vector Solver` / `AMS Scalar
+    // Solver` slaves are not ported; the slaves assemble their own.
+    if let Some(Value::Integer(ids)) = sp.get("prec solvers") {
+        for &j in ids {
+            let section = usize::try_from(j).ok().and_then(|j| j.checked_sub(1)).and_then(|j| ctx.sim.model.solvers.get(j));
+            if section.is_some_and(|q| q.logical("ams vector solver") == Some(true) || q.logical("ams scalar solver") == Some(true)) {
+                return Err(unsupported("the AMS matrices of 'AMS Vector Solver' / 'AMS Scalar Solver'"));
+            }
+        }
     }
     if sp.integer("nonlinear system max iterations").is_some_and(|i| i > 1) {
         return Err(unsupported("more than one nonlinear iteration"));
@@ -459,17 +534,172 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
                 return Err(unsupported(format!("boundary condition '{}'", k.trim())));
             }
         }
-        // `<var> re {e}` and the like: DefaultDirichletBCs of the edge
-        // DOFs, also on `A % PrecValues`.
+        // DefinePortParameters / ElectricPortModel: only the `eigenmode`
+        // port (Port Type Index 3); the keys EMPortSolver sets are read
+        // by it alone.
+        let port_type = bc.string("port type").map(|t| t.trim().to_ascii_lowercase());
+        if port_type.as_deref().is_some_and(|t| t != "eigenmode") || (port_type.is_none() && bc.get("port impedance").is_some()) {
+            return Err(unsupported(format!("port type '{}'", port_type.as_deref().unwrap_or("rectangular"))));
+        }
+        for key in bc.0.keys().filter(|k| k.starts_with("port ")) {
+            let known = ["port type", "port index", "port passive", "port beta", "port beta im", "port beta parent"].contains(&key.as_str())
+                || key.strip_prefix("port label ").is_some_and(|n| n.trim().parse::<u32>().is_ok());
+            if !known {
+                return Err(unsupported(format!("boundary condition '{key}'")));
+            }
+        }
+        // `<var> re|im {e}` is ported (zero, see [`edge_dirichlet`]).
+        // NOTE: `Variable` reads `-nooutput e[...]` once Init0 sets
+        // `Variable Output = False`, so this check of the nodal values
+        // then finds no key (as before this port).
         if let Some(var) = sp.string("variable").map(|v| v.split('[').next().unwrap_or(v).trim().to_ascii_lowercase()) {
             for c in ["re", "im"] {
-                if has_prefix(bc, &format!("{var} {c}")) {
-                    return Err(unsupported(format!("Dirichlet conditions on '{var} {c}'")));
+                let comp = format!("{var} {c}");
+                let edge = format!("{comp} {{e}}");
+                if bc.0.keys().any(|k| k.starts_with(&comp) && !k.starts_with(&edge)) {
+                    return Err(unsupported(format!("Dirichlet conditions on '{comp}'")));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// `ElectricPortModel` (VectorHelmholtzUtils.F90:243-438) of an
+/// `eigenmode` port face: `B = i Beta` with the real `Port Beta`, and the
+/// face's edge values of eigenmode `Eigenfunction Index` of the port
+/// solver (`Re_Eigenf`, `Im_Eigenf` beyond the nodal DOFs), `None` with
+/// `Port Passive`.
+struct EigenPort {
+    beta: f64,
+    eigenf: Option<Vec<C>>,
+}
+
+/// `ElectricPortModel(3, ...)` of an eigenmode port at one point: `B = i
+/// Beta` and `L = 2 B SUM(CMPLX(Re_Eigenf(p) W(p,:), Im_Eigenf(p) W(p,:)))`,
+/// zero when passive.
+fn port_load(port: &EigenPort, w: &[[f64; 3]]) -> (C, [C; 3]) {
+    let zero = C::new(0.0, 0.0);
+    let b = C::new(0.0, 1.0) * C::new(port.beta, 0.0);
+    let Some(f) = &port.eigenf else { return (b, [zero; 3]) };
+    let mut l = [zero; 3];
+    for (p, v) in f.iter().enumerate() {
+        for c in 0..3 {
+            l[c] += C::new(v.re * w[p][c], v.im * w[p][c]);
+        }
+    }
+    let two_b = C::new(2.0 * b.re, 2.0 * b.im);
+    (b, l.map(|x| two_b * x))
+}
+
+/// `Eigensolver Index` (VectorHelmholtzSolver_Init): the first solver
+/// whose `Procedure` names `EMPortSolver`.
+fn eigensolver_index(ctx: &SolverCtx<'_>) -> Result<Option<usize>, SolverError> {
+    let model = &ctx.sim.model;
+    let any = model.boundary_conditions.iter().any(|bc| bc.string("port type").is_some_and(|t| t.trim().eq_ignore_ascii_case("eigenmode")));
+    if !any {
+        return Ok(None);
+    }
+    let soln = model.solvers.iter().position(|p| elmer_solver::solver::procedure_of(p).is_some_and(|(_, e)| e.contains("EMPortSolver")));
+    match soln {
+        Some(i) => Ok(Some(i + 1)),
+        None => Err(SolverError::fatal("VectorHelmholtzSolver_Init", "Eigenfunction BC given without solving a port model")),
+    }
+}
+
+/// `ElectricPortModel(2, ...)` on the face of boundary element `b`, whose
+/// face nodes are `fnodes`: `None` when its BC is no port.
+/// `mGetElementDOFs(DofInds, Face, USolver = EigenSolver)` is matched by
+/// the edges' nodes against the port solver's own boundary element `b`.
+fn eigen_port(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId, fnodes: &[u32], soln: Option<usize>) -> Result<Option<EigenPort>, SolverError> {
+    if !bc.string("port type").is_some_and(|t| t.trim().eq_ignore_ascii_case("eigenmode")) {
+        return Ok(None);
+    }
+    let soln = soln.ok_or_else(|| SolverError::fatal(CALLER, "no eigensolver"))?;
+    if fnodes.len() != 3 {
+        return Err(unsupported("an eigenmode port on quadrilateral faces"));
+    }
+    let beta = match bc.get("port beta") {
+        None => 0.0,
+        Some(Value::Real { data, .. }) if data.len() == 1 => data[0],
+        Some(_) => return Err(unsupported("a non-constant 'Port Beta'")),
+    };
+    let ind = bc.integer("eigenfunction index").unwrap_or(0).max(1) as usize;
+    let dofs = ctx.solver_dofs_of(soln).ok_or_else(|| SolverError::fatal(CALLER, "the eigensolver has no edge DOFs"))?;
+    let var = ctx
+        .sim
+        .slots
+        .iter()
+        .find(|s| s.id == soln)
+        .and_then(|s| s.variable)
+        .ok_or_else(|| SolverError::fatal(CALLER, "the eigensolver has no variable"))?;
+    let ev = ctx.sim.vars.by_id(var).eigen_vectors.get(ind - 1).ok_or_else(|| SolverError::fatal(CALLER, format!("no eigenvector {ind}")))?;
+    let edges = dofs.element_edges(b).ok_or_else(|| SolverError::fatal(CALLER, "the port element has no edges"))?;
+    let mut slots = Vec::new();
+    dofs.element_slots(b, &mut slots);
+    let n = ctx.mesh.element(b).nodes.len();
+    if slots.len() != n + edges.len() {
+        return Err(unsupported("an eigenmode port whose solver has other than one nodal and one edge DOF"));
+    }
+    let mut eigenf = Vec::with_capacity(3);
+    for &[a, c] in edge_map(3) {
+        let mut want = [fnodes[a], fnodes[c]];
+        want.sort_unstable();
+        let l = edges
+            .iter()
+            .position(|(_, e)| {
+                let mut e = *e;
+                e.sort_unstable();
+                e == want
+            })
+            .ok_or_else(|| SolverError::fatal(CALLER, "a port face edge outside the port solver's element"))?;
+        let s = slots[n + l];
+        if s == NO_DOF {
+            return Err(SolverError::fatal(CALLER, "a port face edge outside the port solver"));
+        }
+        eigenf.push(ev[s as usize]);
+    }
+    let passive = bc.logical("port passive") == Some(true);
+    Ok(Some(EigenPort { beta, eigenf: (!passive).then_some(eigenf) }))
+}
+
+/// `DefaultDirichletBCs` of `<var> re|im {e}` on prism faces: the face
+/// is active (its parent is), so `BCMode = 2` fixes its edges' and its own
+/// DOFs; only zero values, for which `VectorElementEdgeDOFs` and
+/// `SolveLocalFaceDOFs` give zero.
+fn edge_dirichlet(ctx: &SolverCtx<'_>, var: &str, basis: Basis, active: &std::collections::HashSet<u32>) -> Result<Vec<(u32, f64)>, SolverError> {
+    let mut fixed = std::collections::BTreeMap::new();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    for (c, comp) in ["re", "im"].iter().enumerate() {
+        let prefix = format!("{var} {comp} {{e}}");
+        for &b in &boundary {
+            let Some(bc) = ctx.bc_params(b) else { continue };
+            if !has_prefix(bc, &prefix) {
+                continue;
+            }
+            for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                if crate::material::const_real(bc, k).map_err(SolverError::from)? != Some(0.0) {
+                    return Err(unsupported(format!("a nonzero '{k}'")));
+                }
+            }
+            if basis.degree != 1 {
+                return Err(unsupported(format!("'{prefix}' of the second-order basis")));
+            }
+            if !matches!(ctx.mesh.element(b).etype.0 / 100, 3 | 4) {
+                return Err(unsupported(format!("'{prefix}' on element type {}", ctx.mesh.element(b).etype.0)));
+            }
+            let Some((parent, _, slots)) = prism_face(ctx, b, basis)? else {
+                return Err(unsupported(format!("'{prefix}' outside the prisms")));
+            };
+            if !active.contains(&parent.0) {
+                return Err(unsupported(format!("'{prefix}' on a face of an inactive element")));
+            }
+            for s in slots.into_iter().filter(|&s| s != NO_DOF) {
+                fixed.insert(2 * s + c as u32, 0.0);
+            }
+        }
+    }
+    Ok(fixed.into_iter().collect())
 }
 
 struct VectorHelmholtz;
@@ -503,7 +733,9 @@ impl Solver for VectorHelmholtz {
         let first = active.first().copied().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
         let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Harmonic wave equation requires angular frequency!"))?;
+        let (_, _, degree) = style(&sp);
         let o = Opts {
+            basis: Basis { degree, gradient: gradient(&sp) },
             omega,
             mu0inv,
             eps0,
@@ -528,24 +760,35 @@ impl Solver for VectorHelmholtz {
         }
         ctx.default_finish_bulk_assembly()?;
         let active_set: std::collections::HashSet<u32> = active.iter().map(|e| e.0).collect();
+        let soln = eigensolver_index(ctx)?;
         let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
         for b in boundary {
             let Some(bc) = ctx.bc_params(b).cloned() else { continue };
             match ctx.mesh.element(b).etype.0 / 100 {
                 1 => continue,
-                3 => {}
+                3 | 4 => {}
                 c => return Err(unsupported(format!("boundary conditions on elements of family {c}"))),
             }
-            let Some((parent, fnodes)) = face_of(ctx, b) else {
-                return Err(unsupported(format!("boundary element {} outside the tetrahedra", b.0)));
+            let face = match face_of(ctx, b) {
+                Some((parent, fnodes)) => Some((parent, fnodes, None)),
+                None => prism_face(ctx, b, o.basis)?.map(|(p, f, s)| (p, f, Some(s))),
+            };
+            let Some((parent, fnodes, slots)) = face else {
+                return Err(unsupported(format!("boundary element {} outside the tetrahedra and prisms", b.0)));
             };
             if !active_set.contains(&parent.0) {
                 continue;
             }
-            local_matrix_bc(ctx, &bc, b, parent, &fnodes, &o)?;
+            let port = eigen_port(ctx, &bc, b, &fnodes, soln)?;
+            local_matrix_bc(ctx, &bc, b, parent, &fnodes, slots, port.as_ref(), &o)?;
         }
         ctx.default_finish_boundary_assembly()?;
-        ctx.default_dirichlet()?;
+        let var = ctx.variable_name().unwrap_or("e").to_ascii_lowercase();
+        let fixed = edge_dirichlet(ctx, &var, o.basis, &active_set)?;
+        if !fixed.is_empty() && o.prec.is_some() {
+            return Err(unsupported("'{e}' conditions with the preconditioning matrix (DefaultDirichletBCs on A % PrecValues)"));
+        }
+        ctx.default_dirichlet_after(&fixed)?;
         ctx.default_solve()?;
         Ok(())
     }
@@ -560,7 +803,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
     let (material, body_force) = (bp.material, bp.body_force);
-    let rule = rule(code)?;
+    let rule = rule(code, o.basis.degree)?;
     let zero = C::new(0.0, 0.0);
     let mut stiff = vec![zero; nd * nd];
     let mut mass = vec![zero; nd * nd];
@@ -568,7 +811,7 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     let mut force = vec![zero; nd];
     let im = C::new(0.0, 1.0);
     for t in 0..rule.len() {
-        let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]], o.basis)?;
         if pt.w.len() != nd {
             return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", pt.w.len())));
         }
@@ -637,11 +880,98 @@ fn local_matrix(ctx: &SolverCtx<'_>, e: ElemId, nd: usize, o: &Opts) -> Result<(
     Ok((to_real(&stiff, &force, nd), prec))
 }
 
-/// `LocalMatrixBC` on the face of boundary triangle `b` (`fnodes`, in the
-/// face's order) of tetrahedron `parent`, glued at the parent's edge DOFs.
-fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: ElemId, fnodes: &[u32], o: &Opts) -> Result<(), SolverError> {
+/// A prism's boundary face: the parent, the face's nodes and its DOF slots.
+type PrismFace = (ElemId, Vec<u32>, Vec<u32>);
+
+/// `Find_Face(Mesh, Parent, Element)` of boundary element `b` whose parent
+/// is a prism: the parent, the mesh face's nodes and the face's DOF slots
+/// (`GetElementDOFs` of `Mesh % Faces(k)`: each of `Face % EdgeIndexes`'
+/// edge DOFs, then the face's own), read off the parent's slots, which
+/// hold the edges, then the faces, then the bubbles. `None` when `b` lies
+/// on no prism.
+fn prism_face(ctx: &SolverCtx<'_>, b: ElemId, basis: Basis) -> Result<Option<PrismFace>, SolverError> {
+    let el = ctx.mesh.element(b);
+    let nb = ctx.mesh.n_bulk();
+    // Find_Face's parent: Left, else Right.
+    let Some(parent) = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < nb) else {
+        return Ok(None);
+    };
+    if ctx.mesh.element(parent).etype.0 != 706 {
+        return Ok(None);
+    }
+    let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DOF layout"))?;
+    let (Some((fnodes, fedges)), Some(pedges), Some(pfaces)) =
+        (dofs.boundary_face(b), dofs.element_edges(parent), dofs.element_faces(parent))
+    else {
+        return Err(SolverError::fatal(CALLER, format!("boundary element {} has no mesh face", b.0)));
+    };
+    let mut pslots = Vec::new();
+    dofs.element_slots(parent, &mut pslots);
+    // `-tri_face b:2 -quad_face b:4` of degree 2; `-quad_face b:2` of
+    // degree 1.
+    let edofs = basis.degree as usize;
+    let face_dofs = |n: usize| match (basis.degree, n) {
+        (2, 3) => 2,
+        (2, _) => 4,
+        (_, 3) => 0,
+        _ => 2,
+    };
+    let mut slots = Vec::new();
+    let fmap = edge_map(fnodes.len() as u16);
+    for (j, g) in fedges.iter().enumerate() {
+        let l = pedges
+            .iter()
+            .position(|(k, _)| k == g)
+            .ok_or_else(|| SolverError::fatal(CALLER, "a face edge outside its parent"))?;
+        // Face % EdgeIndexes(j) joins the face's nodes of its edge map.
+        let [a, c] = fmap[j];
+        let mut en = pedges[l].1;
+        en.sort_unstable();
+        let mut fe = [fnodes[a], fnodes[c]];
+        fe.sort_unstable();
+        if en != fe {
+            return Err(SolverError::fatal(CALLER, "the face's edges are not in its edge map order"));
+        }
+        slots.extend_from_slice(&pslots[edofs * l..edofs * (l + 1)]);
+    }
+    let mut want = fnodes.clone();
+    want.sort_unstable();
+    let mut off = edofs * pedges.len();
+    let mut found = false;
+    for (_, nodes) in &pfaces {
+        let mut have = nodes.clone();
+        have.sort_unstable();
+        let k = face_dofs(nodes.len());
+        if have == want {
+            slots.extend_from_slice(&pslots[off..off + k]);
+            found = true;
+            break;
+        }
+        off += k;
+    }
+    if !found {
+        return Err(SolverError::fatal(CALLER, "a boundary face outside its parent"));
+    }
+    Ok(Some((parent, fnodes, slots)))
+}
+
+/// `LocalMatrixBC` on the face of boundary element `b` (`fnodes`, in the
+/// face's order) of `parent`: a tetrahedron's triangle glued at the
+/// parent's edge DOFs, or a prism's face at `slots`.
+#[allow(clippy::too_many_arguments)]
+fn local_matrix_bc(
+    ctx: &mut SolverCtx<'_>,
+    bc: &ParamMap,
+    b: ElemId,
+    parent: ElemId,
+    fnodes: &[u32],
+    face_slots: Option<Vec<u32>>,
+    port: Option<&EigenPort>,
+    o: &Opts,
+) -> Result<(), SolverError> {
     let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-    let rule = rule(303)?;
+    let code = if fnodes.len() == 4 { 404 } else { 303 };
+    let rule = rule(code, o.basis.degree)?;
     let pmat = ctx.body_params(parent).and_then(|bp| bp.material).cloned();
     let constant = |m: &ParamMap, k: &str| -> Result<Option<C>, SolverError> {
         let one = |k: &str| -> Result<Option<f64>, SolverError> {
@@ -662,18 +992,29 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
         None => (C::new(1.0, 0.0), C::new(1.0, 0.0)),
     };
     let absorb = bc.logical("absorbing bc") == Some(true);
+    if absorb && port.is_some() {
+        return Err(SolverError::fatal(CALLER, "Boundary condition not uniquely defined!"));
+    }
     let muinv = mur * o.mu0inv;
     let im = C::new(0.0, 1.0);
     let zero = C::new(0.0, 0.0);
-    let nd = 3;
+    let nd = match &face_slots {
+        Some(s) => s.len(),
+        None => 3,
+    };
     let mut stiff = vec![zero; nd * nd];
     let mut force = vec![zero; nd];
     let mut update = false;
     for t in 0..rule.len() {
-        let pt = point(303, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+        let pt = point(code, &xyz, fnodes, [rule.u[t], rule.v[t], rule.w[t]], o.basis)?;
+        if pt.w.len() != nd {
+            return Err(SolverError::fatal(CALLER, format!("{nd} face DOFs for {} edge basis functions", pt.w.len())));
+        }
         let weight = pt.det * rule.s[t];
         let (bcoef, l) = if absorb {
             (im * o.rob0 * (epsr / mur).sqrt(), [zero; 3])
+        } else if let Some(port) = port {
+            port_load(port, &pt.w)
         } else {
             let bcoef = complex_at(ctx, Some(bc), "electric robin coefficient", b, fnodes, &pt.basis)?.unwrap_or(zero);
             let mag = complex3_at(ctx, Some(bc), "magnetic boundary load", b, fnodes, &pt.basis)?;
@@ -697,7 +1038,25 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
     if !update {
         return Ok(());
     }
-    // The face's edges at the parent's edge DOFs.
+    let slots = match face_slots {
+        Some(s) => s,
+        None => tetra_face_slots(ctx, parent, fnodes, nd)?,
+    };
+    if let Some(damp) = o.prec {
+        let p: Vec<C> = if o.mass_proportional || o.curl_curl_prec {
+            stiff.clone()
+        } else {
+            stiff.iter().map(|&s| damp * s + s).collect()
+        };
+        ctx.update_global_prec(&to_real(&p, &vec![zero; nd], nd), &slots)?;
+    }
+    ctx.update_global_equations(&to_real(&stiff, &force, nd), &slots)?;
+    Ok(())
+}
+
+/// The slots of a tetrahedron's boundary triangle: the face's edges at the
+/// parent's edge DOFs.
+fn tetra_face_slots(ctx: &SolverCtx<'_>, parent: ElemId, fnodes: &[u32], nd: usize) -> Result<Vec<u32>, SolverError> {
     let pnodes = ctx.mesh.element(parent).nodes.to_vec();
     let mut pslots = Vec::new();
     ctx.element_slots(parent, &mut pslots);
@@ -711,16 +1070,7 @@ fn local_matrix_bc(ctx: &mut SolverCtx<'_>, bc: &ParamMap, b: ElemId, parent: El
             .ok_or_else(|| SolverError::fatal(CALLER, "a face edge outside its parent"))?;
         slots.push(pslots[l]);
     }
-    if let Some(damp) = o.prec {
-        let p: Vec<C> = if o.mass_proportional || o.curl_curl_prec {
-            stiff.clone()
-        } else {
-            stiff.iter().map(|&s| damp * s + s).collect()
-        };
-        ctx.update_global_prec(&to_real(&p, &vec![zero; nd], nd), &slots)?;
-    }
-    ctx.update_global_equations(&to_real(&stiff, &force, nd), &slots)?;
-    Ok(())
+    Ok(slots)
 }
 
 struct CalcFields;
@@ -750,9 +1100,11 @@ impl Solver for CalcFields {
             }
         }
         let (piola, second, degree) = style(&psp);
-        if !piola || second || degree != 1 || with_ndofs(&psp) {
-            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first-order Piola basis")));
+        if !piola || second || degree > 2 || with_ndofs(&psp) {
+            return Err(SolverError::Unsupported(format!("{CALC_CALLER}: other than the first- and second-order Piola bases")));
         }
+        // ElementInfo(..., USolver = pSolver): the primary solver's style.
+        let basis = Basis { degree, gradient: gradient(&psp) };
         let pix = ctx
             .sim
             .slots
@@ -830,11 +1182,11 @@ impl Solver for CalcFields {
                 .collect();
             let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALC_CALLER, format!("element {} has no body", e.0)))?;
             let (material, body_force) = (bp.material, bp.body_force);
-            let rule = rule(code)?;
+            let rule = rule(code, basis.degree)?;
             let mut mass = vec![0.0; n * n];
             let mut force = vec![vec![0.0; n]; nf.max(1)];
             for t in 0..rule.len() {
-                let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]])?;
+                let pt = point(code, &xyz, &nodes, [rule.u[t], rule.v[t], rule.w[t]], basis)?;
                 let nd = pt.w.len().min(sol.len());
                 let mut b = [zero; 3];
                 let mut ef = [zero; 3];
@@ -1003,5 +1355,24 @@ impl Solver for CalcFields {
             elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Angular Frequency", omega);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `B = i Beta`; `L = 2 B SUM(f(p) W(p))`, and zero for a passive port.
+    #[test]
+    fn the_eigenmode_port_load_is_twice_b_times_the_mode() {
+        let w = [[1.0, 0.0, 2.0], [0.0, 3.0, 0.0]];
+        let f = vec![C::new(1.0, 2.0), C::new(-1.0, 0.5)];
+        let (b, l) = port_load(&EigenPort { beta: 3.0, eigenf: Some(f) }, &w);
+        assert_eq!(b, C::new(0.0, 3.0));
+        // SUM(f W) = (1+2i, -3+1.5i, 2+4i); times 2B = 6i.
+        assert_eq!(l, [C::new(-12.0, 6.0), C::new(-9.0, -18.0), C::new(-24.0, 12.0)]);
+        let (b, l) = port_load(&EigenPort { beta: 3.0, eigenf: None }, &w);
+        assert_eq!(b, C::new(0.0, 3.0));
+        assert!(l.iter().all(|x| *x == C::new(0.0, 0.0)));
     }
 }

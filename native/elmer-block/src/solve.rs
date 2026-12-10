@@ -726,6 +726,7 @@ fn prec_settings<'a>(
     let block_view = resolve(&base, &["outer:", "block:"], add);
     let dummy = (0..nb).map(|i| dummy(&block_view, i)).collect();
     let mut inner = Vec::with_capacity(nb);
+    let mut later = Vec::with_capacity(nb);
     let mut passive = vec![vec![false; nb]; nb];
     for i in 0..nb {
         let ns = block_namespace(i);
@@ -735,6 +736,8 @@ fn prec_settings<'a>(
             base.insert("linear system skip scaling", Value::Logical(skip));
         }
         let view = resolve(&base, &["outer:", "block:", &ns], add);
+        base.insert("linear system refactorize", Value::Logical(false));
+        let view_later = resolve(&base, &["outer:", "block:", &ns], add);
         for (k, row) in passive.iter_mut().enumerate() {
             let key = normalize_key(&format!("block gauss-seidel passive {}{}", k + 1, i + 1));
             row[i] = view.logical(&key) == Some(true);
@@ -742,8 +745,15 @@ fn prec_settings<'a>(
         // A block of another solver is solved with that solver's section
         // (`SolveLinearSystem(A, ..., ASolver)`), under the same namespaces.
         match opts.sections.and_then(|s| s[i].as_ref()) {
-            Some(own) => inner.push(resolve(own, &["outer:", "block:", &ns], add)),
-            None => inner.push(view),
+            Some(own) => {
+                let own = resolve(own, &["outer:", "block:", &ns], add);
+                later.push(own.clone());
+                inner.push(own);
+            }
+            None => {
+                inner.push(view);
+                later.push(view_later);
+            }
         }
     }
     Ok(PrecSettings {
@@ -751,6 +761,7 @@ fn prec_settings<'a>(
         gauss_seidel,
         dummy,
         inner,
+        later,
         passive,
         prec,
         scaling: None,

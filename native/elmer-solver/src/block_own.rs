@@ -876,6 +876,7 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
             precond: ilu.then(|| &self.kept[block]),
             prec_values: None,
             limits: None,
+            p_degrees: None,
         };
         // The kept ILU stands for `Linear System Refactorize = False` (set
         // by every sweep, or given): the first solve computes it.

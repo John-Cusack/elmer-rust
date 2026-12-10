@@ -200,6 +200,22 @@ pub struct HeatBcAtNodes {
     pub external_temperature: Option<Vec<f64>>,
     /// `Infinity BC <variable>`: replaces the coefficient's Robin term.
     pub infinity: Option<InfinityBc>,
+    /// Which of the values above are constant keywords, read as they are.
+    pub constant: HeatBcConstants,
+}
+
+/// The boundary values that are constant keywords. `ListGetElementReal`
+/// returns a constant as it is (Lists.F90:7025, :7057), where nodal values
+/// would be summed against the basis; a flag left unset interpolates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeatBcConstants {
+    pub heat_flux: bool,
+    pub heat_transfer_coefficient: bool,
+    pub external_temperature: bool,
+    /// [`InfinityBc::conductivity`] (`ListGetElementRealParent`).
+    pub infinity_conductivity: bool,
+    /// [`InfinityBc::offset`].
+    pub infinity_offset: bool,
 }
 
 /// `Infinity BC <variable>` (HeatSolve.F90 `LocalMatrixBC`, `InfBC`): a
