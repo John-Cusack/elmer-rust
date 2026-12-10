@@ -532,6 +532,12 @@ pub fn solve_steady_ext(
         }
     }
 
+    if let Some(order) = order {
+        a = crate::layout::permute_matrix(&a, order);
+        rhs = crate::layout::to_order(&rhs, order);
+        fixed = crate::layout::to_order(&fixed, order);
+    }
+
     // `CALL DirichletAfromB()` (WhitneyAVSolver.F90:1276): it reads and sets
     // the system's rows at once, after DefaultDirichletBCs has enforced the
     // values above (EnforceDirichletConditions, DefUtils.F90:7137).
@@ -540,13 +546,9 @@ pub fn solve_steady_ext(
     if let Some(loads) = inputs.flux_density {
         let list: Vec<(u32, f64)> = fixed.iter().enumerate().filter_map(|(r, v)| v.map(|v| (r as u32, v))).collect();
         elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
-        flux_edges = Some(crate::fluxbc::dirichlet_a_from_b(case, &lay, &edge_key, loads, &mut a, &mut rhs)?);
-    }
-
-    if let Some(order) = order {
-        a = crate::layout::permute_matrix(&a, order);
-        rhs = crate::layout::to_order(&rhs, order);
-        fixed = crate::layout::to_order(&fixed, order);
+        // `Perm(nNodes + edge)`.
+        let slot: Vec<usize> = (n_nodal..n).map(|i| order.map_or(i, |o| o[i] as usize)).collect();
+        flux_edges = Some(crate::fluxbc::dirichlet_a_from_b(case, &lay, &slot, &edge_key, loads, &mut a, &mut rhs)?);
     }
 
     // ConstrainUnused: rows with a zero diagonal (e.g. the potential
