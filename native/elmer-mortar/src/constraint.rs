@@ -50,6 +50,10 @@ pub struct ConstraintTarget<'a> {
     pub perm: &'a [u32],
     /// `Solver % Matrix % NumberOfRows`.
     pub n_rows: usize,
+    /// `Mesh % PeriodicFlip` while `Solver % PeriodicFlipActive` (`Apply
+    /// Conforming BCs`): an entry whose column and row dofs differ in it
+    /// changes sign (ProjectorUtils.F90:1165-1169).
+    pub flip: Option<&'a [bool]>,
 }
 
 fn flag(p: &dyn Params, k: &str) -> bool {
@@ -348,6 +352,10 @@ pub fn generate_constraint_matrix(
                     wsum += val;
                     1.0
                 };
+                // If we sum up to an antiperiodic dof use the other sign,
+                // unless the row's dof is antiperiodic too.
+                let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
+                let scale = if t.flip.is_some() && flipped(col) != flipped(p.inv_perm[i]) { -scale } else { scale };
                 rows[row].push((col2, scale * val));
             }
             if create_self {
@@ -500,6 +508,9 @@ fn add_vector(
                 } else {
                     1.0
                 };
+                // ProjectorUtils.F90:1595-1599.
+                let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
+                let scale = if t.flip.is_some() && flipped(col) != flipped(k) { -scale } else { scale };
                 rows[row].push(((dofs * col2 as usize + j) as u32, scale * val));
             }
             if create_self {
@@ -577,7 +588,7 @@ mod tests {
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1, 2, 3];
-        let t = ConstraintTarget { solver: &solver, name: "displacement", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 8 };
+        let t = ConstraintTarget { solver: &solver, name: "displacement", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 8, flip: None };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         // Row 0: node 0, x; row 1: node 1, y.
@@ -616,7 +627,7 @@ mod tests {
         let perm: Vec<u32> = vec![0, 1];
         let names = ["velocity 1", "velocity 2", "pressure"].map(String::from);
         let rows = |components: &[String]| {
-            let t = ConstraintTarget { solver: &solver, name: "flow solution", components, dofs: 3, dim: 2, perm: &perm, n_rows: 6 };
+            let t = ConstraintTarget { solver: &solver, name: "flow solution", components, dofs: 3, dim: 2, perm: &perm, n_rows: 6, flip: None };
             generate_constraint_matrix(&bcs, &[Some(p.clone())], &t, &NullLogger).unwrap().unwrap().n_rows()
         };
         assert_eq!(rows(&names), 2);

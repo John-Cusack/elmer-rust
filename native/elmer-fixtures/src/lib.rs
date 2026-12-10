@@ -59,6 +59,7 @@ pub mod edge_element_solve;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
 pub mod four_heaters;
+pub mod h1_basis_evaluation;
 pub mod hooks;
 pub mod hrot;
 pub mod ismip_c;

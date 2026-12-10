@@ -69,6 +69,11 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "nonlinear system relaxation factor",
 ];
 
+/// `Precomputed Source Term` and `Precomputed Fixing Term`
+/// (WhitneyAVSolver.F90:1027, 1047): the plain steady solve takes `g` and
+/// `g fix` from [`SteadyInputs`]; the other solves refuse them.
+const PRECOMPUTED: [&str; 2] = ["precomputed source term", "precomputed fixing term"];
+
 pub(crate) const REFUSED_BC_PREFIXES: &[&str] = &[
     "perfect electric conductor",
     "outflow bc",
@@ -87,6 +92,10 @@ pub(crate) fn inert(k: &str, v: &elmer_core::Value) -> bool {
 
 fn check_solver(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS {
+        // Taken from [`SteadyInputs`], whose absence is refused below.
+        if PRECOMPUTED.contains(k) {
+            continue;
+        }
         match sp.get(k) {
             None | Some(elmer_core::Value::Logical(false)) => {}
             Some(v) if inert(k, v) => {}
@@ -181,6 +190,11 @@ pub fn solve_steady_ordered(case: &Case, solver_id: usize, order: Option<&[u32]>
     solve_steady_with(case, solver_id, order, &[])
 }
 
+/// The solve of the assembled system `(A, b, x)` in place of
+/// [`solve_linear`]: the caller's `Linear System Block Mode` (BlockSolveExt
+/// from DefaultSolve's SolveSystem), on the system in Elmer's slot order.
+pub type SystemSolve<'a> = &'a dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) -> Result<(), MagnetoError>;
+
 /// [`solve_steady_ordered`] with the material `Magnetization` of each bulk
 /// element at its nodes (`material_mag[e]`, evaluated by the caller where
 /// it depends on fields), used where the body force gives none
@@ -226,6 +240,14 @@ pub struct SteadyInputs<'a> {
     /// constant zero, by the edge's sorted node pair: the integral of the
     /// tangential component from the smaller to the larger global node.
     pub edge_values: Option<&'a std::collections::HashMap<(u32, u32), f64>>,
+    /// The `Linear System Block Mode` solve of the assembled system.
+    pub system_solve: Option<SystemSolve<'a>>,
+    /// `Precomputed Source Term`: `g % Values` in Elmer's slot order (the
+    /// `order` of the solve), added to the right-hand side.
+    pub source_term: Option<&'a [f64]>,
+    /// `Precomputed Fixing Term`: the `Perm` (mesh node to slot) and values
+    /// of `g fix`, added to the fixing potential's right-hand side.
+    pub fixing_term: Option<(&'a [u32], &'a [f64])>,
 }
 
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
@@ -240,6 +262,14 @@ pub fn solve_steady_ext(
         .solver(solver_id)
         .ok_or_else(|| MagnetoError::Input(format!("no Solver {solver_id}")))?;
     check_solver(case, sp)?;
+    let set = |k: &str| sp.get(k).is_some_and(|v| *v != elmer_core::Value::Logical(false));
+    if set(PRECOMPUTED[0]) && (inputs.source_term.is_none() || order.is_none()) {
+        return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed source term' here"));
+    }
+    // Read only while the fixing potential is solved (`JFixSolve`).
+    if set(PRECOMPUTED[1]) && jfix(case, sp) && inputs.jfix_pot.is_none() && inputs.fixing_term.is_none() {
+        return Err(MagnetoError::unsupported("WhitneyAVSolver option 'precomputed fixing term' here"));
+    }
     if case.mesh.dim != 3 {
         return Err(MagnetoError::Input("Solver requires 3D mesh!".into()));
     }
@@ -252,7 +282,7 @@ pub fn solve_steady_ext(
     let mut a = lay.matrix::<f64>();
     let mut rhs = vec![0.0; n];
     // `JfixPotentialSolver` phase 1 (WhitneyAVSolver.F90:634).
-    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n)?) } else { None };
+    let mut fix = if jfix(case, sp) && inputs.jfix_pot.is_none() { Some(crate::jfix::Jfix::setup(case, sp, &lay.active, case.mesh.nodes.len() + lay.edges.n, None)?) } else { None };
 
     // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529) on the nodal DOFs.
     let gauge = if sp.logical("use lagrange gauge") == Some(true) {
@@ -368,7 +398,12 @@ pub fn solve_steady_ext(
     // Phase 2 and `LocalFixMatrix`: the fixing potential's gradient on
     // the right-hand side (WhitneyAVSolver.F90:1020-1046).
     if let Some(f) = fix.as_mut() {
-        f.solve(case)?;
+        // `JFixRhs = JfixRhs + Var % Values` of `g fix`
+        // (WhitneyAVSolver.F90:1027-1031).
+        if let Some((perm, values)) = inputs.fixing_term.filter(|_| set(PRECOMPUTED[1])) {
+            f.add_precomputed(perm, values)?;
+        }
+        f.solve(case, None)?;
         for (k, &e) in lay.active.iter().enumerate() {
             let el = &case.mesh.bulk[e];
             let np = if with_v { el.nodes.len() } else { 0 };
@@ -380,6 +415,17 @@ pub fn solve_steady_ext(
                     rhs[r] += v;
                 }
             }
+        }
+    }
+
+    // `Solver % Matrix % Rhs + Var % Values` of `g`, before the boundary
+    // terms (WhitneyAVSolver.F90:1047-1051); `g` is in Elmer's slot order.
+    if let (Some(g), Some(order)) = (inputs.source_term.filter(|_| set(PRECOMPUTED[0])), order) {
+        if g.len() != n {
+            return Err(MagnetoError::Input(format!("g has {} values, the system {n}", g.len())));
+        }
+        for (r, &o) in rhs.iter_mut().zip(order) {
+            *r += g[o as usize];
         }
     }
 
@@ -515,7 +561,15 @@ pub fn solve_steady_ext(
     // The initial guess is the variable as it stands: Elmer stores the
     // Dirichlet values in `A % Dvalues` only (DefUtils.F90:6878,
     // BoundaryConditionUtils.F90:163), not in the solution vector.
-    solve_linear(sp, &mut a, &mut rhs, &mut x)?;
+    match inputs.system_solve {
+        Some(f) => {
+            if order.is_none() {
+                return Err(MagnetoError::unsupported("Linear System Block Mode without Elmer's DOF layout"));
+            }
+            f(&a, &rhs, &mut x)?;
+        }
+        None => solve_linear(sp, &mut a, &mut rhs, &mut x)?,
+    }
     if let Some(order) = order {
         x = crate::layout::from_order(&x, order);
     }

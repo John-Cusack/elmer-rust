@@ -7,7 +7,7 @@ use crate::namespace::{block_namespace, resolve};
 use crate::precond::PrecBlock;
 use crate::standard::standard_iter;
 use crate::{
-    BlockError, BlockLayout, BlockOperator, BlockPreconditioner, BlockSystem, ElmerInner, InnerRecord, InnerSolver, LiveBlocks,
+    BlockError, BlockLayout, BlockOperator, BlockPreconditioner, BlockSystem, ElmerInner, InnerRecord, InnerSolver,
     PrecSettings,
 };
 
@@ -46,6 +46,13 @@ pub struct BlockOptions<'a> {
     /// Per block, `A % COMPLEX` of its matrix, which `Block Scaling` reads
     /// (`CreateBlockMatrixScaling`); `None`: all real.
     pub complex: Option<&'a [bool]>,
+    /// The caller split the solver's own matrix (BlockSolveInt without
+    /// `Block Solvers`: BlockPickMatrix, BlockPickMatrixPerm and the
+    /// splittings feeding it) and refuses the splittings it does not port.
+    pub own: bool,
+    /// Per block, the tailored preconditioning matrix of BlockPrecMatrix
+    /// (`SubMatrix(i,i) % PrecMat`), solved in place of the block.
+    pub prec: Option<&'a [Option<CsrMatrix<f64>>]>,
 }
 
 impl Default for BlockOptions<'_> {
@@ -57,6 +64,8 @@ impl Default for BlockOptions<'_> {
             schur: None,
             sections: None,
             complex: None,
+            own: false,
+            prec: None,
         }
     }
 }
@@ -142,15 +151,29 @@ const UNPORTED_KEYS: &[(&str, &str)] = &[
     ("prec matrix", "tailored preconditioning matrices (Prec Matrix ...)"),
 ];
 
-fn refuse_unported(p: &ParamMap, slaves: bool) -> Result<(), BlockError> {
+/// The splittings and settings a caller splitting the solver's own matrix
+/// handles itself ([`BlockOptions::own`]).
+const OWN_SPLIT_KEYS: &[&str] = &[
+    "block hcurl system",
+    "block quadratic hcurl system",
+    "block hor-ver system",
+    "block nested system",
+    "block split complex",
+    "linear system complex",
+];
+
+fn refuse_unported(p: &ParamMap, slaves: bool, own: bool) -> Result<(), BlockError> {
     for (k, what) in UNPORTED_LOGICALS {
+        if own && OWN_SPLIT_KEYS.contains(k) {
+            continue;
+        }
         if p.logical(k) == Some(true) {
             return Err(BlockError::Unsupported(format!("{what} in a block linear system")));
         }
     }
     // Block Scaling and the structure couplings come with the blocks of
     // other solvers only.
-    if !slaves {
+    if !slaves && !own {
         for (k, what) in [
             ("block scaling", "Block Scaling"),
             ("structure-structure coupling", "Structure-Structure Coupling"),
@@ -163,6 +186,10 @@ fn refuse_unported(p: &ParamMap, slaves: bool) -> Result<(), BlockError> {
     }
     let keys = UNPORTED_KEYS.iter().chain(if slaves { &[][..] } else { SLAVE_KEYS });
     for (k, what) in keys {
+        // The caller reads `Prec Matrix Complex Coeff` and refuses the rest.
+        if own && *k == "prec matrix" {
+            continue;
+        }
         if p.0.keys().any(|key| key == k || key.starts_with(&format!("{k} "))) {
             return Err(BlockError::Unsupported(format!("{what} in a block linear system")));
         }
@@ -184,7 +211,7 @@ pub fn block_solve_with<'a>(
     comm: &dyn Communicator,
 ) -> Result<BlockReport, BlockError> {
     log.info("BlockSolveInt", "---------------------------------------", 5);
-    if opts.sections.is_some() {
+    if opts.sections.is_some() || opts.own {
         return Err(BlockError::fatal(
             "BlockSolveInt",
             "the blocks of other solvers come assembled (block_solve_system)",
@@ -344,7 +371,21 @@ fn check_supported(params: &ParamMap, opts: &BlockOptions, comm: &dyn Communicat
     if comm.size() > 1 {
         return Err(BlockError::Unsupported("parallel block linear systems".into()));
     }
-    refuse_unported(params, opts.sections.is_some())?;
+    refuse_unported(params, opts.sections.is_some(), opts.own)?;
+    if opts.own && (opts.sections.is_some() || opts.schur.is_some() || opts.outer_scaling.is_some()) {
+        return Err(BlockError::fatal(
+            "BlockSolveInt",
+            "the solver's own matrix split with other solvers' blocks, a Schur matrix or an outer scaling",
+        ));
+    }
+    if opts.own {
+        if params.logical("block scaling precmatrix") == Some(true) {
+            return Err(BlockError::Unsupported("Block Scaling PrecMatrix".into()));
+        }
+        if params.logical("block preconditioner") == Some(false) && params.logical("block scaling") == Some(true) {
+            return Err(BlockError::Unsupported("Block Scaling with Block Preconditioner = False".into()));
+        }
+    }
     if opts.sections.is_some() {
         if opts.schur.is_some() || opts.outer_scaling.is_some() {
             return Err(BlockError::Unsupported(
@@ -441,9 +482,9 @@ fn standard<'a>(
 /// `BlockKrylovIter`: the outer iteration under `outer:`, on block-ordered
 /// vectors. With `Block Scaling` (BlockSolveInt, BlockSolve.F90:5308-5311)
 /// the outer iteration runs in the row-equilibrated block system
-/// (`CreateBlockMatrixScaling`, `DoBlockMatrixScaling`), while each
-/// diagonal block is solved unscaled from its right-hand side scaled back
-/// (BlockMatrixPrec, :3929 and :4105); the solution needs no back-scaling.
+/// (`CreateBlockMatrixScaling`, `DoBlockMatrixScaling`); each diagonal
+/// block is taken back to the unscaled system in place around its solve
+/// (BlockMatrixPrec, :3929 and :4105). The solution needs no back-scaling.
 #[allow(clippy::too_many_arguments)]
 fn krylov_iter<'a>(
     params: &ParamMap,
@@ -464,19 +505,19 @@ fn krylov_iter<'a>(
     } else {
         None
     };
-    let scaled;
     let scaled_b: Vec<f64>;
+    // The system the outer product and the sweeps share and change.
     let (op_sys, bb) = match &scaling {
         Some(diag) => {
             log.info("DoBlockMatrixScaling", "Performing block matrix row equilibration", 12);
-            scaled = scale_rows(sys, diag);
             scaled_b = (0..nb)
                 .flat_map(|k| bb[sys.range(k)].iter().zip(&diag[k]).map(|(b, d)| d * b))
                 .collect();
-            (&scaled, &scaled_b[..])
+            (scale_rows(sys, diag), &scaled_b[..])
         }
-        None => (sys, bb),
+        None => (sys.clone(), bb),
     };
+    let op_sys = std::sync::Mutex::new(op_sys);
 
     let rhs_norm = comp_norm(bb);
     log.info("BlockKrylovIter", &format!("Rhs norm at start: {rhs_norm:12.5E}"), 10);
@@ -504,26 +545,18 @@ fn krylov_iter<'a>(
     let add = opts.additive_namespaces;
     let outer = resolve(params, &["outer:"], add);
     let mut settings = prec_settings(params, &outer, sys, opts, add)?;
-    if let Some(diag) = &scaling {
-        // DoBlockMatrixScaling(.TRUE.,i,i,b): the diagonal block back to
-        // its unscaled values and the block's rhs times the inverted
-        // scaling (`Diag = 1/Diag`).
-        for i in 0..nb {
-            let a = sys
-                .block(i, i)
-                .ok_or_else(|| BlockError::fatal("BlockKrylovIter", format!("Submatrix {} not associated!", 11 * (i + 1))))?;
-            settings.prec[i] = Some(PrecBlock { matrix: a, unscale: None });
-            settings.rhs_scale[i] = Some(diag[i].iter().map(|d| 1.0 / d).collect());
+    if let Some(diag) = scaling {
+        for (i, prec) in settings.prec.iter().enumerate().take(nb) {
+            if sys.block(i, i).is_none() && prec.is_none() {
+                return Err(BlockError::fatal("BlockKrylovIter", format!("Submatrix {} not associated!", 11 * (i + 1))));
+            }
         }
+        settings.scaling = Some(diag);
     }
     let mv_dummy = (0..nb).map(|i| dummy(&outer, i)).collect();
 
-    // A block solved on the block system's own matrix changes it in place
-    // (LiveBlocks): the block of `op_sys`, which is `sys` here since `Block
-    // Scaling` solves every block through a PrecBlock.
-    let live = LiveBlocks::new(op_sys, |i| settings.prec[i].is_none());
-    let op = BlockOperator::new(op_sys, mv_dummy).with_live(&live);
-    let prec = BlockPreconditioner::new(op_sys, settings, inner).with_live(&live);
+    let op = BlockOperator::new(&op_sys, mv_dummy);
+    let prec = BlockPreconditioner::new(&op_sys, settings, inner);
     // The outer IterSolver gets the block operator and preconditioner; the
     // stationary methods read matrix entries and have none to read.
     let mut solver = iterative(&outer, None)?;
@@ -731,7 +764,7 @@ fn prec_settings<'a>(
         later,
         passive,
         prec,
-        rhs_scale: vec![None; nb],
+        scaling: None,
     })
 }
 
@@ -740,6 +773,21 @@ fn prec_settings<'a>(
 fn prec_blocks<'a>(sys: &BlockSystem, opts: &BlockOptions<'a>) -> Result<Vec<Option<PrecBlock<'a>>>, BlockError> {
     let nb = sys.nblocks();
     let mut prec: Vec<Option<PrecBlock<'a>>> = vec![None; nb];
+    if let Some(own) = opts.prec {
+        if own.len() != nb {
+            return Err(BlockError::fatal("BlockPrecMatrix", "one preconditioning matrix slot per block expected"));
+        }
+        for (i, m) in own.iter().enumerate() {
+            let Some(m) = m.as_ref().filter(|m| m.nrows > 0) else { continue };
+            if m.nrows != sys.range(i).len() || m.ncols != m.nrows {
+                return Err(BlockError::fatal(
+                    "BlockPrecMatrix",
+                    format!("preconditioning matrix of size {} does not fit block {}", m.nrows, 11 * (i + 1)),
+                ));
+            }
+            prec[i] = Some(PrecBlock { matrix: m, unscale: None });
+        }
+    }
     let Some(schur) = opts.schur else { return Ok(prec) };
     let last = nb - 1;
     if schur.nrows == 0 {

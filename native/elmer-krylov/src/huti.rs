@@ -62,6 +62,8 @@ pub type OutputSink = Box<dyn FnMut(&str) + Send>;
 pub type StopDyn<T> = dyn Fn(&[T], &[T], &[T]) -> f64 + Send;
 /// A boxed [`StopDyn`].
 pub type StopFn<T> = Box<StopDyn<T>>;
+/// A borrowed `stopcfun(x, b, r)`, for [`Huti::solve_with_stop`].
+pub type StopRef<'a, T> = dyn Fn(&[T], &[T], &[T]) -> f64 + 'a;
 
 pub struct Huti<T: HutiScalar = f64> {
     pub cfg: HutiConfig,
@@ -118,7 +120,7 @@ pub(crate) struct Ops<'a, T: HutiScalar> {
     comm: &'a dyn Communicator,
     /// Unconjugated dot product: complex CG (IterSolve.F90:1508-1520).
     bilinear: bool,
-    stop: Option<&'a StopDyn<T>>,
+    stop: Option<&'a StopRef<'a, T>>,
 }
 
 impl<T: HutiScalar> Ops<'_, T> {
@@ -234,6 +236,40 @@ impl<T: HutiScalar> IterativeSolver<T> for Huti<T> {
         x: &mut [T],
         comm: &dyn Communicator,
     ) -> Result<SolveStats, LinalgError> {
+        let stop = self.stop.take();
+        let out = self.run(a, m, b, x, comm, stop.as_deref().map(|f| f as &StopRef<'_, T>));
+        self.stop = stop;
+        out
+    }
+}
+
+impl<T: HutiScalar> Huti<T> {
+    /// [`IterativeSolver::solve`] with a borrowed user stop criterion
+    /// `stopcfun(x, b, r)` in place of [`Huti::with_stop`]'s: one that
+    /// reads the solve's own operator and communicator, as
+    /// `ComponentwiseBackwardError` does in parallel (BackwardError.F90:
+    /// 186-215).
+    pub fn solve_with_stop(
+        &mut self,
+        a: &dyn LinearOperator<T>,
+        m: &dyn Preconditioner<T>,
+        b: &[T],
+        x: &mut [T],
+        comm: &dyn Communicator,
+        stop: &StopRef<'_, T>,
+    ) -> Result<SolveStats, LinalgError> {
+        self.run(a, m, b, x, comm, Some(stop))
+    }
+
+    fn run(
+        &mut self,
+        a: &dyn LinearOperator<T>,
+        m: &dyn Preconditioner<T>,
+        b: &[T],
+        x: &mut [T],
+        comm: &dyn Communicator,
+        stop: Option<&StopRef<'_, T>>,
+    ) -> Result<SolveStats, LinalgError> {
         let n = b.len();
         if a.nrows() != n || a.ncols() != n || x.len() != n {
             return Err(LinalgError::Dim(format!(
@@ -255,7 +291,7 @@ impl<T: HutiScalar> IterativeSolver<T> for Huti<T> {
         } else {
             (&ident, m)
         };
-        if cfg.stop_crit == crate::config::HutiStop::UserSupplied && self.stop.is_none() {
+        if cfg.stop_crit == crate::config::HutiStop::UserSupplied && stop.is_none() {
             return Err(LinalgError::Unsupported("a user stop criterion without its function".into()));
         }
         let ops = Ops {
@@ -264,7 +300,7 @@ impl<T: HutiScalar> IterativeSolver<T> for Huti<T> {
             pr,
             comm,
             bilinear: T::COMPLEX && cfg.method == HutiMethod::Cg,
-            stop: self.stop.as_deref(),
+            stop,
         };
 
         let mut stdout = |line: &str| println!("{line}");

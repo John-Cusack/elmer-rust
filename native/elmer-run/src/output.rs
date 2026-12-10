@@ -779,7 +779,7 @@ impl Solver for VtuSolver {
         // Without `Eigen Analysis`, Elmer adds `<name> EigenMode<i>` /
         // `ConstraintMode<i>` arrays to the one piece. Written here: the
         // constraint modes of a frozen variable ([`frozen_mode_fields`]) and
-        // the eigenmodes ([`eigen_mode_fields`]).
+        // the eigenmodes or `Save Scanning Modes` modes ([`eigen_mode_fields`]).
         let frozen = frozen_variables(ctx.sim);
         let ignore_modes = ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false);
         let mm = if ignore_modes { 0 } else { max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]) };

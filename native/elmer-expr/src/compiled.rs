@@ -439,19 +439,21 @@ impl Compiled {
 
     /// The names of the first `count` dependencies, the internal variables
     /// of a handle with `DummyCount = count` (`ListParseStrToVars`,
-    /// Lists.F90:4899): `None` when there are fewer, or one of them is not
-    /// a plain name.
+    /// Lists.F90:4899): every name while fewer than `count` are parsed, so
+    /// a list of fewer names is all internal variables. `None` when one of
+    /// them is not a plain name.
     pub fn dummy_names(&self, count: usize) -> Option<Vec<&str>> {
+        let want = count.min(self.args.len());
         let names: Vec<&str> = self
             .args
             .iter()
-            .take(count)
+            .take(want)
             .map_while(|s| match s {
                 Source::Field(n) => Some(n.as_str()),
                 _ => None,
             })
             .collect();
-        (names.len() == count).then_some(names)
+        (names.len() == want).then_some(names)
     }
 
     /// `ListGetElementReal(Handle, Basis, Element, GaussPoint, DummyVals)`
@@ -494,7 +496,8 @@ impl Compiled {
             return Err(ExprError::Invalid(format!("function has {k} internal variables, use dummy names")));
         }
         let nn = nodes.len();
-        let rest = &self.args[k..];
+        // `T(1:IntVarCount) = DummyVals` whatever the number of names.
+        let rest = &self.args[k.min(self.args.len())..];
         let gathered = gather_sources(rest, nodes, f);
         if gathered.contains(&MISSING) {
             out.fill(0.0);
