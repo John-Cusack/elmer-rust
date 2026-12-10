@@ -2078,10 +2078,14 @@ mod extruded_child_bcs_tests {
         model
     }
 
+    fn transform(m: &mut Model) -> Result<Option<LevelsMesh>, SolverError> {
+        transform_mesh(m, &square(), &mut None, &mut Default::default(), &elmer_core::NullLogger, &elmer_core::SerialComm)
+    }
+
     #[test]
     fn slices_name_each_body_its_planes() {
         let mut m = model(2, true);
-        let out = transform_mesh(&mut m, &square(), &mut None).unwrap().unwrap();
+        let out = transform(&mut m).unwrap().unwrap();
         // The bottom planes are BCs 1 and 2, the top ones 3 and 4.
         assert_eq!(m.bodies[0].get("extruded child bcs"), Some(&Value::Integer(vec![1, 3])));
         assert_eq!(m.bodies[1].get("extruded child bcs"), Some(&Value::Integer(vec![2, 4])));
@@ -2092,13 +2096,13 @@ mod extruded_child_bcs_tests {
     #[test]
     fn mesh_extrude_sets_none() {
         let mut m = model(2, false);
-        transform_mesh(&mut m, &square(), &mut None).unwrap().unwrap();
+        transform(&mut m).unwrap().unwrap();
         assert!(m.bodies.iter().all(|b| b.get("extruded child bcs").is_none()));
     }
 
     #[test]
     fn a_body_past_the_mesh_is_refused() {
         let mut m = model(3, true);
-        assert!(matches!(transform_mesh(&mut m, &square(), &mut None), Err(SolverError::Unsupported(_))));
+        assert!(matches!(transform(&mut m), Err(SolverError::Unsupported(_))));
     }
 }

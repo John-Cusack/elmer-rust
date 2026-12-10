@@ -321,11 +321,11 @@ mod tests {
         let (mut a1, _) = system();
         let mut f1 = b.clone();
         let h = History { prev: &prev, dts: &[], residual: None };
-        add_1st_order_time_crs(&mut a1, &m, &mut f1, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
+        add_1st_order_time_crs(&mut a1, &m, None, &mut f1, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
         let (mut a2, _) = system();
         let mut f2 = b.clone();
         let h = History { prev: &prev, dts: &[], residual: Some(&r) };
-        add_1st_order_time_crs(&mut a2, &m, &mut f2, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
+        add_1st_order_time_crs(&mut a2, &m, None, &mut f2, 0.5, Scheme::NewmarkBeta(0.5), 1, &h).unwrap();
         assert_eq!(a1.values, a2.values);
         for (x, y) in f1.iter().zip(&f2) {
             assert!((x - y).abs() < 1e-14, "{x} vs {y}");
