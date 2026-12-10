@@ -230,6 +230,18 @@ fn frozen(ctx: &SolverCtx<'_>) -> bool {
     ctx.params().logical("constraint modes analysis frozen") == Some(true)
 }
 
+/// `DefaultFinish` runs the whole driver on the frozen state
+/// (DefUtils.F90:4267-4270), its fluxes, linkage and lumped matrix included
+/// (SolveCore.F90:4253-4300); [`frozen_modes`] only solves the modes.
+fn refuse_frozen(p: &elmer_core::ParamMap) -> Result<(), SolverError> {
+    for k in ["Constraint Modes Linkage", "Constraint Modes Fluxes"] {
+        if p.logical(k) == Some(true) {
+            return Err(SolverError::Unsupported(format!("{k} with Constraint Modes Analysis Frozen")));
+        }
+    }
+    Ok(())
+}
+
 fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     let p = ctx.params();
     // The rhs modes (`ConstraintModesWeights` as the load) and the single
@@ -242,6 +254,8 @@ fn refuse(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         if m.boundary_conditions.iter().chain(&m.body_forces).any(|b| b.get("constraint mode direction").is_some()) {
             return Err(SolverError::Unsupported("Constraint Mode Direction".into()));
         }
+    } else {
+        refuse_frozen(p)?;
     }
     for k in [
         "constraint modes coils",
@@ -1406,5 +1420,17 @@ mod tests {
         assert!(h.get("optimize bandwidth").is_none());
         assert_eq!(bfs[0].integer("conductivity body"), Some(1));
         assert!(!lumping_init(&mut ParamMap::new(), &mut [], &mut [], &CONDUCTANCE));
+    }
+
+    #[test]
+    fn frozen_modes_refuse_what_only_the_driver_computes() {
+        let mut p = ParamMap::new();
+        p.insert("Constraint Modes Rhs", Value::Logical(true));
+        assert!(refuse_frozen(&p).is_ok());
+        for k in ["Constraint Modes Linkage", "Constraint Modes Fluxes"] {
+            let mut q = p.clone();
+            q.insert(k, Value::Logical(true));
+            assert!(refuse_frozen(&q).unwrap_err().to_string().contains(k));
+        }
     }
 }
