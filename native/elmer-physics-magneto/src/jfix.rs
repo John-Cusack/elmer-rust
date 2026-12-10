@@ -50,9 +50,11 @@ pub(crate) fn namespace(sp: &ParamMap) -> ParamMap {
             ns.insert(rest.trim(), v.clone());
         }
     }
+    // `1.0e-8` is a default-kind literal (JfixPotentialSolver.F90:111-113).
+    let default_eps = f64::from(1.0e-8_f32);
     let eps = match sp.real("linear system convergence tolerance") {
-        Some(e) => (0.001 * e).min(1.0e-8),
-        None => 1.0e-8,
+        Some(e) => (0.001 * e).min(default_eps),
+        None => default_eps,
     };
     let defaults: [(&str, Value); 7] = [
         ("linear system solver", Value::Str("Iterative".into())),
@@ -282,6 +284,16 @@ impl Jfix {
         })
     }
 
+    /// The initial guess of the solve: `Jfix` is a mesh variable created on
+    /// the first call only (JfixPotentialSolver.F90:92, 148-153), so a later
+    /// time step starts from the last potential. Ignored when `perm` is not
+    /// this system's.
+    pub(crate) fn start_from(&mut self, perm: &[u32], values: &[f64]) {
+        if perm == self.perm.as_slice() && values.len() == self.values.len() {
+            self.values.copy_from_slice(values);
+        }
+    }
+
     /// `ComplexSystem` (`dofs == 2`): the complex `JfixRhsC` and
     /// `JfixSurfaceVecC` and the second variable `Jfix Im`
     /// (JfixPotentialSolver.F90:163-170, 214-215).
@@ -482,7 +494,7 @@ impl Jfix {
             }
             if auto || hybrid {
                 let nrm_eps = ns.real("jfix norm eps").unwrap_or(0.5);
-                let jrel = ns.real("jfix relative eps").unwrap_or(1.0e-6);
+                let jrel = ns.real("jfix relative eps").unwrap_or(f64::from(1.0e-6_f32));
                 let jabs = ns.real("jfix absolute eps").unwrap_or(f64::EPSILON);
                 // `MAXVAL( ABS( JfixSurfaceVec(C) ) )`, then
                 // `ParallelReduction( MaxJVec, 2 )`.
@@ -536,16 +548,25 @@ impl Jfix {
         fixed.sort_unstable();
         fixed.dedup();
         let list: Vec<(u32, f64)> = fixed.iter().map(|&k| (k, 0.0)).collect();
-        let mode = elmer_solver::assembly::dirichlet_mode(ns)?;
+        // `A % Symmetric` is the Jfix matrix's own flag, `.FALSE.` from
+        // `CreateMatrix` (GeneralUtils.F90:2222): `Linear System Symmetric`
+        // is only ever set on `Solver % Matrix` (MainUtils.F90:2685). So the
+        // Dirichlet columns stay in the other rows
+        // (BoundaryConditionUtils.F90:3353).
+        let mut dir_params = ns.clone();
+        dir_params.insert("linear system symmetric", Value::Logical(false));
+        let mode = elmer_solver::assembly::dirichlet_mode(&dir_params)?;
         // A complex system solves the same matrix for `REAL( JfixRhsC )`
         // and then `AIMAG( JfixRhsC )`, zero on the constrained rows
         // (JfixPotentialSolver.F90:259-280).
-        let solve_one = |rhs: &[f64]| -> Result<Vec<f64>, MagnetoError> {
+        // Each solve starts from the variable as it stands (`jfixpot %
+        // Values`, :268), zeros unless [`Jfix::start_from`] gave a previous one.
+        let solve_one = |rhs: &[f64], x0: &[f64]| -> Result<Vec<f64>, MagnetoError> {
             let mut a = self.a.clone();
             let mut rhs = rhs.to_vec();
-            let mut x = vec![0.0; rhs.len()];
+            let mut x = x0.to_vec();
             if let Some(par) = par {
-                (par.dirichlet)(&mut a, &mut rhs, &list, ns)?;
+                (par.dirichlet)(&mut a, &mut rhs, &list, &dir_params)?;
                 (par.solve)(ns, &mut a, &mut rhs, &mut x)?;
             } else {
                 elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
@@ -553,9 +574,9 @@ impl Jfix {
             }
             Ok(x)
         };
-        let x = solve_one(&self.rhs)?;
+        let x = solve_one(&self.rhs, &self.values)?;
         let x_im = match &self.im {
-            Some(im) => Some(solve_one(&im.rhs)?),
+            Some(im) => Some(solve_one(&im.rhs, &im.values)?),
             None => None,
         };
         self.values = x;
@@ -680,6 +701,16 @@ mod tests {
         f.add_local(&[2], &[10.0], &[[1.0, 0.0, 0.0]]);
         assert_eq!(f.rhs, vec![13.0, 1.0]);
         assert_eq!(f.surface_vec, vec![1.5, -0.5, 4.0]);
+    }
+
+    /// A previous potential is the initial guess only on the same `Perm`.
+    #[test]
+    fn start_from_takes_a_potential_of_the_same_perm() {
+        let mut f = fixture();
+        f.start_from(&[0, NO_DOF, 1], &[5.0, 6.0]);
+        assert_eq!(f.values, vec![0.0, 0.0]);
+        f.start_from(&[1, NO_DOF, 0], &[5.0, 6.0]);
+        assert_eq!(f.values, vec![5.0, 6.0]);
     }
 
     /// `JFixPot(1:n)` through the permutation, 0 off it, and no force at

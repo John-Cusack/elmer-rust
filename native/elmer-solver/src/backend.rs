@@ -492,14 +492,17 @@ pub type PrecondFactory =
 /// A `Linear System Complex` solve across the ranks of a partitioned run
 /// (`ParallelIter` of a complex matrix). It takes the section, this rank's
 /// interleaved real matrix (`(re, -im)` in row `2i`), its `PrecValues` (same
-/// pattern) when the solver has any, the matrix's `ndeg`, the rhs and the
-/// solution (local dofs, interleaved) and whether to start from zero. It
-/// scales, solves and back-scales as `SolveLinearSystem` does.
+/// pattern) when the solver has any, the matrix's `ndeg`, the p-multigrid
+/// degree of each row (`PMGSolve`'s `Degree`, when the section asks for that
+/// preconditioner), the rhs and the solution (local dofs, interleaved) and
+/// whether to start from zero. It scales, solves and back-scales as
+/// `SolveLinearSystem` does.
 pub type ComplexParallelSolve = fn(
     &ParamMap,
     &mut CsrMatrix<f64>,
     Option<&[f64]>,
     usize,
+    Option<&[u32]>,
     &mut [f64],
     &mut [f64],
     bool,

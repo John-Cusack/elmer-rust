@@ -16,9 +16,9 @@
 //! the others. `Show Norm Index` sums one column into the solver's norm.
 //! Without divisions a single line in 2-D is intersected with the mesh
 //! edges instead (nodal fields only), each point at SavePolyLines' SAVEd
-//! `linepos` (see [`SaveLine::linepos`]). 3-D face intersections, circles,
-//! isocurves, axis lines, heat flux columns and `Intersect Edge` /
-//! `Intersect Coordinate` are refused.
+//! `linepos` (see [`SaveLine::linepos`]); in 3-D with the mesh faces
+//! ([`polyline_face_rows`]). Circles, isocurves, axis lines, heat flux
+//! columns and `Intersect Edge` / `Intersect Coordinate` are refused.
 
 use elmer_assembly::{rcm_order, ListMatrix};
 use elmer_core::{normalize_key, ElemId, Params};
@@ -156,6 +156,11 @@ fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>
                     "{CALLER}: Variable {} is a global variable",
                     i + 1
                 )))
+            }
+            // EvaluateVariableAtGivenPoint leaves `fip` unset for an IP
+            // field of several dofs (ElementUtils.F90:4089).
+            Some(Resolved::Field(v)) if v.ip && v.ncomp > 1 => {
+                return Err(SolverError::Unsupported(format!("{CALLER}: the integration-point vector field '{name}'")))
             }
             Some(Resolved::Field(v)) if v.ncomp == 1 => cols.push(Column {
                 name: name.clone(),
@@ -351,6 +356,12 @@ fn polyline_rows(
     // primary variable has the column's permutation.
     let mut psolver: Vec<Option<std::sync::Arc<dyn elmer_solver::SolverDofs>>> = Vec::with_capacity(cols.len());
     for c in cols {
+        if c.view.ip {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: polyline values of the integration-point field '{}'",
+                c.name
+            )));
+        }
         let owner = c.view.perm.and_then(|cp| {
             (0..ctx.sim.slots.len()).find_map(|ix| {
                 let d = ctx.sim.slot_dofs(ix)?;
@@ -653,18 +664,16 @@ fn polyline_edge_rows(
     label: &dyn Fn(usize, usize) -> Vec<i64>,
     linepos: &mut f64,
 ) -> Result<(Vec<PolyRow>, usize), SolverError> {
-    if ctx.mesh.dim() != 2 {
-        return Err(SolverError::Unsupported(format!(
-            "{CALLER}: polylines without Polyline Divisions in 3-D (face intersections)"
-        )));
-    }
     if ctx.sim.model.boundary_conditions.iter().any(|b| b.get(&plan.mask).is_some()) {
         return Err(SolverError::Unsupported(format!(
             "{CALLER}: polylines without Polyline Divisions together with Save Mask boundaries (MaxBoundary)"
         )));
     }
+    if ctx.mesh.dim() == 3 {
+        return polyline_face_rows(ctx, plan, cols, label);
+    }
     for c in cols {
-        if c.view.elemental || c.view.dg || c.view.n_perm() > ctx.mesh.n_nodes() {
+        if c.view.elemental || c.view.dg || c.view.ip || c.view.n_perm() > ctx.mesh.n_nodes() {
             return Err(SolverError::Unsupported(format!(
                 "{CALLER}: edge-intersection values of the non-nodal field '{}'",
                 c.name
@@ -759,18 +768,240 @@ fn polyline_edge_rows(
             rows.push(PolyRow { pos: *linepos, labels: label(max_boundary, node), values });
         }
     }
-    // Points of the first line share the position once it is past 0 (a
-    // later visit): CloseLineFile then keeps or skips tied rows by SortR's
-    // order of equal keys, compared in its descending array but written
-    // ascending.
-    let mut pos: Vec<f64> = rows.iter().map(|r| r.pos).filter(|&p| p > 0.0).collect();
-    pos.sort_by(f64::total_cmp);
-    if pos.windows(2).any(|w| (w[1] - w[0]).abs() < f64::EPSILON) {
-        return Err(SolverError::Unsupported(format!(
-            "{CALLER}: polyline points without Polyline Divisions at tied positions (the first line past the first visit)"
-        )));
+    Ok((rows, count))
+}
+
+/// `GlobalToLocalCoords` (SaveLine.F90:502-567) in 3-D: where the line
+/// `(l0, l1)` crosses the linear face with the corners `p`, a quadrilateral
+/// taken as two triangles: the position on the line and the face's local
+/// coordinates.
+fn face_crossing(l0: [f64; 3], l1: [f64; 3], p: &[[f64; 3]], eps: f64) -> Result<Option<(f64, f64, f64)>, SolverError> {
+    let eps2 = f64::MIN_POSITIVE.sqrt();
+    let corners = p.len().min(4);
+    for split in 0..=corners - 3 {
+        let second = if split == 0 { 1 } else { 3 };
+        // A(i,j) column-major.
+        let mut a = [0.0; 9];
+        for i in 0..3 {
+            a[i] = l1[i] - l0[i];
+            a[3 + i] = p[0][i] - p[second][i];
+            a[6 + i] = p[0][i] - p[2][i];
+        }
+        let at = |i: usize, j: usize| a[(i - 1) + 3 * (j - 1)];
+        let det = at(1, 1) * (at(2, 2) * at(3, 3) - at(2, 3) * at(3, 2)) - at(1, 2) * (at(2, 1) * at(3, 3) - at(2, 3) * at(3, 1))
+            + at(1, 3) * (at(2, 1) * at(3, 2) - at(2, 2) * at(3, 1));
+        let row = |i: usize| at(i, 1).abs() + at(i, 2).abs() + at(i, 3).abs();
+        if det.abs() <= eps * (row(1) * row(2) * row(3)) + eps2 {
+            continue;
+        }
+        let b = [p[0][0] - l0[0], p[0][1] - l0[1], p[0][2] - l0[2]];
+        if invert_matrix(&mut a, 3).is_none() {
+            return Err(SolverError::fatal("InvertMatrix", "inversion needs successful LU-decomposition"));
+        }
+        let c: [f64; 3] = std::array::from_fn(|i| a[i] * b[0] + a[3 + i] * b[1] + a[6 + i] * b[2]);
+        // `ANY(C < 0) .OR. ANY(C > 1)`: a NaN passes.
+        #[allow(clippy::manual_range_contains)]
+        if c.iter().any(|&x| x < 0.0 || x > 1.0) || c[1] + c[2] > 1.0 {
+            continue;
+        }
+        return Ok(Some(match (corners, split) {
+            (3, _) => (c[0], c[1], c[2]),
+            (_, 0) => (c[0], 2.0 * (c[1] + c[2]) - 1.0, 2.0 * c[2] - 1.0),
+            _ => (c[0], 2.0 * c[2] - 1.0, 2.0 * (c[1] + c[2]) - 1.0),
+        }));
+    }
+    Ok(None)
+}
+
+/// `SavePolyLines` without `Polyline Divisions` in 3-D (SaveLine.F90:1814):
+/// the line is intersected with each of `Mesh % Faces`, in their order, and
+/// the fields evaluated with the face as the element of
+/// `EvaluateVariableAtGivenPoint` (ElementUtils.F90:3735). So a DG field is
+/// read through the face's first parent that has it, while an elemental or
+/// an integration-point field is read by the *face's* number, of which the
+/// element with that number answers. The position is that on the line plus
+/// `2*(Line-1)`.
+fn polyline_face_rows(
+    ctx: &SolverCtx<'_>,
+    plan: &LinePlan,
+    cols: &[Column<'_>],
+    label: &dyn Fn(usize, usize) -> Vec<i64>,
+) -> Result<(Vec<PolyRow>, usize), SolverError> {
+    for e in 0..ctx.mesh.n_bulk() as u32 {
+        let code = ctx.mesh.element(ElemId(e)).etype.0;
+        if !matches!(code, 504 | 706 | 808) {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: face intersections on element type {code} (only linear tetrahedra, wedges and bricks)"
+            )));
+        }
+    }
+    for c in cols {
+        let owned = c.view.perm.is_some_and(|cp| {
+            (0..ctx.sim.slots.len()).any(|ix| {
+                ctx.sim.slot_dofs(ix).is_some()
+                    && ctx.sim.slots[ix]
+                        .variable
+                        .and_then(|v| ctx.sim.vars.by_id(v).perm.as_deref())
+                        .is_some_and(|vp| std::ptr::eq(vp, cp))
+            })
+        });
+        let nodal = !(c.view.elemental || c.view.dg || c.view.ip);
+        if owned || (nodal && c.view.n_perm() > ctx.mesh.n_nodes()) {
+            return Err(SolverError::Unsupported(format!(
+                "{CALLER}: face-intersection values of the non-nodal field '{}'",
+                c.name
+            )));
+        }
+    }
+    let dg = ctx.sim.dg_indexes.as_ref();
+    let faces = elmer_solver::dg_edges(ctx.mesh)?;
+    let mut rows = Vec::new();
+    let mut count = 0usize;
+    let mut basis = [0.0; 4];
+    for (li, &(l0, l1)) in plan.polylines.iter().enumerate() {
+        let line = li + 1;
+        let mut tag = vec![false; ctx.mesh.n_nodes() + 1];
+        for (f, (left, right, nodes)) in faces.iter().enumerate() {
+            let n = nodes.len();
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            let Some((c1, u, v)) = face_crossing(l0, l1, &xyz, plan.det_epsilon)? else {
+                continue;
+            };
+            let code = 100 * n as u16 + n as u16;
+            let shape = Shape::get(code).ok_or_else(|| SolverError::fatal(CALLER, format!("no {code} element")))?;
+            shape.basis([u, v, 0.0], &mut basis[..n]);
+            let mut maxind = 0;
+            for i in 1..n {
+                if basis[maxind] < basis[i] {
+                    maxind = i;
+                }
+            }
+            let node = nodes[maxind] as usize + 1;
+            if 1.0 - basis[maxind] < 1.0e-3 {
+                if tag[node] {
+                    continue;
+                }
+                tag[node] = true;
+            }
+            count += 1;
+            // SUM( Basis(1:n) * Values ), 0 where some node has no value.
+            let sum = |x: &dyn Fn(usize) -> f64| (0..n).fold(0.0, |acc, k| acc + basis[k] * x(k));
+            let mut values = Vec::with_capacity(3 + cols.len());
+            values.extend((0..3).map(|d| sum(&|k| xyz[k][d])));
+            for c in cols {
+                values.push(if c.view.elemental {
+                    if c.view.n_perm() <= f {
+                        return Err(SolverError::Unsupported(format!(
+                            "{CALLER}: the elemental field '{}' at face {} past its Perm",
+                            c.name,
+                            f + 1
+                        )));
+                    }
+                    c.view.slot(f).map_or(0.0, |s| c.view.at(s, 0))
+                } else if c.view.ip {
+                    face_ip_value(ctx, c, f, code, &xyz)?.map_or(0.0, |fdg| sum(&|k| fdg[k]))
+                } else if c.view.dg {
+                    let ix = dg.ok_or_else(|| SolverError::fatal(CALLER, "a DG field without the mesh's DG indexes"))?;
+                    let slots = [Some(*left), *right].into_iter().flatten().find_map(|e| {
+                        let all: Option<Vec<usize>> = ix.index[e.0 as usize]
+                            .iter()
+                            .map(|&d| if d == elmer_core::NO_DOF { None } else { c.view.slot(d as usize) })
+                            .collect();
+                        let parent = ctx.mesh.element(e).nodes;
+                        all.and_then(|all| nodes.iter().map(|k| parent.iter().position(|p| p == k).map(|j| all[j])).collect::<Option<Vec<usize>>>())
+                    });
+                    // Without such a parent Fortran reads unset DGIndexes.
+                    let sl = slots.ok_or_else(|| {
+                        SolverError::Unsupported(format!("{CALLER}: the DG field '{}' on a face none of whose parents has it", c.name))
+                    })?;
+                    sum(&|k| c.view.at(sl[k], 0))
+                } else {
+                    let slots: Option<Vec<usize>> = nodes.iter().map(|&k| c.view.slot(k as usize)).collect();
+                    slots.map_or(0.0, |sl| sum(&|k| c.view.at(sl[k], 0)))
+                });
+            }
+            rows.push(PolyRow { pos: c1 + (2 * (line - 1)) as f64, labels: label(line, node), values });
+        }
     }
     Ok((rows, count))
+}
+
+/// The `IpVar` branch of `EvaluateVariableAtGivenPoint` for face `f`
+/// (0-based): the points of element `f`, projected to the face's nodes by
+/// `Ip2DgFieldInElement` on the face. `None` without points.
+fn face_ip_value(ctx: &SolverCtx<'_>, c: &Column<'_>, f: usize, code: u16, xyz: &[[f64; 3]]) -> Result<Option<Vec<f64>>, SolverError> {
+    let offs = c.view.perm.ok_or_else(|| SolverError::fatal(CALLER, "IP field without a permutation"))?;
+    // SIZE( Var % Perm ) > ElementIndex, 1-based.
+    if offs.len() <= f + 1 || offs[f + 1] <= offs[f] {
+        return Ok(None);
+    }
+    let fe = ctx
+        .sim
+        .backends
+        .fe
+        .as_ref()
+        .ok_or_else(|| SolverError::NotWired("basis and quadrature for Ip2DgFieldInElement (elmer-fe)".into()))?;
+    let fip: Vec<f64> = (offs[f]..offs[f + 1]).map(|q| c.view.at(q as usize, 0)).collect();
+    let mut fdg = elmer_solver::ip_to_dg_in_element(fe, elmer_core::ElementType(code), xyz, &fip, 1, false)?;
+    Ok(fdg.pop())
+}
+
+/// `SortR` (GeneralUtils.F90:784): heapsort of `b` into descending order,
+/// `a` along with it. Index arithmetic as in the Fortran, 1-based.
+fn sort_r(a: &mut [usize], b: &mut [f64]) {
+    let n = b.len();
+    if n <= 1 {
+        return;
+    }
+    let (mut l, mut ir) = (n / 2 + 1, n);
+    loop {
+        let (ra, rb);
+        if l > 1 {
+            l -= 1;
+            (ra, rb) = (a[l - 1], b[l - 1]);
+        } else {
+            (ra, rb) = (a[ir - 1], b[ir - 1]);
+            a[ir - 1] = a[0];
+            b[ir - 1] = b[0];
+            ir -= 1;
+            if ir == 1 {
+                a[0] = ra;
+                b[0] = rb;
+                return;
+            }
+        }
+        let (mut i, mut j) = (l, l + l);
+        while j <= ir {
+            if j < ir && b[j - 1] > b[j] {
+                j += 1;
+            }
+            if rb > b[j - 1] {
+                a[i - 1] = a[j - 1];
+                b[i - 1] = b[j - 1];
+                i = j;
+                j += i;
+            } else {
+                j = ir + 1;
+            }
+        }
+        a[i - 1] = ra;
+        b[i - 1] = rb;
+    }
+}
+
+/// The tabulated rows `CloseLineFile` writes (SaveLine.F90:878-918), in its
+/// order: by ascending position. The test for a repeated position runs over
+/// the descending array, so the i-th smallest row is left out when the
+/// (i-1)-th and i-th *largest* positions agree.
+fn table_order(pos: &[f64]) -> Vec<usize> {
+    let n = pos.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut desc = pos.to_vec();
+    sort_r(&mut order, &mut desc);
+    (0..n)
+        .filter(|&i| !(i > 0 && desc[i] > 0.0 && (desc[i] - desc[i - 1]).abs() < f64::EPSILON))
+        .map(|i| order[n - 1 - i])
+        .collect()
 }
 
 impl Solver for SaveLine {
@@ -893,9 +1124,9 @@ impl Solver for SaveLine {
         // The boundary-line nodes read a field at the node itself; DG and
         // elemental fields there are not ported.
         if !line.nodes.is_empty() {
-            if let Some(c) = cols.iter().find(|c| c.view.dg || c.view.elemental) {
+            if let Some(c) = cols.iter().find(|c| c.view.dg || c.view.elemental || c.view.ip) {
                 return Err(SolverError::Unsupported(format!(
-                    "{CALLER}: values of the DG or elemental field '{}' on boundary lines",
+                    "{CALLER}: values of the DG, elemental or integration-point field '{}' on boundary lines",
                     c.name
                 )));
             }
@@ -959,16 +1190,9 @@ impl Solver for SaveLine {
                 text.push_str(&line_row_text(&r.labels, &r.values));
             }
         }
-        table.sort_by(|a, b| a.pos.total_cmp(&b.pos));
-        let mut prev: Option<f64> = None;
-        for r in &table {
-            if let Some(p) = prev {
-                if r.pos > 0.0 && (r.pos - p).abs() < f64::EPSILON {
-                    continue;
-                }
-            }
-            prev = Some(r.pos);
-            text.push_str(&line_row_text(&r.labels, &r.values));
+        let pos: Vec<f64> = table.iter().map(|r: &PolyRow| r.pos).collect();
+        for k in table_order(&pos) {
+            text.push_str(&line_row_text(&table[k].labels, &table[k].values));
         }
         // OpenLineFile prefixes the output directory to SideFile, which the
         // names file quotes: only when this partition wrote rows.
@@ -1019,7 +1243,35 @@ impl Solver for SaveLine {
 
 #[cfg(test)]
 mod edge_tests {
-    use super::{edge_crossing, invert_matrix};
+    use super::{edge_crossing, face_crossing, invert_matrix, table_order};
+
+    /// A line along z through a triangle and through both halves of a
+    /// quadrilateral, and one that misses.
+    #[test]
+    fn crossing_of_a_line_and_a_face() {
+        let eps = f64::from(1.0e-6f32);
+        let line = |x: f64, y: f64| ([x, y, -1.0], [x, y, 3.0]);
+        let tri = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let (a, b) = line(0.25, 0.5);
+        assert_eq!(face_crossing(a, b, &tri, eps).unwrap(), Some((0.25, 0.25, 0.5)));
+        let (a, b) = line(0.75, 0.5);
+        assert_eq!(face_crossing(a, b, &tri, eps).unwrap(), None);
+        let quad = [[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        for (x, y) in [(0.75, 0.25), (0.25, 0.75)] {
+            let (a, b) = line(x, y);
+            assert_eq!(face_crossing(a, b, &quad, eps).unwrap(), Some((0.25, 2.0 * x - 1.0, 2.0 * y - 1.0)));
+        }
+        assert_eq!(face_crossing([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], &tri, eps).unwrap(), None);
+    }
+
+    /// Ascending rows; a tie of the two largest drops the second smallest.
+    #[test]
+    fn rows_of_the_table() {
+        assert_eq!(table_order(&[0.5, 0.25, 1.0, 0.75]), [1, 0, 3, 2]);
+        assert_eq!(table_order(&[3.0, 1.0, 2.0, 3.0]).len(), 3);
+        assert!(!table_order(&[3.0, 1.0, 2.0, 3.0]).contains(&2));
+        assert_eq!(table_order(&[1.0]), [0]);
+    }
 
     #[test]
     fn invert_matrix_inverts_with_pivoting() {

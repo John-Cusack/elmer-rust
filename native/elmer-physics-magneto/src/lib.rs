@@ -30,6 +30,7 @@
 //! approximated.
 #![forbid(unsafe_code)]
 
+pub mod amsprec;
 pub mod avharmonic;
 pub mod bsolver;
 pub mod calcfields;
@@ -42,6 +43,7 @@ pub mod direction;
 pub mod emport;
 pub mod emwave;
 pub mod error;
+pub mod fluxbc;
 pub mod fourierloss;
 pub mod harmonic;
 pub mod harmonic_signals;

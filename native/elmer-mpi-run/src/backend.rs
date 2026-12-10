@@ -55,6 +55,9 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     } else {
         DistSolveOptions::from_params(p)?
     };
+    if opts.null_edges.is_some() {
+        opts.null_edges = Some(p.integer(elmer_solver::linsys::EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize));
+    }
     // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
     // Equilibration` before the scaling method.
     opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
@@ -106,6 +109,13 @@ impl AssemblyBackend for ParAssembly {
 
     fn build_perm_for(&self, mesh: &dyn MeshView, active: &[ElemId], params: &ParamMap) -> Result<Perm, SolverError> {
         ElmerAssembly.build_perm_for(mesh, active, params)
+    }
+
+    /// InitialPermutation over a permutation of `Ndeg` entries (the other
+    /// solvers' edge and face dofs on the mesh), as the serial run numbers
+    /// a nodal solver beside an edge element one.
+    fn build_perm_ndeg(&self, mesh: &dyn MeshView, active: &[ElemId], params: &ParamMap, ndeg: usize) -> Result<Perm, SolverError> {
+        ElmerAssembly.build_perm_ndeg(mesh, active, params, ndeg)
     }
 
     fn build_perm_coupled(
@@ -506,7 +516,7 @@ pub(crate) fn itermethod_solve(
     let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
         DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
         DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
-        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(m.inside(), *k))?),
+        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(&opts.ilu_matrix(layout, m.inside()), *k))?),
         DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
     };
     let mut solver = cfg.build_real(m.inside())?;
@@ -640,7 +650,7 @@ fn unshared_solve(
             let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
                 DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
                 DistPrecond::Diagonal => Box::new(Ilu::diagonal(&a)),
-                DistPrecond::Ilu(k) => Box::new(Ilu::ilu_n(&a, *k)?),
+                DistPrecond::Ilu(k) => Box::new(Ilu::ilu_n(&opts.ilu_matrix(layout, &a), *k)?),
                 DistPrecond::Ilut(tol) => Box::new(Ilu::ilut(&a, *tol)?),
             };
             *kept = Some(prec);
@@ -679,6 +689,45 @@ fn agreed<T>(ex: &dyn Exchange, local: Result<T, LinalgError>) -> Result<T, Lina
 mod tests {
     use super::*;
     use elmer_core::Communicator;
+
+    /// Two bulk segments on three nodes, numbered against the node order.
+    struct Line([[u32; 2]; 2]);
+
+    impl MeshView for Line {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_nodes(&self) -> usize {
+            3
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [f64::from(node), 0.0, 0.0]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            0
+        }
+        fn element(&self, e: ElemId) -> elmer_core::ElementRef<'_> {
+            elmer_core::ElementRef { etype: elmer_core::ElementType(202), nodes: &self.0[e.0 as usize], tag: 1, parents: [None, None] }
+        }
+    }
+
+    /// CreateMatrix (ElementUtils.F90:2178): the identity replaces the
+    /// element order only when the slots fill `SIZE(Perm)`, which other
+    /// solvers' edge and p dofs on the mesh enlarge.
+    #[test]
+    fn perm_keeps_the_element_order_below_ndeg() {
+        let mesh = Line([[2, 1], [1, 0]]);
+        let active = [ElemId(0), ElemId(1)];
+        let mut p = ParamMap::new();
+        p.insert("Optimize Bandwidth", Value::Logical(false));
+        let b = ParAssembly;
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 3).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_for(&mesh, &active, &p).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 5).unwrap().perm, [2, 1, 0]);
+    }
 
     #[test]
     fn prepare_slot_moves_scaling() {

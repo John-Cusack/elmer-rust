@@ -138,7 +138,7 @@ pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverEr
 /// parts go back to the variable, the imaginary ones to `<name> im`.
 pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     const CALLER: &str = "ChangeToHarmonicSystem";
-    let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
+    let (log, comm, ix, mesh) = (ctx.log, ctx.comm, ctx.slot, ctx.mesh);
     if comm.size() > 1 {
         return Err(SolverError::Unsupported("Harmonic Mode in parallel".into()));
     }
@@ -235,12 +235,22 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
             }
         }
     }
-    let mut cp = slot.params.clone();
-    cp.insert("Linear System Complex", elmer_core::Value::Logical(complex));
-    let converged = crate::solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, &cp, &mut a, &mut b, &mut x, None, log, comm)?;
-    if !converged && slot.params.logical("linear system abort not converged").unwrap_or(true) {
-        return Err(SolverError::fatal("SolveLinearSystem", "Failed convergence tolerances."));
+    if crate::block_mode::active(&slot.params) {
+        // SolveSystem's BlockMode on the harmonic system (SolveCore.F90:3242).
+        if slot.params.get("block solvers").is_some() {
+            return Err(SolverError::Unsupported("Harmonic Mode with Block Solvers".into()));
+        }
+        crate::block_own::solve_harmonic(sim, ix, mesh, &a, &b, &mut x, 2 * dofs, complex, log, comm)?;
+        crate::block_own::mark_block_matrix(sim, ix);
+    } else {
+        let mut cp = slot.params.clone();
+        cp.insert("Linear System Complex", elmer_core::Value::Logical(complex));
+        let converged = crate::solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, &cp, &mut a, &mut b, &mut x, None, log, comm)?;
+        if !converged && slot.params.logical("linear system abort not converged").unwrap_or(true) {
+            return Err(SolverError::fatal("SolveLinearSystem", "Failed convergence tolerances."));
+        }
     }
+    let slot = &mut sim.slots[ix];
     let spec = crate::norm::NormSpec::from_params(&slot.params, 2 * dofs);
     let norm = crate::norm::compute_norm(&spec, &x, 2 * n, comm);
     let (vperm, vlen) = {

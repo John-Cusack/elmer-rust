@@ -315,9 +315,10 @@ pub fn precond_reuse(p: &ParamMap) -> bool {
 }
 
 /// IterSolve.F90:1108-1118 for a real iterative solve: the ILU kept from
-/// the matrix's first solve (`No Precondition Recompute`, or `Linear System
-/// Refactorize = False` with no `Linear System Precondition Recompute`
-/// above 1) with an `ilu[n]` or `ilut` preconditioner, which is all
+/// an earlier solve of the matrix (`Linear System Refactorize = False` with
+/// no `Linear System Precondition Recompute` above 1, whose first solve
+/// makes it, or `No Precondition Recompute`, which makes none:
+/// [`without_ilu`]) with an `ilu[n]` or `ilut` preconditioner, which is all
 /// `A % ILUValues` holds. Not for complex, direct, block or multigrid
 /// solves, nor `Linear System ILU Factor`.
 pub fn keeps_ilu(p: &ParamMap) -> bool {
@@ -341,6 +342,16 @@ pub fn without_precond_reuse(p: &ParamMap) -> ParamMap {
     for k in ["no precondition recompute", "linear system precondition recompute", "linear system refactorize"] {
         q.0.remove(k);
     }
+    q
+}
+
+/// `p` for a solve with `No Precondition Recompute` of a real matrix that
+/// has no ILU yet: IterSolve.F90:1108 skips the factorization, the first
+/// one too, and CRS_LUSolve without `A % ILUValues` divides by the matrix's
+/// diagonal (CRSMatrix.F90:5377-5383).
+pub fn without_ilu(p: &ParamMap) -> ParamMap {
+    let mut q = without_precond_reuse(p);
+    q.insert("Linear System Preconditioning", elmer_core::Value::Str("diagonal".into()));
     q
 }
 
@@ -393,7 +404,7 @@ fn precond(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f6
     // the extra (constraint) rows and columns.
     if p.logical("edge basis") == Some(true) {
         let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
-        return Ok(Box::new(Ilu::ilu_n(&null_edges_matrix(a, extra), level as usize)?));
+        return Ok(Box::new(Ilu::ilu_n(&elmer_sparse::null_edges_matrix(a, extra), level as usize)?));
     }
     if p.logical("linear system symmetric ilu") == Some(true) {
         let retry = if p.logical("linear system cholesky retry") == Some(true) {
@@ -705,45 +716,6 @@ impl Preconditioner<Complex64> for CircuitPrecComplex {
     }
 }
 
-/// The `PrecMat` of IterSolve.F90:1244-1258 (`NullEdges`, no
-/// `ConstraintMatrix`): rows from last to first, the diagonal 1 on the
-/// first `n - extra` rows (an index only on the others), then the row's
-/// entries in an extra row or column, as the list matrix accumulates them.
-fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
-    let n = a.nrows;
-    let k = n.saturating_sub(extra);
-    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
-    for i in (0..n).rev() {
-        if i >= k {
-            rows[i].entry(i as u32).or_insert(0.0);
-        } else {
-            *rows[i].entry(i as u32).or_insert(0.0) += 1.0;
-        }
-        for j in (a.row_ptr[i]..a.row_ptr[i + 1]).rev() {
-            let c = a.col_idx[j] as usize;
-            if i >= k || c >= k {
-                *rows[i].entry(c as u32).or_insert(0.0) += a.values[j];
-            }
-        }
-    }
-    let mut out = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
-    let mut diag = Vec::with_capacity(n);
-    for (i, r) in rows.into_iter().enumerate() {
-        let mut d = None;
-        for (c, v) in r {
-            if c as usize == i {
-                d = Some(out.values.len());
-            }
-            out.col_idx.push(c);
-            out.values.push(v);
-        }
-        diag.push(d);
-        out.row_ptr.push(out.values.len());
-    }
-    out.diag = diag.into_iter().collect();
-    out
-}
-
 /// Complex systems (`Linear System Complex`): the solve on the native
 /// complex form of the interleaved real system, with the same keywords as
 /// [`elmer_registry`] reads. Direct: `banded` (`ZGBTF2`/`ZGBTRS`) and the
@@ -863,7 +835,7 @@ pub fn solve_complex_iterative(
 }
 
 /// [`solve_complex_iterative`] with the preconditioner given.
-pub(crate) fn solve_complex_iterative_with(
+pub fn solve_complex_iterative_with(
     p: &ParamMap,
     op: &dyn elmer_core::LinearOperator<Complex64>,
     precond: &dyn Preconditioner<Complex64>,
@@ -1394,5 +1366,22 @@ mod tests {
         // Componentwise first: |2 - 1| / (2 + 1).
         let f = backward_error_stop(&p, &a).unwrap();
         assert_eq!(f(&[1.0], &[1.0], &[0.0]), 1.0 / 3.0);
+    }
+
+    /// `No Precondition Recompute` on a matrix without an ILU: the solve
+    /// divides by the diagonal, whatever ILU the section names.
+    #[test]
+    fn no_recompute_without_an_ilu_is_the_diagonal() {
+        let mut p = ParamMap::default();
+        p.insert("Linear System Solver", elmer_core::Value::Str("Iterative".into()));
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("ILU2".into()));
+        p.insert("No Precondition Recompute", elmer_core::Value::Logical(true));
+        assert!(keeps_ilu(&p));
+        let q = without_ilu(&p);
+        assert!(!precond_reuse(&q));
+        let a = CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 2, 4], col_idx: vec![0, 1, 0, 1], values: vec![2.0, 1.0, 1.0, 4.0], diag: Some(vec![0, 3]) };
+        let mut z = vec![0.0; 2];
+        precond(&q, &a).unwrap().apply(&[1.0, 1.0], &mut z);
+        assert_eq!(z, vec![0.5, 0.25]);
     }
 }

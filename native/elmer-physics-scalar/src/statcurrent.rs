@@ -121,11 +121,7 @@ pub fn stat_current_bulk_local(
         let dphi = &be.dbasis_dx[..n];
         let w = weight(cfg.axisymmetric, qp.weight * be.det_j, phi, xyz);
 
-        for p in 0..n {
-            for q in 0..n {
-                out.stiff[p * n + q] += w * mat.conductivity.stiffness(phi, dphi, p, q, cfg.dim);
-            }
-        }
+        mat.conductivity.add_stiffness(&mut out.stiff, w, phi, dphi, cfg.dim);
         if let (Some(mass), Some(eps)) = (out.mass.as_mut(), &mat.relative_permittivity) {
             let e = cfg.eps0 * interp(phi, eps);
             for p in 0..n {
