@@ -12,6 +12,8 @@
 //!
 //! The hierarchy is built on a block's first solve and kept with the block
 //! (`Matrix1 % Parent`): the later solves of the block reuse it.
+//! [`BlockMultigrid`] picks this method or the algebraic one
+//! ([`crate::amg::BlockHierarchy`]) by `MG Method`.
 //!
 //! Refused: the other `MG Cluster Method`s, `MG Cluster Size` other than 0,
 //! `MG Strong Connection Maximum` / `Minimum`, `MG Recompute Projector`, `MG
@@ -23,6 +25,7 @@ use std::time::Instant;
 
 use elmer_core::{normalize_key, CsrMatrix, DirectSolver, Logger, ParamMap, Params, Value};
 
+use crate::amg;
 use crate::error::SolverError;
 use crate::multigrid::{e_fmt, mg_smooth, smoothing_rounds, MgOptions};
 
@@ -76,22 +79,82 @@ struct CmgOptions {
     epsilon: f64,
 }
 
+/// `MultiGridSolve`'s method (Multigrid.F90:82): `MG Method`, else the first
+/// of `MG Algebraic`, `MG Cluster` and `MG PElement`, else `geometric`.
+fn mg_method(p: &ParamMap) -> String {
+    p.string("mg method").map(normalize_key).unwrap_or_else(|| {
+        if p.logical("mg algebraic") == Some(true) {
+            "algebraic".into()
+        } else if p.logical("mg cluster") == Some(true) {
+            "cluster".into()
+        } else if p.logical("mg pelement") == Some(true) {
+            "p".into()
+        } else {
+            "geometric".into()
+        }
+    })
+}
+
+/// The lowest level of `method` multigrid is solved by the default `Linear
+/// System Direct Method`, `banded`; another one is refused.
+pub(crate) fn banded_lowest(p: &ParamMap, method: &str) -> Result<(), SolverError> {
+    if let Some(m) = p.string("mglowest: linear system direct method").or_else(|| p.string("linear system direct method")) {
+        if normalize_key(m) != "banded" {
+            return Err(SolverError::Unsupported(format!("{method} multigrid lowest level with Linear System Direct Method = {m}")));
+        }
+    }
+    Ok(())
+}
+
+/// `Solver % MultiGridTotal` (the larger of `MG Levels` and `Multigrid
+/// Levels`, SolveCore.F90:1348) and the cycle and smoother keywords
+/// `AMGSolve`, `CMGSolve` and `MGSmooth` share.
+pub(crate) fn cycle_options(p: &ParamMap, dofs: usize, method: &str) -> Result<(usize, MgOptions), SolverError> {
+    let ints = |k: &str| match p.get(k) {
+        Some(Value::Integer(v)) => Some(v.iter().map(|&i| i.max(0) as usize).collect::<Vec<_>>()),
+        _ => None,
+    };
+    // MGSmooth (Smoothers.F90:185-198).
+    let smoother = p
+        .string("mg smoother")
+        .or_else(|| p.string("linear system iterative method"))
+        .map(normalize_key)
+        .unwrap_or_else(|| if dofs == 1 { "sgs".into() } else { "bsgs".into() });
+    if !["jacobi", "sgs", "bsgs"].contains(&smoother.as_str()) {
+        return Err(SolverError::Unsupported(format!("{method} multigrid smoother {smoother}")));
+    }
+    let total = [p.integer("mg levels"), p.integer("multigrid levels")]
+        .into_iter()
+        .flatten()
+        .map(|k| k.max(1) as usize)
+        .max()
+        .unwrap_or(0);
+    // The finest level's `MG Max Iterations`, else `Linear System Max
+    // Iterations` of a multigrid solver.
+    let multigrid = p.string("linear system solver").is_some_and(|s| normalize_key(s) == "multigrid");
+    let max_iter = p
+        .integer("mg max iterations")
+        .or_else(|| if multigrid { Some(p.integer("linear system max iterations").unwrap_or(0)) } else { Some(1) })
+        .unwrap_or(1)
+        .max(0) as usize;
+    let mg = MgOptions {
+        max_iter,
+        tolerance: p
+            .real("mg convergence tolerance")
+            .or_else(|| p.real("linear system convergence tolerance"))
+            .unwrap_or(0.0),
+        level_max_iter: p.integer("mg level max iterations").map_or(1, |i| i.max(0) as usize),
+        level_tolerance: p.real("mg level convergence tolerance").unwrap_or(f64::MAX),
+        sweeps: ints("mg sweeps").unwrap_or_else(|| vec![1]),
+        pre: ints("mg pre smoothing iterations").unwrap_or_else(|| vec![1]),
+        post: ints("mg post smoothing iterations").unwrap_or_else(|| vec![1]),
+        smoother,
+    };
+    Ok((total, mg))
+}
+
 impl CmgOptions {
     fn from_params(p: &ParamMap, dofs: usize) -> Result<Self, SolverError> {
-        let method = p.string("mg method").map(normalize_key).unwrap_or_else(|| {
-            if p.logical("mg algebraic") == Some(true) {
-                "algebraic".into()
-            } else if p.logical("mg cluster") == Some(true) {
-                "cluster".into()
-            } else if p.logical("mg pelement") == Some(true) {
-                "p".into()
-            } else {
-                "geometric".into()
-            }
-        });
-        if method != "cluster" {
-            return Err(SolverError::Unsupported(format!("a block's Linear System Solver = Multigrid with MG Method = {method}")));
-        }
         if let Some(m) = p.string("mg cluster method").map(normalize_key) {
             if m != "default" {
                 return Err(SolverError::Unsupported(format!("MG Cluster Method = {m}")));
@@ -107,11 +170,7 @@ impl CmgOptions {
                 return Err(SolverError::Unsupported(format!("MG Lowest Linear Solver = {s}")));
             }
         }
-        if let Some(m) = p.string("mglowest: linear system direct method").or_else(|| p.string("linear system direct method")) {
-            if normalize_key(m) != "banded" {
-                return Err(SolverError::Unsupported(format!("cluster multigrid lowest level with Linear System Direct Method = {m}")));
-            }
-        }
+        banded_lowest(p, "cluster")?;
         if p.integer("mg cluster size").is_some_and(|k| k != 0) {
             return Err(SolverError::Unsupported("MG Cluster Size other than 0".into()));
         }
@@ -120,33 +179,7 @@ impl CmgOptions {
                 return Err(SolverError::Unsupported(format!("cluster multigrid with {k}")));
             }
         }
-        let ints = |k: &str| match p.get(k) {
-            Some(Value::Integer(v)) => Some(v.iter().map(|&i| i.max(0) as usize).collect::<Vec<_>>()),
-            _ => None,
-        };
-        // MGSmooth (Smoothers.F90:185-198).
-        let smoother = p
-            .string("mg smoother")
-            .or_else(|| p.string("linear system iterative method"))
-            .map(normalize_key)
-            .unwrap_or_else(|| if dofs == 1 { "sgs".into() } else { "bsgs".into() });
-        if !["jacobi", "sgs", "bsgs"].contains(&smoother.as_str()) {
-            return Err(SolverError::Unsupported(format!("cluster multigrid smoother {smoother}")));
-        }
-        let total = [p.integer("mg levels"), p.integer("multigrid levels")]
-            .into_iter()
-            .flatten()
-            .map(|k| k.max(1) as usize)
-            .max()
-            .unwrap_or(0);
-        // CMGSolve: the finest level's `MG Max Iterations`, else `Linear
-        // System Max Iterations` of a multigrid solver.
-        let multigrid = p.string("linear system solver").is_some_and(|s| normalize_key(s) == "multigrid");
-        let max_iter = p
-            .integer("mg max iterations")
-            .or_else(|| if multigrid { Some(p.integer("linear system max iterations").unwrap_or(0)) } else { Some(1) })
-            .unwrap_or(1)
-            .max(0) as usize;
+        let (total, mg) = cycle_options(p, dofs, "cluster")?;
         let alpha = match p.get("mg cluster alpha") {
             Some(Value::Real { rows, cols, data }) => (0..*rows).map(|i| data[i * cols]).collect(),
             _ => Vec::new(),
@@ -154,19 +187,7 @@ impl CmgOptions {
         let bound_points = p.integer("mg boundary priority").map_or(1, i64::from);
         Ok(Self {
             total,
-            mg: MgOptions {
-                max_iter,
-                tolerance: p
-                    .real("mg convergence tolerance")
-                    .or_else(|| p.real("linear system convergence tolerance"))
-                    .unwrap_or(0.0),
-                level_max_iter: p.integer("mg level max iterations").map_or(1, |i| i.max(0) as usize),
-                level_tolerance: p.real("mg level convergence tolerance").unwrap_or(f64::MAX),
-                sweeps: ints("mg sweeps").unwrap_or_else(|| vec![1]),
-                pre: ints("mg pre smoothing iterations").unwrap_or_else(|| vec![1]),
-                post: ints("mg post smoothing iterations").unwrap_or_else(|| vec![1]),
-                smoother,
-            },
+            mg,
             normalize: p.logical("mg normalize rhs") == Some(true),
             direct_limit: p.integer("mg lowest linear solver limit").map_or(20, |k| k.max(0) as usize),
             eliminate_dirichlet: p.logical("mg eliminate dirichlet").unwrap_or(true),
@@ -713,36 +734,65 @@ fn build(a: &CsrMatrix<f64>, dofs: usize, opts: &CmgOptions, log: &dyn Logger) -
     Ok(levels)
 }
 
-/// The cluster multigrid of the blocks whose `Linear System Solver` is
-/// `multigrid`, each block's hierarchy kept over its solves.
-#[derive(Default)]
-pub(crate) struct ClusterMultigrid {
-    blocks: Vec<Option<Vec<ClusterLevel>>>,
+/// The levels below one block's matrix (`Matrix1 % Parent`).
+enum BlockLevels {
+    Cluster(Vec<ClusterLevel>),
+    Algebraic(Vec<amg::BlockLevel>),
 }
 
-impl ClusterMultigrid {
+/// The multigrid (`MultiGridSolve`, cluster or algebraic) of the blocks
+/// whose `Linear System Solver` is `multigrid`, each block's hierarchy kept
+/// over its solves.
+#[derive(Default)]
+pub(crate) struct BlockMultigrid {
+    blocks: Vec<Option<BlockLevels>>,
+}
+
+impl BlockMultigrid {
     fn solve_block(&mut self, block: usize, p: &ParamMap, a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64], log: &dyn Logger) -> Result<(usize, f64), SolverError> {
         // The block's variable has one component (`Var % DOFs` of `disp i`).
         let dofs = 1;
-        let opts = CmgOptions::from_params(p, dofs)?;
-        if opts.total > 0 {
-            log.info("MultiGridSolve", "*********************************", 7);
-            log.info("MultiGridSolve", "Performing multigrid solution: cluster", 7);
-        }
+        let method = mg_method(p);
         if self.blocks.len() <= block {
             self.blocks.resize_with(block + 1, || None);
         }
-        if self.blocks[block].is_none() {
-            self.blocks[block] = Some(build(a, dofs, &opts, log)?);
+        let start = || {
+            log.info("MultiGridSolve", "*********************************", 7);
+            log.info("MultiGridSolve", &format!("Performing multigrid solution: {method}"), 7);
+        };
+        let kept = &mut self.blocks[block];
+        match method.as_str() {
+            "cluster" => {
+                let opts = CmgOptions::from_params(p, dofs)?;
+                start();
+                if kept.is_none() {
+                    *kept = Some(BlockLevels::Cluster(build(a, dofs, &opts, log)?));
+                }
+                let Some(BlockLevels::Cluster(levels)) = kept.as_ref() else {
+                    return Err(SolverError::fatal("MultiGridSolve", "block changed its MG Method"));
+                };
+                let h = Hierarchy { top: a, levels, opts: &opts, dofs };
+                let mut rhs = b.to_vec();
+                h.solve(0, opts.total, x, &mut rhs, log)
+            }
+            "algebraic" => {
+                let opts = amg::BlockOptions::from_params(p, dofs)?;
+                start();
+                if kept.is_none() {
+                    *kept = Some(BlockLevels::Algebraic(amg::build_block(a, p, dofs, &opts, log)?));
+                }
+                let Some(BlockLevels::Algebraic(levels)) = kept.as_ref() else {
+                    return Err(SolverError::fatal("MultiGridSolve", "block changed its MG Method"));
+                };
+                let h = amg::BlockHierarchy { top: a, levels, opts: &opts, dofs };
+                h.solve(0, opts.total, x, b, log)
+            }
+            _ => Err(SolverError::Unsupported(format!("a block's Linear System Solver = Multigrid with MG Method = {method}"))),
         }
-        let levels = self.blocks[block].as_deref().expect("built above");
-        let h = Hierarchy { top: a, levels, opts: &opts, dofs };
-        let mut rhs = b.to_vec();
-        h.solve(0, opts.total, x, &mut rhs, log)
     }
 }
 
-impl elmer_block::InnerMultigrid for ClusterMultigrid {
+impl elmer_block::InnerMultigrid for BlockMultigrid {
     fn solve(
         &mut self,
         block: usize,
@@ -764,9 +814,9 @@ impl elmer_block::InnerMultigrid for ClusterMultigrid {
 }
 
 /// The inner solver of a block solve: [`elmer_block::ElmerInner`] with the
-/// cluster multigrid for `Linear System Solver = Multigrid` blocks.
+/// block multigrids for `Linear System Solver = Multigrid` blocks.
 pub(crate) fn elmer_inner<'a>(log: &'a dyn Logger, comm: &'a dyn elmer_core::Communicator, global_abort: bool) -> elmer_block::ElmerInner<'a> {
-    elmer_block::ElmerInner::new(log, comm, global_abort).with_multigrid(Box::new(ClusterMultigrid::default()))
+    elmer_block::ElmerInner::new(log, comm, global_abort).with_multigrid(Box::new(BlockMultigrid::default()))
 }
 
 #[cfg(test)]
@@ -901,15 +951,19 @@ mod tests {
         let res = r.iter().zip(&b).map(|(ri, bi)| (bi - ri).powi(2)).sum::<f64>().sqrt();
         assert!(res < 1e-8 * norm(&b));
 
-        let mut mg = ClusterMultigrid::default();
+        let mut mg = BlockMultigrid::default();
         let mut y = vec![0.0; n];
         mg.solve_block(1, &p, &a, &b, &mut y, &NullLogger).unwrap();
         assert!(mg.blocks[0].is_none());
-        let built = mg.blocks[1].as_ref().unwrap().len();
+        let depth = |mg: &BlockMultigrid| match &mg.blocks[1] {
+            Some(BlockLevels::Cluster(l)) => l.len(),
+            _ => 0,
+        };
+        let built = depth(&mg);
         assert!(built >= 2);
         assert_eq!(x, y);
         mg.solve_block(1, &p, &a, &b, &mut y, &NullLogger).unwrap();
-        assert_eq!(mg.blocks[1].as_ref().unwrap().len(), built);
+        assert_eq!(depth(&mg), built);
     }
 
     #[test]
@@ -920,10 +974,13 @@ mod tests {
             ("MG Strong Connection Minimum", Value::Integer(vec![4])),
             ("MG Smoother", Value::Str("bicgstab".into())),
             ("MG Lowest Linear Solver", Value::Str("iterative".into())),
-            ("MG Method", Value::Str("algebraic".into())),
         ] {
             let r = CmgOptions::from_params(&params(&[(k, v)]), 1);
             assert!(matches!(r, Err(SolverError::Unsupported(_))), "{k}");
         }
+        let p = params(&[("MG Method", Value::Str("geometric".into()))]);
+        let a = chain(30, true);
+        let r = BlockMultigrid::default().solve_block(0, &p, &a, &[1.0; 30], &mut [0.0; 30], &NullLogger);
+        assert!(matches!(r, Err(SolverError::Unsupported(_))));
     }
 }
