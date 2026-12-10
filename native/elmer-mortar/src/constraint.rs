@@ -590,6 +590,17 @@ mod tests {
     use super::*;
     use elmer_core::{NullLogger, ParamMap, Value};
 
+    /// `CRS_PackMatrix` sums the `TValues` of a repeated column with its
+    /// values, both at the column's first place.
+    #[test]
+    fn packing_a_row_packs_its_dual_values() {
+        let mut r = vec![(4, 1.0), (2, 0.5), (4, 2.0), (7, -1.0), (2, 0.25)];
+        let mut t = vec![10.0, 5.0, 20.0, -10.0, 2.5];
+        pack_row(&mut r, &mut t);
+        assert_eq!(r, vec![(4, 3.0), (2, 0.75), (7, -1.0)]);
+        assert_eq!(t, vec![30.0, 7.5, -10.0]);
+    }
+
     /// The contact case of `AddVectorConstraint`: `MortarBC % Active` picks
     /// the rows, `MortarBC % Perm` gives the slave columns `SlaveScale` and
     /// the weight, the master ones `MasterScale`, and the rhs is by
