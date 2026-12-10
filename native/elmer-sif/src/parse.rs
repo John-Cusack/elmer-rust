@@ -131,7 +131,10 @@ impl Parser {
                 let dir = it.next().unwrap_or(".").to_string();
                 let name = it.next().unwrap_or("").trim().to_string();
                 if name.is_empty() {
-                    header.mesh_db = Some((dir.clone(), String::new()));
+                    // `Mesh DB mesh`: the one argument is MeshName, and
+                    // MeshDir is "." (ModelDescription.F90:454-489), so
+                    // `Mesh % Name` and the Output File's directory are it.
+                    header.mesh_db = Some((".".to_string(), dir.clone()));
                 } else {
                     // Raw parts (Elmer keeps MeshDir/MeshName separate).
                     header.mesh_db = Some((dir.clone(), name.to_string()));
@@ -1212,6 +1215,9 @@ mod tests {
         let r = parse_text(sif).unwrap().sif;
         assert_eq!(r.runs[0].header.mesh_db, Some((".".to_string(), "m".to_string())));
         assert_eq!(r.runs.len(), 1);
+        // One argument only: the mesh's name, under ".".
+        let one = parse_text("Header\nMesh DB mesh\nEnd\n").unwrap().sif;
+        assert_eq!(one.runs[0].header.mesh_db, Some((".".to_string(), "mesh".to_string())));
         // And so are `Simulation 1` and `Constants 1`.
         assert_eq!(r.runs[0].simulation.as_ref().map(|s| s.entries.len()), Some(1));
         assert_eq!(r.runs[0].constants.as_ref().map(|s| s.entries.len()), Some(1));
