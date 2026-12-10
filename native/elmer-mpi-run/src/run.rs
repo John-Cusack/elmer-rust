@@ -121,7 +121,9 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if registry.get(&lib, &entry).is_none() {
             return Err(unsupported(format!("Solver {id}: Procedure \"{lib}\" \"{entry}\"")));
         }
-        if p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
+        // Edge elements, with face and bubble dofs or not: numbered by
+        // register_edge_matrices.
+        if !edge_solver(p) && p.string("element").is_some_and(|e| normalize_key(e) != "n:1" && p_degree(e).is_none()) {
             return Err(unsupported(format!("Solver {id}: Element (bubble, edge or DG elements)")));
         }
         for key in ["coupled solver", "block solver", "monolithic slave"] {
@@ -137,7 +139,16 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
         if !PARALLEL_METHODS.contains(&method.as_str()) && !ITERMETHODS.contains(&method.as_str()) {
             return Err(unsupported(format!("Solver {id}: Linear System Iterative Method = {method} in parallel")));
         }
-        dist_options(p)?;
+        // The Circuit preconditioner of a complex system is the complex
+        // solve's ([`crate::complex`]); the real one is refused there.
+        let circuit = p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "circuit");
+        if circuit && p.logical("linear system complex") == Some(true) {
+            let mut q = p.clone();
+            q.insert("Linear System Preconditioning", Value::Str("none".into()));
+            dist_options(&q)?;
+        } else {
+            dist_options(p)?;
+        }
         if ITERMETHODS.contains(&method.as_str()) {
             elmer_itermethods::IterMethodsConfig::from_params(p)?;
         }
@@ -266,6 +277,34 @@ impl elmer_solver::ParCollection for ParCollect {
         ctx.set_dirichlet_rows(coll, dirichlet);
         Ok(())
     }
+
+    /// `SetupExtraDOFs`' `Global_dof` rows with the AddMatrix's neighbour
+    /// lists (ParallelUtils.F90:767-784, 829): global number `j + g_beg`
+    /// for the `j`-th row past the base, `g_beg` the greatest global number
+    /// of the base over the ranks; the owner the AddMatrix's `RowOwner`
+    /// (the neighbour list's first entry), every rank holding the row.
+    fn register_global(&self, base: &elmer_core::CsrMatrix<f64>, coll: &elmer_core::CsrMatrix<f64>, row_owner: &[usize]) -> Result<(), SolverError> {
+        let ctx = RankContext::current().ok_or_else(|| unsupported("a collection matrix outside a partitioned run"))?;
+        let ex = &*ctx.ex;
+        let found = ctx.rows_of(base);
+        let n = base.nrows;
+        let local_ok = found.is_some() && coll.nrows == n + row_owner.len() && row_owner.iter().all(|&o| o < ex.size());
+        let mut bad = [if local_ok { 0.0 } else { 1.0 }];
+        ex.max_f64(&mut bad);
+        let Some((mut gid, mut owner, dirichlet)) = found.filter(|_| bad[0] == 0.0) else {
+            return Err(unsupported("global (circuit) rows in a partitioned run whose base system is not registered"));
+        };
+        let mut g = [gid.iter().copied().max().unwrap_or(0) as f64];
+        ex.max_f64(&mut g);
+        let g_beg = g[0] as u64;
+        for (j, &o) in row_owner.iter().enumerate() {
+            gid.push(g_beg + j as u64 + 1);
+            owner.push(o);
+        }
+        ctx.register_global_rows(gid, owner, coll, row_owner.len());
+        ctx.set_dirichlet_rows(coll, dirichlet);
+        Ok(())
+    }
 }
 
 /// [`elmer_solver::ParMatrixVector`] over the thread's [`RankContext`]:
@@ -289,6 +328,20 @@ impl elmer_solver::ParMatrixVector for ParMatVec {
             r[i as usize] = yi - bi;
         }
         Ok(r)
+    }
+
+    fn sum_shared(&self, a: &elmer_core::CsrMatrix<f64>, v: &mut [f64]) -> Result<(), SolverError> {
+        let ctx = RankContext::current().ok_or_else(|| unsupported("ParallelSumVector outside a partitioned run"))?;
+        let layout = ctx.layout_of(a).map_err(crate::backend::dist_err)?;
+        layout.sum_shared(&*ctx.ex, v);
+        Ok(())
+    }
+
+    fn reduce_sum(&self, s: f64) -> Result<f64, SolverError> {
+        let ctx = RankContext::current().ok_or_else(|| unsupported("ParallelReduction outside a partitioned run"))?;
+        let mut v = [s];
+        ctx.ex.sum_f64(&mut v);
+        Ok(v[0])
     }
 }
 
@@ -478,6 +531,152 @@ fn register_p_matrices(
     Ok(())
 }
 
+/// Whether a solver section defines edge elements (`Element` with `e:N`,
+/// `N > 0`), neither p nor DG.
+fn edge_solver(p: &ParamMap) -> bool {
+    p.logical("discontinuous galerkin") != Some(true)
+        && p_solver(p).is_none()
+        && p.string("element").is_some_and(|e| {
+            normalize_key(e).split_whitespace().any(|t| t.strip_prefix("e:").and_then(|d| d.parse::<u32>().ok()).is_some_and(|d| d > 0))
+        })
+}
+
+/// `MatrixParallelInfoDefault` (ParallelUtils.F90:520-684) for an edge
+/// element solver on a 3D mesh: nodal dofs `DOFs*(GlobalDOFs(node)-1)+j`,
+/// the node's owner; edge `i`'s dof `j` `DOFs*(maxnode+maxedofs*
+/// (GElementIndex(i)-1)+j-1)+m`, the first of its `EdgeNeighbourList`;
+/// face `i`'s dof `j` (`j < BDOFs`) after all edges, `DOFs*(maxnode+
+/// maxedofs*maxedge+maxfdofs*(GElementIndex(i)-1)+j-1)+m`, the first of
+/// its `FaceNeighbourList`; with `Bubbles in Global System` bulk element
+/// `i`'s bubble `l` after all faces, `DOFs*(g_beg+maxbdofs*
+/// (GElementIndex-1)+l-1)+j`, private to this rank (Elmer's 1-based
+/// numbers less one). `edges` are the global numbers and holders, `faces`
+/// SParFaceNumbering's, in the order of the sorted edge and face tables.
+fn register_edge_matrices(
+    sim: &mut Simulation,
+    mesh: &ParMesh,
+    ctx: &RankContext,
+    edges: &[(u64, Vec<usize>)],
+    faces: &crate::faces::FaceNumbering,
+) -> Result<(), SolverError> {
+    const CALLER: &str = "MatrixParallelInfoDefault";
+    let rank = ctx.ex.rank();
+    let node_gid = mesh.node_gids();
+    let node_owner = mesh.node_owners();
+    let n_nodes = node_gid.len();
+    let maxv = |v: f64| {
+        let mut x = [v];
+        ctx.ex.max_f64(&mut x);
+        x[0] as u64
+    };
+    let maxnode = maxv(node_gid.iter().copied().max().unwrap_or(0) as f64);
+    // maxedge, maxface: the greatest global edge and face numbers.
+    let maxedge = maxv(edges.iter().map(|e| e.0).max().unwrap_or(0) as f64);
+    let maxface = maxv(faces.numbers.iter().copied().max().unwrap_or(0) as f64);
+    let elem_gid = mesh.element_gids();
+    for ix in 0..sim.slots.len() {
+        if !edge_solver(&sim.slots[ix].params) {
+            continue;
+        }
+        let slot = &sim.slots[ix];
+        let (Some(d), Some(id)) = (slot.solver_dofs(), slot.variable) else { continue };
+        let dofs = sim.vars.by_id(id).dofs;
+        let (offset, edofs) = d.edge_layout();
+        let (f_offset, fdofs) = d.face_layout();
+        let bubbles = d.bubble_layout();
+        let (_, edge_face) = d.ndeg_parts();
+        let n_bulk = mesh.n_bulk();
+        // Every rank takes the same branch: the checks are agreed on first.
+        let local = if d.n_edges() != edges.len() {
+            Some(format!("{} edges in the dof layout, {} numbered", d.n_edges(), edges.len()))
+        } else if offset != n_nodes {
+            Some("edge dofs after other than one slot per node (MaxNDOFs /= 1) in a partitioned run".to_string())
+        } else if fdofs > 0 && d.n_faces() != faces.numbers.len() {
+            Some(format!("{} faces in the dof layout, {} numbered", d.n_faces(), faces.numbers.len()))
+        } else if fdofs > 0 && f_offset != offset + edofs * edges.len() {
+            Some("face dofs other than after the edge dofs".to_string())
+        } else if edge_face != edofs * edges.len() + fdofs * d.n_faces() {
+            Some("edge and face dofs other than MaxEdgeDOFs and MaxFaceDOFs per entity".to_string())
+        } else if bubbles.is_some_and(|(_, b)| b > 0) && elem_gid.len() < n_bulk {
+            Some("bubble dofs without global element numbers (GElementIndex)".to_string())
+        } else {
+            None
+        };
+        let mut bad = [if local.is_some() { 1.0 } else { 0.0 }];
+        ctx.ex.max_f64(&mut bad);
+        if let Some(m) = local {
+            return Err(unsupported(format!("{CALLER}: {m}")));
+        }
+        if bad[0] != 0.0 {
+            return Err(unsupported(format!("{CALLER}: refused on another rank")));
+        }
+        if fdofs > 0 {
+            crate::faces::check_face_bdofs(&*ctx.ex, faces, &|f| d.face_bdofs(f)).map_err(SolverError::Unsupported)?;
+        }
+        let maxedofs = maxv(edofs as f64);
+        let maxfdofs = maxv(fdofs as f64);
+        let perm = slot.perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "an edge element solver without a permutation"))?;
+        let a = d.create_matrix(dofs);
+        let mut gid = vec![u64::MAX; a.nrows];
+        let mut owner = vec![rank; a.nrows];
+        let dofs = dofs as u64;
+        let mut set = |s: u32, g: u64, o: usize| {
+            for k in 0..dofs {
+                let row = s as usize * dofs as usize + k as usize;
+                if row < gid.len() {
+                    gid[row] = dofs * g + k;
+                    owner[row] = o;
+                }
+            }
+        };
+        for (node, &s) in perm.iter().enumerate().take(n_nodes) {
+            if s != NO_DOF {
+                set(s, node_gid[node] - 1, node_owner[node]);
+            }
+        }
+        for (i, (g, holders)) in edges.iter().enumerate() {
+            for j in 0..edofs {
+                let s = perm.get(offset + edofs * i + j).copied().unwrap_or(NO_DOF);
+                if s != NO_DOF {
+                    set(s, maxnode + maxedofs * (g - 1) + j as u64, holders[0]);
+                }
+            }
+        }
+        if fdofs > 0 {
+            let g_beg = maxnode + maxedofs * maxedge;
+            for (i, (&g, holders)) in faces.numbers.iter().zip(&faces.neighbours).enumerate() {
+                for j in 0..d.face_bdofs(i) {
+                    let s = perm.get(f_offset + fdofs * i + j).copied().unwrap_or(NO_DOF);
+                    if s != NO_DOF {
+                        set(s, g_beg + maxfdofs * (g - 1) + j as u64, holders[0]);
+                    }
+                }
+            }
+        }
+        if let Some((b_offset, bdofs)) = bubbles {
+            let g_beg = maxnode + maxedge * maxedofs + maxface * maxfdofs;
+            let maxbdofs = maxv(bdofs as f64);
+            for (i, &g) in elem_gid.iter().enumerate().take(n_bulk) {
+                // `Def_Dofs(family, body, 5)`, else the element's own
+                // `BDOFs`: `BubbleIndexes(l)` is `MaxBDOFs*(i-1)+l`.
+                for l in 0..d.element_bdofs(ElemId(i as u32)) {
+                    let s = perm.get(b_offset + bdofs * i + l).copied().unwrap_or(NO_DOF);
+                    if s != NO_DOF {
+                        set(s, g_beg + maxbdofs * (g - 1) + l as u64, rank);
+                    }
+                }
+            }
+        }
+        if gid.contains(&u64::MAX) {
+            return Err(SolverError::fatal(CALLER, "an edge element row without a global number"));
+        }
+        let owned: std::sync::Arc<[bool]> = owner.iter().map(|&o| o == rank).collect();
+        ctx.register_rows(gid, owner, &a);
+        sim.slots[ix].owned_rows = Some(owned);
+    }
+    Ok(())
+}
+
 /// The edges of a 2D element type as 0-based node pairs (`GetEdgeMap`).
 pub(crate) fn edge_map_2d(code: u16) -> Option<&'static [[usize; 2]]> {
     match code / 100 {
@@ -581,7 +780,9 @@ fn register_dg_matrices(sim: &mut Simulation, mesh: &ParMesh, ctx: &RankContext)
 /// leaves the others waiting, and the binary's `mpirun` then needs a kill.
 pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> Result<ParOutcome, SolverError> {
     let (rank, np) = (ex.rank(), ex.size());
-    let loaded = SifFrontend { mesh: no_mesh }.load(sif).map_err(SolverError::Unsupported)?;
+    // ElmerSolver_mpi runs in its working directory wherever the `.sif` is
+    // (`sif/case.sif`): the case directory is the empty path.
+    let loaded = SifFrontend { mesh: no_mesh }.load_in(sif, Path::new("")).map_err(SolverError::Unsupported)?;
     // The control loop (ElmerSolver.F90:640-735) runs in `elmer-run`'s serial
     // composition only.
     if loaded.control.is_some() {
@@ -717,7 +918,17 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     elmer_run::case::legacy_solvers(&mut model, coords);
     elmer_run::case::radiation_factor_mesh(&mut model, &loaded.mesh_dir);
     elmer_run::install_fe(coords.dim)?;
-    let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec());
+    // VectorHelmholtzSolver_Init0 gives the section its edge `Element`.
+    elmer_run::case::vectorhelmholtz_init_sections(&mut model);
+    // WhitneyAVSolver_Init0 (its `Element` too) and
+    // MagnetoDynamicsCalcFields_Init0 / _Init, as the serial run.
+    elmer_run::case::whitney_init_sections(&mut model);
+    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init: a circuit
+    // solver with a declared host runs from the host's slots.
+    elmer_run::case::circuits_init_sections(&mut model, log)?;
+    elmer_run::case::calcfields_init_sections(&mut model, coords.dim);
+    let node_shared = mesh.node_parts().iter().map(|h| h.len() > 1).collect();
+    let (ctx, _guard) = RankContext::install(ex, mesh.node_gids().to_vec(), mesh.node_owners().to_vec(), node_shared);
     let comm: &dyn Communicator = &*ctx.ex;
     let any_p = model.solvers.iter().any(|p| !runs_never(p) && p_solver(p).is_some());
     let mut p_edges = std::collections::HashMap::new();
@@ -726,7 +937,11 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // 3D mesh needs neither SParEdgeNumbering's nor SParFaceNumbering's
     // global numbers; register_p_matrices refuses an element with more.
     let linear_p = !any_dg && model.solvers.iter().filter(|p| !runs_never(p)).filter_map(p_solver).all(|d| d == 1);
-    if np > 1 && (any_p || any_dg) && !(mesh.dim() != 2 && linear_p) {
+    // A DG solver that never runs (VectorHelmholtzCalcFields' holder of the
+    // elemental fields) has no matrix whose dofs need the global edges.
+    let dg_runs = model.solvers.iter().any(|p| !runs_never(p) && p.logical("discontinuous galerkin") == Some(true));
+    let numbered_3d = mesh.dim() != 2 && (linear_p || (!any_p && !dg_runs));
+    if np > 1 && (any_p || any_dg) && !numbered_3d {
         if mesh.dim() != 2 {
             return Err(unsupported("Discontinuous Galerkin or p elements above p:1 on a partitioned 3D mesh (SParFaceNumbering)"));
         }
@@ -738,6 +953,48 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
             p_edges.insert(if a < b { (a, b) } else { (b, a) }, (k, h));
         }
         mesh.set_edge_order(keys);
+    }
+    // SParEdgeNumbering of a 3D mesh for the edge element solvers: the
+    // global numbers and holders of the edges, in ascending global order
+    // (the order the edge table is sorted in).
+    let any_edge = model.solvers.iter().any(|p| !runs_never(p) && edge_solver(p));
+    let mut edges_3d: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut faces_3d = crate::faces::FaceNumbering::default();
+    let mut interface_faces = std::collections::HashSet::new();
+    if any_edge {
+        if mesh.dim() != 3 {
+            return Err(unsupported("edge elements on a partitioned 2D mesh"));
+        }
+        if any_p || dg_runs {
+            return Err(unsupported("edge elements beside p or DG solvers on a partitioned 3D mesh"));
+        }
+        let list = elmer_run::elmer_pdofs::pmesh::first_visit_edges_3d(&mesh).map_err(|e| unsupported(e.to_string()))?;
+        let (keys, holders) = crate::edges::edge_numbers_3d(&*ctx.ex, &mesh, &list).map_err(SolverError::Unsupported)?;
+        edges_3d = keys.iter().copied().zip(holders).collect();
+        edges_3d.sort_by_key(|e| e.0);
+        mesh.set_edge_order(keys);
+        // SParFaceNumbering (ParallelNonNodalElements): the faces in
+        // ascending global order, as the face table is sorted.
+        let list = elmer_run::elmer_pdofs::pmesh::first_visit_faces_3d(&mesh).map_err(|e| unsupported(e.to_string()))?;
+        let numbered = crate::faces::face_numbers_3d(&*ctx.ex, &mesh, &list).map_err(SolverError::Unsupported)?;
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by_key(|&i| numbered.numbers[i]);
+        faces_3d = crate::faces::FaceNumbering {
+            numbers: order.iter().map(|&i| numbered.numbers[i]).collect(),
+            interface: order.iter().map(|&i| numbered.interface[i]).collect(),
+            neighbours: order.iter().map(|&i| numbered.neighbours[i].clone()).collect(),
+        };
+        interface_faces = list
+            .iter()
+            .zip(&numbered.interface)
+            .filter(|&(_, &i)| i)
+            .map(|(f, _)| {
+                let mut k = f.nodes.clone();
+                k.sort_unstable();
+                k
+            })
+            .collect();
+        mesh.set_face_order(numbered.numbers);
     }
 
     // The partition's node coordinates, movable by the solvers that assign
@@ -783,6 +1040,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     }
     sim.set_node_gids(mesh.node_gids().into());
     sim.set_node_parts(mesh.node_parts().into());
+    if any_edge {
+        sim.set_interface_faces(Arc::new(interface_faces));
+    }
     if foreign.iter().any(|&f| f) {
         sim.set_foreign_boundary(foreign.into());
     }
@@ -804,6 +1064,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     register_dg_matrices(&mut sim, &mesh, &ctx)?;
     if np > 1 {
         register_p_matrices(&mut sim, &mesh, &ctx, &p_edges)?;
+    }
+    if any_edge {
+        register_edge_matrices(&mut sim, &mesh, &ctx, &edges_3d, &faces_3d)?;
     }
     if let Some(writer) = elmer_run::result_file::writer(&sim.model, &loaded.mesh_dir, rank, np, log) {
         sim.set_save_current(Box::new(writer));

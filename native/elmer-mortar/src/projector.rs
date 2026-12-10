@@ -60,6 +60,13 @@ pub struct Projector {
     /// components of a row become constraint rows. With it `rhs` is by
     /// component as well.
     pub active: Option<Vec<bool>>,
+    /// `Projector % Child`: the dual rows of a biorthogonal Galerkin
+    /// projector on the pattern of `values` (the constraint's `TValues`).
+    pub child: Option<Vec<f64>>,
+    /// `ProjectorType == PROJECTOR_TYPE_NITSCHE`: row `i` holds the Nitsche
+    /// terms of parent mesh node `i` (`inv_perm` the identity), added to
+    /// the solver's matrix (`GenerateAddMatrix`), not a constraint.
+    pub nitsche: bool,
 }
 
 impl Projector {
@@ -139,8 +146,10 @@ pub type RotorKeys = (f64, Option<i32>);
 
 /// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, EdgeBasis = WBasis,
 /// USolver )` of the Piola basis at a p-reference point: the edge basis
-/// and the nodal basis. Arguments: element code, nodes, global node
-/// numbers, point.
+/// and the nodal basis; without the Piola transform `GetEdgeBasis` after
+/// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, dBasisdx )` at a
+/// point of the standard element, the edge basis alone (the nodal one may
+/// be empty). Arguments: element code, nodes, global node numbers, point.
 pub type FaceEdgeBasis<'a> =
     &'a dyn Fn(u16, &[[f64; 3]], &[i64], [f64; 3]) -> Result<(Vec<[f64; 3]>, Vec<f64>), String>;
 
@@ -160,7 +169,14 @@ pub struct EdgeEnv<'a> {
     /// `isActivePElement` of the solver's first element.
     pub p_elements: bool,
     pub basis: FaceEdgeBasis<'a>,
+    /// The 0-based global dof index (`Indexes - 1` of `mGetElementDOFs`)
+    /// of the first face dof of a boundary element's mesh face
+    /// (`Find_Face`); `None` when it has no mesh face.
+    pub face_dof0: FaceDof0<'a>,
 }
+
+/// See [`EdgeEnv::face_dof0`].
+pub type FaceDof0<'a> = &'a dyn Fn(elmer_core::ElemId) -> Option<usize>;
 
 impl ProjectorEnv<'_> {
     fn bc(&self, i: usize) -> &dyn Params {
@@ -206,13 +222,15 @@ pub fn nodal_projector(
         rhs: None,
         diag: None,
         active: None,
+        child: None,
+        nitsche: false,
     })
 }
 
 /// Projector families of `PeriodicProjector` that are not ported (the
-/// radial, flat, axial and plane ones are, see [`crate::level`]).
-const REFUSED: [&str; 4] = [
-    "normal projector",
+/// radial, flat, plane and axial ones are, see [`crate::level`], and the
+/// normal one of a 2D mesh, see [`crate::normal`]).
+const REFUSED: [&str; 3] = [
     "sliding projector",
     "anti sliding projector",
     "stride projector",
@@ -314,7 +332,7 @@ pub fn periodic_projector(
 
     if let Some(k) = REFUSED.iter().find(|k| flag(bc, k)) {
         return Err(MortarError::Unsupported(format!(
-            "{k} (only the generic, rotational, radial, flat, axial and plane projectors are ported)"
+            "{k} (only the generic, rotational, radial, flat, plane, axial and normal projectors are ported)"
         )));
     }
     let anti_rotational = flag(bc, "anti rotational projector");
@@ -328,6 +346,7 @@ pub fn periodic_projector(
     let plane = anti_plane || flag(bc, "plane projector");
     let cylindrical = flag(bc, "cylindrical projector");
     let family = rotational || cylindrical || radial || flat || plane || axial;
+    let normal = flag(bc, "normal projector");
     // `Mortar BC Scaling`, -1 by default for the anti projectors.
     let node_scale = bc
         .real("mortar bc scaling")
@@ -381,7 +400,7 @@ pub fn periodic_projector(
 
     // Not sliding or normal, so the overlay defaults to on, except for the
     // mapped families.
-    if bc.logical("mortar bc enforce overlay").unwrap_or(!family) {
+    if bc.logical("mortar bc enforce overlay").unwrap_or(!family && !normal) {
         overlay_interface_meshes(&b1, &mut b2, bc, env.log)?;
     }
 
@@ -400,6 +419,7 @@ pub fn periodic_projector(
         }
         let o = crate::level::LevelOptions {
             bc,
+            mesh: env.mesh,
             simulation: env.simulation,
             solver: env.solver,
             mesh_dim: env.mesh.dim(),
@@ -423,6 +443,26 @@ pub fn periodic_projector(
             bc_index: this,
         };
         crate::level::level_projector(&b1, &b2, &o, env.log)?
+    } else if normal {
+        // AntiRepeating: (Rotational .OR. Axial) .AND. .NOT. FullCircle
+        // with `Antisymmetric BC`, by default the anti projectors.
+        let anti = (rotational || axial)
+            && !full_circle
+            && bc.logical("antisymmetric bc").unwrap_or(anti_rotational || anti_axial);
+        if anti {
+            return Err(MortarError::Fatal(format!(
+                "{CALLER}: Antiperiodic projector cannot be dealt with the normal projector!"
+            )));
+        }
+        let o = crate::normal::NormalOptions {
+            bc,
+            solver: env.solver,
+            mesh: env.mesh,
+            coord_dim: env.coord_dim,
+            node_scale,
+            parallel: env.halo.is_some(),
+        };
+        crate::normal::normal_projector(&b2, &b1, &o, env.log)?
     } else if weak {
         env.log.info(
             CALLER,
@@ -525,6 +565,8 @@ pub fn nodal_projector_discont(discont_perm: &[u32], bc: usize) -> Projector {
         rhs: None,
         diag: None,
         active: None,
+        child: None,
+        nitsche: false,
     }
 }
 
@@ -712,6 +754,8 @@ mod tests {
             rhs: None,
             diag: None,
             active: None,
+            child: None,
+            nitsche: false,
         };
         p.set_rowsum();
         assert_eq!(p.values, vec![0.25, -0.75, 1.0]);
