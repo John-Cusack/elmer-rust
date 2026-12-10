@@ -845,11 +845,11 @@ impl Solver for EmPort {
                 for &e in norm_elems {
                     Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, map.as_deref(), &mut power, &mut e2)?;
                 }
+                // ParallelReduction(Power) (EMPort.F90:456).
+                power = reduce(ctx, power);
                 info(ctx, &format!("Scaling by (average) port power: {}", es(0.5 * power.re)), 5);
                 let d = C::new((power.re / 2.0).sqrt(), 0.0);
                 let v = &mut ctx.sim.vars.by_id_mut(id).eigen_vectors[mode];
-                // ParallelReduction(Power) (EMPort.F90:456).
-                power = reduce(ctx, power);
                 for x in v.iter_mut() {
                     *x = div(*x, d);
                 }
@@ -902,11 +902,11 @@ impl Solver for EmPort {
                 for &e in &active {
                     Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, None, &mut power, &mut e2)?;
                 }
+                // ParallelReduction(Power) (EMPort.F90:555).
+                power = reduce(ctx, power);
                 let z = div(C::new(1.0, 0.0), power.conj());
                 let s = &mut ctx.sim.model.simulation;
                 elmer_solver::results::add_result(s, "res: Port Power 1", 0.5 * power.re);
-                // ParallelReduction(Power) (EMPort.F90:555).
-                power = reduce(ctx, power);
                 elmer_solver::results::add_result(s, "res: Port Power Im 1", 0.5 * power.im);
                 elmer_solver::results::add_result(s, "res: Port Impedance 1", z.re);
                 elmer_solver::results::add_result(s, "res: Port Impedance Im 1", z.im);
@@ -938,6 +938,8 @@ impl Solver for EmPort {
             ctx.sim.slots[ix].system = sys;
             ctx.sim.vars.by_id_mut(id).eigen_vectors = sv;
         }
+        // EMPort.F90:603.
+        ctx.default_finish()?;
         ctx.sim.vars.by_id_mut(id).conv.norm = beta_sum;
         Ok(())
     }

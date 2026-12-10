@@ -407,7 +407,8 @@ impl Solver for EmWave {
                 break;
             }
         }
-        Ok(())
+        // EMWaveSolver.F90:215.
+        ctx.default_finish()
     }
 }
 
