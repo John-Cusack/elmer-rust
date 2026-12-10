@@ -21,7 +21,8 @@
 //! Formulation`) and triangles with them, a `Director` field, beam axis offsets, live edge loads, `Structure
 //! Interface` with `Target Nodes`, `Drilling
 //! DOFs`, `Rotate DOFs`, bubbles, explicit strain reduction operators,
-//! mass (transient, harmonic, eigen) and more than one partition.
+//! mass (transient, harmonic, eigen). On more than one partition also p
+//! elements, the eigen mass, the solid coupling and `mesh.director` files.
 //!
 //! Also `SmitcSolver` (Smitc.F90, module `smitc`): the Reissner-Mindlin
 //! plate equations with MITC shear on linear triangles and quadrilaterals,

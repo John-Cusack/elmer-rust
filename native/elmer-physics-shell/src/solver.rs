@@ -1078,6 +1078,44 @@ impl ShellSolver {
     }
 }
 
+/// The largest magnitude and the 2-norm of a load vector
+/// (ShellSolver.F90:745-802). Partitioned, the vector is first summed onto
+/// the owners of the shared dofs (`ParallelUpdateRHS`) and both run over the
+/// owned rows of all ranks (`ParallelReduction`). Collective.
+fn load_norms(ctx: &SolverCtx<'_>, perm: &[u32], v: &[f64]) -> Result<(f64, f64), SolverError> {
+    let summed;
+    let rows: &[f64] = if ctx.comm.size() > 1 {
+        let owned = ctx
+            .node_owned()
+            .ok_or_else(|| SolverError::fatal(CALLER, "a partitioned run without node owners"))?;
+        let mut full = vec![0.0f64; v.len()];
+        for c in 0..M {
+            let mut nodal: Vec<f64> = perm
+                .iter()
+                .map(|&s| if s == NO_DOF { 0.0 } else { v[s as usize * M + c] })
+                .collect();
+            ctx.nodes_sum(&mut nodal)?;
+            for ((&s, x), &own) in perm.iter().zip(&nodal).zip(owned) {
+                if s != NO_DOF && own {
+                    full[s as usize * M + c] = *x;
+                }
+            }
+        }
+        summed = full;
+        &summed
+    } else {
+        v
+    };
+    let mut mx = [rows.iter().fold(0.0f64, |m, x| m.max(x.abs()))];
+    let mut s = [0.0];
+    for x in rows {
+        s[0] += x.powi(2);
+    }
+    ctx.comm.max_f64(&mut mx);
+    ctx.comm.sum_f64(&mut s);
+    Ok((mx[0], s[0].sqrt()))
+}
+
 impl Solver for ShellSolver {
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         let p = ctx.params();
@@ -1125,8 +1163,18 @@ impl Solver for ShellSolver {
         if simtype.as_deref() == Some("transient") {
             return Err(unsupported("transient shells (mass matrix)"));
         }
+        // The nodal lines-of-curvature shells run partitioned; the mesh's
+        // director files have no parallel format (ShellSolver.F90:936).
         if ctx.comm.size() > 1 {
-            return Err(unsupported("more than one partition"));
+            if pversion(p) {
+                return Err(unsupported("p elements on more than one partition"));
+            }
+            if flag(p, "eigen analysis") {
+                return Err(unsupported("eigen analysis on more than one partition"));
+            }
+            if p.get("mesh director file").is_some() {
+                return Err(unsupported("a mesh.director file on more than one partition"));
+            }
         }
         Ok(())
     }
@@ -1277,6 +1325,10 @@ impl Solver for ShellSolver {
 
         // SetSolidCouplingBCs: the solid is not solved meanwhile.
         let coupling = solid_coupling(ctx, &perm, &shells, directors.as_ref())?;
+        let parallel = ctx.comm.size() > 1;
+        if parallel && !coupling.is_empty() {
+            return Err(unsupported("the solid coupling on more than one partition"));
+        }
         let mut bulk_rhs = vec![0.0f64; nsize];
         let mut res0 = 1.0;
         for iter in 1..=max_iters + 1 {
@@ -1469,31 +1521,31 @@ impl Solver for ShellSolver {
                 .iter()
                 .map(|&(k, v)| (k, v - cur[k as usize]))
                 .collect();
-            ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
+            if parallel {
+                // DefaultDirichletBCs enforced the conditions once already:
+                // every holder of a shared row then has the summed diagonal,
+                // which the second EnforceDirichletConditions sums again.
+                ctx.apply_dirichlet_values_with_rows(&values, &rows)?;
+                ctx.apply_dirichlet_values(&fixed)?;
+            } else {
+                ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
+            }
             if mass_assembly {
                 // DefaultDirichletBCs on `Matrix % MassValues`.
                 ctx.dirichlet_mass(&fixed)?;
             }
             if ld {
                 if iter == 1 {
-                    let mx = bulk_rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                    let (mx, norm) = load_norms(ctx, &perm, &bulk_rhs)?;
                     if mx < AEPS {
                         ctx.info(CALLER, "No distributed loads ... ", 4);
                         res0 = 1.0;
                     } else {
-                        let mut s = 0.0;
-                        for x in &bulk_rhs {
-                            s += x.powi(2);
-                        }
-                        res0 = s.sqrt();
+                        res0 = norm;
                     }
                 }
                 let rhs = ctx.system().map(|s| s.rhs.clone()).unwrap_or_default();
-                let mut s = 0.0;
-                for x in &rhs {
-                    s += x.powi(2);
-                }
-                let res = s.sqrt() / res0;
+                let res = load_norms(ctx, &perm, &rhs)?.1 / res0;
                 ctx.info(
                     CALLER,
                     &format!(
