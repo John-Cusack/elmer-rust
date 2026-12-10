@@ -50,6 +50,24 @@ impl InterfaceMesh {
         &self.elems[e].edges
     }
 
+    /// An interface mesh of the given elements (element code, local nodes),
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn from_elements(coords: Vec<[f64; 3]>, inv_perm: Vec<u32>, elems: &[(u16, Vec<u32>)]) -> Self {
+        let elems = elems
+            .iter()
+            .enumerate()
+            .map(|(i, (code, nodes))| IfaceElem {
+                etype: ElementType(*code),
+                nodes: nodes.clone(),
+                tag: 1,
+                edges: Vec::new(),
+                parent: i as u32,
+            })
+            .collect();
+        InterfaceMesh { coords, inv_perm, elems }
+    }
+
     /// A node set without elements (the Gauss points `WeightedProjector`
     /// puts in place of `BMesh1 % Nodes`).
     pub fn points(coords: Vec<[f64; 3]>) -> Self {

@@ -103,6 +103,23 @@ impl Variable {
         }
     }
 
+    /// `ElasticityStoreEigenmode(Solver, Mesh, Mode, .FALSE.)` (Stress.F90:1696-1745)
+    /// for one field: at the first mode the eigenvectors are sized
+    /// `nomodes` by the values (zeros, unless already there) and the
+    /// solver's eigenvalues copied; then `EigenVectors(Mode,:) = Values`.
+    /// The components are views of their field here, so the Fortran's
+    /// pointing of each component at its slice is implicit. `mode` counts
+    /// from zero.
+    pub fn store_real_eigenmode(&mut self, mode: usize, nomodes: usize, eigen_values: &[num_complex::Complex64]) {
+        if mode == 0 {
+            if self.eigen_vectors.is_empty() {
+                self.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); self.values.len()]; nomodes];
+            }
+            self.eigen_values = eigen_values.to_vec();
+        }
+        self.eigen_vectors[mode] = self.values.iter().map(|&x| num_complex::Complex64::new(x, 0.0)).collect();
+    }
+
     /// A one-value global variable (`time`, `coupled iter`, ...).
     pub fn global(name: &str, value: f64) -> Self {
         Self::new(name, FieldKind::Global, 1, None, vec![value])
@@ -423,6 +440,18 @@ impl FieldSource for Snapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_real_eigenmode_sizes_at_mode_one_and_keeps_each_mode() {
+        let mut v = Variable::new("stress", FieldKind::Nodal, 2, None, vec![1.0, 2.0]);
+        let ev = [num_complex::Complex64::new(5.0, 0.0), num_complex::Complex64::new(7.0, 0.0)];
+        v.store_real_eigenmode(0, 2, &ev);
+        v.values = vec![3.0, 4.0];
+        v.store_real_eigenmode(1, 2, &ev);
+        assert_eq!(v.eigen_values, ev.to_vec());
+        let re: Vec<Vec<f64>> = v.eigen_vectors.iter().map(|m| m.iter().map(|z| z.re).collect()).collect();
+        assert_eq!(re, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+    }
 
     #[test]
     fn components_are_strided_aliases() {

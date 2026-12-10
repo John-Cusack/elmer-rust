@@ -95,6 +95,7 @@ impl Solver for SaveProjection {
                 edges: None,
                 halo: None,
                 rotor: None,
+                bc_values: None,
             };
             let timestep = ctx.sim.vars.scalar("timestep").map_or(0, |t| t.round() as i32);
             let mut all: Vec<Option<Projector>> = vec![None; bcs.len()];
