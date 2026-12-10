@@ -36,6 +36,23 @@ pub struct StructuredMeshMapper {
     min_height: f64,
     /// `MaskPerm` of `Mapping Mask Variable` / `Name`.
     mask: Option<Mask>,
+    /// `Cnt`: the visits since the last `MeshStabParams`.
+    stab_count: i32,
+}
+
+/// `Recompute Stabilization` (default true) every `Recompute Stabilization
+/// Interval` visits (StructuredMeshMapper.F90:138-155); `count` is the
+/// saved `Cnt`.
+fn recompute_stabilization(params: &ParamMap, count: &mut i32) -> bool {
+    if params.logical("recompute stabilization") == Some(false) {
+        return false;
+    }
+    *count += 1;
+    if *count == params.integer("recompute stabilization interval").unwrap_or(1) {
+        *count = 0;
+        return true;
+    }
+    false
 }
 
 fn unsupported(what: &str) -> SolverError {
@@ -159,6 +176,7 @@ impl Solver for StructuredMeshMapper {
         if reinitialize {
             self.field = None;
         }
+        let recompute_stab = recompute_stabilization(&params, &mut self.stab_count);
         let fixed = match params.get("fixed layer indexes") {
             Some(Value::Integer(v)) => Some(v.clone()),
             _ => None,
@@ -229,7 +247,12 @@ impl Solver for StructuredMeshMapper {
             bot_proj,
         );
         self.structure = Some(s);
-        r
+        r?;
+        // MeshStabParams( Mesh ) (StructuredMeshMapper.F90:378).
+        if recompute_stab {
+            ctx.stab_recompute()?;
+        }
+        Ok(())
     }
 }
 
@@ -776,3 +799,22 @@ impl StructuredMeshMapper {
 
 #[allow(dead_code)]
 fn _unused(_: &dyn MeshView) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stabilization_is_recomputed_by_default_and_at_the_interval() {
+        let visits = |p: &ParamMap| {
+            let mut c = 0;
+            (0..4).map(|_| recompute_stabilization(p, &mut c)).collect::<Vec<_>>()
+        };
+        let mut p = ParamMap::default();
+        assert_eq!(visits(&p), [true; 4]);
+        p.insert("Recompute Stabilization Interval", Value::Integer(vec![2]));
+        assert_eq!(visits(&p), [false, true, false, true]);
+        p.insert("Recompute Stabilization", Value::Logical(false));
+        assert_eq!(visits(&p), [false; 4]);
+    }
+}

@@ -17,7 +17,11 @@
 //! - `MoveBoundary` (FreeSurface.F90:770-782) calls `StabParam( Element,
 //!   ElementNodes, n, mK, hK )` on every bulk element at the moved nodes,
 //!   without `UseLongEdge`, whether or not `Mesh % Stabilize`.
-//! - Any other move (the mesh mappers, StressSolve's `Displace Mesh`)
+//! - `StructuredMeshMapper` calls `MeshStabParams` again after its mapping
+//!   unless `Recompute Stabilization = False` (StructuredMeshMapper.F90:138-155,
+//!   378), which also replaces the values an extruded mesh copied from its
+//!   input mesh.
+//! - Any other move (RigidMeshMapper, StressSolve's `Displace Mesh`)
 //!   leaves them as they were.
 //!
 //! The values are functions of the coordinates and the flags they were
@@ -146,6 +150,25 @@ impl Simulation {
         }
     }
 
+    /// A later `MeshStabParams( Mesh )` of mesh `m`: every element, bulk and
+    /// boundary, at the current coordinates, the values copied from an input
+    /// mesh ([`crate::sim::StabSource`]) included. Under `Skip Mesh
+    /// Stabilization` the routine returns before touching the elements
+    /// (MeshBasics.F90:2360-2361).
+    pub(crate) fn stab_recompute(&mut self, m: usize, mesh: &dyn MeshView) -> Result<(), SolverError> {
+        if self.model.simulation.logical("skip mesh stabilization") == Some(true) {
+            return Ok(());
+        }
+        let new = self.mesh_stab_params(m, mesh)?;
+        if let Some(s) = self.stab.get_mut(m) {
+            *s = new;
+        }
+        if m == 0 {
+            self.set_stab_sources(Default::default());
+        }
+        Ok(())
+    }
+
     /// [`MeshStab::displaced`] of mesh `m`.
     pub(crate) fn stab_displaced(&mut self, m: usize, mesh: &dyn MeshView, perm: Option<&[u32]>) {
         if let Some(s) = self.stab.get_mut(m) {
@@ -208,6 +231,30 @@ mod tests {
         // With every node: both.
         s.displaced(&mesh, None);
         assert_eq!(at(&s, 0), Some((mesh.0.clone(), false)));
+    }
+
+    #[test]
+    fn a_second_mesh_stab_params_takes_the_moved_nodes_and_drops_copies() {
+        let mut mesh = Line(vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let model = |skip: bool| {
+            let mut m = crate::Model::default();
+            m.simulation.insert("Stabilization Use Longest Element Edge", elmer_core::Value::Logical(true));
+            m.simulation.insert("Skip Mesh Stabilization", elmer_core::Value::Logical(skip));
+            m
+        };
+        for skip in [false, true] {
+            mesh.0[1][0] = 1.0;
+            let x0 = mesh.0.clone();
+            let mut sim = Simulation::new(model(skip));
+            sim.stab = vec![MeshStab { stabilize: false, elems: vec![Some((x0.clone().into(), true, false)); 2] }];
+            let src = crate::StabSource { etype: ElementType(101), xyz: vec![[0.0; 3]], cdim: 1 };
+            sim.set_stab_sources([(1, src)].into());
+            mesh.0[1][0] = 1.5;
+            sim.stab_recompute(0, &mesh).unwrap();
+            let want = if skip { x0 } else { mesh.0.clone() };
+            assert_eq!(at(&sim.stab[0], 1), Some((want, true)));
+            assert_eq!(sim.stab_source(ElemId(1)).is_some(), skip);
+        }
     }
 
     #[test]
