@@ -10,7 +10,7 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 
-use elmer_core::{SerialComm, Value};
+use elmer_core::{Dependent, DependentKind, SerialComm, Value};
 use elmer_solver::{Model, Simulation, SolverRegistry};
 use support::fixtures::Bulk;
 use support::{i, r, s, sec, split_change, Capture};
@@ -80,6 +80,39 @@ fn coupled_poisson1_matches_elmer() {
         let tol = if wr < 1e-6 { 1e-8 } else { 1e-7 * wr };
         assert!((gr - wr).abs() <= tol, "{g}\n{w}");
     }
+}
+
+/// `CoupledPoisson2`: the source `1 - 20 TempA` taken explicitly makes the
+/// plain iteration diverge; the line search (`CheckStepSize`) converges to
+/// the case's reference norm.
+#[test]
+fn coupled_poisson2_line_search() {
+    let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/angle"), 2);
+    let mut reg = SolverRegistry::new();
+    reg.register_assembly("PoissonAssembly", "BulkAssembly", Arc::new(|_| Ok(Box::new(Bulk::default()))));
+    let mut m = model();
+    m.materials[0].insert(
+        "Source",
+        Value::Dependent(Dependent {
+            variables: vec!["tempa".into()],
+            kind: DependentKind::Table { x: vec![-1.0, 1.0], y: vec![21.0, -19.0], cubic: false, monotone: false },
+            rows: 1,
+            cols: 1,
+        }),
+    );
+    let p = &mut m.solvers[0];
+    p.insert("Reference Norm", r(0.26405675e-01));
+    p.insert("Nonlinear System Linesearch", Value::Logical(true));
+    p.insert("Nonlinear System Linesearch Iterations", i(&[30]));
+    p.insert("Nonlinear System Linesearch Factor", r(0.5));
+    p.insert("Nonlinear System Linesearch Limit", r(0.5));
+    let mut sim = Simulation::new(m);
+    let log = Capture::default();
+    sim.setup(&mesh, &reg, &log, &SerialComm).unwrap();
+    sim.run(&mesh, &log, &SerialComm).unwrap();
+    assert_eq!((sim.reference.test_count, sim.reference.pass_count), (1, 1));
+    let steps = log.lines(&["CheckStepSize: Step "]);
+    assert!(steps.iter().any(|l| l.contains("rejected, trying new extent:    0.500000")), "{steps:#?}");
 }
 
 #[test]
