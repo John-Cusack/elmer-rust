@@ -1858,6 +1858,7 @@ impl Solver for ElasticSolver {
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
                     fsi,
+                    p_element: ctx.solver_dofs().is_some_and(|d| d.is_p_element(e)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match &pb {
