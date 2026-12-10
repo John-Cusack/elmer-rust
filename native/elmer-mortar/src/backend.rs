@@ -30,7 +30,8 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{AssemblyBackend, ElmerAssembly, Perm, SolverError};
 
 use crate::constrain::{
-    add_projector_topology, periodic_active, set_periodic_boundaries, PeriodicTarget,
+    add_projector_topology, explicit_periodic_values, periodic_active, set_periodic_boundaries,
+    PeriodicTarget,
 };
 use crate::projector::Projector;
 use crate::MortarError;
@@ -265,6 +266,29 @@ impl AssemblyBackend for PeriodicAssembly {
         }
         elmer_solver::backend::set_direct_rows(a, rhs, rows)?;
         self.inner.try_apply_dirichlet(a, rhs, fixed, params)
+    }
+
+    /// `Periodic BC Explicit` slave values from the field's current values.
+    fn explicit_periodic_values(&self, params: &ParamMap, values: &[f64]) -> Result<Vec<(u32, f64)>, SolverError> {
+        let Some(var) = params.string("variable") else { return Ok(Vec::new()) };
+        let spec = parse_variable_spec(var, params.integer("variable dofs"))?;
+        let names = if spec.components.is_empty() { vec![spec.name.clone()] } else { spec.components };
+        let bcs = self.bc_views();
+        let explicit = |n: &str| bcs.iter().any(|bc| periodic_active(*bc, n) && bc.logical("periodic bc explicit") == Some(true));
+        if !names.iter().any(|n| explicit(n)) {
+            return Ok(Vec::new());
+        }
+        // `Var % Values(NDOFs*(Perm-1)+DOF)` of the component variable,
+        // which strides past it for a vector field: refused.
+        if names.len() != 1 {
+            return Err(SolverError::Unsupported(format!("Periodic BC Explicit on the multi-component field {var}")));
+        }
+        let perms = self.perms.lock().unwrap();
+        let perm = perms
+            .get(var)
+            .ok_or_else(|| SolverError::fatal("SetPeriodicBoundariesPass1", format!("no permutation recorded for {var}")))?;
+        let t = PeriodicTarget { name: &names[0], dof: 0, ndofs: 1, perm, jump_weights: None };
+        Ok(explicit_periodic_values(&bcs, &self.projectors, &t, values))
     }
 
     /// `MakeListMatrix`'s projector couplings in a p solver's graph.

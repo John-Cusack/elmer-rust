@@ -66,6 +66,7 @@ pub fn wrap(
             jump: Default::default(),
             static_projectors: Default::default(),
             rotor: Default::default(),
+            nitsche: false,
         }));
     }
     Ok(())
@@ -92,10 +93,89 @@ pub(crate) struct MortarSolver {
     /// `Rotor Radius` and `Rotor Periods` from the last rotational
     /// interface the projectors were built on.
     pub rotor: std::cell::Cell<Option<(f64, Option<i32>)>>,
+    /// The solver's AddMatrix is this one's (Nitsche projectors).
+    pub nitsche: bool,
+}
+
+/// `GenerateAddMatrix` (ProjectorUtils.F90:1773-2135) of a scalar field:
+/// the Nitsche projectors' rows (parent mesh nodes) added to an `n` by `n`
+/// list matrix at `perm`, from the last boundary condition to the first;
+/// entries below `Minimum Projector Value` (default 1e-8) times the row's
+/// absolute sum are dropped, and a periodic flip turns an entry's sign.
+fn nitsche_add_matrix(
+    bcs: &[&dyn Params],
+    projectors: &[Option<Projector>],
+    t: &ConstraintTarget<'_>,
+) -> Result<elmer_solver::circuits::AddMatrix, SolverError> {
+    const CALLER: &str = "GenerateAddMatrix";
+    let s = t.solver;
+    if s.logical("skip already constrained dofs") == Some(true) {
+        return Err(SolverError::Unsupported("Skip Already Constrained Dofs with a Nitsche projector".into()));
+    }
+    if t.dofs != 1 {
+        return Err(SolverError::Unsupported(format!("{CALLER}: Nitsche projectors on a {}-component field", t.dofs)));
+    }
+    let eps = s.real("minimum projector value").unwrap_or(1.0e-8);
+    let n = t.n_rows;
+    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
+    // AddToMatrixElement( Btmp, arows, arows, 0 ): the matrix's size.
+    if n > 0 {
+        rows[n - 1].entry((n - 1) as u32).or_insert(0.0);
+    }
+    for (bc, p) in bcs.iter().zip(projectors).rev() {
+        let Some(p) = p.as_ref().filter(|p| p.nitsche) else { continue };
+        if p.active.is_some() {
+            return Err(SolverError::Unsupported(format!("{CALLER}: an active set on a Nitsche projector")));
+        }
+        if bc.logical(&format!("mortar bc {}", t.name)) == Some(false) {
+            continue;
+        }
+        let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
+        for i in 0..p.n_rows() {
+            let r = p.rows[i]..p.rows[i + 1];
+            if r.is_empty() {
+                continue;
+            }
+            let kk = match t.perm.get(i) {
+                Some(&k) if k != elmer_core::NO_DOF => k as usize,
+                _ => continue,
+            };
+            let valsum: f64 = p.values[r.clone()].iter().map(|v| v.abs()).sum();
+            for l in r {
+                let (col, val) = (p.cols[l], p.values[l]);
+                if val.abs() < eps * valsum {
+                    continue;
+                }
+                let col2 = *t.perm.get(col as usize).ok_or_else(|| {
+                    SolverError::fatal(CALLER, format!("col index too large: {} vs {}", col + 1, t.perm.len()))
+                })?;
+                if col2 == elmer_core::NO_DOF {
+                    continue;
+                }
+                let scale = if t.flip.is_some() && flipped(col) != flipped(i as u32) { -1.0 } else { 1.0 };
+                *rows[kk].entry(col2).or_insert(0.0) += scale * val;
+            }
+        }
+    }
+    let mut m = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    for r in rows {
+        for (c, v) in r {
+            m.col_idx.push(c);
+            m.values.push(v);
+        }
+        m.row_ptr.push(m.values.len());
+    }
+    Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n], row_owner: Vec::new() })
 }
 
 impl MortarSolver {
-    fn constraint_matrix(&self, ctx: &mut SolverCtx<'_>) -> Result<Option<ConstraintMatrix>, SolverError> {
+    /// The constraint rows of the solver's mortar projectors and the
+    /// AddMatrix of its Nitsche projectors.
+    #[allow(clippy::type_complexity)]
+    fn constraint_matrix(
+        &self,
+        ctx: &mut SolverCtx<'_>,
+    ) -> Result<(Option<ConstraintMatrix>, Option<elmer_solver::circuits::AddMatrix>), SolverError> {
         // CalculateNodalWeights for a `Periodic BC Coefficient` jump.
         let weights = ctx.periodic_jump_weights()?;
         let ctx = &*ctx;
@@ -108,6 +188,24 @@ impl MortarSolver {
         let on = |k: &str| sp.logical(k) == Some(true);
         let dofs = ctx.solver_dofs().filter(|d| d.n_edges() > 0);
         let face_of = |e: elmer_core::ElemId| dofs.and_then(|d| d.boundary_face(e));
+        // The global dof index of a boundary face's first face dof:
+        // `MaxNDOFs*NumberOfNodes + MaxEdgeDOFs*NumberOfEdges +
+        // MaxFaceDOFs*(face-1)`, with the one nodal dof per node the edge
+        // rows assume (`NumberOfNodes + edge`).
+        let face_dof0 = |e: elmer_core::ElemId| {
+            let d = dofs?;
+            let (fnodes, _) = d.boundary_face(e)?;
+            let el = ctx.mesh.element(e);
+            let parent = el.parents[0].or(el.parents[1])?;
+            let mut want = fnodes;
+            want.sort_unstable();
+            let face = d.element_faces(parent)?.into_iter().find_map(|(f, mut nodes)| {
+                nodes.sort_unstable();
+                (nodes == want).then_some(f)
+            })?;
+            let (max_edge, max_face) = d.max_edge_face_dofs();
+            Some(ctx.mesh.n_nodes() + max_edge * d.n_edges() + max_face * face as usize)
+        };
         let edges = dofs.map(|d| elmer_mortar::EdgeEnv {
             face_of: &face_of,
             n_edges: d.n_edges(),
@@ -121,6 +219,7 @@ impl MortarSolver {
             } else {
                 &elmer_physics_magneto::piola::whitney_face_edge_basis
             },
+            face_dof0: &face_dof0,
         });
         let env = ProjectorEnv {
             mesh: ctx.mesh,
@@ -290,6 +389,28 @@ impl MortarSolver {
         self.jump.set(jump);
         let var = ctx.variable(name).ok_or_else(|| SolverError::fatal("GenerateConstraintMatrix", "no variable"))?;
         let perm = var.perm.ok_or_else(|| SolverError::Unsupported("mortar BCs on a variable without Perm".into()))?;
+        // `Solver % DG` (ProjectorUtils.F90:601-615): a node's dof is
+        // `Perm(DgSome(node))`, DgSome the DG index of the node in the last
+        // bulk element that has it (one suffices with a reduced basis).
+        let dg_perm: Option<Vec<u32>> = if ctx.params().logical("discontinuous galerkin") == Some(true) {
+            if var.dofs != 1 {
+                return Err(SolverError::fatal("GenerateConstraintMatrix", "DG not implemented for vector systems!"));
+            }
+            let dg = ctx
+                .solver_dofs()
+                .and_then(|d| d.dg_layout())
+                .ok_or_else(|| SolverError::Unsupported("mortar BCs on a DG solver without DG indexes".into()))?;
+            let mut some = vec![elmer_core::NO_DOF; ctx.mesh.n_nodes()];
+            for (e, idx) in dg.index.iter().enumerate().take(ctx.mesh.n_bulk()) {
+                for (&k, &d) in ctx.mesh.element(elmer_core::ElemId(e as u32)).nodes.iter().zip(idx) {
+                    some[k as usize] = d;
+                }
+            }
+            Some(some.iter().map(|&d| if d == elmer_core::NO_DOF { d } else { perm.get(d as usize).copied().unwrap_or(elmer_core::NO_DOF) }).collect())
+        } else {
+            None
+        };
+        let perm = dg_perm.as_deref().unwrap_or(perm);
         let components = ctx.component_names();
         let flips = ctx.periodic_flip();
         let target = ConstraintTarget {
@@ -302,16 +423,31 @@ impl MortarSolver {
             n_rows: var.values.len(),
             flip: flips.as_deref(),
         };
+        // GenerateConstraintMatrix skips the Nitsche projectors; they make
+        // the AddMatrix.
+        let add = if projectors.iter().flatten().any(|p| p.nitsche) {
+            let add = nitsche_add_matrix(&bcs, &projectors, &target)?;
+            for p in projectors.iter_mut().filter(|p| p.as_ref().is_some_and(|p| p.nitsche)) {
+                *p = None;
+            }
+            Some(add)
+        } else {
+            None
+        };
         let Some(c) = generate_constraint_matrix(&bcs, &projectors, &target, &NullLogger)? else {
-            return Ok(None);
+            return Ok((None, add));
         };
         let n = c.n_rows();
         let ncols = target.n_rows + n;
-        Ok(Some(ConstraintMatrix {
-            matrix: CsrMatrix { nrows: n, ncols, row_ptr: c.rows, col_idx: c.cols, values: c.values, diag: None },
-            rhs: c.rhs,
-            inv_perm: c.inv_perm.into_iter().map(|i| i as u32).collect(),
-        }))
+        Ok((
+            Some(ConstraintMatrix {
+                matrix: CsrMatrix { nrows: n, ncols, row_ptr: c.rows, col_idx: c.cols, values: c.values, diag: None },
+                rhs: c.rhs,
+                inv_perm: c.inv_perm.into_iter().map(|i| i as u32).collect(),
+                tvalues: c.tvalues,
+            }),
+            add,
+        ))
     }
 }
 
@@ -337,7 +473,7 @@ impl Solver for MortarSolver {
                 .filter(|bc| bc.get("mortar bc").is_some())
                 .all(|bc| bc.logical("mortar bc static") == Some(true));
         if !self.ready || self.jump.get() || regenerate {
-            let c = self.constraint_matrix(ctx)?;
+            let (c, add) = self.constraint_matrix(ctx)?;
             // RotationalInterfaceMeshes' ListAddConstReal / ListAddInteger
             // on the Simulation section (MortarUtils.F90:7546, 7620), which
             // CalculateLumped* read for the air gap torque.
@@ -349,8 +485,74 @@ impl Solver for MortarSolver {
                 }
             }
             ctx.set_constraint_matrix(c);
+            // `Solver % Matrix % AddMatrix`, released and made anew.
+            if add.is_some() || self.nitsche {
+                self.nitsche = add.is_some();
+                ctx.set_add_matrix(add);
+            }
             self.ready = true;
         }
         self.inner.solve(ctx, dt, transient)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::Value;
+
+    /// `GenerateAddMatrix`: Nitsche rows by mesh node go to the node's dof,
+    /// entries under `Minimum Projector Value` times the row's absolute sum
+    /// are dropped, a periodic flip turns a sign, and the last diagonal
+    /// entry fixes the size.
+    #[test]
+    fn nitsche_add_matrix_by_dof() {
+        let p = Projector {
+            rows: vec![0, 3, 3, 5],
+            cols: vec![0, 2, 1, 2, 0],
+            values: vec![1.0, -1.0, 1.0e-9, 2.0, 0.5],
+            inv_perm: vec![0, 1, 2],
+            projector_bc: 0,
+            galerkin: true,
+            slave_scale: 1.0,
+            master_scale: 1.0,
+            mortar_perm: false,
+            rhs: None,
+            diag: None,
+            active: None,
+            child: None,
+            nitsche: true,
+        };
+        let solver = ParamMap::new();
+        let bc = ParamMap::new();
+        let perm = [2u32, elmer_core::NO_DOF, 0];
+        let components = vec!["temperature".to_string()];
+        let flip = [false, false, true];
+        let mut t = ConstraintTarget {
+            solver: &solver,
+            name: "temperature",
+            components: &components,
+            dofs: 1,
+            dim: 2,
+            perm: &perm,
+            n_rows: 4,
+            flip: None,
+        };
+        let projectors = [Some(p)];
+        let a = nitsche_add_matrix(&[&bc], &projectors, &t).unwrap();
+        let m = &a.matrix;
+        assert_eq!((m.nrows, m.row_ptr.clone()), (4, vec![0, 2, 2, 4, 5]));
+        // Mesh node 2 -> dof 0; node 0 -> dof 2; node 1 has no dof.
+        assert_eq!(m.col_idx, vec![0, 2, 0, 2, 3]);
+        assert_eq!(m.values, vec![2.0, 0.5, -1.0, 1.0, 0.0]);
+        assert_eq!(a.rhs, vec![0.0; 4]);
+        t.flip = Some(&flip);
+        let a = nitsche_add_matrix(&[&bc], &projectors, &t).unwrap();
+        assert_eq!(a.matrix.values, vec![2.0, -0.5, 1.0, 1.0, 0.0]);
+        let mut s = ParamMap::new();
+        s.insert("minimum projector value", Value::Real { rows: 1, cols: 1, data: vec![0.3] });
+        t.solver = &s;
+        let a = nitsche_add_matrix(&[&bc], &projectors, &t).unwrap();
+        assert_eq!(a.matrix.values, vec![2.0, 1.0, 1.0, 0.0]);
     }
 }

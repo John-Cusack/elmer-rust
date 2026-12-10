@@ -2801,6 +2801,25 @@ impl<'a> SolverCtx<'a> {
         }
     }
 
+    /// The `Periodic BC Explicit` Dirichlet values of the solver's
+    /// variable, from its current values (`SetPeriodicBoundariesPass1`).
+    fn explicit_periodic_values(&self) -> Result<Vec<(u32, f64)>, SolverError> {
+        let (Some(backend), Some(id)) = (self.sim.backends.assembly.as_ref(), self.sim.slots[self.slot].variable) else {
+            return Ok(Vec::new());
+        };
+        backend.explicit_periodic_values(&self.sim.slots[self.slot].params, &self.sim.vars.by_id(id).values)
+    }
+
+    /// Refuses `Periodic BC Explicit` on a path that takes the solver's own
+    /// Dirichlet values.
+    fn refuse_explicit_periodic(&self) -> Result<(), SolverError> {
+        if self.explicit_periodic_values()?.is_empty() {
+            Ok(())
+        } else {
+            Err(SolverError::Unsupported("Periodic BC Explicit with a solver's own Dirichlet values".into()))
+        }
+    }
+
     /// `DefaultDirichletBCs` + `EnforceDirichletConditions`.
     pub fn default_dirichlet(&mut self) -> Result<(), SolverError> {
         self.default_dirichlet_after(&[])
@@ -2810,6 +2829,20 @@ impl<'a> SolverCtx<'a> {
     /// `first` itself (`SetDirichletPoint` before `DefaultDirichletBCs`):
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
+        // DefUtils.F90:6326 and 6662-6726: `release <var> {e}` takes the
+        // edge DOFs of a BC's faces out of every Dirichlet condition. Not
+        // ported.
+        if let Some(var) = self.variable_name() {
+            let key = format!("release {} {{e}}", var.to_ascii_lowercase());
+            let released = self.sim.model.boundary_conditions.iter().any(|bc| {
+                bc.0.keys().any(|k| k.starts_with(&key) && bc.logical(k) == Some(true))
+            });
+            if released {
+                return Err(SolverError::Unsupported(format!(
+                    "'{key}': releasing edge DOFs from Dirichlet conditions (DefaultDirichletBCs ReleaseDir)"
+                )));
+            }
+        }
         self.default_finish_boundary_assembly()?;
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
@@ -2823,6 +2856,9 @@ impl<'a> SolverCtx<'a> {
         let (values, rows) = self.dirichlet_values_with_rows()?;
         let mut fixed: BTreeMap<u32, f64> = first.iter().copied().collect();
         fixed.extend(limited);
+        // SetDirichletBoundaries: the periodic passes, with the explicit
+        // slave values, come before the boundary conditions' own.
+        fixed.extend(self.explicit_periodic_values()?);
         fixed.extend(values);
         self.passive_values(&mut fixed)?;
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
@@ -2867,6 +2903,7 @@ impl<'a> SolverCtx<'a> {
         fixed: &[(u32, f64)],
         rows: &[crate::backend::DirectRow],
     ) -> Result<(), SolverError> {
+        self.refuse_explicit_periodic()?;
         self.periodic_jump_weights()?;
         let sim = &mut *self.sim;
         let backend = sim
@@ -2902,6 +2939,7 @@ impl<'a> SolverCtx<'a> {
     }
 
     pub fn apply_dirichlet_values(&mut self, fixed: &[(u32, f64)]) -> Result<(), SolverError> {
+        self.refuse_explicit_periodic()?;
         self.periodic_jump_weights()?;
         let sim = &mut *self.sim;
         let backend = sim
@@ -3377,6 +3415,7 @@ impl<'a> SolverCtx<'a> {
                     matrix: elmer_core::CsrMatrix { nrows: 0, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None },
                     rhs: Vec::new(),
                     inv_perm: Vec::new(),
+                    tvalues: None,
                 };
                 local.or((any_constraints == Some(true)).then_some(&no_rows))
             }
@@ -3438,6 +3477,11 @@ impl<'a> SolverCtx<'a> {
                     }
                     crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?
                 } else {
+                    // The collection matrix of a dual projector's `TValues`
+                    // (SolveCore.F90:5829-5853) is not ported.
+                    if c.tvalues.is_some() {
+                        return Err(SolverError::Unsupported("biorthogonal projectors without Eliminate Linear Constraints".into()));
+                    }
                     // SolveCore.F90:5773-5776: `iperm`, the last mesh index
                     // of each Perm slot (0 for none); only a slot whose iperm
                     // is a node (or 0) makes its Dirichlet row `lambda = 0`.

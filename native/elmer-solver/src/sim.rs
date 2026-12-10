@@ -1868,13 +1868,15 @@ impl Simulation {
     }
 
     /// The conforming map for a solver numbered by the layout `d`: the
-    /// node map with the edge entries added (`ConformingEdgePerm`) the
-    /// first time a layout needs them. `None` without a map.
+    /// node map with the edge and face entries added (`ConformingEdgePerm`,
+    /// `ConformingFacePerm` with the basis of the solver section `params`)
+    /// the first time a layout needs them. `None` without a map.
     fn conforming_for_layout(
         &mut self,
         mesh: &dyn MeshView,
         d: &dyn crate::SolverDofs,
         id: usize,
+        params: &dyn elmer_core::Params,
     ) -> Result<Option<Arc<crate::conforming::ConformingMap>>, SolverError> {
         let Some(map) = self.backends.conforming.clone() else { return Ok(None) };
         if map.edges_done {
@@ -1888,7 +1890,7 @@ impl Simulation {
         let ext = self.backends.conforming_edges.clone().ok_or_else(|| {
             SolverError::Unsupported(format!("Solver {id}: Apply Conforming BCs with edge dofs (no ConformingEdgePerm backend)"))
         })?;
-        let full = Arc::new(ext.extend(&self.model, mesh, d, &map, &elmer_core::NullLogger)?);
+        let full = Arc::new(ext.extend(&self.model, mesh, d, &map, params, &elmer_core::NullLogger)?);
         self.backends.conforming = Some(full.clone());
         Ok(Some(full))
     }
@@ -1940,7 +1942,7 @@ impl Simulation {
         let mut layout = layout;
         let mut layout_conformed = false;
         if let (Some(d), true) = (&layout, conforming) {
-            if let Some(map) = self.conforming_for_layout(mesh, d.as_ref(), slot.id)? {
+            if let Some(map) = self.conforming_for_layout(mesh, d.as_ref(), slot.id, &slot.params)? {
                 let (w, flip) = crate::conforming::ConformingDofs::new(d.clone(), map);
                 slot.conforming_flip = flip;
                 layout = Some(Arc::new(w));

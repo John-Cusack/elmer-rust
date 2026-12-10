@@ -264,6 +264,18 @@ impl SolverDofs for ConformingDofs {
         self.inner.n_edges()
     }
 
+    fn edge_layout(&self) -> (usize, usize) {
+        self.inner.edge_layout()
+    }
+
+    fn face_layout(&self) -> (usize, usize) {
+        self.inner.face_layout()
+    }
+
+    fn bubble_layout(&self) -> Option<(usize, usize)> {
+        self.inner.bubble_layout()
+    }
+
     fn element_faces(&self, e: ElemId) -> Option<Vec<(u32, Vec<u32>)>> {
         self.inner.element_faces(e)
     }
@@ -282,6 +294,10 @@ impl SolverDofs for ConformingDofs {
 
     fn max_edge_face_dofs(&self) -> (usize, usize) {
         self.inner.max_edge_face_dofs()
+    }
+
+    fn face_bdofs(&self, face: usize) -> usize {
+        self.inner.face_bdofs(face)
     }
 
     fn edge_rule(&self, nodes: [u32; 2]) -> Option<Result<Vec<QuadPoint>, String>> {

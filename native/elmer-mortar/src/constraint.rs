@@ -22,6 +22,9 @@ pub struct ConstraintMatrix {
     /// constrained node's matrix row and `rowoffset` grows by the matrix size
     /// for each projector added before this one.
     pub inv_perm: Vec<usize>,
+    /// `TValues` on the pattern of `values` when a projector has a dual
+    /// (`Atmp % Child`): `Scale` times the dual entry, else the entry.
+    pub tvalues: Option<Vec<f64>>,
 }
 
 impl ConstraintMatrix {
@@ -157,6 +160,17 @@ pub fn generate_constraint_matrix(
     }
 
     let mut rows: Vec<Vec<(u32, f64)>> = Vec::new();
+    // `TValues` by row, alongside `rows` (ProjectorUtils.F90:815-823,
+    // 1185-1191), when any projector has a dual.
+    let transpose = projectors.iter().flatten().any(|p| p.child.is_some());
+    let mut trows: Vec<Vec<f64>> = Vec::new();
+    // Only a dual projector's own rows: with others, in additive mode or
+    // on a vector field the `TValues` are not ported.
+    if transpose && (bcount > 1 || summed || t.dofs > 1) {
+        return Err(MortarError::Unsupported(
+            "a biorthogonal projector with other projectors, Mortar BCs Additive or a vector field".into(),
+        ));
+    }
     let mut rhs: Vec<f64> = Vec::new();
     let mut inv_perm: Vec<usize> = Vec::new();
     let mut sum_perm: Vec<i64> = vec![0; t.n_rows];
@@ -247,6 +261,9 @@ pub fn generate_constraint_matrix(
         // MasterScale and SlaveScale: 1 unless the projector is a
         // Lagrange periodic constraint.
         let create_self = !p.galerkin;
+        if transpose && (create_self || p.diag.is_some()) {
+            return Err(MortarError::Unsupported("TValues of a nodal projector or MortarBC Diag".into()));
+        }
         if summed && create_self {
             return Err(MortarError::Fatal(format!(
                 "{CALLER}: It is impossible to sum up nodal projectors!"
@@ -280,6 +297,7 @@ pub fn generate_constraint_matrix(
             for kk in (0..p.n_rows()).filter_map(slot) {
                 if sum_perm[kk] == 0 {
                     rows.push(Vec::new());
+                    trows.push(Vec::new());
                     rhs.push(0.0);
                     inv_perm.push(0);
                     sum_perm[kk] = rows.len() as i64;
@@ -311,6 +329,7 @@ pub fn generate_constraint_matrix(
                 row as usize - 1
             } else {
                 rows.push(Vec::new());
+                trows.push(Vec::new());
                 rhs.push(0.0);
                 inv_perm.push(0);
                 rows.len() - 1
@@ -321,7 +340,8 @@ pub fn generate_constraint_matrix(
                 valsum += v.abs();
             }
             let mut wsum = 0.0;
-            for (col, val) in p.row(i) {
+            for l in p.rows[i]..p.rows[i + 1] {
+                let (col, val) = (p.cols[l], p.values[l]);
                 if val.abs() < eps * valsum {
                     continue;
                 }
@@ -357,6 +377,7 @@ pub fn generate_constraint_matrix(
                 let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
                 let scale = if t.flip.is_some() && flipped(col) != flipped(p.inv_perm[i]) { -scale } else { scale };
                 rows[row].push((col2, scale * val));
+                trows[row].push(scale * p.child.as_ref().map_or(val, |c| c[l]));
             }
             if create_self {
                 rows[row].push((kk as u32, p.slave_scale * wsum));
@@ -405,6 +426,7 @@ pub fn generate_constraint_matrix(
         values: Vec::new(),
         rhs,
         inv_perm,
+        tvalues: transpose.then(|| trows.concat()),
     };
     for r in rows {
         for (col, v) in r {
@@ -582,6 +604,8 @@ mod tests {
             rhs: Some(vec![1.0, 2.0, 3.0, 4.0]),
             diag: None,
             active: Some(vec![true, false, false, true]),
+            child: None,
+            nitsche: false,
         };
         let mut solver = ParamMap::new();
         solver.insert("Apply Contact BCs", Value::Logical(true));
@@ -618,6 +642,8 @@ mod tests {
             rhs: None,
             diag: None,
             active: None,
+            child: None,
+            nitsche: false,
         };
         let solver = ParamMap::new();
         let mut bc = ParamMap::new();
@@ -651,6 +677,8 @@ mod tests {
             master_scale: 1.0,
             mortar_perm: false,
             rhs: None,
+            child: None,
+            nitsche: false,
             diag: None,
             active: None,
         };
@@ -659,7 +687,7 @@ mod tests {
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1];
-        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 4, flip: None };
+        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, flip: None, n_rows: 4 };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         assert_eq!(c.inv_perm, vec![0, 1]);

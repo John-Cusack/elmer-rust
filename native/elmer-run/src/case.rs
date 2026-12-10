@@ -1136,7 +1136,16 @@ fn transform_mesh(
     let Some(opts) = ExtrudeOptions::from_params(&model.simulation, current.dim(), Some(&mut density)).map_err(err)? else {
         if model.simulation.logical("increase element order") == Some(true) {
             *discont_perm = None;
-            return Ok(Some(increase_element_order(current).map_err(ops_err)?));
+            let mut quadratic = increase_element_order(current).map_err(ops_err)?;
+            // The curved boundaries are followed again after
+            // IncreaseElementOrder (the call site is not staged; the
+            // golden log of CurvedBoundaryCylHquadratic shows the two BCs'
+            // `SetP: F` after it), so the midside nodes lie on them, with
+            // the fit kept in the BC.
+            if crate::follow::any_follow(&model.boundary_conditions) {
+                crate::follow::follow_curved_boundary(&mut quadratic, model)?;
+            }
+            return Ok(Some(quadratic));
         }
         return Ok(split);
     };
@@ -1449,6 +1458,7 @@ impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
         mesh: &dyn MeshView,
         dofs: &dyn elmer_solver::SolverDofs,
         map: &elmer_solver::conforming::ConformingMap,
+        solver: &dyn Params,
         log: &dyn Logger,
     ) -> Result<elmer_solver::conforming::ConformingMap, SolverError> {
         // `Mesh % Edges(e) % NodeIndexes` from the elements' edges.
@@ -1466,7 +1476,33 @@ impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
         }
         let (max_edge_dofs, max_face_dofs) = dofs.max_edge_face_dofs();
         let face_of = |e: elmer_core::ElemId| dofs.boundary_face(e);
-        let edges = elmer_mortar::ConformingEdgeMesh { edge_nodes: &edge_nodes, max_edge_dofs, max_face_dofs, face_of: &face_of };
+        // `Find_Face`'s index: the face of the parent (`Left`, else
+        // `Right`) with the boundary element's nodes.
+        let face_index = |e: elmer_core::ElemId| {
+            let el = mesh.element(e);
+            let parent = el.parents[0].or(el.parents[1])?;
+            let mut want = el.nodes.to_vec();
+            want.sort_unstable();
+            dofs.element_faces(parent)?.into_iter().find_map(|(f, mut nodes)| {
+                nodes.sort_unstable();
+                (nodes == want).then(|| (f, dofs.face_bdofs(f as usize)))
+            })
+        };
+        // `EdgeElementStyle` of the solver's section: face dofs come with
+        // the Piola basis, whose `EdgeElementInfo` the faces are checked
+        // with (`ConformingFacePerm` asks for the first-family basis).
+        let on = |k: &str| solver.logical(k) == Some(true);
+        let piola = on("use piola transform") || on("quadratic approximation") || on("second kind basis");
+        let edges = elmer_mortar::ConformingEdgeMesh {
+            edge_nodes: &edge_nodes,
+            max_edge_dofs,
+            max_face_dofs,
+            face_of: &face_of,
+            n_faces: dofs.n_faces(),
+            face_index: &face_index,
+            face_basis: piola.then_some(&elmer_physics_magneto::piola::face_edge_basis as elmer_mortar::FaceEdgeBasis),
+            basis_degree: if on("quadratic approximation") { 2 } else { 1 },
+        };
         let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
         let bc_of = |tag: i32| model.bc_of_tag(tag);
         let env = ProjectorEnv {

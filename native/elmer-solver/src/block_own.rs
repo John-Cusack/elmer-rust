@@ -262,6 +262,10 @@ fn pick_constraint(cm: &crate::constraints::ConstraintMatrix, n: usize, coeff: f
     const C: &str = "BlockPickConstraint";
     let c = &cm.matrix;
     let m = c.nrows;
+    // The dual (biorthogonal) projector's `TValues` would be the transpose's.
+    if cm.tvalues.is_some() {
+        return Err(SolverError::Unsupported("biorthogonal projectors in Linear System Block Mode".into()));
+    }
     if cm.inv_perm.len() != m {
         return Err(SolverError::fatal(C, "constraint matrix without its InvPerm"));
     }
@@ -950,6 +954,7 @@ mod tests {
             matrix: csr(2, 6, &[&[(0, -1.0), (3, 1.0)], &[(1, 2.0), (3, -0.5), (2, 0.0)]]),
             rhs: vec![0.0; 2],
             inv_perm: vec![3, 4 + 1],
+            tvalues: None,
         };
         let (c1, c1t, prec, perm) = pick_constraint(&cm, 4, 0.1).unwrap();
         assert_eq!(perm, vec![0, 2, 0, 1]);
@@ -972,6 +977,7 @@ mod tests {
             matrix: csr(1, 8, &[cols]),
             rhs: vec![0.0],
             inv_perm: inv,
+            tvalues: None,
         };
         // A column past the system (a constraint diagonal).
         assert!(pick_constraint(&one(vec![0], &[(0, 1.0), (4, 1.0)]), 4, 1.0).is_err());
@@ -983,8 +989,14 @@ mod tests {
             matrix: csr(2, 4, &[&[(0, 1.0)], &[(0, 1.0)]]),
             rhs: vec![0.0; 2],
             inv_perm: vec![0, 0],
+            tvalues: None,
         };
         assert!(pick_constraint(&two, 4, 1.0).is_err());
+        // A dual projector's `TValues`.
+        let mut dual = one(vec![0], &[(0, 1.0)]);
+        assert!(pick_constraint(&dual, 4, 1.0).is_ok());
+        dual.tvalues = Some(vec![1.0]);
+        assert!(pick_constraint(&dual, 4, 1.0).is_err());
     }
 
     #[test]

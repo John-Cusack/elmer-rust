@@ -277,7 +277,7 @@ fn row_sum_scaling(a: &CsrMatrix<f64>) -> Vec<f64> {
 /// entry pairs of the first row, inverted (1 where a sum is not above
 /// `TINY`), for both rows. Refused: an odd number of rows or row entries.
 fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> {
-    if a.nrows % 2 != 0 {
+    if !a.nrows.is_multiple_of(2) {
         return Err(LinalgError::Unsupported(format!(
             "complex row equilibration of a matrix with an odd number of rows ({})",
             a.nrows
@@ -286,7 +286,7 @@ fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> 
     let mut d = vec![1.0; a.nrows];
     for i in (0..a.nrows).step_by(2) {
         let row = &a.values[a.row_ptr[i]..a.row_ptr[i + 1]];
-        if row.len() % 2 != 0 {
+        if !row.len().is_multiple_of(2) {
             return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} has an odd number of entries")));
         }
         let mut tmp = 0.0f64;
@@ -355,7 +355,7 @@ fn diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Vec<f64> 
 /// (Elmer would read the next row's first entry as the imaginary part).
 fn complex_diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Result<Vec<f64>, LinalgError> {
     let n = a.nrows;
-    if n % 2 != 0 {
+    if !n.is_multiple_of(2) {
         return Err(LinalgError::Unsupported(format!(
             "complex diagonal scaling of a matrix with an odd number of rows ({n})"
         )));
