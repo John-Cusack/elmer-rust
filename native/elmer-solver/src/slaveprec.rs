@@ -290,7 +290,10 @@ impl<'a> SlavePrecComplex<'a> {
                 // The residual left by the corrections so far: v - Amat z.
                 let zz = z.as_deref().ok_or_else(|| SolverError::fatal("SlavePrecComplex", "no cumulative correction"))?;
                 r.iter_mut().for_each(|x| *x = 0.0);
-                elmer_sparse::spmv(&self.ar, zz, &mut r);
+                // MatrixVectorMultiply (VankaCreate.F90:1404) of the
+                // solver's real matrix, `ndeg` the variable's dofs.
+                let dofs = self.sim.slots[self.master].variable.map_or(2, |v| self.sim.vars.by_id(v).dofs);
+                crate::matvec::crs_matrix_vector_multiply(&self.ar, dofs, zz, &mut r);
                 for (k, c) in v.iter().enumerate() {
                     res[2 * k] = c.re;
                     res[2 * k + 1] = c.im;
