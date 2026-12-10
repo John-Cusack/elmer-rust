@@ -127,7 +127,6 @@ fn reorder(values: Vec<f64>, mesh_nodes: &[u32], nodes: &[u32]) -> Vec<f64> {
 fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     for (key, what) in [
         ("large deflection", "large deflection"),
-        ("update reference displacement", "staged construction"),
         ("legacy assembly", "legacy assembly"),
         ("calculate loads", "load postprocessing"),
     ] {
@@ -1033,6 +1032,12 @@ impl Solver for StressSolver {
         } else {
             (max_iter, ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize)
         };
+        // Staged construction, the body force's `Update Reference Displacement`
+        // (ElasticSolve.F90:1302-1327).
+        let mut staged = crate::staged::setup(ctx, false)?;
+        if staged.is_some() && ctx.solver_dofs().is_some() {
+            return Err(unsupported("\"Update Reference Displacement\" on p elements"));
+        }
         for iter in 1..=iters {
             // `ve_stress % PrevValues = ve_stress % Values` at the first
             // nonlinear and coupled iterate (Stress.F90:320).
@@ -1202,6 +1207,10 @@ impl Solver for StressSolver {
                 if let Some((lo, hi)) = maxwell_lag {
                     let v = ctx.sim.vars.get_mut("ve_stress").expect("checked above");
                     v.values[nve * lo..nve * hi].copy_from_slice(&new_lag.borrow());
+                }
+                // ElasticSolve.F90:2383: before the Rayleigh and time terms.
+                if let Some((present, active)) = staged.as_mut() {
+                    crate::staged::add_reference_displacement(ctx, e, present, active, &mut local)?;
                 }
                 if transient {
                     let nn = local.n * local.n;
@@ -1405,6 +1414,9 @@ impl Solver for StressSolver {
             }
         }
 
+        if let Some((_, active)) = &staged {
+            crate::staged::update_reference(ctx, active)?;
+        }
         if flags.any() {
             if ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) {
                 self.postprocess_eigenmodes(ctx, flags, cdim, axi, &temp_ref)?;
