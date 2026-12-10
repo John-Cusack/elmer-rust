@@ -339,6 +339,23 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
         return record;
     }
 
+    // The runs whose `TEST.PASSED` the test reads before the next one.
+    let mut checked: Vec<bool> = Vec::new();
+    for s in &recipe.steps {
+        match s {
+            Step::Solve(_) => checked.push(false),
+            Step::CheckPassed => {
+                if let Some(c) = checked.last_mut() {
+                    *c = true;
+                }
+            }
+            Step::CompareFactors(a, b) => {
+                record.steps.push(format!("not checked: compare_files {a} {b} (the factors are computed in process)"));
+            }
+            _ => {}
+        }
+    }
+
     let start = Instant::now();
     let mut verdict: Option<Verdict> = None;
     let mut libs = Vec::new();
@@ -357,7 +374,8 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             }
             _ => run_child(cfg, &dir, sif, &recipe, static_only),
         };
-        // ctest judges only the last run's TEST.PASSED: a run before it
+        // ctest judges only the last run's TEST.PASSED, unless the test
+        // itself reads the file after an earlier one: a run before it
         // (`EXECUTE_ELMER_SOLVER(x.sif)`) decides nothing by its own
         // reference comparison, as Elmer's next run rewrites the file. A
         // preparatory run without a reference (writing a restart file) or
@@ -370,7 +388,8 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             let text = fs::read_to_string(&log).unwrap_or_default();
             record.steps.extend(comparison_lines(&text).into_iter().map(|l| format!("{sif}: {l}")));
         }
-        let prestep_unchecked = !last && matches!(r.verdict, Verdict::NoOracle | Verdict::Mismatch);
+        let own_check = checked.get(i).copied().unwrap_or(false);
+        let prestep_unchecked = !last && !own_check && matches!(r.verdict, Verdict::NoOracle | Verdict::Mismatch);
         if !prestep_unchecked {
             verdict = Some(match verdict {
                 None => r.verdict.clone(),

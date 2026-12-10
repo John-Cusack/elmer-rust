@@ -2,6 +2,7 @@
 //! mesh generated with the pristine ElmerGrid, and the sequence of solver
 //! runs its `runtest.cmake` performs.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,15 @@ pub enum Step {
     /// radiator factors itself; staging snapshots the boundary files here
     /// ([`snapshot_boundaries`]).
     Radiators,
+    /// `file(READ TEST.PASSED ...)` after a run: the test fails unless the
+    /// run before it passed its reference norms.
+    CheckPassed,
+    /// `${CMAKE_COMMAND} -E compare_files` of two files the test copied from
+    /// the factor programs' output (`ViewFactors.dat`,
+    /// `RadiatorFactors.dat`). The native path computes the factors in
+    /// process and writes no such file, so the comparison cannot be made:
+    /// the record lists it as not checked.
+    CompareFactors(String, String),
     /// Any other tool the test runs first; the native path has no
     /// equivalent (`Mesh2D`, ...).
     Other(String),
@@ -130,11 +140,76 @@ fn substitute(arg: &str, nprocs: u32, source: &Path) -> String {
         .replace("${CMAKE_CURRENT_BINARY_DIR}", ".")
 }
 
+/// Macros and functions a `runtest.cmake` defines: the lowercased name, the
+/// parameters and the commands of the body.
+type Macros = HashMap<String, (Vec<String>, Vec<(String, Vec<String>)>)>;
+
+/// [`calls`] with the script's own macros (and functions) replaced by the
+/// commands of their bodies, the parameters and `${ARGN}` filled in. An
+/// argument that is just `${ARGN}` becomes one argument for each item.
+fn expanded_calls(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut macros = Macros::new();
+    let mut top = Vec::new();
+    let mut open: Option<(String, Vec<String>, Vec<(String, Vec<String>)>)> = None;
+    for (name, args) in calls(text) {
+        match (name.as_str(), &mut open) {
+            ("macro" | "function", None) if !args.is_empty() => {
+                open = Some((args[0].to_ascii_lowercase(), args[1..].to_vec(), Vec::new()));
+            }
+            ("endmacro" | "endfunction", Some(_)) => {
+                let (n, params, body) = open.take().expect("an open macro");
+                macros.insert(n, (params, body));
+            }
+            (_, Some((_, _, body))) => body.push((name, args)),
+            (_, None) => top.push((name, args)),
+        }
+    }
+    let mut out = Vec::new();
+    expand(&top, &macros, 0, &mut out);
+    out
+}
+
+/// Appends `cmds` to `out`, expanding calls of `macros` (to a fixed depth,
+/// as a recursive macro has no end here).
+fn expand(cmds: &[(String, Vec<String>)], macros: &Macros, depth: usize, out: &mut Vec<(String, Vec<String>)>) {
+    for (name, args) in cmds {
+        let Some((params, body)) = macros.get(name).filter(|_| depth < 16) else {
+            out.push((name.clone(), args.clone()));
+            continue;
+        };
+        let rest = args.get(params.len()..).unwrap_or(&[]);
+        let fill = |arg: &String| -> Vec<String> {
+            if arg == "${ARGN}" {
+                return rest.to_vec();
+            }
+            let mut a = arg.replace("${ARGN}", &rest.join(";"));
+            for (p, v) in params.iter().zip(args) {
+                a = a.replace(&format!("${{{p}}}"), v);
+            }
+            vec![a]
+        };
+        let filled: Vec<(String, Vec<String>)> =
+            body.iter().map(|(n, a)| (n.clone(), a.iter().flat_map(fill).collect())).collect();
+        expand(&filled, macros, depth + 1, out);
+    }
+}
+
 /// The steps of `runtest.cmake` in order.
 pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
     let mut steps = Vec::new();
-    for (name, args) in calls(runtest) {
+    // The files `configure_file` copied from the factor programs' output.
+    let mut factor_files: Vec<String> = Vec::new();
+    for (name, args) in expanded_calls(runtest) {
         match name.as_str() {
+            "configure_file" if args.len() >= 2 => {
+                let from = Path::new(&args[0]).file_name().and_then(|f| f.to_str());
+                if matches!(from, Some("ViewFactors.dat" | "RadiatorFactors.dat")) {
+                    factor_files.push(args[1].clone());
+                }
+            }
+            "file" if args.len() >= 2 && args[0].eq_ignore_ascii_case("READ") && args[1] == "TEST.PASSED" => {
+                steps.push(Step::CheckPassed);
+            }
             "execute_process" => {
                 let words: Vec<String> = args.iter().map(|a| substitute(a, nprocs, source)).collect();
                 let Some(p) = words.iter().position(|w| w.eq_ignore_ascii_case("COMMAND")) else { continue };
@@ -157,6 +232,14 @@ pub fn steps(runtest: &str, nprocs: u32, source: &Path) -> Vec<Step> {
                     Some("${RADIATORS_BIN}") => steps.push(Step::Radiators),
                     Some("${MESH2D_BIN}") if nprocs > 1 => steps.push(Step::Other("Mesh2D".into())),
                     Some("${MESH2D_BIN}") => steps.push(Step::Mesh2D(cmd[1..].to_vec())),
+                    Some("${CMAKE_COMMAND}")
+                        if cmd.len() == 5
+                            && cmd[1] == "-E"
+                            && cmd[2] == "compare_files"
+                            && cmd[3..].iter().all(|f| factor_files.contains(f)) =>
+                    {
+                        steps.push(Step::CompareFactors(cmd[3].clone(), cmd[4].clone()));
+                    }
                     Some(other) => steps.push(Step::Other(other.trim_matches(&['$', '{', '}'][..]).to_string())),
                     None => {}
                 }
@@ -551,6 +634,51 @@ mod tests {
         snapshot_boundaries(&d).unwrap();
         assert_eq!(snap("radiation").as_deref(), Some("first"));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// radiation_viewfactor_methods' recipe in short: the test's own macros
+    /// run the tools, check each run and compare the factor files.
+    #[test]
+    fn macros_of_the_test() {
+        let text = r#"
+MACRO(RUN_TOOL BIN LOGBASE)
+  execute_process(COMMAND ${BIN} ${ARGN} OUTPUT_FILE ${LOGBASE}.log RESULT_VARIABLE _rc)
+  IF(NOT _rc EQUAL 0)
+    MESSAGE(FATAL_ERROR "'${BIN} ${ARGN}' failed")
+  ENDIF()
+ENDMACRO()
+MACRO(RUN_CORNER SIF)
+  RUN_TOOL(${RADIATORS_BIN} ${SIF}-radiators ${SIF}.sif)
+  RUN_TOOL(${VIEWFACTORS_BIN} ${SIF}-viewfactors ${SIF}.sif)
+  configure_file(box/ViewFactors.dat vf_${SIF}.dat COPYONLY)
+ENDMACRO()
+MACRO(CHECK_CORNER WHAT)
+  FILE(READ "TEST.PASSED" _res)
+ENDMACRO()
+RUN_TOOL(${ELMERGRID_BIN} elmergrid 1 2 box.grd)
+RUN_CORNER(a)
+EXECUTE_ELMER_SOLVER(a.sif)
+CHECK_CORNER("first, with blanks")
+RUN_CORNER(b)
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files vf_a.dat vf_b.dat RESULT_VARIABLE _differs)
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files vf_a.dat other.dat)
+RUN_ELMER_TEST()
+"#;
+        assert_eq!(
+            steps(text, 1, Path::new("/s")),
+            vec![
+                Step::ElmerGrid(vec!["1".into(), "2".into(), "box.grd".into()]),
+                Step::Radiators,
+                Step::ViewFactors,
+                Step::Solve(Some("a.sif".into())),
+                Step::CheckPassed,
+                Step::Radiators,
+                Step::ViewFactors,
+                Step::CompareFactors("vf_a.dat".into(), "vf_b.dat".into()),
+                Step::Other("CMAKE_COMMAND".into()),
+                Step::Solve(None),
+            ]
+        );
     }
 
     #[test]
