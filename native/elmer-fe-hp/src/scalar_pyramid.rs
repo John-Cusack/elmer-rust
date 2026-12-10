@@ -179,7 +179,7 @@ fn product_2nd(n: usize, g: &mut [f64], dg: &mut [[f64; 3]], ddg: &mut [M3], lev
         j += 1;
         i += 2;
     }
-    if n % 2 != 0 {
+    if !n.is_multiple_of(2) {
         let (p, d, dd) = pair(g[j - 1], g[n - 1], dg[j - 1], dg[n - 1], ddg[j - 1], ddg[n - 1]);
         g[j - 1] = p;
         dg[j - 1] = d;
