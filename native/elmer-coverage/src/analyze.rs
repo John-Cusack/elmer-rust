@@ -75,10 +75,10 @@ fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
         let key = normalize_key(key);
         let t = text(v).unwrap_or_default();
         match key.as_str() {
-            // `Eigen Analysis` runs serially and partitioned (real,
-            // consistent mass); what is not ported refuses at run time.
+            // `Eigen Analysis` (real, consistent mass) and `Linear System
+            // Complex` run serially and partitioned; what is not ported
+            // refuses at run time.
             "harmonic analysis" if is_true(v) => feature("harmonic analysis"),
-            "linear system complex" if is_true(v) => feature("complex linear system"),
             "element" if elmer_run::case::native_element(p) => {}
             "element" if t.contains("p:") => feature("p-hierarchic elements"),
             "element" if t.contains("e:") => feature("edge elements"),

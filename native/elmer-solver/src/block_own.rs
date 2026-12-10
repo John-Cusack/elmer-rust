@@ -869,7 +869,12 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
             return Ok(zero);
         }
         let nullify = p.logical("linear system nullify guess") == Some(true);
-        let ilu = elmer_core::normalize_key(p.string("linear system preconditioning").unwrap_or("none")).starts_with("ilu");
+        let pc = elmer_core::normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
+        let ilu = pc.starts_with("ilu");
+        // `none` and `diagonal` leave nothing to keep (IterSolve.F90:1118
+        // factorizes for the ILU types only), so reuse means nothing there.
+        let iterative = p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "iterative");
+        let stateless = iterative && matches!(pc.as_str(), "none" | "diagonal");
         let env = crate::solver::BlockEnv {
             dofs: 1,
             ndeg: self.ndeg.get(block).copied().unwrap_or(0),
@@ -886,7 +891,7 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
         // The kept ILU stands for `Linear System Refactorize = False` (set
         // by every sweep, or given): the first solve computes it.
         let p_first;
-        let p = if ilu && crate::linsys::precond_reuse(p) {
+        let p = if (ilu || stateless) && crate::linsys::precond_reuse(p) {
             p_first = crate::linsys::without_precond_reuse(p);
             &p_first
         } else {
