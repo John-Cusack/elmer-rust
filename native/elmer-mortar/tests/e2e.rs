@@ -199,20 +199,54 @@ fn periodic_nonconforming_norm() {
     check("periodic_nonconforming", 3.75473557e-2);
 }
 
+/// The largest difference between the values on the slave side of
+/// `periodic2` (boundary 4, x = 2) and those on its master side (boundary 3,
+/// x = 0), which the projector fits to it by their extents in y: piecewise
+/// linear interpolation between the master's nodes. And the largest value on
+/// the slave side.
+fn periodic2_mismatch(values: &[f64]) -> (f64, f64) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/periodic2/mesh");
+    let mesh = elmer_mesh::load(dir.to_str().unwrap()).unwrap();
+    let view = MeshViewAdapter::new(&mesh);
+    let side = |x: f64| -> Vec<(f64, f64)> {
+        let mut v: Vec<(f64, f64)> = (0..view.n_nodes() as u32)
+            .filter(|&n| (view.coord(n)[0] - x).abs() < 1e-9)
+            .map(|n| (view.coord(n)[1], values[n as usize]))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (lo, hi) = (v[0].0, v[v.len() - 1].0);
+        v.iter_mut().for_each(|p| p.0 = (p.0 - lo) / (hi - lo));
+        v
+    };
+    let (slave, master) = (side(2.0), side(0.0));
+    let at = |s: f64| {
+        let k = master.partition_point(|m| m.0 < s).clamp(1, master.len() - 1);
+        let (a, b) = (master[k - 1], master[k]);
+        a.1 + (b.1 - a.1) * (s - a.0) / (b.0 - a.0)
+    };
+    slave.iter().fold((0.0, 0.0), |(d, m), &(s, v)| (f64::max(d, (v - at(s)).abs()), f64::max(m, v.abs())))
+}
+
 /// `Periodic BC Explicit`: the slave side takes the master side's last
-/// values. The exact solution does not depend on the periodic direction, so
-/// the steady-state iterations converge to the implicit condition's
-/// solution; the first one, from zero, is far from it.
+/// values, so it is zero in the first iteration and agrees with the master
+/// side once the iterations have converged, as it does at once with the
+/// implicit condition. The solution is another one: the implicit condition
+/// also moves the slave side's flux to the master side, where the explicit
+/// one leaves none.
 #[test]
-fn periodic2_explicit_converges_to_the_implicit_solution() {
+fn periodic2_explicit_takes_the_last_master_values() {
     let explicit = |name: &str, iterations: i32| {
         run_changed("periodic2", name, |m| {
             m.simulation.insert("Steady State Max Iterations", Value::Integer(vec![iterations]));
             m.boundary_conditions[1].insert("Periodic BC Explicit", Value::Logical(true));
         })
     };
-    let one = explicit("periodic2-explicit-1", 1);
-    assert!((one.norm - 2.43762993).abs() > 0.1, "norm {}", one.norm);
+    let (d, top) = periodic2_mismatch(&run_changed("periodic2", "periodic2-implicit", |_| {}).values);
+    assert!(top > 0.1 && d < 1e-6 * top, "implicit: {d} of {top}");
+    let (d, top) = periodic2_mismatch(&explicit("periodic2-explicit-1", 1).values);
+    assert!(top < 1e-14 && d > 0.01, "first iteration: {d}, {top}");
     let many = explicit("periodic2-explicit-100", 100);
-    assert!((many.norm - 2.43762993).abs() < 1e-4, "norm {}", many.norm);
+    let (d, top) = periodic2_mismatch(&many.values);
+    assert!(top > 0.01 && d < 1e-4 * top, "converged: {d} of {top}");
+    assert!((many.norm - 2.43762993).abs() > 0.1, "norm {}", many.norm);
 }
