@@ -102,14 +102,44 @@ struct PElement {
     nd: usize,
 }
 
-fn p_element(d: &dyn elmer_solver::SolverDofs, e: ElemId) -> Result<PElement, SolverError> {
+fn p_element(d: &dyn elmer_solver::SolverDofs, e: ElemId, rel: i32) -> Result<PElement, SolverError> {
     let mut slots = Vec::new();
     d.element_slots(e, &mut slots);
     Ok(PElement {
         basis: d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?,
-        rule: d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?,
+        rule: d.element_rule_rel(e, rel).map_err(|m| SolverError::fatal("GaussPoints", m))?,
         nodes: d.element_nodes(e),
         nd: slots.len(),
+    })
+}
+
+/// `RelIntegOrder` and `RelIntegOrderBC` (ElasticSolve.F90:1409-1416):
+/// `Relative Integration Order`, overridden by `Bulk Relative Integration
+/// Order` for the bulk and by `Boundary Relative Integration Order` for the
+/// boundary elements.
+fn relative_orders(p: &ParamMap) -> (i32, i32) {
+    let base = p.integer("relative integration order").unwrap_or(0);
+    (
+        p.integer("bulk relative integration order").unwrap_or(base),
+        p.integer("boundary relative integration order").unwrap_or(base),
+    )
+}
+
+/// `GaussPoints(Element, RelOrder = rel)` of a nodal element; `None` for
+/// `rel = 0`, its own rule.
+fn relative_rule(
+    quad: &dyn Quadrature,
+    etype: ElementType,
+    rel: i32,
+) -> Result<Option<Vec<elmer_core::QuadPoint>>, SolverError> {
+    if rel == 0 {
+        return Ok(None);
+    }
+    quad.gauss_points_rel(etype, rel).map(Some).ok_or_else(|| {
+        SolverError::fatal(
+            "GaussPoints",
+            format!("Relative Integration Order = {rel} but a non-p element only has rules for {{-1,0,1}}"),
+        )
     })
 }
 
@@ -610,7 +640,7 @@ impl StressSolver {
             let plane_stress = flag(body.as_ref().and_then(|b| b.equation), "plane stress");
             let el = ctx.mesh.element(e);
             let pe = match ctx.solver_dofs() {
-                Some(d) => Some(p_element(d, e)?),
+                Some(d) => Some(p_element(d, e, 0)?),
                 None => None,
             };
             let nodes = pe.as_ref().map_or(el.nodes, |p| &p.nodes[..]);
@@ -927,6 +957,7 @@ impl Solver for StressSolver {
             }
         }
         let orig_eigen = ctx.params().logical("eigen analysis") == Some(true);
+        let (rel_bulk, rel_bc) = relative_orders(ctx.params());
         // Stress.F90:289-327: a Maxwell material (StressSolver_Init has set at
         // least two nonlinear iterates, BDF1 and the `ve_stress` variable).
         let any_maxwell = ctx.sim.model.materials.iter().any(|m| maxwell_here(ctx, m));
@@ -1003,7 +1034,7 @@ impl Solver for StressSolver {
             for e in elems {
                 let el = ctx.mesh.element(e);
                 let pe = match ctx.solver_dofs() {
-                    Some(d) => Some(p_element(d, e)?),
+                    Some(d) => Some(p_element(d, e, rel_bulk)?),
                     None => None,
                 };
                 // A p element's basis takes its nodes in the order of its dofs (p
@@ -1134,7 +1165,10 @@ impl Solver for StressSolver {
                     // displacement-only formulation neither adds nor condenses
                     // local bubbles.
                     Some(p) => stress_bulk_local_p(&*p.basis, &p.rule, p.nd, &inp, &mut local),
-                    None => stress_bulk_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    None => match relative_rule(&*fe.quad, el.etype, rel_bulk)? {
+                        Some(rule) => stress_bulk_local_p(&*fe.basis, &rule, el.nodes.len(), &inp, &mut local),
+                        None => stress_bulk_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    },
                 }
                 .map_err(|x| SolverError::fatal(CALLER, x.to_string()))?;
                 if let Some((lo, hi)) = maxwell_lag {
@@ -1307,10 +1341,13 @@ impl Solver for StressSolver {
                 let mut local = LocalSystem::zeros(0);
                 match ctx.solver_dofs() {
                     Some(d) => {
-                        let p = p_element(d, e)?;
+                        let p = p_element(d, e, rel_bc)?;
                         stress_boundary_local_p(&*p.basis, &p.rule, p.nd, &inp, &mut local)
                     }
-                    None => stress_boundary_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    None => match relative_rule(&*fe.quad, inp.etype, rel_bc)? {
+                        Some(rule) => stress_boundary_local_p(&*fe.basis, &rule, n, &inp, &mut local),
+                        None => stress_boundary_local(&*fe.basis, &*fe.quad, &inp, &mut local),
+                    },
                 }
                 .map_err(|x| SolverError::fatal(CALLER, x.to_string()))?;
                 if transient {
