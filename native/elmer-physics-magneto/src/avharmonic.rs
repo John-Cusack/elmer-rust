@@ -395,15 +395,30 @@ pub fn solve(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
 /// `(A(2j-1,2j-1), -A(2j-1,2j))` is zero gets identity rows, zero
 /// right-hand sides and `ConstrainedDOF`.
 fn constrain_unused(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let mut dd = {
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        let diag = a.diag.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
+        let mut dd = vec![0.0; a.nrows];
+        for r in (0..a.nrows).step_by(2) {
+            let d = diag[r];
+            dd[r] = a.values[d];
+            dd[r + 1] = if d + 1 < a.row_ptr[r + 1] { -a.values[d + 1] } else { 0.0 };
+        }
+        dd
+    };
+    // `ParallelSumVector(A, dDiag)` (WhitneyAVHarmonicSolver.F90:814): a
+    // node in a conductor on another partition only stays free here.
+    if ctx.comm.size() > 1 {
+        let mv = ctx.sim.backends.matvec.as_deref().ok_or_else(|| SolverError::NotWired("ParallelSumVector".into()))?;
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        mv.sum_shared(a, &mut dd)?;
+    }
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     let a = &mut sys.matrix;
     let diag = a.diag.clone().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
     let mut rows = Vec::new();
     for r in (0..a.nrows).step_by(2) {
-        let d = diag[r];
-        let re = a.values[d];
-        let im = if d + 1 < a.row_ptr[r + 1] { -a.values[d + 1] } else { 0.0 };
-        if Complex64::new(re, im).norm() == 0.0 {
+        if Complex64::new(dd[r], dd[r + 1]).norm() == 0.0 {
             for k in [r, r + 1] {
                 a.values[a.row_ptr[k]..a.row_ptr[k + 1]].fill(0.0);
                 a.values[diag[k]] = 1.0;
