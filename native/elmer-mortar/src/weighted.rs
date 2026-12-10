@@ -155,6 +155,8 @@ pub fn weighted_projector(
         rhs: None,
         diag: None,
         active: None,
+        child: None,
+        nitsche: false,
     })
 }
 
@@ -323,5 +325,7 @@ pub fn weighted_projector_discont(
         rhs: None,
         diag: None,
         active: None,
+        child: None,
+        nitsche: false,
     }))
 }

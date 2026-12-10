@@ -17,13 +17,13 @@
 //! * the preconditioner factors the inside block (`PrecValues` when the
 //!   solver has them), as in serial.
 
-use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap, Params, SolveStatus};
+use elmer_core::{normalize_key, CsrMatrix, LinearOperator, Logger, ParamMap, Params, SolveStatus, Value};
 use elmer_dist::{rhs_round_trip, scaling_round_trip, DistCsr, DofLayout, Exchange};
 use elmer_solver::elmer_eigen::Complex64;
 use elmer_solver::linsys::{pair_up, solve_complex_iterative, to_complex};
 use elmer_solver::SolverError;
 
-use crate::backend::{dist_err, scaling_of};
+use crate::backend::{dist_err, scaling_of, RankAlone};
 use crate::context::RankContext;
 
 /// One neighbour's interface block: its rank, complex row pointers, owned
@@ -159,6 +159,38 @@ fn complex_diagonal(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -
     d
 }
 
+/// The owned circuit rows of a Circuit-preconditioned collection matrix
+/// with `nrows` local rows: `(ExtraDOFs, ParallelDOFs)` of the inside
+/// block, `None` without the Circuit preconditioner or extra rows. The
+/// owned extra rows must be the last owned ones and all circuit rows
+/// (no constraint rows besides them). One partition must own them all:
+/// CircuitPrecCreate numbers a circuit column by its row's place among
+/// the owned circuit rows (VankaCreate.F90:1019-1044), which a column
+/// another partition owns does not have. Collective.
+fn circuit_dofs(ex: &dyn Exchange, p: &ParamMap, layout: &DofLayout, nrows: usize) -> Result<Option<(usize, usize)>, SolverError> {
+    let circuit = p.string("linear system preconditioning").is_some_and(|s| normalize_key(s) == "circuit");
+    let extra = p.integer(elmer_solver::linsys::EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+    let cdofs = p.integer(elmer_solver::linsys::CIRCUIT_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+    if !circuit || extra == 0 {
+        return Ok(None);
+    }
+    if extra != cdofs || extra > nrows {
+        return Err(SolverError::Unsupported("the Circuit preconditioner with constraint rows besides the circuit rows in parallel".into()));
+    }
+    let nm = nrows - extra;
+    let owned = layout.owned();
+    let k = owned.iter().filter(|&&i| i as usize >= nm).count();
+    if owned[owned.len() - k..].iter().any(|&i| (i as usize) < nm) {
+        return Err(SolverError::fatal("CircuitPrecCreate", "owned circuit rows do not follow the owned system rows"));
+    }
+    let mut owners = [if k > 0 { 1.0 } else { 0.0 }];
+    ex.sum_f64(&mut owners);
+    if owners[0] > 1.0 {
+        return Err(SolverError::Unsupported("the Circuit preconditioner with circuit rows owned by more than one partition".into()));
+    }
+    Ok(Some((k, k)))
+}
+
 /// [`elmer_solver::ComplexParallelSolve`] of a partitioned run. Collective.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn complex_solve(
@@ -199,6 +231,9 @@ pub(crate) fn complex_solve(
     let mut pv: Option<Vec<f64>> = prec.filter(|v| v.len() == a.values.len()).map(<[f64]>::to_vec);
     let mut asc = a.clone();
     let mut bsc = b.to_vec();
+    if scaling_of(p) && p.logical("linear system row equilibration") == Some(true) {
+        return Err(SolverError::Unsupported("Linear System Row Equilibration with Linear System Complex in parallel".into()));
+    }
     let scaling = if scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal") {
         let d = complex_diagonal(ex, &layout, a);
         for i in 0..n {
@@ -251,11 +286,38 @@ pub(crate) fn complex_solve(
         }
         None => split.inside.clone(),
     };
+    // `Linear System Preconditioning = Circuit` (CircuitPrecCreate and
+    // CircuitPrecComplex, VankaCreate.F90:845, :758) on the inside block:
+    // the ILU(n) of the block, then on the partition that owns circuit
+    // rows the direct solve of their circuit block. That block is the
+    // owner's entries summed with the other partitions' (CircuitPrecCreate's
+    // exchange, :884-998), as the split's inside block has them, and the
+    // circuit rows are the inside block's last (`InsideMatrix % ExtraDOFs`,
+    // SParIterSolver.F90:2566-2575).
+    let circuit_p;
+    let p = match circuit_dofs(ex, p, &layout, a.nrows)? {
+        Some((extra, cdofs)) => {
+            if pv.is_some() {
+                return Err(SolverError::Unsupported("the Circuit preconditioner with Linear System Preconditioning values".into()));
+            }
+            let mut q = p.clone();
+            q.insert(elmer_solver::linsys::EXTRA_DOFS_KEY, Value::Integer(vec![extra as i32]));
+            q.insert(elmer_solver::linsys::CIRCUIT_DOFS_KEY, Value::Integer(vec![cdofs as i32]));
+            circuit_p = q;
+            &circuit_p
+        }
+        None => p,
+    };
     let b_own = pair_up(&layout.sum_to_owned(ex, &bsc));
     let mut x_own = pair_up(&layout.gather_owned(x));
     let op = ComplexOperator { split: &split, ex };
-    let comm: &dyn elmer_core::Communicator = ex;
-    let r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm).and_then(|stats| {
+    // SolveCore.F90:1644-1660: with nothing shared the serial IterSolver
+    // runs on each rank's own system (the inside block is all of it, and
+    // the product exchanges nothing), with the rank's own norms.
+    let alone = RankAlone(ex.rank());
+    let unshared = ctx.nothing_shared(a);
+    let comm: &dyn elmer_core::Communicator = if unshared { &alone } else { ex };
+    let mut r = solve_complex_iterative(p, &op, &prec_inside, &b_own, &mut x_own, log, comm).and_then(|stats| {
         // IterSolve.F90:1652-1659.
         let abort = p.logical("linear system abort not converged").unwrap_or(true);
         if abort && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
@@ -263,6 +325,14 @@ pub(crate) fn complex_solve(
         }
         Ok(stats)
     });
+    if unshared {
+        // One rank's Fatal ends the run on all of them.
+        let mut any = [if r.is_err() { 1.0 } else { 0.0 }];
+        ex.max_f64(&mut any);
+        if any[0] != 0.0 && r.is_ok() {
+            r = Err(SolverError::fatal("IterSolve", "Numerical Error: failed on another rank."));
+        }
+    }
     let xr: Vec<f64> = x_own.iter().flat_map(|z| [z.re, z.im]).collect();
     layout.owned_to_local(ex, &xr, x);
     if let Some((d, rhs_scaling)) = scaling {
@@ -274,4 +344,34 @@ pub(crate) fn complex_solve(
         rhs_round_trip(b, &d, rhs_scaling);
     }
     r.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_dist::ThreadComm;
+
+    /// The inside block's circuit rows: the owned ones among the extra
+    /// rows, all on the owner of the circuit unknowns (rank 0 here), none
+    /// on the other rank; nothing without the Circuit preconditioner.
+    #[test]
+    fn owned_circuit_rows_of_the_inside_block() {
+        let out = ThreadComm::run(2, |c| {
+            let me = elmer_core::Communicator::rank(c);
+            // Two system rows each (one shared), then four circuit rows
+            // every rank holds, owned by rank 0.
+            let gid = if me == 0 { vec![0, 1, 10, 11, 12, 13] } else { vec![1, 2, 10, 11, 12, 13] };
+            let owner = if me == 0 { vec![0; 6] } else { vec![0, 1, 0, 0, 0, 0] };
+            let layout = DofLayout::new(c, gid, owner).unwrap();
+            let mut p = ParamMap::new();
+            p.insert("Linear System Preconditioning", Value::Str("Circuit".into()));
+            p.insert(elmer_solver::linsys::EXTRA_DOFS_KEY, Value::Integer(vec![4]));
+            p.insert(elmer_solver::linsys::CIRCUIT_DOFS_KEY, Value::Integer(vec![4]));
+            let with = circuit_dofs(c, &p, &layout, 6).unwrap();
+            p.insert("Linear System Preconditioning", Value::Str("ILU2".into()));
+            (with, circuit_dofs(c, &p, &layout, 6).unwrap())
+        });
+        assert_eq!(out[0], (Some((4, 4)), None));
+        assert_eq!(out[1], (Some((0, 0)), None));
+    }
 }

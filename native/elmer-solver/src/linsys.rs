@@ -448,7 +448,7 @@ impl Preconditioner<f64> for UnfactoredLu {
 
 /// The number of extra dofs (`A % ExtraDOFs`, the constraint rows of a
 /// collection matrix) the preconditioner of an `Edge Basis` system needs.
-pub(crate) const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
+pub const EXTRA_DOFS_KEY: &str = "__linear system extra dofs";
 
 /// Set for the solve of a collection matrix in a partitioned run: its
 /// `A % ndeg` is AllocateMatrix's -1 (CRSMatrix.F90:3186), whatever the base
@@ -458,7 +458,7 @@ pub const COLLECTION_KEY: &str = "__linear system collection";
 
 /// `A % ParallelDOFs` of a collection matrix with an `AddMatrix`: the rows
 /// the circuit block of the Circuit preconditioner spans.
-pub(crate) const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";
+pub const CIRCUIT_DOFS_KEY: &str = "__linear system circuit dofs";
 
 /// `Linear System Preconditioning = Circuit` (CircuitPrec, VankaCreate.F90:
 /// 689, :758) on a system without circuit rows: `CircuitPrecCreate` leaves
@@ -620,9 +620,11 @@ impl Preconditioner<f64> for CircuitPrecReal {
 /// ILU(n) of the whole matrix (IterSolve.F90:1135, `CRS_ComplexIncompleteLU`
 /// without a `ConstraintMatrix`). Applied, the ILU solve gives every dof,
 /// then the circuit dofs are overwritten by the direct (UMFPACK) solve of
-/// the circuit block on the residual's circuit part. Serial only.
+/// the circuit block on the residual's circuit part. Without `Linear
+/// System ILU Order` no ILU is made (ILUn = -1) and `CRS_ComplexLUSolve`
+/// returns its input (CRSMatrix.F90:5499): the identity. Serial only.
 struct CircuitPrecComplex {
-    ilu: Ilu<Complex64>,
+    ilu: Option<Ilu<Complex64>>,
     /// The first circuit dof, complex: `(ndim - ExtraDOFs) / 2`.
     offset: usize,
     /// The circuit block's real order (`CircuitMatrix % NumberOfRows`).
@@ -632,7 +634,10 @@ struct CircuitPrecComplex {
 
 impl CircuitPrecComplex {
     fn new(p: &ParamMap, a: &CsrMatrix<Complex64>, extra: usize, cdofs: usize, log: &dyn elmer_core::Logger) -> Result<Self, SolverError> {
-        let ilu = Ilu::ilu_n(a, circuit_ilu_level(p)?)?;
+        let ilu = match p.integer("linear system ilu order") {
+            Some(_) => Some(Ilu::ilu_n(a, circuit_ilu_level(p)?)?),
+            None => None,
+        };
         let ndim = 2 * a.nrows;
         if extra > ndim || !extra.is_multiple_of(2) || !cdofs.is_multiple_of(2) || extra != cdofs {
             return Err(SolverError::Unsupported("the Circuit preconditioner with uneven circuit rows".into()));
@@ -692,7 +697,10 @@ fn circuit_block(a: &CsrMatrix<Complex64>, nm: usize, n: usize) -> CsrMatrix<f64
 impl Preconditioner<Complex64> for CircuitPrecComplex {
     fn apply(&self, r: &[Complex64], z: &mut [Complex64]) {
         // CRS_ComplexLUPrecondition(u, v).
-        self.ilu.apply(r, z);
+        match &self.ilu {
+            Some(ilu) => ilu.apply(r, z),
+            None => z.copy_from_slice(r),
+        }
         let m = self.n / 2;
         let mut rv: Vec<f64> = r[self.offset..self.offset + m].iter().flat_map(|c| [c.re, c.im]).collect();
         let lu = self.lu.lock().unwrap_or_else(|e| e.into_inner());
@@ -856,11 +864,24 @@ pub fn solve_complex_iterative(
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
 ) -> Result<elmer_core::SolveStats, SolverError> {
-    complex_backward_error(p)?;
-    let mut solver = complex_method(p, log)?;
     // CRS_ComplexIncompleteLU factors `A % PrecValues` when present.
     let precond = complex_precond(p, prec_src, log)?;
-    Ok(solver.solve(op, &*precond, b, x, comm)?)
+    solve_complex_iterative_with(p, op, &*precond, b, x, log, comm)
+}
+
+/// [`solve_complex_iterative`] with the preconditioner given.
+pub(crate) fn solve_complex_iterative_with(
+    p: &ParamMap,
+    op: &dyn elmer_core::LinearOperator<Complex64>,
+    precond: &dyn Preconditioner<Complex64>,
+    b: &[Complex64],
+    x: &mut [Complex64],
+    log: &dyn elmer_core::Logger,
+    comm: &dyn Communicator,
+) -> Result<elmer_core::SolveStats, SolverError> {
+    complex_backward_error(p)?;
+    let mut solver = complex_method(p, log)?;
+    Ok(solver.solve(op, precond, b, x, comm)?)
 }
 
 /// IterSolve's complex Krylov method of the section.
@@ -887,22 +908,6 @@ pub(crate) fn complex_method(p: &ParamMap, log: &dyn elmer_core::Logger) -> Resu
         _ => Box::new(Huti::<Complex64>::new(HutiConfig::from_params_with(p, true, log)?)),
     };
     Ok(solver)
-}
-
-/// [`solve_complex_iterative`] with a preconditioner built by the caller
-/// (the p-multigrid one, which needs the DOF degrees).
-pub(crate) fn solve_complex_iterative_with(
-    p: &ParamMap,
-    op: &dyn elmer_core::LinearOperator<Complex64>,
-    precond: &dyn Preconditioner<Complex64>,
-    b: &[Complex64],
-    x: &mut [Complex64],
-    log: &dyn elmer_core::Logger,
-    comm: &dyn Communicator,
-) -> Result<elmer_core::SolveStats, SolverError> {
-    complex_backward_error(p)?;
-    let mut solver = complex_method(p, log)?;
-    Ok(solver.solve(op, precond, b, x, comm)?)
 }
 
 /// IterSolve.F90:894-923 for a complex system: the componentwise backward
@@ -952,6 +957,13 @@ fn complex_precond(
         let cdofs = p.integer(CIRCUIT_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
         if extra > 0 && cdofs > 0 {
             return Ok(Box::new(CircuitPrecComplex::new(p, a, extra, cdofs, log)?));
+        }
+        // No ILU order, no factors (ILUn = -1, IterSolve.F90:1099): then
+        // CRS_ComplexLUSolve returns its input (CRSMatrix.F90:5499). A
+        // partition without circuit rows of its own comes here while the
+        // owner of the circuit goes on.
+        if extra == 0 && p.integer("linear system ilu order").is_none() {
+            return Ok(Box::new(elmer_core::IdentityPrecond));
         }
         return Ok(Box::new(Ilu::ilu_n(a, circuit_ilu_order(p)?)?));
     }
@@ -1225,6 +1237,30 @@ mod tests {
         assert_eq!(circuit_ilu_order(&p).unwrap(), 2);
         p.insert(EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![3]));
         assert!(circuit_ilu_order(&p).is_err());
+    }
+
+    /// A complex system without circuit rows (the partitions that own none)
+    /// and without an ILU order has the identity (CRSMatrix.F90:5499);
+    /// extra rows that are not circuit rows stay refused.
+    #[test]
+    fn complex_circuit_preconditioner_without_rows_or_order_is_the_identity() {
+        let a = CsrMatrix::<Complex64> {
+            nrows: 1,
+            ncols: 1,
+            row_ptr: vec![0, 1],
+            col_idx: vec![0],
+            values: vec![Complex64::new(4.0, 1.0)],
+            diag: Some(vec![0]),
+        };
+        let mut p = ParamMap::default();
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("Circuit".into()));
+        let prec = complex_precond(&p, &a, &elmer_core::NullLogger).unwrap();
+        let r = [Complex64::new(1.0, -2.0)];
+        let mut z = [Complex64::new(0.0, 0.0)];
+        prec.apply(&r, &mut z);
+        assert_eq!(z, r);
+        p.insert(EXTRA_DOFS_KEY, elmer_core::Value::Integer(vec![2]));
+        assert!(complex_precond(&p, &a, &elmer_core::NullLogger).is_err());
     }
 
     /// Complex `bicgstab2` is BiCGStab(l) (IterSolve.F90:753): the same

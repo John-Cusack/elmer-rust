@@ -46,6 +46,8 @@ pub fn solver_registry() -> SolverRegistry {
     crate::free_surface_reduced::register(&mut reg);
     crate::compressibility_scale::register(&mut reg);
     crate::saveprojection::register(&mut reg);
+    crate::scanned_field::register(&mut reg);
+    crate::distribute_source::register(&mut reg);
     crate::gmsh_reader::register(&mut reg);
     crate::openfoam::register(&mut reg);
     crate::openfoam_fit::register(&mut reg);

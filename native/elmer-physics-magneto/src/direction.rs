@@ -13,8 +13,8 @@
 //! solver itself: the same DG field over the same elements, without the
 //! extra solver section.
 //!
-//! Refused: the body namespaces (`body i: <var>` in a boundary condition),
-//! a DG solver (Elmer then finds no direction field), elements with bubble
+//! A boundary condition's `body i: <var>` sets the namespace `body i:` for
+//! that body's round (`ListSetNameSpace`). Refused: a DG solver (Elmer then finds no direction field), elements with bubble
 //! dofs (`CondensateP`), and transient terms (there are none).
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, Value, NO_DOF};
@@ -77,13 +77,6 @@ impl Solver for DirectionSolver {
             return Err(SolverError::fatal("SaveElementSolution()", "Direction variable not found"));
         }
         let n_bodies = ctx.sim.model.bodies.len();
-        for i in 1..=n_bodies {
-            // ListCheckPresentAnyBC(Model, 'body i: <var>').
-            let key = format!("body {i}: {varname}");
-            if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get(&key).is_some()) {
-                return Err(unsupported(format!("the namespace 'body {i}:'")));
-            }
-        }
         let dir_name = format!("{varname} direction");
         let dir_id = ctx
             .sim
@@ -92,61 +85,89 @@ impl Solver for DirectionSolver {
             .ok_or_else(|| SolverError::fatal("SaveElementSolution()", "Direction variable not found"))?;
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
-        let mut slots = Vec::new();
         for ns_iter in 1..=n_bodies {
-            ctx.default_initialize()?;
-            for &e in &elems {
-                let el = ctx.mesh.element(e);
-                let n = el.nodes.len();
-                ctx.element_slots(e, &mut slots);
-                if slots.len() != n {
-                    return Err(unsupported("elements with other than nodal dofs (CondensateP)"));
-                }
-                let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-                let bf = ctx.body_params(e).and_then(|b| b.body_force);
-                let load = match bf {
-                    Some(b) => ctx.real_at_nodes(b, "source", e)?.unwrap_or_else(|| vec![0.0; n]),
-                    None => vec![0.0; n],
-                };
-                let ls = local_matrix(el.etype, &xyz, &load, ctx.mesh.dim())?;
-                ctx.default_update(&ls, e)?;
+            // IF (ListCheckPresentAnyBC(Model, 'body i: <var>'))
+            // CALL ListSetNameSpace('body i:'), cleared after the solve.
+            let key = format!("body {ns_iter}: {varname}");
+            let namespace = ctx
+                .sim
+                .model
+                .boundary_conditions
+                .iter()
+                .any(|bc| bc.get(&key).is_some())
+                .then(|| ctx.sim.push_namespace(&format!("body {ns_iter}:"), ctx.log));
+            let r = solve_body(ctx, ns_iter, &varname, dir_id, &elems, &bnd);
+            if let Some(saved) = namespace {
+                ctx.sim.pop_namespace(saved);
             }
-            for &e in &bnd {
-                // ActiveBoundaryElement(): every node in the solver.
-                ctx.element_slots(e, &mut slots);
-                if slots.contains(&NO_DOF) {
-                    continue;
-                }
-                let el = ctx.mesh.element(e);
-                // No evaluation of Neumann BCs on points.
-                if el.etype.0 / 100 == 1 {
-                    continue;
-                }
-                let n = el.nodes.len();
-                let Some(bc) = ctx.bc_params(e) else { continue };
-                let pos = bc.logical("positive electrode") == Some(true);
-                let neg = bc.logical("negative electrode") == Some(true);
-                let l = if neg {
-                    -1.0
-                } else if pos {
-                    1.0
-                } else {
-                    0.0
-                };
-                let mut force = vec![0.0; n];
-                if varname == "w" {
-                    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-                    force = boundary_condition(el.etype, &xyz, l, ctx.mesh.dim())?;
-                }
-                let ls = LocalSystem { n, stiff: vec![0.0; n * n], mass: None, damp: None, force };
-                ctx.default_update(&ls, e)?;
-            }
-            ctx.default_dirichlet()?;
-            ctx.default_solve()?;
-            save_solution_with_body_method(ctx, ns_iter, &elems, &varname, dir_id)?;
+            r?;
         }
         Ok(())
     }
+}
+
+/// One namespace round of DirectionSolver (DirectionSolver.F90:208-262):
+/// assembly, solve, and the copy of body `ns_iter`'s solution.
+fn solve_body(
+    ctx: &mut SolverCtx<'_>,
+    ns_iter: usize,
+    varname: &str,
+    dir_id: elmer_solver::VarId,
+    elems: &[ElemId],
+    bnd: &[ElemId],
+) -> Result<(), SolverError> {
+    let mut slots = Vec::new();
+    ctx.default_initialize()?;
+    for &e in elems {
+        let el = ctx.mesh.element(e);
+        let n = el.nodes.len();
+        ctx.element_slots(e, &mut slots);
+        if slots.len() != n {
+            return Err(unsupported("elements with other than nodal dofs (CondensateP)"));
+        }
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let bf = ctx.body_params(e).and_then(|b| b.body_force);
+        let load = match bf {
+            Some(b) => ctx.real_at_nodes(b, "source", e)?.unwrap_or_else(|| vec![0.0; n]),
+            None => vec![0.0; n],
+        };
+        let ls = local_matrix(el.etype, &xyz, &load, ctx.mesh.dim())?;
+        ctx.default_update(&ls, e)?;
+    }
+    for &e in bnd {
+        // ActiveBoundaryElement(): every node in the solver.
+        ctx.element_slots(e, &mut slots);
+        if slots.contains(&NO_DOF) {
+            continue;
+        }
+        let el = ctx.mesh.element(e);
+        // No evaluation of Neumann BCs on points.
+        if el.etype.0 / 100 == 1 {
+            continue;
+        }
+        let n = el.nodes.len();
+        let Some(bc) = ctx.bc_params(e) else { continue };
+        let pos = bc.logical("positive electrode") == Some(true);
+        let neg = bc.logical("negative electrode") == Some(true);
+        let l = if neg {
+            -1.0
+        } else if pos {
+            1.0
+        } else {
+            0.0
+        };
+        let mut force = vec![0.0; n];
+        if varname == "w" {
+            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            force = boundary_condition(el.etype, &xyz, l, ctx.mesh.dim())?;
+        }
+        let ls = LocalSystem { n, stiff: vec![0.0; n * n], mass: None, damp: None, force };
+        ctx.default_update(&ls, e)?;
+    }
+    ctx.default_dirichlet()?;
+    ctx.default_solve()?;
+    save_solution_with_body_method(ctx, ns_iter, elems, varname, dir_id)?;
+    Ok(())
 }
 
 /// `LocalMatrix` (DirectionSolver.F90:327-365).

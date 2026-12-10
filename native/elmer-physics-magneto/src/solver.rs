@@ -36,6 +36,8 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::fourierloss::register(registry);
     crate::circuits::register(registry);
     crate::direction::register(registry);
+    crate::coordinate_transform::register(registry);
+    crate::wsolve::register(registry);
     crate::mgdyn2d_steady::register(registry);
     crate::statmag::register(registry);
     crate::emwave::register(registry);
@@ -243,12 +245,43 @@ impl Solver for WhitneyAv {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // Coil components: the framework-assembled DoSolve, which takes the
+        // circuit matrix.
+        if self.harmonic && crate::avharmonic::applies(ctx) {
+            return crate::avharmonic::solve(ctx);
+        }
         if !self.harmonic && crate::piola::is_piola(ctx.params()) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         // The transient non-Piola solver: the framework-assembled DoSolve
         // of [`crate::piola`] on the lowest-order Whitney basis.
         if transient && !self.harmonic {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `Apply Conforming BCs`: the conformed layout (mapped edge dofs
+        // share their partner's slot) is assembled by the framework too,
+        // DefaultUpdateEquations applying the flips. So is `Apply Mortar
+        // BCs`, whose constraints the framework's SolveWithLinearRestriction
+        // adds to the assembled system.
+        let framework_bcs = ["apply conforming bcs", "apply mortar bcs"];
+        if !self.harmonic && framework_bcs.iter().any(|k| ctx.params().logical(k) == Some(true)) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `Apply Mortar BCs`: the `Mortar BC` projectors are the framework's
+        // linear constraints (DefaultSolve -> SolveWithLinearRestriction),
+        // so the steady solve is the framework-assembled one too.
+        if !self.harmonic && ctx.params().logical("apply mortar bcs") == Some(true) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // A partitioned run: Elmer's DefaultSolve is a distributed solve, so
+        // the steady solve is the framework-assembled one too. The own
+        // assemblies below solve serially, each rank its partition alone.
+        if ctx.comm.size() > 1 {
+            if self.harmonic {
+                return Err(SolverError::Unsupported(
+                    "WhitneyAVHarmonicSolver without coil components in parallel (its own assembly is solved serially)".into(),
+                ));
+            }
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
@@ -266,20 +299,30 @@ impl Solver for WhitneyAv {
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
-        if ctx.comm.size() > 1 {
-            if let Some(sp) = case.solver(id) {
-                if crate::steady::jfix(&case, sp) {
-                    return Err(SolverError::Unsupported(
-                        "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
-                    ));
-                }
-            }
-        }
         if ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some()) {
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
         let ev = edge_dirichlet_values(ctx)?;
-        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, edge_values: ev.as_ref(), ..Default::default() };
+        let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
+        // The variable as it stands (`GetScalarLocalSolution(Aloc)` and the
+        // iterative solver's initial guess `x % Values`): before the first
+        // solve it holds what `SetInitialConditions` wrote, the Dirichlet
+        // values included (ElmerSolver.F90:1862-2052).
+        let prev = {
+            let sp = case.solver(id).ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "no solver section"))?;
+            let with_v = crate::steady::scalar_potential(&case, sp);
+            let n = crate::layout::AvLayout::build(&case, id, with_v)?.n();
+            layout_values(ctx, order.as_deref(), n)
+        };
+        let inputs = crate::steady::SteadyInputs {
+            material_mag: &mag,
+            current_density: &current,
+            edge_values: ev.as_ref(),
+            source_term: source_term.as_deref(),
+            fixing_term: fixing_term.as_ref().map(|(p, v)| (&p[..], &v[..])),
+            prev: Some(&prev),
+            ..Default::default()
+        };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
@@ -322,14 +365,28 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
     let current_im = body_force_current_im(ctx)?;
     let mut prev: Option<Vec<num_complex::Complex64>> = None;
     let mut fixpot: Option<(Vec<u32>, Vec<f64>, Vec<f64>)> = None;
+    // The lowest-order basis: triangle and quadrilateral faces carry edge
+    // DOFs only.
+    let (re, im) = crate::harmonic::components(&sp)?;
+    let ev_re = edge_values_of(ctx, &re, &[3, 4])?;
+    let ev_im = edge_values_of(ctx, &im, &[3, 4])?;
+    // `Solver % Matrix % COMPLEX`, the solver slot's (see
+    // [`crate::harmonic::HarmonicInputs::complex_matrix`]).
+    let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("running solver has a slot");
     for i in 1..=max_iter {
         let inputs = crate::harmonic::HarmonicInputs {
             current: &current,
             current_im: &current_im,
             prev: prev.as_deref(),
             jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
+            edge_values: [ev_re.as_ref(), ev_im.as_ref()],
+            complex_matrix: ctx.sim.slots[ix].matrix_complex,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        // SolveLinearSystem (SolveCore.F90:1254-1261) with `Linear System
+        // Complex` True, which `_Init` adds (WhitneyAVHarmonicSolver.F90:77;
+        // False is refused): set unless `Linear System Skip Complex`.
+        ctx.sim.slots[ix].matrix_complex = sp.logical("linear system skip complex") != Some(true);
         let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
         store_solution(ctx, true, order, v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
         if let Some((perm, re, im)) = s.jfix {
@@ -360,6 +417,12 @@ type EdgeValues = std::collections::HashMap<(u32, u32), f64>;
 fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, SolverError> {
     let var = elmer_core::normalize_key(ctx.variable_name().unwrap_or("AV"));
     let var = var.split_whitespace().next().unwrap_or("av").to_string();
+    edge_values_of(ctx, &var, &[3])
+}
+
+/// [`edge_dirichlet_values`] of the component `var` (`<var> {e}`) on
+/// boundary faces of the element `families`.
+fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Option<EdgeValues>, SolverError> {
     let prefix = format!("{var} {{e}}");
     let zero = |bc: &ParamMap| {
         bc.0.iter()
@@ -377,10 +440,11 @@ fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, Solv
             continue;
         }
         let el = ctx.mesh.element(b);
-        if el.etype.0 / 100 != 3 {
+        let fam = el.etype.0 / 100;
+        if !families.contains(&fam) {
             continue;
         }
-        for &[i, j] in crate::topology::edge_map(3) {
+        for &[i, j] in crate::topology::edge_map(fam) {
             let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
             let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
             map.insert((lo, hi), v);
@@ -392,6 +456,41 @@ fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, Solv
 /// `WhitneyAVSolver_Init0` (WhitneyAVSolver.F90:163): steady without
 /// `Static Conductivity` (or the Lagrange gauge), `Variable Output = False`
 /// unless the sif gives it (`ListAddNewLogical`).
+/// `g fix` and `g` of `Precomputed Fixing Term` and `Precomputed Source
+/// Term` (WhitneyAVSolver.F90:1027-1051, `VariableGet( Mesh % Variables,
+/// 'g fix' )` and `'g'`), with their messages; `g` must share the solver's
+/// `Perm`, as `Solver % Matrix % Rhs + Var % Values` takes it to.
+#[allow(clippy::type_complexity)]
+fn precomputed_terms(ctx: &SolverCtx<'_>, case: &Case) -> Result<(Option<Vec<f64>>, Option<(Vec<u32>, Vec<f64>)>), SolverError> {
+    const CALLER: &str = "WhitneyAVSolver";
+    let p = ctx.params();
+    // Inside `IF( JFixSolve )`: with `Fix Input Current Density`.
+    let fix = if p.logical("precomputed fixing term") == Some(true) && crate::steady::jfix(case, p) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g fix", 4);
+        let v = ctx.sim.vars.get("g fix").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g fix'"))?;
+        let perm = v.perm.as_deref().ok_or_else(|| SolverError::Unsupported("a 'g fix' without a Perm".into()))?;
+        if v.dofs != 1 {
+            return Err(SolverError::Unsupported(format!("a 'g fix' of {} components", v.dofs)));
+        }
+        Some((perm.to_vec(), v.values.clone()))
+    } else {
+        None
+    };
+    let source = if p.logical("precomputed source term") == Some(true) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g", 4);
+        let v = ctx.sim.vars.get("g").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g'"))?;
+        let id = ctx.solver_id();
+        let own = ctx.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.perm.as_deref());
+        if v.dofs != 1 || v.perm.as_deref() != own {
+            return Err(SolverError::Unsupported("a 'g' that does not share the solver's Perm".into()));
+        }
+        Some(v.values.clone())
+    } else {
+        None
+    };
+    Ok((source, fix))
+}
+
 fn output_off(case: &Case, id: usize) -> bool {
     case.solver(id).is_some_and(|sp| {
         sp.get("variable output").is_none() && !crate::steady::static_conductivity(case, sp) && sp.logical("use lagrange gauge") != Some(true)
@@ -545,6 +644,9 @@ fn solve_nonlinear(
                 prev: Some(&prev),
                 newton_eps: newton.then_some(newton_eps),
                 jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
+                // The precomputed terms are refused in the nonlinear solve.
+                source_term: None,
+                fixing_term: None,
             };
             crate::steady::solve_steady_ext(case, id, order, &inputs)?
         };

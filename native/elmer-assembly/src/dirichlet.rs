@@ -39,6 +39,10 @@ pub enum DirichletScaling {
     /// both rows of a pair take the sum of the complex moduli of the first
     /// row's entries.
     RowEquilibrationComplex,
+    /// Method `diagonal` on a matrix with `A % COMPLEX` set: the real
+    /// interleaved system of a complex one, scaled pairwise by the modulus
+    /// of the complex diagonal (MatrixScaling.F90:138-153, 167-182).
+    ComplexDiagonal,
 }
 
 /// Matrix-side options of `EnforceDirichletConditions`.
@@ -209,6 +213,7 @@ pub fn apply_dirichlet(
         DirichletScaling::Diagonal => Some(diagonal_scaling(a, &diag_pos)),
         DirichletScaling::RowEquilibration => Some(row_sum_scaling(a)),
         DirichletScaling::RowEquilibrationComplex => Some(row_sum_scaling_complex(a)),
+        DirichletScaling::ComplexDiagonal => Some(complex_diagonal_scaling(a, &diag_pos)?),
     };
 
     if mode.symmetric {
@@ -325,6 +330,46 @@ fn diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Vec<f64> 
     d
 }
 
+/// `ScaleLinearSystemDiagonal` with `ApplyScaling=.FALSE.` when the matrix
+/// is complex (MatrixScaling.F90:138-153, 167-182): for each pair of rows
+/// `(2k-1, 2k)`, `Diag(2k-1) = A % Values(j)` and `Diag(2k) = A % Values(j+1)`
+/// with `j = A % Diag(2k-1)` (the real part and the negated imaginary part
+/// of the complex diagonal), both rows scaled by `1/SQRT(ABS(CMPLX(Diag(2k-1),
+/// -Diag(2k))))`, 1 when that root is at most `TINY`. There is no row-sum
+/// fallback. A pair without a diagonal entry gets 1.
+///
+/// Refused: an odd number of rows, and a diagonal entry that ends its row
+/// (Elmer would read the next row's first entry as the imaginary part).
+fn complex_diagonal_scaling(a: &CsrMatrix<f64>, diag_pos: &[Option<usize>]) -> Result<Vec<f64>, LinalgError> {
+    let n = a.nrows;
+    if !n.is_multiple_of(2) {
+        return Err(LinalgError::Unsupported(format!(
+            "complex diagonal scaling of a matrix with an odd number of rows ({n})"
+        )));
+    }
+    let tiny = f64::MIN_POSITIVE;
+    let mut d = vec![0.0; n];
+    for i in (0..n).step_by(2) {
+        let (re, nim) = match diag_pos[i] {
+            Some(j) => {
+                if j + 1 >= a.row_ptr[i + 1] {
+                    return Err(LinalgError::Unsupported(format!(
+                        "complex diagonal scaling: row {i} has no entry after its diagonal"
+                    )));
+                }
+                (a.values[j], a.values[j + 1])
+            }
+            None => (0.0, 0.0),
+        };
+        // `ABS(CMPLX(Diag(i), -Diag(i+1)))`: the modulus, as `hypot`.
+        let s = re.hypot(nim).sqrt();
+        let v = if s > tiny { 1.0 / s } else { 1.0 };
+        d[i] = v;
+        d[i + 1] = v;
+    }
+    Ok(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +448,34 @@ mod tests {
         let s = 1.0 / ((1.0 / 4f64.sqrt()) * (1.0 / 4f64.sqrt()));
         assert_eq!(a.values, vec![s, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, s]);
         assert_eq!(b, vec![2.0 * s, 2.0 + 2.0 + 1.0, s]);
+    }
+
+    #[test]
+    fn complex_diagonal_scales_both_rows_by_the_modulus() {
+        // One complex dof, a = 3 + 4i, as Elmer's 2x2 block [re -im; im re].
+        let mut a = CsrMatrix {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 4],
+            col_idx: vec![0, 1, 0, 1],
+            values: vec![3.0, -4.0, 4.0, 3.0],
+            diag: Some(vec![0, 3]),
+        };
+        let mut b = vec![0.0; 2];
+        let mode = DirichletMode {
+            symmetric: false,
+            scaling: DirichletScaling::ComplexDiagonal,
+        };
+        apply_dirichlet(&mut a, &mut b, &[(0, 1.0), (1, 2.0)], mode).unwrap();
+        let d = 1.0 / 5f64.sqrt();
+        let s = 1.0 / (d * d);
+        assert_eq!(a.values, vec![s, 0.0, 0.0, s]);
+        assert_eq!(b, vec![s, 2.0 * s]);
+        // The real branch takes |Re a| = 3 for both rows.
+        let mut a = CsrMatrix { values: vec![3.0, -4.0, 4.0, 3.0], ..a };
+        apply_dirichlet(&mut a, &mut b, &[(0, 1.0)], DirichletMode::default()).unwrap();
+        let d = 1.0 / 3f64.sqrt();
+        assert_eq!(a.values[0], 1.0 / (d * d));
     }
 
     #[test]

@@ -24,6 +24,11 @@ use crate::fortran_fmt::i2s;
 pub struct AddMatrix {
     pub matrix: CsrMatrix<f64>,
     pub rhs: Vec<f64>,
+    /// `CM % RowOwner` of the rows past the system's, in a partitioned run
+    /// (`SetCircuitsParallelInfo`, CircuitUtils.F90:3037): the partition
+    /// that owns each circuit unknown, every partition holding a copy.
+    /// Empty in a serial run.
+    pub row_owner: Vec<usize>,
 }
 
 /// `CircuitVariable_t`.
@@ -196,7 +201,7 @@ impl CircuitMatrix {
             }
             m.row_ptr.push(m.values.len());
         }
-        AddMatrix { matrix: m, rhs: self.rhs }
+        AddMatrix { matrix: m, rhs: self.rhs, row_owner: Vec::new() }
     }
 }
 
