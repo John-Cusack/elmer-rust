@@ -686,6 +686,11 @@ impl Simulation {
         self.stab_source = sources;
     }
 
+    /// Forgets the [`StabSource`] of the elements `which` picks.
+    pub(crate) fn drop_stab_sources(&mut self, which: impl Fn(u32) -> bool) {
+        self.stab_source.retain(|&e, _| !which(e));
+    }
+
     pub fn new(model: Model) -> Self {
         let mut vars = VariableStore::new();
         for g in GLOBALS {
