@@ -564,7 +564,7 @@ pub fn solve_harmonic_ext(
             *f = None;
         }
     }
-    enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix);
+    enforce_dirichlet(&mut a, &mut rhs, &fixed, &fixed_re_only, sp, inputs.complex_matrix)?;
 
     // `Solver % Variable % Values` as the initial guess: the previous
     // nonlinear iterate, else the Dirichlet values.
@@ -620,6 +620,8 @@ pub fn solve_harmonic_ext(
 /// `TINY`, those rows take the sum of the row's absolute values instead
 /// (`|Re| + |Im|` of each complex entry, the same for both real rows).
 ///
+/// With row equilibration `s` is the row's absolute sum instead.
+///
 /// `re_only` rows have only their real part constrained (the real row
 /// `2k-1` of Elmer's real-block system). The complex system the iterative
 /// solver sees takes its rows from the real rows `2k-1` and its
@@ -632,19 +634,43 @@ fn enforce_dirichlet(
     re_only: &[Option<f64>],
     sp: &ParamMap,
     complex_matrix: bool,
-) {
+) -> Result<(), MagnetoError> {
     let n = a.nrows;
     if fixed.iter().all(Option::is_none) && re_only.iter().all(Option::is_none) {
-        return;
+        return Ok(());
     }
     let diag = a.diag.clone().expect("diagonal");
     let scaled = sp
         .logical("linear system dirichlet scaling")
         .or_else(|| sp.logical("linear system scaling"))
-        .unwrap_or(true)
-        && sp.string("linear system scaling method").map(elmer_core::normalize_key).as_deref() != Some("none");
+        .unwrap_or(true);
+    // MatrixScaling.F90:84-108.
+    let method = match sp.logical("linear system row equilibration") {
+        Some(true) => elmer_sparse::ScalingMethod::RowEquilibration,
+        _ => elmer_sparse::ScalingMethod::from_keyword(sp.string("linear system scaling method").unwrap_or("diagonal"))?,
+    };
+    let scaled = scaled && method != elmer_sparse::ScalingMethod::None;
+    let row_sum = scaled && method == elmer_sparse::ScalingMethod::RowEquilibration;
+    if scaled && method == elmer_sparse::ScalingMethod::Constant {
+        return Err(MagnetoError::unsupported("Linear System Scaling Method = constant with Dirichlet conditions"));
+    }
     let scale: Vec<f64> = if !scaled {
         vec![1.0; n]
+    } else if row_sum {
+        // RowEquilibration(ApplyScaling=.FALSE.) (MatrixScaling.F90:
+        // 525-601): the moduli of a complex matrix, the absolute values of
+        // the interleaved real one before `A % COMPLEX` is set.
+        (0..n)
+            .map(|k| {
+                let row = &a.values[a.row_ptr[k]..a.row_ptr[k + 1]];
+                let s = if complex_matrix {
+                    row.iter().fold(0.0, |s, v| s + v.re.hypot(v.im))
+                } else {
+                    row.iter().fold(0.0, |s, v| s + v.re.abs() + v.im.abs())
+                };
+                if s > f64::MIN_POSITIVE { 1.0 / s } else { 1.0 }
+            })
+            .collect()
     } else if complex_matrix {
         <Complex64 as elmer_sparse::ElmerScalar>::diagonal_scaling(a)
     } else {
@@ -666,6 +692,17 @@ fn enforce_dirichlet(
         }
         d.iter().map(|&v| if v.abs() > tiny { 1.0 / v.abs().sqrt() } else { 1.0 }).collect()
     };
+    // BoundaryConditionUtils.F90:3364-3376.
+    let diagonal_of = |k: usize| {
+        if !scaled {
+            return 1.0;
+        }
+        if row_sum {
+            return 1.0 / scale[k];
+        }
+        let d = if scale[k].abs() <= f64::MIN_POSITIVE { 1.0 } else { scale[k] };
+        1.0 / (d * d)
+    };
     if sp.logical("linear system symmetric") == Some(true) {
         for r in 0..n {
             if fixed[r].is_some() {
@@ -681,28 +718,19 @@ fn enforce_dirichlet(
     }
     for k in 0..n {
         let Some(v) = fixed[k] else { continue };
-        let s = if scaled {
-            let d = if scale[k].abs() <= f64::MIN_POSITIVE { 1.0 } else { scale[k] };
-            1.0 / (d * d)
-        } else {
-            1.0
-        };
+        let s = diagonal_of(k);
         a.values[a.row_ptr[k]..a.row_ptr[k + 1]].fill(Complex64::new(0.0, 0.0));
         a.values[diag[k]] = Complex64::new(s, 0.0);
         b[k] = v * s;
     }
     for k in 0..n {
         let Some(v) = re_only[k] else { continue };
-        let s = if scaled {
-            let d = if scale[k].abs() <= f64::MIN_POSITIVE { 1.0 } else { scale[k] };
-            1.0 / (d * d)
-        } else {
-            1.0
-        };
+        let s = diagonal_of(k);
         a.values[a.row_ptr[k]..a.row_ptr[k + 1]].fill(Complex64::new(0.0, 0.0));
         a.values[diag[k]] = Complex64::new(s, 0.0);
         b[k] = Complex64::new(v * s, b[k].im);
     }
+    Ok(())
 }
 
 /// `SolveLinearSystem` for `Linear System Complex`: diagonal scaling of the
@@ -794,6 +822,24 @@ fn solve_complex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BoundaryConditionUtils.F90:3373 with `Linear System Row
+    /// Equilibration`: the sum of moduli once the matrix is complex, of the
+    /// real and imaginary parts before that.
+    #[test]
+    fn row_equilibration_writes_the_absolute_row_sum() {
+        for (complex, want) in [(true, 10.0), (false, 14.0)] {
+            let c = Complex64::new;
+            let t = vec![(0, 0, c(3.0, 4.0)), (0, 1, c(-3.0, 4.0)), (1, 0, c(1.0, 0.0)), (1, 1, c(2.0, 0.0))];
+            let mut a = elmer_sparse::from_triplets(2, 2, t);
+            let mut b = vec![c(0.0, 0.0); 2];
+            let mut p = ParamMap::new();
+            p.insert("Linear System Row Equilibration", Value::Logical(true));
+            enforce_dirichlet(&mut a, &mut b, &[Some(c(0.5, 1.0)), None], &[None, None], &p, complex).unwrap();
+            assert_eq!(a.values, [c(want, 0.0), c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0)]);
+            assert_eq!(b[0], c(0.5 * want, want));
+        }
+    }
 
     #[test]
     fn component_names_of_the_variable_spec() {
