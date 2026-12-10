@@ -555,6 +555,8 @@ mod tests {
         p.insert("Optimization Method", elmer_core::Value::Str("simplex".into()));
         assert!(check(&p).is_ok());
         p.insert("History File", elmer_core::Value::Str("h.dat".into()));
+        assert!(check(&p).is_ok());
+        p.insert("Internal History", elmer_core::Value::Logical(true));
         assert!(check(&p).is_err());
         assert_eq!(best_file_text(&[-0.103274494, 1.0], 2.5, 1, 3), "2\n -1.03274494E-001\n  1.00000000E+000\n  2.50000000E+000\n1\n3\n");
         assert_eq!(es_e3(8.316270e-4), "  8.316270E-004");
