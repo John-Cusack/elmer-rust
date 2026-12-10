@@ -54,7 +54,7 @@ pub mod solver;
 pub use defs::{initial_max_defs, ElementDefs, Kind, MaxDefs};
 pub use dofs::DofLayout;
 pub use perm::{create_p_system, PSystem};
-pub use pmesh::{convert_to_ac_tetra, MatcDegree, PMesh, PMeshOptions, SolverElements};
+pub use pmesh::{boundary_node_order, convert_to_ac_tetra, MatcDegree, PMesh, PMeshOptions, SolverElements};
 pub use setup::{global_bubbles, is_p_section, ModelFacts, OtherSolver, PSetup};
 pub use solver::{register_poisson_pfem, PDofsBackend, PoissonPfem};
 
