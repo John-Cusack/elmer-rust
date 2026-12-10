@@ -1192,7 +1192,12 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         } else {
             None
         };
-        let f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg, interface).map_err(magneto)?;
+        let mut f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg, interface).map_err(magneto)?;
+        if let Some(v) = ctx.sim.vars.id("jfix").map(|j| ctx.sim.vars.by_id(j)) {
+            if let Some(p) = &v.perm {
+                f.start_from(p, &v.values);
+            }
+        }
         // ParallelInitMatrix of the potential's nodal matrix.
         if ctx.comm.size() > 1 {
             let perm = elmer_solver::Perm { perm: f.perm.clone(), n_slots: f.matrix().nrows };
