@@ -1178,6 +1178,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     if sp.logical("second kind basis") == Some(true) {
         return Err(unsupported("the second-kind basis"));
     }
+    elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
     let degree = degree(&sp);
     check(ctx, &sp)?;
     if !ctx.sim.model.components.is_empty() {

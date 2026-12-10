@@ -672,6 +672,7 @@ impl Solver for EmPort {
         // The first-order Piola basis, and the second-order one (`Quadratic
         // Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles without
         // the potential.
+        elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
         let quadratic = sp.logical("quadratic approximation") == Some(true);
         if sp.logical("second kind basis") == Some(true) || (!quadratic && sp.logical("use piola transform") != Some(true)) {
             return Err(unsupported("other than the first- or second-order Piola basis of the first kind"));
