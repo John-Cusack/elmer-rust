@@ -197,12 +197,6 @@ pub(crate) fn init_hysteresis(ctx: &mut SolverCtx<'_>, elems: &[ElemId]) -> Resu
     Ok(())
 }
 
-/// The element's potential at its nodes (`GetLocalSolution`).
-pub(crate) fn local_solution(ctx: &SolverCtx<'_>, var: VarId, e: ElemId) -> Vec<f64> {
-    let v = ctx.sim.vars.by_id(var);
-    ctx.mesh.element(e).nodes.iter().map(|&k| v.slot(k).map_or(0.0, |s| v.values[s * v.dofs])).collect()
-}
-
 /// `MATMUL(POT, dBasisdx)`.
 fn agrad(pot: &[f64], db: &[[f64; 3]]) -> [f64; 3] {
     let mut g = [0.0; 3];
@@ -262,7 +256,7 @@ pub(crate) fn drive_hysteresis(ctx: &mut SolverCtx<'_>, pvar: VarId, elems: &[El
             continue;
         }
         let (_, var) = model_of(ctx, e)?;
-        let pot = local_solution(ctx, pvar, e);
+        let pot = crate::mgdyn2d::local_solution(ctx, pvar, e, 0, 0);
         let el = ctx.mesh.element(e);
         let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let mut drives = Vec::new();
@@ -289,7 +283,7 @@ pub(crate) fn hysteretic_mfs(ctx: &SolverCtx<'_>, pvar: VarId, e: ElemId, axi: b
         return Ok(None);
     }
     let (model, var) = model_of(ctx, e)?;
-    let pot = local_solution(ctx, pvar, e);
+    let pot = crate::mgdyn2d::local_solution(ctx, pvar, e, 0, 0);
     let el = ctx.mesh.element(e);
     let n = el.nodes.len();
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
