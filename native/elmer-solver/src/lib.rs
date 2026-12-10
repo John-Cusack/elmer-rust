@@ -89,7 +89,7 @@ pub use restart::{load_restart, restart};
 pub use elmer_eigen;
 pub use elmer_krylov;
 pub use backend::{
-    AssemblyBackend, Backends, ComplexParallelSolve, ContactBackend, DofsBackend, FeBackend, LinearSolverRegistry, NodeInterface, ParCollection, ParEigenBackend, ParMatrixVector, Perm, PointExchange, SolverDofs,
+    AssemblyBackend, Backends, ComplexParallelSolve, ContactBackend, DofsBackend, FeBackend, LinearSolverRegistry, NodeInterface, ParCollection, ParEigenBackend, ParMatrixVector, Perm, PFace, PointExchange, SolverDofs,
     TimeBackend, TimeTerms,
 };
 pub use coupled::{AssemblySolver, CoupledSystem};

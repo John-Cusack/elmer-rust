@@ -276,6 +276,10 @@ impl SolverDofs for ConformingDofs {
         self.inner.boundary_face(e)
     }
 
+    fn p_face(&self, e: ElemId) -> Result<crate::PFace, String> {
+        self.inner.p_face(e)
+    }
+
     fn ndeg_parts(&self) -> (usize, usize) {
         self.inner.ndeg_parts()
     }

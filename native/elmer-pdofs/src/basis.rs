@@ -59,6 +59,19 @@ impl DofLayout<'_> {
 
     /// The `elmer-fe-hp` description of element `e`'s p basis.
     pub fn element_spec(&self, e: usize) -> Result<PElementSpec, Error> {
+        self.element_spec_at(e, &self.mesh.elements[e].nodes)
+    }
+
+    /// [`DofLayout::element_spec`] of boundary element `e`'s mesh face: the
+    /// edges and the face bubble oriented by the face's own `nodes`.
+    pub fn face_spec(&self, e: usize, nodes: &[u32]) -> Result<PElementSpec, Error> {
+        if !matches!(self.mesh.elements[e].code, 303 | 404) {
+            return Err(Error::Unsupported(format!("p face of type {}", self.mesh.elements[e].code)));
+        }
+        self.element_spec_at(e, nodes)
+    }
+
+    fn element_spec_at(&self, e: usize, nodes: &[u32]) -> Result<PElementSpec, Error> {
         if !self.is_active_p(e) {
             return Err(Error::Unsupported(format!(
                 "element {e} is not an active p element"
@@ -83,7 +96,7 @@ impl DofLayout<'_> {
         spec.edge_degree = [0; MAX_EDGES];
         spec.face_degree = [0; MAX_FACES];
         spec.bubble_p = 0;
-        let gind: Vec<i64> = el.nodes.iter().map(|&n| i64::from(n)).collect();
+        let gind: Vec<i64> = nodes.iter().map(|&n| i64::from(n)).collect();
         let bdofs = bubble_dofs(el.code, p, sd).max(nb.max(0) as usize);
         match el.code {
             202 => {

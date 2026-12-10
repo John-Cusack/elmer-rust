@@ -2971,6 +2971,7 @@ impl<'a> SolverCtx<'a> {
             }
             (local, None) => local,
         };
+        let mut eliminated = None;
         let restricted = match local {
             None => match add_rows {
                 None => None,
@@ -3019,10 +3020,14 @@ impl<'a> SolverCtx<'a> {
                     ));
                 }
                 let (a, b) = if eliminate_constraints {
-                    if mult.is_some() {
-                        return Err(SolverError::Unsupported("Export Lagrange Multiplier with Eliminate Linear Constraints".into()));
+                    if mult.is_some() && res.is_some() {
+                        return Err(SolverError::Unsupported(
+                            "Export Lagrange Multiplier with Eliminate Linear Constraints in residual mode".into(),
+                        ));
                     }
-                    crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?
+                    let (a, b, e) = crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?;
+                    eliminated = mult.is_some().then_some(e);
+                    (a, b)
                 } else {
                     // The collection matrix of a dual projector's `TValues`
                     // (SolveCore.F90:5829-5853) is not ported.
@@ -3061,7 +3066,7 @@ impl<'a> SolverCtx<'a> {
                 }
                 let mut x = var.values.clone();
                 x.resize(a.nrows, 0.0);
-                if let Some((_, init)) = &mult {
+                if let Some((_, init)) = mult.as_ref().filter(|_| !eliminate_constraints) {
                     x[n..n + init.len()].copy_from_slice(init);
                 }
                 Some((a, b, x))
@@ -3199,6 +3204,14 @@ impl<'a> SolverCtx<'a> {
                     sim.backends.matc.as_deref(),
                     &sim.backends.udfs,
                 )?;
+                if let Some(e) = &eliminated {
+                    let x = &sim.vars.by_id(id).values;
+                    let new = sim.slots[slot_ix].system.as_ref().map(|s| e.multipliers(&s.matrix, &s.rhs, x));
+                    let new = new.ok_or_else(|| SolverError::fatal("SolveWithLinearRestriction", "no assembled system"))?;
+                    let mv = sim.vars.by_id_mut(mid);
+                    mv.values.iter_mut().for_each(|v| *v = 0.0);
+                    mv.values[..new.len()].copy_from_slice(&new);
+                }
                 let mv = sim.vars.by_id_mut(mid);
                 for (old, new) in mv.values.iter_mut().zip(&tail) {
                     *old = match relax {
