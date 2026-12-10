@@ -15,7 +15,7 @@ use elmer_physics_elastic::{diagonal_c, CoordSystem, ElasticLaw, IpProps, Spring
 use elmer_solver::sim::VarSpec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
-use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FsiInput, ParentInput};
+use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FsiInput, NormalSide, ParentInput};
 use crate::bulk::{elastic_bulk_local, elastic_bulk_local_p, BulkInput};
 use crate::law::Voigt6;
 use crate::neohooke::{neo_hookean_local, NeoHookeInput};
@@ -1124,6 +1124,30 @@ impl ElasticSolver {
     }
 }
 
+impl ElasticSolver {
+    /// The side `NormalVector( Element, Nodes, u, v, .TRUE. )` turns the
+    /// normal to (`CheckNormalDirection`, ElementGeometry.F90:455-565): between
+    /// two bodies the normal points into the one of the lower number, or into
+    /// the condition's `Normal Target Body`, whichever of them this solver has.
+    fn normal_side(&self, ctx: &SolverCtx<'_>, e: ElemId, bc: &ParamMap) -> Result<NormalSide, SolverError> {
+        let parents = ctx.mesh.element(e).parents;
+        let body = |p: Option<ElemId>| p.map(|p| ctx.sim.model.body_of_tag(ctx.mesh.element(p).tag).unwrap_or(0));
+        let (l, r) = (body(parents[0]), body(parents[1]));
+        let out_body = bc.integer("normal target body").unwrap_or(0).max(0) as usize;
+        let mut passive = [false; 2];
+        if l.is_some() && l == r {
+            for (v, p) in passive.iter_mut().zip(parents) {
+                *v = p.map_or(Ok(false), |p| ctx.is_passive(p))?;
+            }
+        }
+        let Some((k, into)) = NormalSide::parent(l, r, out_body, passive) else { return Ok(NormalSide::AsIs) };
+        let el = ctx.mesh.element(parents[k].expect("chosen among the parents"));
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+        let c = parent_center(&*self.fe().basis, &xyz, el.etype)?;
+        Ok(if into { NormalSide::Into(c) } else { NormalSide::Away(c) })
+    }
+}
+
 fn local_displacement(f: &FieldRef<'_>, nodes: &[u32], cdim: usize) -> Vec<[f64; 3]> {
     nodes
         .iter()
@@ -1863,6 +1887,7 @@ impl Solver for ElasticSolver {
                     .collect::<Result<_, _>>()?;
                 let fe = self.fe();
                 let center = parent_center(&*fe.basis, &pxyz, pel.etype)?;
+                let side = self.normal_side(ctx, e, &bc)?;
                 let bxyz: Vec<[f64; 3]> = bnodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
                 let fsi_data = if fsi_bc {
                     if pb.is_some() {
@@ -1900,6 +1925,7 @@ impl Solver for ElasticSolver {
                     normal_traction: &nt,
                     spring,
                     parent: ParentInput { etype: pel.etype, xyz: &pxyz, disp: &pdisp, node_uvw: &node_local, center },
+                    side,
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
                     fsi,
