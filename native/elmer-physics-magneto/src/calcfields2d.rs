@@ -1436,13 +1436,14 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     // GlobalSol, field by field.
     let mut save_norm = 0.0;
     if nodal_fields {
-        // `_Init` sets `Linear System Refactorize = False`: Elmer factors
-        // the preconditioner on the first solve and reuses it for the other
-        // components. The matrix is the same for all of them, so the
-        // preconditioner recomputed for each solve is the same one (up to
-        // the rounding of the scaling round trip between solves).
+        // `_Init` sets `Linear System Refactorize = False` (CalcFields.F90:
+        // 208): the first solve's ILU is kept for the other components
+        // (IterSolve.F90:1108-1118), whose matrix has been through the
+        // scaling round trip and would give another one in the last bits.
+        // Where the preconditioner is no ILU or the solve not iterative
+        // there is nothing to keep, and the keyword is taken out.
         let key = elmer_core::normalize_key("linear system refactorize");
-        let refactorize = ctx.params_mut().0.remove(&key);
+        let refactorize = if elmer_solver::linsys::keeps_ilu(ctx.params()) { None } else { ctx.params_mut().0.remove(&key) };
         let save_rhs = ctx.system().map(|s| s.rhs.clone());
         let mut dofs = 0;
         for f in &fields {
