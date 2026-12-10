@@ -1674,10 +1674,12 @@ pub fn calcfields_init_sections(model: &mut Model, dim: usize) {
 }
 
 /// `WhitneyAVSolver_Init0` of every WhitneyAV section, its `Element`
-/// included; the serial and the partitioned run both apply it.
+/// included, and the `_Init` of its nodal auxiliary-space solvers; the
+/// serial and the partitioned run both apply it.
 pub fn whitney_init_sections(model: &mut Model) {
     let transient = model.simulation.string("simulation type").is_some_and(|t| t.trim().eq_ignore_ascii_case("transient"));
     for p in &mut model.solvers {
+        elmer_physics_magneto::amsprec::init_section(p);
         elmer_physics_magneto::solver::whitney_init_section(p, &model.body_forces, &model.boundary_conditions, transient);
     }
 }

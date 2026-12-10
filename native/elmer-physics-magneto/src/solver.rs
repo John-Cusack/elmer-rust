@@ -47,6 +47,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::vectorhelmholtz::register(registry);
     crate::vhnodal::register(registry);
     crate::dcrcomplex::register(registry);
+    crate::amsprec::register(registry);
 }
 
 pub fn calc_fields_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -90,6 +91,9 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     // `ListAddNewString(SolverParams, 'Variable', 'AV')`.
     if !harmonic && params.get("variable").is_none() {
         params.insert("Variable", Value::Str("AV".into()));
+    }
+    if !harmonic {
+        crate::amsprec::whitney_init(params);
     }
     if params.get("element").is_some() {
         return;
@@ -260,6 +264,13 @@ impl Solver for WhitneyAv {
         // The transient non-Piola solver: the framework-assembled DoSolve
         // of [`crate::piola`] on the lowest-order Whitney basis.
         if transient && !self.harmonic {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `auxiliary space solver`: DefaultSolve runs the `Prec Solvers`
+        // inside the Krylov method (SlavePrec), their matrices assembled
+        // along with the framework's bulk loop.
+        let aux = |s: &str| elmer_core::normalize_key(s) == "auxiliary space solver";
+        if !self.harmonic && ctx.params().string("linear system preconditioning").is_some_and(aux) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         // `Apply Conforming BCs`: the conformed layout (mapped edge dofs

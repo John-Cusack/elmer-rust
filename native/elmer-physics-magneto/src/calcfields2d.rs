@@ -705,11 +705,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             Some(b) => b,
             None => ctx.sim.model.body_forces.iter().any(|b| b.get("electric potential").is_some()),
         };
-        // `ElPotSol = GetReal(BodyForce, 'Electric Potential')`: without one
-        // in any body force it is zero and `E - grad(ElPotSol)` is `E`; only
-        // `JouleHeatingFromCurrent` changes.
-        if bf_potential && ctx.sim.model.body_forces.iter().any(|b| b.get("electric potential").is_some()) {
-            return Err(unsupported("'Impose Body Force Potential' with a body force 'Electric Potential'"));
+        // `ElPotSol = GetReal(BodyForce, 'Electric Potential')` (CalcFields.F90:
+        // 1143-1150): taken off `E` at the points below. Without one in any
+        // body force only `JouleHeatingFromCurrent` changes.
+        if bf_potential && (vdofs != 1 || transient) && ctx.sim.model.body_forces.iter().any(|b| b.get("electric potential").is_some()) {
+            return Err(unsupported("'Impose Body Force Potential' with a body force 'Electric Potential' outside a steady real target"));
         }
         bf_potential_on = bf_potential;
         if piola {
@@ -983,8 +983,19 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             }
             Some(EdgeTarget::Piola(degree)) => piola_points(ctx, pvar, e, *degree, &motion, piola_dt)?,
         };
+        let el_pot = match &body_force {
+            Some(bf) if bf_potential_on => ctx.real_at_nodes(bf, "electric potential", e)?,
+            _ => None,
+        };
         for (j, ip) in ips.iter().enumerate() {
-            let (s, basis, b, ev, vp_ip, ccj) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp, ip.ccj);
+            let (s, basis, b, mut ev, vp_ip, ccj) = (ip.s, &ip.basis[..n], ip.b, ip.e, ip.vp, ip.ccj);
+            // `E(1,:) - MATMUL(ElPotSol(1,1:n), dBasisdx(1:n,:))`
+            // (CalcFields.F90:1685-1687).
+            if let Some(pot) = &el_pot {
+                for k in 0..3 {
+                    ev[0][k] -= pot.iter().zip(&ip.db).fold(0.0, |a, (v, d)| a + v * d[k]);
+                }
+            }
             // Nu(1:3,1:3): the function at B (`DummyVals = B(1,:)`, point
             // j), the interpolated tensor, or diag(R_ip).
             // HasHBCurve (CalcFields.F90:1697-1716): `R_ip = H(babs)/babs`

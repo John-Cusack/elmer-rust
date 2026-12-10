@@ -494,6 +494,7 @@ fn local_matrix(
     fix: Option<&mut crate::jfix::Jfix>,
     nl: Option<&Nonlin<'_>>,
     steady: &SteadyTerms<'_>,
+    mut aux: Option<&mut crate::amsprec::AuxLocal>,
 ) -> Result<(Local, usize, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let code = el.etype.0;
@@ -529,6 +530,7 @@ fn local_matrix(
     // (WhitneyAVSolver.F90:872).
     let current: Option<Vec<[f64; 3]>>;
     let mut motion: Option<crate::local::Motion> = None;
+    let mut potential: Option<Vec<f64>> = None;
     if let Some(bf) = bp.body_force {
         // HasAngularVelocity / HasLorentzVelocity (WhitneyAVSolver.F90:
         // 2131-2135), steady only (`check`), constant over the element as
@@ -547,13 +549,18 @@ fn local_matrix(
             load[3..6].copy_from_slice(&m);
             found_mag = true;
         }
-        if let Some(v) = const_real(bf, "electric potential").map_err(magneto)? {
-            load[6] = v;
-        }
+        // `Load(7,1:n) = GetReal( BodyForce, 'Electric Potential' )`
+        // (WhitneyAVSolver.F90:880).
+        potential = ctx.real_at_nodes(bf, "electric potential", e)?;
     } else {
         current = coil_current(ctx, e, false)?;
     }
     let mut loads = vec![load; n];
+    if let Some(v) = potential {
+        for (l, v) in loads.iter_mut().zip(v) {
+            l[6] = v;
+        }
+    }
     if let Some(j) = current {
         for (l, jv) in loads.iter_mut().zip(j) {
             l[..3].copy_from_slice(&jv);
@@ -638,6 +645,13 @@ fn local_matrix(
             coil: coil_terms.as_ref(),
         };
         add_bulk_point_ext(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co, &extra);
+        if let Some(l) = aux.as_deref_mut() {
+            if a_t.is_some() {
+                return Err(unsupported("the AMS matrices with a tensor reluctivity or a Reluctivity Function"));
+            }
+            let mu = mu.unwrap_or_else(|| basis.iter().zip(&co.nu).fold(0.0, |s, (b, a)| s + b * a));
+            l.add_point(&dbasis[..n], mu, ev.det * rule.s[t]);
+        }
         if let Some((force, vec)) = jforce.as_mut() {
             let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
             for i in 0..n {
@@ -1453,6 +1467,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             return Err(unsupported("'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"));
         }
     }
+    // `AmsMat` and `AmsScalMat`.
+    let aux = crate::amsprec::Aux::find(ctx)?;
+    if aux.is_some() && constant {
+        return Err(unsupported("Constant System with the AMS matrices of the 'Prec Solvers'"));
+    }
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
             Some(b) => b,
@@ -1475,6 +1494,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         } else {
             // `GetScalarLocalSolution(Aloc)`.
             let sol: Option<Vec<f64>> = if nonlinear { ctx.primary().map(|v| v.values.to_vec()) } else { None };
+            if let Some(a) = &aux {
+                a.begin(ctx)?;
+            }
             for &e in &active {
                 ctx.element_slots(e, &mut slots);
                 if slots.contains(&NO_DOF) {
@@ -1500,7 +1522,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
                     None => (None, None),
                 };
                 let steady = SteadyTerms { gauge, jfix };
-                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref(), &steady)?;
+                let mut ams = aux.as_ref().map(|_| crate::amsprec::AuxLocal::new(ctx.mesh.element(e).nodes.len()));
+                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref(), &steady, ams.as_mut())?;
+                if let (Some(a), Some(l)) = (&aux, ams) {
+                    a.update(ctx, e, l)?;
+                }
                 nodal.insert(e.0, np);
                 // DefaultUpdateMass: the global mass matrix (`Use Global Mass
                 // Matrix`), whose time terms DefaultFinishAssembly adds.

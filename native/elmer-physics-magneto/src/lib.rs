@@ -30,6 +30,7 @@
 //! approximated.
 #![forbid(unsafe_code)]
 
+pub mod amsprec;
 pub mod avharmonic;
 pub mod bsolver;
 pub mod calcfields;
