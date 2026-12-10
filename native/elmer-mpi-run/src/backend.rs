@@ -106,6 +106,10 @@ impl AssemblyBackend for ParAssembly {
         ElmerAssembly.build_perm_for(mesh, active, params)
     }
 
+    fn build_perm_ndeg(&self, mesh: &dyn MeshView, active: &[ElemId], params: &ParamMap, ndeg: usize) -> Result<Perm, SolverError> {
+        ElmerAssembly.build_perm_ndeg(mesh, active, params, ndeg)
+    }
+
     fn build_perm_coupled(
         &self,
         mesh: &dyn MeshView,
@@ -646,6 +650,45 @@ fn agreed<T>(ex: &dyn Exchange, local: Result<T, LinalgError>) -> Result<T, Lina
 mod tests {
     use super::*;
     use elmer_core::Communicator;
+
+    /// Two bulk segments on three nodes, numbered against the node order.
+    struct Line([[u32; 2]; 2]);
+
+    impl MeshView for Line {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_nodes(&self) -> usize {
+            3
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [f64::from(node), 0.0, 0.0]
+        }
+        fn n_bulk(&self) -> usize {
+            2
+        }
+        fn n_boundary(&self) -> usize {
+            0
+        }
+        fn element(&self, e: ElemId) -> elmer_core::ElementRef<'_> {
+            elmer_core::ElementRef { etype: elmer_core::ElementType(202), nodes: &self.0[e.0 as usize], tag: 1, parents: [None, None] }
+        }
+    }
+
+    /// CreateMatrix (ElementUtils.F90:2178): the identity replaces the
+    /// element order only when the slots fill `SIZE(Perm)`, which other
+    /// solvers' edge and p dofs on the mesh enlarge.
+    #[test]
+    fn perm_keeps_the_element_order_below_ndeg() {
+        let mesh = Line([[2, 1], [1, 0]]);
+        let active = [ElemId(0), ElemId(1)];
+        let mut p = ParamMap::new();
+        p.insert("Optimize Bandwidth", Value::Logical(false));
+        let b = ParAssembly;
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 3).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_for(&mesh, &active, &p).unwrap().perm, [0, 1, 2]);
+        assert_eq!(b.build_perm_ndeg(&mesh, &active, &p, 5).unwrap().perm, [2, 1, 0]);
+    }
 
     #[test]
     fn prepare_slot_moves_scaling() {
