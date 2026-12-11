@@ -246,3 +246,22 @@ fn a_precomputed_electric_potential_is_refused() {
     });
     assert!(err.to_lowercase().contains("precomputed electric potential"), "{err}");
 }
+
+/// A Component with a coil adds terms to the steady DoSolve that the own
+/// assembly lacks (WhitneyAVSolver.F90:897-916); one without is inert.
+#[test]
+fn steady_coil_component_is_refused() {
+    let with = |coil: bool| {
+        try_simulate("mgdyn_airgap", "airgap.sif", 1, |m| {
+            let mut c = ParamMap::new();
+            c.insert("Name", Value::Str("cable".into()));
+            if coil {
+                c.insert("Coil Type", Value::Str("massive".into()));
+            }
+            m.components = vec![c];
+        })
+    };
+    assert!(with(false).is_ok());
+    let e = with(true).map(|_| ()).unwrap_err();
+    assert!(e.to_string().contains("Coil Type"), "{e}");
+}

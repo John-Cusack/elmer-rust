@@ -317,6 +317,20 @@ impl WhitneyAv {
             }
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
+        if !self.harmonic {
+            // `<var> Passive`: the framework leaves the passive elements out
+            // and keeps their DOFs' values.
+            let var = ctx.variable_name().unwrap_or("AV").to_ascii_lowercase();
+            let passive = format!("{var} passive");
+            if ctx.sim.model.body_forces.iter().any(|bf| bf.get(&passive).is_some()) {
+                return crate::piola::solve(ctx, transient, &mut self.kept);
+            }
+            // The coil terms of DoSolve (WhitneyAVSolver.F90:897-916). A
+            // Component without a coil adds nothing.
+            if ctx.sim.model.components.iter().any(|c| c.get("coil type").is_some()) {
+                return Err(SolverError::Unsupported("WhitneyAVSolver: a Component with 'Coil Type' in steady state".into()));
+            }
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the

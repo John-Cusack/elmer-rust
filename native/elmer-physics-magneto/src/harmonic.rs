@@ -453,6 +453,47 @@ pub fn solve_harmonic_ext(
     // DefaultDirichletBCs, per component: nodal values and edge values.
     let mut fixed_re: Vec<Option<f64>> = vec![None; n];
     let mut fixed_im: Vec<Option<f64>> = vec![None; n];
+    for name in [&name_re, &name_im, &whole] {
+        crate::avdirichlet::check_own(case, name)?;
+    }
+    // Of the two-component variable itself: the `DOF = -1` call's body force
+    // and single node values, and the condition of both calls.
+    let (single, cond) = (format!("{whole} single node"), format!("{whole} condition"));
+    for (list, what, k) in [
+        (&case.bcs, "boundary condition", &single),
+        (&case.bcs, "boundary condition", &cond),
+        (&case.body_forces, "body force", &single),
+        (&case.body_forces, "body force", &whole),
+    ] {
+        if list.iter().flatten().any(|p| p.get(k).is_some()) {
+            return Err(MagnetoError::unsupported(format!("{what} '{k}'")));
+        }
+    }
+    // First, for all boundary elements, so that a component's own value wins.
+    for b in &case.mesh.boundary {
+        let Some(bc) = case.bc(b.constraint) else { continue };
+        // The whole-variable call (`SetDirichletBoundaries(..., GetVarName(x),
+        // -1, x % DOFs, ...)`, DefUtils.F90:6349): `ListGetRealArray` of the
+        // variable's own name sets the first `MIN(DOFs, SIZE(WorkA,1))`
+        // components at the nodes (BoundaryConditionUtils.F90,
+        // SetElementValues).
+        if let Some(v) = bc.get(&whole) {
+            let vals = match v {
+                Value::Real { rows, cols: 1, data } if *rows <= 2 && data.len() == *rows => data.clone(),
+                _ => return Err(MagnetoError::unsupported(format!("a non-constant whole-variable Dirichlet value '{whole}'"))),
+            };
+            for &i in &b.nodes {
+                let s = lay.node_slot[i as usize];
+                if s == u32::MAX {
+                    continue;
+                }
+                fixed_re[s as usize] = Some(vals[0]);
+                if let Some(&im) = vals.get(1) {
+                    fixed_im[s as usize] = Some(im);
+                }
+            }
+        }
+    }
     for b in &case.mesh.boundary {
         let Some(bc) = case.bc(b.constraint) else { continue };
         for ((name, fixed), ev) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)].into_iter().zip(inputs.edge_values) {
@@ -501,34 +542,13 @@ pub fn solve_harmonic_ext(
                 }
             }
         }
-        // The whole-variable call (`SetDirichletBoundaries(..., GetVarName(x),
-        // -1, x % DOFs, ...)`, DefUtils.F90:6349): `ListGetRealArray` of the
-        // variable's own name sets the first `MIN(DOFs, SIZE(WorkA,1))`
-        // components at the nodes (BoundaryConditionUtils.F90,
-        // SetElementValues).
-        if let Some(v) = bc.get(&whole) {
-            let vals = match v {
-                Value::Real { rows, cols: 1, data } if *rows <= 2 && data.len() == *rows => data.clone(),
-                _ => return Err(MagnetoError::unsupported(format!("a non-constant whole-variable Dirichlet value '{whole}'"))),
-            };
-            for &i in &b.nodes {
-                let s = lay.node_slot[i as usize];
-                if s == u32::MAX {
-                    continue;
-                }
-                fixed_re[s as usize] = Some(vals[0]);
-                if let Some(&im) = vals.get(1) {
-                    fixed_im[s as usize] = Some(im);
-                }
-            }
-        }
     }
     for (name, fixed) in [(&name_re, &mut fixed_re), (&name_im, &mut fixed_im)] {
-        for (i, v) in crate::steady::point_values(case, name)? {
-            let s = lay.node_slot[i as usize];
-            if s != u32::MAX {
-                fixed[s as usize] = Some(v);
-            }
+        for (i, v) in crate::steady::nodal_values(case, &lay, name)? {
+            fixed[lay.node_slot[i as usize] as usize] = Some(v);
+        }
+        for s in crate::avdirichlet::released(case, &lay, solver_id, &whole, name) {
+            fixed[s] = None;
         }
     }
     let on_points = |bc: &ParamMap| bc.get("target nodes").is_some() || bc.get("target coordinates").is_some();

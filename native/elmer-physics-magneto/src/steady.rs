@@ -298,6 +298,18 @@ pub(crate) fn point_values(case: &Case, name: &str) -> Result<Vec<(u32, f64)>, M
     Ok(out)
 }
 
+/// What `SetDirichletBoundaries` sets for `name` after the boundary
+/// elements, in its order, at the nodes of the system: the body force
+/// values, the target nodes and the single nodes.
+pub(crate) fn nodal_values(case: &Case, lay: &AvLayout, name: &str) -> Result<Vec<(u32, f64)>, MagnetoError> {
+    let in_system = |i: u32| lay.node_slot.get(i as usize).is_some_and(|&s| s != u32::MAX);
+    let mut out = crate::avdirichlet::body_values(case, name)?;
+    out.extend(point_values(case, name)?);
+    out.extend(crate::avdirichlet::single_nodes(case, name, &in_system)?);
+    out.retain(|&(i, _)| in_system(i));
+    Ok(out)
+}
+
 /// [`solve_steady_ordered`] with [`SteadyInputs`]: one `DoSolve`.
 pub fn solve_steady_ext(
     case: &Case,
@@ -528,6 +540,7 @@ pub fn solve_steady_ext(
     // DefaultDirichletBCs: nodal `V` values and `V {e}` edge values.
     let mut fixed: Vec<Option<f64>> = vec![None; n];
     let edge_key = format!("{var} {{e}}");
+    crate::avdirichlet::check_own(case, &var)?;
     for b in &case.mesh.boundary {
         let Some(bc) = case.bc(b.constraint) else { continue };
         if bc.get(&format!("{var} condition")).is_some() {
@@ -578,12 +591,12 @@ pub fn solve_steady_ext(
     }
 
     if with_v {
-        for (i, v) in point_values(case, &var)? {
-            let s = lay.node_slot[i as usize];
-            if s != u32::MAX {
-                fixed[s as usize] = Some(v);
-            }
+        for (i, v) in nodal_values(case, &lay, &var)? {
+            fixed[lay.node_slot[i as usize] as usize] = Some(v);
         }
+    }
+    for s in crate::avdirichlet::released(case, &lay, solver_id, &var, &var) {
+        fixed[s] = None;
     }
 
     if let Some(order) = order {
