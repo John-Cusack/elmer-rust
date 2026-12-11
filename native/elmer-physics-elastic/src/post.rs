@@ -734,6 +734,23 @@ fn stress_namespace(section: &elmer_core::ParamMap) -> elmer_core::ParamMap {
     out
 }
 
+/// The projection solve's parameters when its matrix is never factored (`No
+/// Precondition Recompute`, IterSolve.F90:1108), from the `section` as the
+/// `stress:` namespace shows it: an ILU becomes CRS_LUSolve's fallback.
+fn unfactored_params(section: &elmer_core::ParamMap) -> Result<elmer_core::ParamMap, elmer_solver::SolverError> {
+    use elmer_core::Params;
+    let mut params = elmer_solver::linsys::without_precond_reuse(section);
+    let name = elmer_core::normalize_key(params.string("linear system preconditioning").unwrap_or("none"));
+    if name.starts_with("ilu") {
+        params.insert(elmer_solver::linsys::UNFACTORED_LU_KEY, elmer_core::Value::Logical(true));
+    } else if name != "none" && name != "diagonal" {
+        return Err(elmer_solver::SolverError::Unsupported(format!(
+            "NodalProjectorSolve: preconditioner {name} under No Precondition Recompute"
+        )));
+    }
+    Ok(params)
+}
+
 impl Projector {
     /// The projector of `mass` for the running solver.
     pub fn new(ctx: &elmer_solver::SolverCtx<'_>, mass: &MassSystem) -> Result<Self, elmer_solver::SolverError> {
@@ -752,7 +769,7 @@ impl Projector {
         let mut params = if ctx.times_visited() <= 1 {
             elmer_solver::linsys::without_precond_reuse(&section)
         } else {
-            section
+            section.clone()
         };
         // In a partitioned run the projector's `PSolver % Matrix` is a
         // nodal matrix of the solver's mesh (`CreateMatrix`, Stress.F90:2458)
@@ -770,9 +787,10 @@ impl Projector {
         // preconditioner is the fallback of CRS_LUSolve, taken afresh from the
         // matrix at every solve. Only while no visit could have factored it:
         // the first, or every visit of an eigen analysis.
-        let no_recompute = ctx.params().logical("no precondition recompute") == Some(true);
-        let iterative = ctx
-            .params()
+        // The `stress:` namespace stays on until NodalProjectorEnd
+        // (Stress.F90:2413, 2733), so the solve reads these through it too.
+        let no_recompute = section.logical("no precondition recompute") == Some(true);
+        let iterative = section
             .string("linear system solver")
             .is_some_and(|m| elmer_core::normalize_key(m) == "iterative");
         if no_recompute && iterative {
@@ -782,15 +800,7 @@ impl Projector {
                     "NodalProjectorSolve: No Precondition Recompute on a later visit".into(),
                 ));
             }
-            params = elmer_solver::linsys::without_precond_reuse(ctx.params());
-            let name = elmer_core::normalize_key(params.string("linear system preconditioning").unwrap_or("none"));
-            if name.starts_with("ilu") {
-                params.insert(elmer_solver::linsys::UNFACTORED_LU_KEY, elmer_core::Value::Logical(true));
-            } else if name != "none" && name != "diagonal" {
-                return Err(elmer_solver::SolverError::Unsupported(format!(
-                    "NodalProjectorSolve: preconditioner {name} under No Precondition Recompute"
-                )));
-            }
+            params = unfactored_params(&section)?;
         }
         Ok(match ctx.sim.backends.linear.select_for(&params, &a, ctx.log)? {
             elmer_solver::backend::LinearSolverChoice::Direct(mut d) => {
@@ -845,5 +855,21 @@ mod tests {
         assert_eq!(q.string("linear system preconditioning"), Some("ilu1"));
         assert_eq!(q.string("linear system iterative method"), Some("gcr"));
         assert_eq!(p.string("linear system preconditioning"), Some("multigrid"));
+    }
+
+    #[test]
+    fn an_unfactored_projection_still_reads_the_stress_keywords() {
+        let mut p = ParamMap::new();
+        p.insert("No Precondition Recompute", Value::Logical(true));
+        p.insert("Linear System Preconditioning", Value::Str("multigrid".into()));
+        p.insert("stress: Linear System Preconditioning", Value::Str("ilu1".into()));
+        p.insert("stress: Linear System Iterative Method", Value::Str("gcr".into()));
+        let q = unfactored_params(&stress_namespace(&p)).unwrap();
+        assert_eq!(q.string("linear system preconditioning"), Some("ilu1"));
+        assert_eq!(q.string("linear system iterative method"), Some("gcr"));
+        assert_eq!(q.logical(elmer_solver::linsys::UNFACTORED_LU_KEY), Some(true));
+        assert_eq!(q.logical("no precondition recompute"), None);
+        // Without the namespace the section's multigrid is refused.
+        assert!(unfactored_params(&p).is_err());
     }
 }
