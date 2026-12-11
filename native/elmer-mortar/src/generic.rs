@@ -112,6 +112,9 @@ pub(crate) struct GenericEdges<'a> {
     pub face_row0: usize,
     /// The first face dof of a boundary element's mesh face.
     pub face_dof0: crate::projector::FaceDof0<'a>,
+    /// `Element % PartIndex /= ParEnv % MyPe` of a slave element: its face
+    /// rows are the owner's.
+    pub foreign: &'a dyn Fn(usize) -> bool,
 }
 
 /// The geometry `LevelProjector` sets up for the integrator.
@@ -699,6 +702,9 @@ pub(crate) fn weak_generic(
                                                 }
                                                 ed.edge_row0 + er
                                             } else {
+                                                if (ed.foreign)(ind) {
+                                                    continue;
+                                                }
                                                 ed.face_row0 + bdofs * ind + (j - edofs) + 1
                                             };
                                             inv_perm[nrow - 1] = jdof;
@@ -812,6 +818,65 @@ mod tests {
         let d = segment_origin_distance2(1.0, 0.0, 0.0, 1.0);
         let q = 1.0 / 2.0f64.sqrt();
         assert!((d - ((1.0 - q).powi(2) + q * q)).abs() < 1e-15, "{d}");
+    }
+
+    /// The face rows of a slave element of another partition are not
+    /// written here (MortarUtils.F90:5358-5361).
+    #[test]
+    fn face_rows_are_written_by_the_owner_only() {
+        let quad = |first: u32| {
+            let c = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+            InterfaceMesh::from_elements(c, (first..first + 4).collect(), &[(404, vec![0, 1, 2, 3])])
+        };
+        let (b1, b2) = (quad(0), quad(4));
+        // Two constant face functions; the mesh has no edges.
+        let basis = |_: u16, _: &[[f64; 3]], _: &[i64], _: [f64; 3]| -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+            Ok((vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![0.25; 4]))
+        };
+        let face_dof0 = |e: ElemId| Some(8 + 2 * e.0 as usize);
+        let run = |foreign: bool| {
+            let foreign = |_: usize| foreign;
+            let setup = GenericSetup {
+                node_coeff: 1.0,
+                node_scale: 1.0,
+                max_distance: None,
+                arc_coeff: 1.0,
+                xtol: 1.0e-4,
+                ytol: 1.0e-4,
+                xrange: 1.0,
+                rel_tol_x: 1.0e-4,
+                rel_tol_y: 1.0e-4,
+                repeating: false,
+                anti_repeating: false,
+                full_circle: false,
+                naxial: 0,
+                gauss_points: None,
+                coord_dim: 3,
+                edges: Some(GenericEdges {
+                    edge_perm: &[],
+                    edge_row0: 0,
+                    n_nodes: 8,
+                    edge_coeff: 1.0,
+                    edge_scale: 1.0,
+                    basis: &basis,
+                    piola: true,
+                    face_row0: 0,
+                    face_dof0: &face_dof0,
+                    foreign: &foreign,
+                }),
+                biorth: None,
+            };
+            let mut inv_perm = vec![elmer_core::NO_DOF; 2];
+            let mut list = vec![BTreeMap::new(); 2];
+            weak_generic(&b1, &b2, &setup, &[0; 8], &mut inv_perm, &mut list, None, &elmer_core::NullLogger).unwrap();
+            (inv_perm, list)
+        };
+        let (inv_perm, list) = run(false);
+        assert_eq!(inv_perm, [8, 9]);
+        assert!(list.iter().all(|r| !r.is_empty()));
+        let (inv_perm, list) = run(true);
+        assert_eq!(inv_perm, [elmer_core::NO_DOF; 2]);
+        assert!(list.iter().all(BTreeMap::is_empty));
     }
 
     #[test]

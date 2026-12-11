@@ -883,6 +883,7 @@ pub fn level_projector(
                 piola: ed.piola,
                 face_row0,
                 face_dof0: ed.face_dof0,
+                foreign: &foreign,
             }),
             biorth,
         };
