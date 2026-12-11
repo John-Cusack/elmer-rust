@@ -535,8 +535,13 @@ impl elmer_solver::ContactBackend for MortarContact {
         let load = format!("{name} contact load");
         if ctx.sim.vars.id(&load).is_none() {
             let v = ctx.sim.vars.get(&name).ok_or_else(|| fatal("no solver variable"))?;
-            let var = Variable::new(&load, FieldKind::Nodal, v.dofs, v.perm.clone(), vec![0.0; v.values.len()]);
-            ctx.sim.vars.add(var)?;
+            let dofs = v.dofs;
+            let var = Variable::new(&load, FieldKind::Nodal, dofs, v.perm.clone(), vec![0.0; v.values.len()]);
+            if dofs > 1 {
+                ctx.sim.vars.add_with_components(var, &component_names(&load, dofs))?;
+            } else {
+                ctx.sim.vars.add(var)?;
+            }
         }
         for (i, bc) in ctx.sim.model.boundary_conditions.iter().enumerate() {
             if bc.get("mortar bc").is_some() || bc.get("contact bc").is_some() {
@@ -666,6 +671,11 @@ impl elmer_solver::ContactBackend for MortarContact {
         ctx.set_generated_constraints(c);
         Ok(())
     }
+}
+
+/// `ComponentName( name, k )` of a field with several dofs.
+fn component_names(name: &str, dofs: usize) -> Vec<String> {
+    (1..=dofs).map(|k| format!("{name} {k}")).collect()
 }
 
 /// What `SetSlideFriction` takes from `DetermineContact`'s boundary loop.
@@ -958,7 +968,8 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             // multiplier.
             if f == "lagrange multiplier" && calculate_velocity {
                 let n = cdofs * j as usize;
-                ctx.sim.vars.add(Variable::new(&velo_name, FieldKind::Nodal, cdofs, Some(perm.clone()), vec![0.0; n]))?;
+                let var = Variable::new(&velo_name, FieldKind::Nodal, cdofs, Some(perm.clone()), vec![0.0; n]);
+                ctx.sim.vars.add_with_components(var, &component_names(&velo_name, cdofs))?;
             }
             let var = Variable::new(&format!("{name} {f}"), FieldKind::Nodal, 1, Some(perm.clone()), vec![0.0; j as usize]);
             ctx.sim.vars.add(var)?;
@@ -1704,6 +1715,11 @@ mod tests {
 
     /// CU:1074-1106 by hand: frames (3,4)/5 and (1,0) with weights 5 and -2
     /// sum to the normal (1, 4) and the tangent (-4, 1), both over sqrt(17).
+    #[test]
+    fn names_of_the_components() {
+        assert_eq!(component_names("disp contact load", 2), ["disp contact load 1", "disp contact load 2"]);
+    }
+
     #[test]
     fn nodal_normal_averages_the_frames() {
         let frame = |c: f64, s: f64| [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
