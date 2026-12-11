@@ -19,6 +19,7 @@ use elmer_core::{CsrMatrix, DirectSolver, ElemId, ElementType, LinearOperator, L
 use elmer_sparse::Ilu;
 
 use crate::error::SolverError;
+use crate::matvec::ElmerMatvec;
 use crate::sim::Simulation;
 
 const CALLER: &str = "GMGSolve";
@@ -68,6 +69,8 @@ pub(crate) struct Hierarchy {
     pub kind: Kind,
     /// Components per node, for the `bsgs` smoother.
     pub dofs: usize,
+    /// `A % ndeg` of the finest matrix (the dofs of its variable).
+    pub ndeg: usize,
 }
 
 /// `B = I^T A I`: the coarse operator of `ProjectMatrix` as a Galerkin
@@ -113,7 +116,7 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
-fn residual(a: &CsrMatrix<f64>, x: &[f64], b: &[f64], r: &mut [f64]) {
+fn residual(a: &ElmerMatvec<'_>, x: &[f64], b: &[f64], r: &mut [f64]) {
     a.apply(x, r);
     for (ri, bi) in r.iter_mut().zip(b) {
         *ri = bi - *ri;
@@ -148,7 +151,16 @@ impl Hierarchy {
             };
             out.push(Level { a, interp, ilu });
         }
-        Ok(Self { levels: out, kind: Kind::Geometric, dofs: 1 })
+        Ok(Self { levels: out, kind: Kind::Geometric, dofs: 1, ndeg: 1 })
+    }
+
+    /// The `MGmv` of the level's matrix: `CRS_MatrixVectorMultiply`
+    /// (Multigrid.F90:853, 1456, 1928; Smoothers.F90:533). The finest
+    /// matrix is the solver's, with the `ndeg` of its variable; the coarse
+    /// ones come from AllocateMatrix (Multigrid.F90:1163, 4866), `ndeg` -1.
+    pub(crate) fn matvec(&self, level: usize) -> ElmerMatvec<'_> {
+        let ndeg = if level == self.total() { self.ndeg } else { 0 };
+        ElmerMatvec::new(&self.levels[level - 1].a, ndeg)
     }
 
     fn total(&self) -> usize {
@@ -189,7 +201,7 @@ impl Hierarchy {
                 (opts.level_max_iter, opts.level_tolerance)
             };
             let mut r = vec![0.0; n];
-            residual(&lv.a, x, b, &mut r);
+            residual(&self.matvec(level), x, b, &mut r);
             for iter in 1..=max_iter {
                 let rnorm = self.sweep(level, x, b, &mut r, opts, coarse, log)?;
                 let done = if geometric {
@@ -281,17 +293,13 @@ impl Hierarchy {
         let lv = &self.levels[level - 1];
         let inv_level = (1 + self.total()).saturating_sub(level).max(1);
         let rounds = smoothing_rounds(opts, inv_level, pre);
-        mg_smooth(&lv.a, lv.ilu.as_ref(), self.dofs, rounds, &opts.smoother, x, b, r, plain_product)
+        let av = self.matvec(level);
+        mg_smooth(&lv.a, lv.ilu.as_ref(), self.dofs, rounds, &opts.smoother, x, b, r, &|_, x, y| av.apply(x, y))
     }
 }
 
 /// A matrix-vector product `y = A x` for [`mg_smooth`].
-pub(crate) type Product = fn(&CsrMatrix<f64>, &[f64], &mut [f64]);
-
-/// The plain row sum, which `GMGSolve` and `AMGSolve` take here.
-fn plain_product(a: &CsrMatrix<f64>, x: &[f64], y: &mut [f64]) {
-    a.apply(x, y);
-}
+pub(crate) type Product<'a> = dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) + 'a;
 
 /// `MG Pre/Post Smoothing Iterations` at `inv_level` (Smoothers.F90:
 /// `Iters(MIN(InvLevel,SIZE(Iters)))`, 1 when not given).
@@ -318,7 +326,7 @@ pub(crate) fn mg_smooth(
     x: &mut [f64],
     b: &[f64],
     r: &mut [f64],
-    product: Product,
+    product: &Product<'_>,
 ) -> Result<f64, SolverError> {
     let residual = |x: &[f64], r: &mut [f64]| {
         product(a, x, r);
@@ -773,6 +781,30 @@ mod tests {
                 assert!((xi - t * (1.0 - t) / 2.0).abs() < 1e-8, "{smoother} node {i}: {xi}");
             }
         }
+    }
+
+    /// The finest matrix is summed with its variable's `ndeg` (here 2: one
+    /// partial sum per block column), a coarse one by the default loop.
+    #[test]
+    fn the_finest_level_is_summed_by_dof_blocks() {
+        let row = CsrMatrix {
+            nrows: 1,
+            ncols: 4,
+            row_ptr: vec![0, 4],
+            col_idx: vec![0, 1, 2, 3],
+            values: vec![1.0e16, -1.0e16, 1.0, 1.0],
+            diag: None,
+        };
+        let mut h = Hierarchy::new(vec![(row.clone(), None), (row, None)], None).unwrap();
+        h.ndeg = 2;
+        let apply = |level: usize| {
+            let mut y = [0.0];
+            h.matvec(level).apply(&[1.0; 4], &mut y);
+            y[0]
+        };
+        // (1e16 + 1) + (-1e16 + 1), and ((1e16 - 1e16) + 1) + 1.
+        assert_eq!(apply(2), 0.0);
+        assert_eq!(apply(1), 2.0);
     }
 
     #[test]

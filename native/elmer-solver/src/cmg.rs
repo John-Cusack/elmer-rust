@@ -686,7 +686,7 @@ impl Hierarchy<'_> {
             if rounds == 0 {
                 log.info("MGSmooth", "Zero smoothing rounds given, doing nothing.", 4);
             }
-            mg_smooth(a, None, self.dofs, rounds, &opts.mg.smoother, x, b, r, product)
+            mg_smooth(a, None, self.dofs, rounds, &opts.mg.smoother, x, b, r, &product)
         };
         smooth(x, r, true)?;
         let n2 = lv.coarse.nrows;

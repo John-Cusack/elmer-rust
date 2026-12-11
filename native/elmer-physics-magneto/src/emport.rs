@@ -571,6 +571,13 @@ fn mark_ports(ctx: &mut SolverCtx<'_>) -> usize {
     max_port as usize
 }
 
+/// `ParallelReduction` of a complex sum.
+fn reduce(ctx: &SolverCtx<'_>, z: C) -> C {
+    let mut s = [z.re, z.im];
+    ctx.comm.sum_f64(&mut s);
+    C::new(s[0], s[1])
+}
+
 /// `CreateMatrix(..., "Port Label <k>", BcMode = .TRUE.)` without bandwidth
 /// optimization: the port's own numbering of the global slots, in
 /// `InitialPermutation`'s first-visit order over the port's elements, and
@@ -704,6 +711,8 @@ impl Solver for EmPort {
             }
         }
         let info = |ctx: &SolverCtx<'_>, m: &str, l: u8| ctx.info(CALLER, m, l);
+        // EMPort.F90:299.
+        ctx.default_start()?;
         info(ctx, "", 6);
         info(ctx, "-----------------------------------------------------", 6);
         info(ctx, "Solving electromagnetic port equations over a surface", 4);
@@ -802,7 +811,10 @@ impl Solver for EmPort {
                 ctx.apply_dirichlet_values(&fixed)?;
             }
             if sp.logical("eigen system shift automatic") == Some(true) {
-                let betalim = omega * (maxeps * maxmu).sqrt();
+                // ParallelReduction( ., 2 ) (EMPort.F90:392-393).
+                let mut m = [maxeps, maxmu];
+                ctx.comm.max_f64(&mut m);
+                let betalim = omega * (m[0] * m[1]).sqrt();
                 let shift = -(betalim * betalim);
                 ctx.sim.slots[ix].params.insert("Eigen System Shift", Value::real(shift));
                 info(ctx, &format!("Eigen System Shift set to {}", elmer_solver::fortran_fmt::es(shift, 15, 6)), 7);
@@ -835,6 +847,8 @@ impl Solver for EmPort {
                 for &e in norm_elems {
                     Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, map.as_deref(), &mut power, &mut e2)?;
                 }
+                // ParallelReduction(Power) (EMPort.F90:456).
+                power = reduce(ctx, power);
                 info(ctx, &format!("Scaling by (average) port power: {}", es(0.5 * power.re)), 5);
                 let d = C::new((power.re / 2.0).sqrt(), 0.0);
                 let v = &mut ctx.sim.vars.by_id_mut(id).eigen_vectors[mode];
@@ -890,6 +904,8 @@ impl Solver for EmPort {
                 for &e in &active {
                     Self::port_power(ctx, e, mode, beta, mu0inv, omega, use_v, None, &mut power, &mut e2)?;
                 }
+                // ParallelReduction(Power) (EMPort.F90:555).
+                power = reduce(ctx, power);
                 let z = div(C::new(1.0, 0.0), power.conj());
                 let s = &mut ctx.sim.model.simulation;
                 elmer_solver::results::add_result(s, "res: Port Power 1", 0.5 * power.re);
@@ -924,6 +940,8 @@ impl Solver for EmPort {
             ctx.sim.slots[ix].system = sys;
             ctx.sim.vars.by_id_mut(id).eigen_vectors = sv;
         }
+        // EMPort.F90:603.
+        ctx.default_finish()?;
         ctx.sim.vars.by_id_mut(id).conv.norm = beta_sum;
         Ok(())
     }

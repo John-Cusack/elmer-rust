@@ -2371,16 +2371,9 @@ impl Simulation {
             let (Some((bulk, brhs)), Some(sys)) = (slot.nlts_bulk.as_ref(), slot.system.as_ref()) else {
                 return Err(SolverError::fatal("InitializeTimestep", "BulkValues should be associated!"));
             };
-            let x = &self.vars.by_id(id).values;
-            let a = &sys.matrix;
-            let mut r = vec![0.0; a.nrows];
-            for (i, ri) in r.iter_mut().enumerate() {
-                let mut s = 0.0;
-                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
-                    s += bulk[k] * x[a.col_idx[k] as usize];
-                }
-                *ri = s - brhs[i];
-            }
+            let v = self.vars.by_id(id);
+            // MatrixVectorMultiply (:2810), `A % ndeg` the variable's dofs.
+            let r = crate::loads::residual(&sys.matrix, v.dofs, bulk, &v.values, brhs);
             self.slots[ix].bulk_residual = Some(r);
         }
         Ok(true)

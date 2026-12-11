@@ -111,7 +111,7 @@ pub(crate) fn solve(
         let ar = crate::linsys::to_interleaved(&ac);
         let mut prec = SlavePrec::new(sim, master, Some(&ac), &ar, scaling.as_ref(), mesh, log, comm)?;
         let mut solver = crate::linsys::complex_method(p, log)?;
-        let op = crate::matvec::ElmerComplexMatvec(&ac);
+        let op = crate::matvec::ElmerComplexMatvec::new(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
             Ok(_) => Ok(true),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
@@ -364,7 +364,10 @@ impl<'a> SlavePrec<'a> {
                 // The residual left by the corrections so far: v - Amat z.
                 let zz = z.as_deref().ok_or_else(|| SolverError::fatal("SlavePrec", "no cumulative correction"))?;
                 r.iter_mut().for_each(|x| *x = 0.0);
-                elmer_sparse::spmv(self.ar, zz, &mut r);
+                // MatrixVectorMultiply (VankaCreate.F90:1404) of the
+                // solver's real matrix, `ndeg` the variable's dofs.
+                let dofs = self.sim.slots[self.master].variable.map_or(1, |v| self.sim.vars.by_id(v).dofs);
+                crate::matvec::crs_matrix_vector_multiply(self.ar, dofs, zz, &mut r);
                 res.copy_from_slice(v);
                 for (a, b) in res.iter_mut().zip(&r) {
                     *a -= b;

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use elmer_core::{CsrMatrix, LinearOperator, Params, Value, NO_DOF};
+use elmer_core::{CsrMatrix, Params, Value, NO_DOF};
 
 use crate::error::SolverError;
 use crate::sim::LinearSystem;
@@ -154,7 +154,10 @@ pub(crate) fn solve_merged(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> 
     // MergeRhsAndSolutions.
     let rhs_add: Option<Vec<f64>> = beta.as_ref().map(|b| {
         let mut r = vec![0.0; a2.matrix.nrows];
-        a2.matrix.apply(&b[..a2.matrix.ncols.min(b.len())], &mut r);
+        // MatrixVectorMultiply( A2, betaVar % Values, rhsadd )
+        // (ContactUtils.F90:2737), `A2 % ndeg` the slave variable's dofs.
+        let ndeg = ctx.sim.vars.by_id(id2).dofs;
+        crate::matvec::crs_matrix_vector_multiply(&a2.matrix, ndeg, &b[..a2.matrix.ncols.min(b.len())], &mut r);
         r.iter().map(|x| -inv_alpha * x).collect()
     });
     let (vals1, vals2) = (ctx.sim.vars.by_id(id1).values.clone(), ctx.sim.vars.by_id(id2).values.clone());
