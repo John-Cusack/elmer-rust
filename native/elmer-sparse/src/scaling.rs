@@ -265,6 +265,19 @@ impl RowScaling {
         }
     }
 
+    /// What `ScaleLinearSystem` and `BackScaleLinearSystem` leave in the
+    /// values of the interleaved real matrix `a`, for a scaling computed on
+    /// its complex form: Elmer scales `A % Values` in place and divides the
+    /// factors out again, which rounds. Both rows and columns of a complex
+    /// entry have its factor.
+    pub fn round_trip_interleaved(&self, a: &mut CsrMatrix<f64>) {
+        let real = RowScaling { diag: self.diag.iter().flat_map(|&d| [d, d]).collect(), ..self.clone() };
+        let mut v = std::mem::take(&mut a.values);
+        real.scale_values(a, &mut v);
+        real.unscale_values(a, &mut v);
+        a.values = v;
+    }
+
     /// `BackScaleLinearSystem`: restore `a` and transform `b` and `x` back to
     /// the unscaled system.
     pub fn unscale<T: ElmerScalar>(
@@ -379,5 +392,51 @@ impl RowScaling {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex64;
+
+    /// The interleaved matrix keeps exactly the rounding the complex one
+    /// gets from being scaled and back-scaled.
+    #[test]
+    fn the_interleaved_round_trip_is_the_complex_one() {
+        let z = |k: f64| Complex64::new(1.1 + k * 0.37, 0.3 - k * 0.61);
+        let c = CsrMatrix {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 4],
+            col_idx: vec![0, 1, 0, 1],
+            values: vec![z(0.0), z(1.0), z(2.0), z(3.0)],
+            diag: Some(vec![0, 3]),
+        };
+        let real = |c: &CsrMatrix<Complex64>| -> Vec<f64> {
+            let v = &c.values;
+            (0..2).flat_map(|i| [(0, i), (1, i)]).flat_map(|(p, i)| {
+                [v[2 * i], v[2 * i + 1]].into_iter().flat_map(move |z| if p == 0 { [z.re, -z.im] } else { [z.im, z.re] })
+            }).collect()
+        };
+        let a = CsrMatrix {
+            nrows: 4,
+            ncols: 4,
+            row_ptr: vec![0, 4, 8, 12, 16],
+            col_idx: [0, 1, 2, 3].repeat(4),
+            values: real(&c),
+            diag: None,
+        };
+        let mut moved = false;
+        for method in [ScalingMethod::Diagonal, ScalingMethod::RowEquilibration, ScalingMethod::Constant, ScalingMethod::None] {
+            let (mut c, mut a) = (c.clone(), a.clone());
+            let before = a.values.clone();
+            let rs = scale_system(&mut c, None, None, &ScaleOptions { method, apply: true, rhs_scaling: false });
+            rs.unscale(&mut c, None, None);
+            rs.round_trip_interleaved(&mut a);
+            assert_eq!(a.values, real(&c), "{method:?}");
+            moved |= a.values != before;
+        }
+        assert!(moved);
     }
 }

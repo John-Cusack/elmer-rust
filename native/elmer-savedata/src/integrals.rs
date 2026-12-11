@@ -752,6 +752,19 @@ pub(crate) fn boundary_integrals(
             continue;
         }
         let field = if area_only { None } else { view };
+        // `GetScalarLocalSolution` (DefUtils.F90:652): a DG field's values
+        // are at the boundary element's own `DGIndexes`. The check below
+        // still reads `Perm` by node number, as the Fortran does.
+        let dg = match field.filter(|v| v.dg) {
+            Some(_) if oper != "boundary int" && oper != "boundary int mean" => {
+                return Err(SolverError::Unsupported(format!("SaveScalars: {oper} of a DG field")));
+            }
+            Some(_) => {
+                let ix = ctx.sim.dg_indexes.as_ref().and_then(|d| d.index.get(e.0 as usize));
+                Some(ix.ok_or_else(|| SolverError::fatal("SaveScalars", "a DG field without the mesh's DG indexes"))?)
+            }
+            None => None,
+        };
         if let Some(v) = field {
             if v.perm.is_some() && el.nodes.iter().any(|&n| v.slot(n as usize).is_none()) {
                 continue;
@@ -799,7 +812,7 @@ pub(crate) fn boundary_integrals(
                 }
                 Some(v) => {
                     let comp = |k: usize| -> f64 {
-                        el.nodes
+                        dg.map_or(el.nodes, |ix| &ix[..])
                             .iter()
                             .zip(&ip.basis)
                             .map(|(&n, b)| b * v.slot(n as usize).map_or(0.0, |s| v.at(s, k)))

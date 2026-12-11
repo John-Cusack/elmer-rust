@@ -2457,7 +2457,7 @@ fn vector_at_nodes(ctx: &SolverCtx<'_>, p: &ParamMap, name: &str, e: ElemId, n: 
 
 /// `GaussPointsPBrick(3,3,3)`: the 3-point Gauss rule in each direction,
 /// `u` outermost, `s = (W_i W_j) W_k`.
-fn p_brick_27() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+pub(crate) fn p_brick_27() -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let g = elmer_fe::quadrature::gauss_points(elmer_core::ElementType(202), Some(3))
         .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
     let mut r = elmer_fe::quadrature::GaussRule { u: Vec::new(), v: Vec::new(), w: Vec::new(), s: Vec::new() };

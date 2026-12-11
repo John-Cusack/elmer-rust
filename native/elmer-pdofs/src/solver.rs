@@ -192,6 +192,31 @@ impl SolverDofs for PSetup {
         Ok(Box::new(elmer_fe_hp::PElementBasis::new(spec)))
     }
 
+    fn element_edge_basis(
+        &self,
+        mesh: &dyn MeshView,
+        e: ElemId,
+        uvw: [f64; 3],
+        (piola, degree): (bool, u8),
+        gids: Option<&[u64]>,
+    ) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+        let el = mesh.element(e);
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
+        let gindex: Vec<i64> = el.nodes.iter().map(|&n| gids.map_or(i64::from(n) + 1, |g| g[n as usize] as i64)).collect();
+        let cdim = mesh.dim();
+        if piola {
+            let (ev, basis, _) = elmer_fe_hp::edge::edge_element_info_nodal(el.etype, &xyz, &gindex, uvw, degree, cdim)?;
+            return Ok((ev.edge[..ev.dofs].to_vec(), basis));
+        }
+        if degree != 1 {
+            return Err(format!("the edge basis of degree {degree} without the Piola transform"));
+        }
+        let mut nodal = BasisEval::default();
+        elmer_fe::LagrangeBasis::new(cdim.max(1)).eval(el.etype, &xyz, uvw, &mut nodal)?;
+        let ev = elmer_fe_hp::edge::get_edge_basis(el.etype, &xyz, &gindex, uvw, cdim)?;
+        Ok((ev.edge[..ev.dofs].to_vec(), nodal.basis))
+    }
+
     fn element_rule(&self, e: ElemId) -> Result<Vec<QuadPoint>, String> {
         self.gauss_rule(e)
             .map(|r| r.points())

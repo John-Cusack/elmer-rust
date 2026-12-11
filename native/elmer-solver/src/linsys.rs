@@ -291,7 +291,7 @@ pub fn direct_solver(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, 
 /// `Linear System Direct Method`, default `banded` (DirectSolve.F90).
 /// `umfpack` / `big umfpack` run the bit-exact UMFPACK 4.4 port
 /// (`elmer-umfpack`), the other sparse LU methods faer's LU.
-fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
+pub(crate) fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError> {
     let method = p.string("linear system direct method").unwrap_or("banded");
     if elmer_umfpack::is_umfpack_method(method) {
         return Ok(Box::new(elmer_umfpack::UmfpackLu::new(|| Box::new(FaerLu::<f64>::new()))));
@@ -906,11 +906,11 @@ pub(crate) fn complex_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
-fn complex_precond(
+pub(crate) fn complex_precond(
     p: &ParamMap,
     a: &CsrMatrix<Complex64>,
     log: &dyn elmer_core::Logger,
-) -> Result<Box<dyn Preconditioner<Complex64>>, SolverError> {
+) -> Result<Box<dyn Preconditioner<Complex64> + Send>, SolverError> {
     if p.logical("no precondition recompute") == Some(true)
         || p.integer("linear system precondition recompute").is_some_and(|n| n > 1)
         || p.logical("linear system refactorize") == Some(false)
@@ -956,6 +956,14 @@ fn complex_precond(
         };
         if !(0..=9).contains(&level) {
             level = 0;
+        }
+        // IterSolve.F90:1136-1200: `Edge Basis`, as for a real system.
+        if p.logical("edge basis") == Some(true) {
+            let extra = p.integer(EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+            if !extra.is_multiple_of(2) {
+                return Err(SolverError::fatal("IterSolver", "an odd number of extra rows in a complex system"));
+            }
+            return Ok(Box::new(Ilu::ilu_n(&elmer_sparse::null_edges_matrix(a, extra / 2), level as usize)?));
         }
         return Ok(Box::new(Ilu::ilu_n(a, level as usize)?));
     }
@@ -1390,5 +1398,33 @@ mod tests {
         let mut z = vec![0.0; 2];
         precond(&q, &a).unwrap().apply(&[1.0, 1.0], &mut z);
         assert_eq!(z, vec![0.5, 0.25]);
+    }
+
+    /// `Edge Basis`: the complex ILU(n) is that of the identity with the
+    /// entries of the extra rows and columns (IterSolve.F90:1136-1200).
+    #[test]
+    fn complex_edge_basis_ilu_is_the_identity_without_extra_rows() {
+        let c = |re: f64, im: f64| Complex64::new(re, im);
+        let a = CsrMatrix {
+            nrows: 3,
+            ncols: 3,
+            row_ptr: vec![0, 2, 5, 7],
+            col_idx: vec![0, 1, 0, 1, 2, 1, 2],
+            values: vec![c(4.0, 1.0), c(1.0, 0.0), c(1.0, 0.0), c(3.0, -1.0), c(0.5, 0.0), c(0.5, 0.0), c(2.0, 0.0)],
+            diag: Some(vec![0, 3, 6]),
+        };
+        let m = elmer_sparse::null_edges_matrix(&a, 0);
+        assert_eq!((m.col_idx, m.values), (vec![0, 1, 2], vec![c(1.0, 0.0); 3]));
+        let m = elmer_sparse::null_edges_matrix(&a, 1);
+        assert_eq!(m.col_idx, vec![0, 1, 2, 1, 2]);
+        assert_eq!(m.values, vec![c(1.0, 0.0), c(1.0, 0.0), c(0.5, 0.0), c(0.5, 0.0), c(2.0, 0.0)]);
+        let mut p = ParamMap::new();
+        p.insert("Linear System Preconditioning", elmer_core::Value::Str("ILU".into()));
+        p.insert("Edge Basis", elmer_core::Value::Logical(true));
+        let m = complex_precond(&p, &a, &elmer_core::NullLogger).unwrap();
+        let r = [c(1.0, 2.0), c(-3.0, 0.5), c(0.25, 1.0)];
+        let mut z = r;
+        m.apply(&r, &mut z);
+        assert_eq!(z, r);
     }
 }

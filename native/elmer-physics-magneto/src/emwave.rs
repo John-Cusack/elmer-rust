@@ -573,7 +573,8 @@ fn edge_dirichlet_3d(ctx: &SolverCtx<'_>, var: &str, piola: bool) -> Result<Vec<
         let mut work = [0.0f64; 4];
         for l in 0..4 {
             let [a, c] = face.edge_nodes[l];
-            work[l] = crate::piola::edge_dof_value(ctx, bc, &prefix, a, c)?;
+            let nodes = crate::piola::edge_nodes(ctx, face.parent, a, c);
+            work[l] = crate::piola::edge_dof_value(ctx, bc, &prefix, a, c, nodes)?;
             fixed.push((face.edge_slots[l], work[l]));
         }
         if let Some(fs) = face.face_slots {

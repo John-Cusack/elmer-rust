@@ -99,6 +99,22 @@ pub(crate) fn resolve_line<'a>(vars: &'a VariableStore, name: &str) -> Result<Op
     resolve_kinds(vars, name, &|k| matches!(k, FieldKind::Nodal | FieldKind::Dg | FieldKind::Elemental | FieldKind::Ip))
 }
 
+/// [`resolve`] for `BoundaryIntegrals`, which reads a field through
+/// `GetScalarLocalSolution`: a DG field too, but not a vector one, whose
+/// values it takes by node number.
+pub(crate) fn resolve_boundary<'a>(vars: &'a VariableStore, name: &str) -> Result<Option<Resolved<'a>>, SolverError> {
+    let r = resolve_kinds(vars, name, &|k| matches!(k, FieldKind::Nodal | FieldKind::Dg))?;
+    match &r {
+        Some(Resolved::Field(v)) if v.dg && v.ncomp > 1 => {
+            Err(SolverError::Unsupported(format!("SaveScalars: a boundary integral of the DG vector field '{name}'")))
+        }
+        Some(Resolved::Components { first, .. }) if first.dg => {
+            Err(SolverError::Unsupported(format!("SaveScalars: a boundary integral of the components of '{name}'")))
+        }
+        _ => Ok(r),
+    }
+}
+
 fn resolve_kinds<'a>(
     vars: &'a VariableStore,
     name: &str,
