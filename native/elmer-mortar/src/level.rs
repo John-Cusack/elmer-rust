@@ -731,6 +731,11 @@ pub fn level_projector(
     let mut edge_perm: Vec<usize> = Vec::new();
     let mut rows_total = m;
     if let Some(ed) = &o.edges {
+        // StrongConformingEdges goes before the weak projector
+        // (MortarUtils.F90:3417, 3805-3812).
+        if flag(bc, "level projector conforming edges strong") {
+            return Err(MortarError::Unsupported("Level Projector Conforming Edges Strong".into()));
+        }
         if !weak {
             return Err(MortarError::Unsupported("the strong edge level projector".into()));
         }
@@ -883,6 +888,7 @@ pub fn level_projector(
                 piola: ed.piola,
                 face_row0,
                 face_dof0: ed.face_dof0,
+                halo: o.halo,
             }),
             biorth,
         };
@@ -1698,6 +1704,85 @@ mod tests {
                 assert!((v - wv).abs() < 1e-13, "row {i}: {v} vs {wv}");
             }
         }
+    }
+
+    /// Two slave quadrilaterals over two equal master ones, with the 4 edge
+    /// and 2 face functions of a lowest-order Piola quadrilateral.
+    fn piola_quads(bc: &ParamMap, halo: Option<&[bool]>) -> Result<Projector, MortarError> {
+        let quads = |first: u32, edges: &[Vec<u32>]| {
+            let at = |x: f64, y: f64| [x, y, 0.0];
+            InterfaceMesh::from_elements(
+                vec![at(0.0, 0.0), at(1.0, 0.0), at(2.0, 0.0), at(0.0, 1.0), at(1.0, 1.0), at(2.0, 1.0)],
+                (first..first + 6).collect(),
+                &[(404, vec![0, 1, 4, 3]), (404, vec![1, 2, 5, 4])],
+            )
+            .with_edges(edges)
+        };
+        let b1 = quads(0, &[vec![0, 1, 2, 3], vec![4, 5, 6, 1]]);
+        let b2 = quads(6, &[vec![7, 8, 9, 10], vec![11, 12, 13, 8]]);
+        let sim = ParamMap::new();
+        let basis = |_: u16, _: &[[f64; 3]], _: &[i64], _: [f64; 3]| -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+            Ok((vec![[1.0, 0.5, 0.0]; 6], vec![0.25; 4]))
+        };
+        let o = LevelOptions {
+            bc,
+            mesh: &b1,
+            simulation: &sim,
+            solver: None,
+            mesh_dim: 3,
+            n_nodes: 12,
+            coord_dim: 3,
+            node_scale: 1.0,
+            repeating: false,
+            anti_repeating: false,
+            full_circle: false,
+            radius: 1.0,
+            periods: None,
+            do_nodes: false,
+            edges: Some(crate::projector::EdgeEnv {
+                face_of: &|_| None,
+                n_edges: 14,
+                max_edge_dofs: 1,
+                piola: true,
+                second_order: false,
+                p_elements: false,
+                basis: &basis,
+                face_dof0: &|e| Some(26 + 2 * e.0 as usize),
+            }),
+            halo,
+            naxial: 0,
+            bc_index: 1,
+            bc_values: None,
+        };
+        level_projector(&b1, &b2, &o, &NullLogger)
+    }
+
+    /// The face rows of a slave element of another partition stay empty,
+    /// without a dof; the rows of the partition's own face are written.
+    #[test]
+    fn face_rows_of_a_halo_element_are_left_to_its_partition() {
+        let mut bc = ParamMap::new();
+        bc.insert("galerkin projector", Value::Logical(true));
+        let faces = |p: &Projector| p.inv_perm[p.n_rows() - 4..].to_vec();
+        let p = piola_quads(&bc, None).unwrap();
+        assert_eq!(p.n_rows(), 7 + 4);
+        assert_eq!(faces(&p), vec![26, 27, 28, 29]);
+        let p = piola_quads(&bc, Some(&[false, true])).unwrap();
+        // The halo element's own edges 4, 5 and 6 give no rows either.
+        assert_eq!(p.n_rows(), 4 + 4);
+        assert_eq!(faces(&p), vec![26, 27, elmer_core::NO_DOF, elmer_core::NO_DOF]);
+        assert!(p.row(4).count() > 0 && p.row(6).count() == 0 && p.row(7).count() == 0);
+    }
+
+    /// `Level Projector Conforming Edges Strong` with edge dofs is refused,
+    /// not answered with the weak projector.
+    #[test]
+    fn conforming_strong_edges_are_refused() {
+        let mut bc = ParamMap::new();
+        bc.insert("galerkin projector", Value::Logical(true));
+        bc.insert("level projector conforming edges strong", Value::Logical(true));
+        let e = piola_quads(&bc, None).unwrap_err();
+        assert!(matches!(&e, MortarError::Unsupported(m) if m.contains("Conforming Edges Strong")), "{e:?}");
     }
 
     /// The Nitsche projector's rows are the mesh nodes up to the largest

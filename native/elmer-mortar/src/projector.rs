@@ -462,6 +462,10 @@ pub fn periodic_projector(
         overlay_interface_meshes(&b1, &mut b2, bc, env.log)?;
     }
 
+    if !level && !normal {
+        refuse_periodic_generic(full_circle, rotational || axial)?;
+    }
+
     let mut p = if level {
         let solver_flag = |k: &str| env.solver.is_some_and(|s| flag(s, k));
         let do_nodes = !(solver_flag("projector skip nodes") || flag(bc, "projector skip nodes"));
@@ -575,6 +579,21 @@ pub fn periodic_projector(
     p.projector_bc = this;
     finish(env, bc, &mut p);
     Ok(Some(p))
+}
+
+/// The generic projector, nodal or weighted, of an interface taken to its
+/// plane by angles (`Level Projector = False` with a projector family):
+/// fatal on a full circle (MortarUtils.F90:8503-8505); the periodic one,
+/// `Repeating` (:8484), turns the slave nodes into the master's sector
+/// first (`PreRotationalProjector`, :3161-3184), which is not ported.
+fn refuse_periodic_generic(full_circle: bool, periodic: bool) -> Result<(), MortarError> {
+    if full_circle {
+        return Err(MortarError::Fatal(format!("{CALLER}: Full circle cannot be dealt with the generic projector!")));
+    }
+    if periodic {
+        return Err(MortarError::Unsupported("Level Projector = False with a rotational or axial projector".into()));
+    }
+    Ok(())
 }
 
 /// The end of `PeriodicProjector` (label 100): `Projector Set Rowsum` and
@@ -796,6 +815,18 @@ pub fn generate_mortar_projectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Level Projector = False` on a rotational interface: fatal on a full
+    /// circle, refused where the sector repeats, the plain generic
+    /// projector otherwise.
+    #[test]
+    fn the_generic_projector_of_a_periodic_interface_is_refused() {
+        assert!(refuse_periodic_generic(false, false).is_ok());
+        let e = refuse_periodic_generic(false, true).unwrap_err();
+        assert!(matches!(&e, MortarError::Unsupported(m) if m.contains("Level Projector = False")), "{e:?}");
+        assert!(matches!(refuse_periodic_generic(true, true), Err(MortarError::Fatal(_))));
+        assert!(matches!(refuse_periodic_generic(true, false), Err(MortarError::Fatal(_))));
+    }
 
     /// A projector keyword given by MATC is evaluated; one that depends on
     /// a variable is refused where the projector is made once.

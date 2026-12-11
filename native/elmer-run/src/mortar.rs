@@ -168,6 +168,47 @@ fn nitsche_add_matrix(
     Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n], row_owner: Vec::new() })
 }
 
+/// Refuses an edge projector where `GlobalDOFs` would orient an edge other
+/// than the local node numbers do: `GetEdgeBasis` (ElemInfo.F90:9224-9229)
+/// and `EdgeElementInfo` (:3752-3756, 3951-3955) compare the global numbers
+/// in a partitioned run, the projector here, as the assembly of the edge
+/// elements, the local ones. They agree on a partition that lists its nodes
+/// in ascending global order, as ElmerGrid writes them.
+fn check_edge_orientation(gids: Option<&[u64]>) -> Result<(), SolverError> {
+    if gids.is_some_and(|g| g.windows(2).any(|w| w[0] >= w[1])) {
+        return Err(SolverError::Unsupported(
+            "a mortar projector of edge dofs on a partition whose nodes are not in ascending global order".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The rank's part in the solve with Nitsche projectors: `HaveRestrictionMatrix`
+/// (SolveCore.F90:3064-3087) sums over the ranks whether one has an
+/// AddMatrix, and then all of them go through `SolveWithLinearRestriction`.
+/// A rank whose partition has no interface element (`row == 0` in
+/// `GenerateAddMatrix`, ProjectorUtils.F90:1824) takes an AddMatrix without
+/// entries for its `n` rows, so that it reaches the same collective calls as
+/// the others. Collective.
+fn join_nitsche(
+    add: Option<elmer_solver::circuits::AddMatrix>,
+    n: usize,
+    comm: &dyn elmer_core::Communicator,
+) -> Option<elmer_solver::circuits::AddMatrix> {
+    let mut any = [if add.is_some() { 1.0 } else { 0.0 }];
+    comm.max_f64(&mut any);
+    if any[0] == 0.0 {
+        return None;
+    }
+    add.or_else(|| {
+        Some(elmer_solver::circuits::AddMatrix {
+            matrix: CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0; n + 1], col_idx: Vec::new(), values: Vec::new(), diag: None },
+            rhs: vec![0.0; n],
+            row_owner: Vec::new(),
+        })
+    })
+}
+
 impl MortarSolver {
     /// The constraint rows of the solver's mortar projectors and the
     /// AddMatrix of its Nitsche projectors.
@@ -190,6 +231,9 @@ impl MortarSolver {
         let sp = ctx.params();
         let on = |k: &str| sp.logical(k) == Some(true);
         let dofs = ctx.solver_dofs().filter(|d| d.n_edges() > 0);
+        if dofs.is_some() && on("hcurl basis") {
+            check_edge_orientation(ctx.sim.node_gids())?;
+        }
         let face_of = |e: elmer_core::ElemId| dofs.and_then(|d| d.boundary_face(e));
         // The global dof index of a boundary face's first face dof:
         // `MaxNDOFs*NumberOfNodes + MaxEdgeDOFs*NumberOfEdges +
@@ -481,8 +525,23 @@ impl Solver for MortarSolver {
                 .iter()
                 .filter(|bc| bc.get("mortar bc").is_some())
                 .all(|bc| bc.logical("mortar bc static") == Some(true));
-        if !self.ready || self.jump.get() || regenerate {
-            let (c, add) = self.constraint_matrix(ctx)?;
+        // A partitioned run with a Nitsche projector: the ranks agree on the
+        // AddMatrix below, so all of them come there together, also when only
+        // some have a boundary with a jump.
+        let joined = ctx.comm.size() > 1
+            && ctx.sim.model.boundary_conditions.iter().any(|bc| bc.logical("nitsche projector") == Some(true));
+        let mut rebuild = !self.ready || self.jump.get() || regenerate;
+        if joined {
+            let mut any = [if rebuild { 1.0 } else { 0.0 }];
+            ctx.comm.max_f64(&mut any);
+            rebuild = any[0] != 0.0;
+        }
+        if rebuild {
+            let (c, mut add) = self.constraint_matrix(ctx)?;
+            if joined {
+                let n = ctx.variable_name().and_then(|v| ctx.variable(v)).map_or(0, |v| v.values.len());
+                add = join_nitsche(add, n, ctx.comm);
+            }
             // RotationalInterfaceMeshes' ListAddConstReal / ListAddInteger
             // on the Simulation section (MortarUtils.F90:7546, 7620), which
             // CalculateLumped* read for the air gap torque.
@@ -509,6 +568,74 @@ impl Solver for MortarSolver {
 mod tests {
     use super::*;
     use elmer_core::Value;
+    use std::sync::{Barrier, Mutex};
+
+    /// Two ranks on two threads, whose maxima meet at a barrier.
+    struct TwoRanks<'a> {
+        rank: usize,
+        barrier: &'a Barrier,
+        bufs: &'a [Mutex<Vec<f64>>; 2],
+    }
+
+    impl elmer_core::Communicator for TwoRanks<'_> {
+        fn rank(&self) -> usize {
+            self.rank
+        }
+        fn size(&self) -> usize {
+            2
+        }
+        fn sum_f64(&self, _: &mut [f64]) {
+            unimplemented!("only maxima here")
+        }
+        fn max_f64(&self, buf: &mut [f64]) {
+            *self.bufs[self.rank].lock().unwrap() = buf.to_vec();
+            self.barrier.wait();
+            for (b, o) in buf.iter_mut().zip(self.bufs[1 - self.rank].lock().unwrap().iter()) {
+                *b = b.max(*o);
+            }
+            self.barrier.wait();
+        }
+        fn barrier(&self) {
+            self.barrier.wait();
+        }
+    }
+
+    /// A rank without interface elements takes an AddMatrix without entries
+    /// when another rank has one, so that both solve the collection system;
+    /// no rank takes one when none has.
+    #[test]
+    fn every_rank_joins_the_nitsche_solve() {
+        let own = || elmer_solver::circuits::AddMatrix {
+            matrix: CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 1, 2], col_idx: vec![0, 1], values: vec![3.0, 4.0], diag: None },
+            rhs: vec![0.0; 2],
+            row_owner: Vec::new(),
+        };
+        let run = |first: Option<elmer_solver::circuits::AddMatrix>| {
+            let (barrier, bufs) = (Barrier::new(2), [Mutex::new(Vec::new()), Mutex::new(Vec::new())]);
+            let comm = |rank| TwoRanks { rank, barrier: &barrier, bufs: &bufs };
+            let (c0, c1) = (comm(0), comm(1));
+            std::thread::scope(|s| {
+                let other = s.spawn(|| join_nitsche(None, 3, &c1));
+                let mine = join_nitsche(first, 2, &c0);
+                (mine, other.join().unwrap())
+            })
+        };
+        let (a, b) = run(Some(own()));
+        assert_eq!(a.unwrap().matrix.values, vec![3.0, 4.0]);
+        let b = b.unwrap();
+        assert_eq!((b.matrix.nrows, b.matrix.row_ptr, b.rhs), (3, vec![0; 4], vec![0.0; 3]));
+        assert!(b.matrix.values.is_empty() && b.row_owner.is_empty());
+        let (a, b) = run(None);
+        assert!(a.is_none() && b.is_none());
+    }
+
+    /// Edge projectors need the local node order to be the global one.
+    #[test]
+    fn edge_projectors_need_ascending_global_numbers() {
+        assert!(check_edge_orientation(None).is_ok());
+        assert!(check_edge_orientation(Some(&[3, 7, 8, 20])).is_ok());
+        assert!(matches!(check_edge_orientation(Some(&[3, 8, 7, 20])), Err(SolverError::Unsupported(_))));
+    }
 
     /// `GenerateAddMatrix`: Nitsche rows by mesh node go to the node's dof,
     /// entries under `Minimum Projector Value` times the row's absolute sum
