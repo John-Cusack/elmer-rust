@@ -1344,7 +1344,7 @@ impl Solver for HeatSolver {
         let mut solver_dt = dt;
         let mut cumulative = 0.0;
         let mut first_substep = true;
-        let mut relax = ctx.params().real("Nonlinear System Relaxation Factor").unwrap_or(1.0);
+        let mut relax = ctx.creal(ctx.params(), "Nonlinear System Relaxation Factor")?.unwrap_or(1.0);
         let local_nodes = match ctx.primary() {
             Some(v) => v.perm.map_or(v.values.len(), |p| p.iter().filter(|&&k| k != NO_DOF).count()).min(v.values.len()),
             None => 0,

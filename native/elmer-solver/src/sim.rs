@@ -80,6 +80,8 @@ impl ExecWhen {
             ExecWhen::PredCorr
         } else if flag("when created") {
             ExecWhen::WhenCreated
+        } else if flag("after control") {
+            return Err(SolverError::Unsupported("After Control = True".into()));
         } else {
             ExecWhen::Always
         })

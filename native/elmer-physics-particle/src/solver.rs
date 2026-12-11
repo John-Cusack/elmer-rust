@@ -453,7 +453,11 @@ impl Solver for ParticleDynamics {
                     if j == 0 {
                         return Err(SolverError::fatal(CALLER, "a particle outside the mesh has no domain"));
                     }
-                    self.particles.group[i] = ctx.mesh.element(ElemId((j - 1) as u32)).tag;
+                    // `Element % BodyId`: the Body section, which `Target
+                    // Bodies` may give another number than the mesh file
+                    // (MeshLoad.F90:311-323).
+                    let body = ctx.body_params(ElemId((j - 1) as u32)).map_or(0, |b| b.body_id);
+                    self.particles.group[i] = body as i32;
                 }
             } else if n > 0 {
                 // The group-by-condition branch is refused in `check_groups`.

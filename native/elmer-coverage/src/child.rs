@@ -22,7 +22,8 @@ pub enum Verdict {
     /// the field check on, every golden field is inside its Tier-A bar.
     Match,
     /// Ran and the reference norm passed, but a golden result file could
-    /// not be graded (the run wrote no such file).
+    /// not be graded (the run wrote no such file), or the test makes
+    /// assertions of its own that were not performed.
     Unverified,
     /// Ran; a reference check failed (`TEST.PASSED` = 0) or the solver
     /// stopped on a fatal error.

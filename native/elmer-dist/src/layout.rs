@@ -160,6 +160,18 @@ impl DofLayout {
         &self.owned_pos
     }
 
+    /// `(rank, owned positions)` of the owned dofs `rank` holds copies of,
+    /// by ascending rank, each list by global id.
+    pub fn copies_out(&self) -> &[(usize, Vec<u32>)] {
+        &self.copies_out
+    }
+
+    /// `(owner, local dofs)` of the ghost dofs held here, by ascending
+    /// owner, each list by global id.
+    pub fn copies_in(&self) -> &[(usize, Vec<u32>)] {
+        &self.copies_in
+    }
+
     /// The owned entries of a local vector.
     pub fn gather_owned(&self, local: &[f64]) -> Vec<f64> {
         self.owned.iter().map(|&i| local[i as usize]).collect()

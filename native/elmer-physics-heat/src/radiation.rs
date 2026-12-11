@@ -5,8 +5,10 @@
 //!
 //! Supported: axisymmetric two-node boundary elements (`viewaxis`), and in
 //! Cartesian coordinates two-node lines of a 2D mesh and linear triangles
-//! and quadrilaterals of a 3D one (`view3d`, by ray casting, with the
-//! `Viewfactor Symmetry` mirror planes), explicit Gebhart factors, open
+//! and quadrilaterals of a 3D one (`view3d`, shadowing by ray casting or by
+//! clipping, the inner integral by quadrature or in closed form, in 3D the
+//! shadow mesh of `Viewfactor Combine Elements`, with the `Viewfactor
+//! Symmetry` mirror planes), explicit Gebhart factors, open
 //! boundaries, the Newton and the Picard linearisation.
 //! Factors are computed once, on the first solve, from the emissivities
 //! and geometry of that moment (the Fortran's `FirstTime` call).
@@ -20,7 +22,7 @@ use elmer_solver::{SolverCtx, SolverError};
 use crate::factor_mesh::{factor_nodes, FactorOrder};
 use elmer_viewfactors::{
     gebhart_factors_with, line_direction, normalize_factors_with, GebhartMatrix, saved_rows, surface_direction,
-    view_factors_3d, view_factors_axis, CartSurface, GebhartInput, ParentInfo, RadiatorParams,
+    shadow_mesh, view_factors_3d_shadowed, view_factors_axis, CartSurface, GebhartInput, ParentInfo, RadiatorParams,
 };
 
 const CALLER: &str = "RadiationFactors";
@@ -226,8 +228,7 @@ fn cartesian_factors(
     dirs: &[f64],
     planes: &[(usize, f64)],
     nd: usize,
-    params: &RadiatorParams,
-    combine: bool,
+    cart: &CartMethod,
     cdim: usize,
     min_vf: f64,
 ) -> Result<CartFactors, SolverError> {
@@ -270,7 +271,11 @@ fn cartesian_factors(
             normal,
         })
         .collect();
-    let mut f = view_factors_3d(&surfaces, &coord, params, combine)
+    let shadow = match &cart.shadow {
+        Some(sh) => sh.mesh(&surfaces, &coord)?,
+        None => Vec::new(),
+    };
+    let mut f = view_factors_3d_shadowed(&surfaces, &coord, &cart.params, cart.combine, &shadow)
         .map_err(|err| SolverError::Unsupported(format!("view factors: {err}")))?;
     let mut n = all.len();
     for _ in planes {
@@ -292,23 +297,54 @@ fn cartesian_factors(
     Ok(CartFactors { factors: f, areas })
 }
 
-/// The Cartesian view factor keywords that `GetCartParameters` and the
-/// main program read, refused where they ask for what is not ported.
-fn cartesian_params(ctx: &SolverCtx<'_>) -> Result<(RadiatorParams, bool), SolverError> {
+/// `Viewfactor Combine Elements` in 3D: the planar sets of the surfaces
+/// become the shadowing elements (`PlanarReduce`).
+#[derive(Copy, Clone)]
+pub(crate) struct PlanarShadow {
+    /// `Viewfactor BBox Shadow`: the elements in the faces of the bounding
+    /// box shadow too.
+    bbox: bool,
+}
+
+impl PlanarShadow {
+    /// The corners of the shadowing elements made of `surfaces`.
+    pub(crate) fn mesh(self, surfaces: &[CartSurface], coord: &[[f64; 3]]) -> Result<Vec<Vec<[f64; 3]>>, SolverError> {
+        let elements: Vec<Vec<usize>> = surfaces.iter().map(|s| s.nodes.clone()).collect();
+        let normals: Vec<[f64; 3]> = surfaces.iter().map(|s| s.normal).collect();
+        shadow_mesh(&elements, &normals, coord, self.bbox).map_err(|err| unsupported(&format!("view factors: {err}")))
+    }
+}
+
+/// How the Cartesian factors are computed.
+#[derive(Copy, Clone)]
+pub(crate) struct CartMethod {
+    pub(crate) params: RadiatorParams,
+    /// `Viewfactor Combine Elements` of a 2D mesh (`CombineInt`).
+    pub(crate) combine: bool,
+    /// The same keyword in 3D (`Combine3D`).
+    pub(crate) shadow: Option<PlanarShadow>,
+}
+
+/// The Cartesian view factor keywords that `GetCartParameters`
+/// (ViewFactors.F90:2019) and the main program read, refused where they ask
+/// for what is not ported. The method keywords act on pairs of surfaces
+/// only: the radiator factors take them and never use them, as in the C.
+pub(crate) fn cartesian_params(ctx: &SolverCtx<'_>) -> Result<CartMethod, SolverError> {
     let p = ctx.params();
-    if p.logical("Viewfactor Closed Form Integration") == Some(true) {
-        return Err(unsupported("\"Viewfactor Closed Form Integration\" (the closed form inner integral of view3d)"));
-    }
-    if let Some(s) = p.string("Viewfactor Shadowing") {
-        if !s.eq_ignore_ascii_case("ray casting") {
-            return Err(unsupported(&format!("\"Viewfactor Shadowing = {s}\" (only ray casting is ported)")));
+    // `Clipping` selects the closed form unless the solver says otherwise.
+    let closed = p.logical("Viewfactor Closed Form Integration");
+    let clip = match p.string("Viewfactor Shadowing") {
+        None => false,
+        Some(s) if s.eq_ignore_ascii_case("ray casting") => false,
+        Some(s) if s.eq_ignore_ascii_case("clipping") => true,
+        Some(s) => {
+            return Err(SolverError::fatal(
+                "ViewFactors",
+                format!("Unknown \"Viewfactor Shadowing\": {}", s.to_lowercase()),
+            ))
         }
-    }
-    for key in [
-        "Viewfactor Surface Shadow Mesh",
-        "Viewfactor Volume Shadow Mesh",
-        "Viewfactor Mapping Solver",
-    ] {
+    };
+    for key in ["Viewfactor Surface Shadow Mesh", "Viewfactor Volume Shadow Mesh"] {
         if p.get(key).is_some() {
             return Err(unsupported(&format!("solver keyword \"{key}\"")));
         }
@@ -319,13 +355,12 @@ fn cartesian_params(ctx: &SolverCtx<'_>) -> Result<(RadiatorParams, bool), Solve
         }
     }
     let combine = p.logical("Viewfactor combine elements");
-    if ctx.mesh.dim() != 2 && combine == Some(true) {
-        return Err(unsupported(
-            "\"Viewfactor Combine Elements\" in 3D (the planar reduction of the shadow mesh)",
-        ));
+    let planar = ctx.mesh.dim() != 2 && combine == Some(true);
+    if planar && p.integer("Viewfactor Flatten Body").is_some_and(|b| b > 0) {
+        return Err(unsupported("solver keyword \"Viewfactor Flatten Body\" (the planar plate approximation)"));
     }
     let count = |key: &str| p.integer(key).map(|n| n.max(1) as usize);
-    let params = RadiatorParams::from_keywords(
+    let mut params = RadiatorParams::from_keywords(
         p.real("Viewfactor Area Tolerance"),
         p.real("Viewfactor Factor Tolerance"),
         count("Viewfactor Number Of Rays"),
@@ -333,7 +368,45 @@ fn cartesian_params(ctx: &SolverCtx<'_>) -> Result<(RadiatorParams, bool), Solve
         count("Viewfactor Quad Integration Points"),
         count("Viewfactor Triangle Integration Points"),
     );
-    Ok((params, ctx.mesh.dim() == 2 && combine.unwrap_or(true)))
+    params.closed_form = closed.unwrap_or(clip);
+    params.clip = clip;
+    params.shaft_cull = p.get("Viewfactor Shaft Cull").map(|_| p.logical("Viewfactor Shaft Cull") == Some(true));
+    Ok(CartMethod {
+        params,
+        combine: ctx.mesh.dim() == 2 && combine.unwrap_or(true),
+        shadow: planar.then(|| PlanarShadow { bbox: p.logical("Viewfactor BBox Shadow") == Some(true) }),
+    })
+}
+
+/// Whether a solver is the `Viewfactor Mapping Solver`, which `ViewFactors`
+/// runs on the mesh it loads (`AddAndExecuteSingleSolver`,
+/// ViewFactors.F90:692). Here the factors take the mesh that solver has
+/// moved in this run: refused when it has not run yet, or when the mapping
+/// follows the time, which is zero in `ViewFactors`, and was not done at
+/// time zero.
+pub(crate) fn mapping_solver(ctx: &SolverCtx<'_>) -> Result<bool, SolverError> {
+    use elmer_solver::sim::ExecWhen;
+    let sim = &ctx.sim;
+    let mut found = false;
+    for s in sim.slots.iter().filter(|s| s.params.logical("Viewfactor Mapping Solver") == Some(true)) {
+        found = true;
+        if s.times_visited == 0 {
+            return Err(unsupported("a \"Viewfactor Mapping Solver\" that has not run before the factors are computed"));
+        }
+        if matches!(s.exec_when, ExecWhen::WhenCreated | ExecWhen::BeforeAll) {
+            continue;
+        }
+        let timed = sim.model.body_forces.iter().chain(&sim.model.boundary_conditions).any(|l| {
+            l.0.iter().any(|(k, v)| {
+                k.starts_with("mesh ")
+                    && matches!(v, elmer_core::Value::Dependent(d) if d.variables.iter().any(|x| x.to_lowercase().starts_with("time")))
+            })
+        });
+        if timed {
+            return Err(unsupported("a \"Viewfactor Mapping Solver\" that follows the time"));
+        }
+    }
+    Ok(found)
 }
 
 /// `fm_MatVec`: the dense row-major Jacobian of `NormalizeFactors`.
@@ -623,8 +696,12 @@ impl DiffuseGray {
         // A `ViewFactors` run before the solver (`ELMER_VIEWFACTORS_PRESTEP`,
         // which elmer-coverage sets for such a test) leaves the factors file
         // in place: RadiationFactors then neither computes nor rewrites.
+        // A `Viewfactor Mapping Solver` keeps it from the rewrite too
+        // (RadiationFactors.F90:269-275).
         let prestep = std::env::var_os("ELMER_VIEWFACTORS_PRESTEP").is_some();
+        let mapped = mapping_solver(ctx)?;
         let update_geometry = !prestep
+            && !mapped
             && ctx.params().logical("Update Factors Geometry").unwrap_or(true)
             && ctx.params().logical("Viewfactor Rigid Mesh Mapping") != Some(true);
         if update_geometry && ctx.simulation_params().get("Coordinate Scaling").is_some() {
@@ -747,7 +824,7 @@ impl DiffuseGray {
             }
             let rows;
             let areas;
-            if let Some((params, combine)) = cart {
+            if let Some(cart) = &cart {
                 let mut open = false;
                 let mut specs = Vec::with_capacity(n);
                 for &e in &surfaces {
@@ -764,7 +841,7 @@ impl DiffuseGray {
                     specs.push(vf_surface(ctx, e, &fnodes, &vf_coord, &vf_index, left, right, target)?);
                 }
                 let dirs: Vec<f64> = surfaces.iter().map(|e| dir_of[&e.0]).collect();
-                let mut vf = cartesian_factors(&specs, &dirs, &planes, n_global, &params, combine, ctx.mesh.dim(), min_vf)?;
+                let mut vf = cartesian_factors(&specs, &dirs, &planes, n_global, cart, ctx.mesh.dim(), min_vf)?;
                 normalize_factors_with(&mut vf.factors, &vf.areas[..n], open, &mut hut_itersolv);
                 rows = saved_rows(&vf.factors, n, n, min_vf, single);
                 let mut a = Vec::with_capacity(n);

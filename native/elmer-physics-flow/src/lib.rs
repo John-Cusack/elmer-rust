@@ -28,9 +28,11 @@
 //! refused instead of approximated.
 //!
 //! [`shallow_water`] ports `ShallowWaterNSSolver` (ShallowWaterNS.F90) on p
-//! elements.
+//! elements, and [`acoustics`] `AcousticsSolver` (Acoustics.F90), the
+//! time-harmonic Navier-Stokes equations of an ideal gas.
 #![forbid(unsafe_code)]
 
+pub mod acoustics;
 pub mod boundary;
 pub mod bulk;
 pub mod compressible_ns;

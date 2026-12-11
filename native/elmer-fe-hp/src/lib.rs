@@ -15,6 +15,7 @@ pub mod maps;
 pub mod pbasis;
 pub mod pelement_base;
 mod scalar;
+mod scalar_brick;
 mod scalar_pyramid;
 mod scalar_tetra;
 pub mod pyramid;

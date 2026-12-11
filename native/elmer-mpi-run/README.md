@@ -13,6 +13,7 @@ code, this crate installs `elmer-solver` backends that do the parallel step:
 | `ParAssembly::try_apply_dirichlet` | `EnforceDirichletConditions` parallel branch: `CommunicateDirichletBCs`, then rows scaled by the diagonal summed over ranks (`ScaleLinearSystem(ApplyScaling=.FALSE.)`) |
 | `linear_registry` → `elmer_dist::dist_solve` | `ParallelIter`: `ScaleLinearSystem` with `ParallelSumVector`, `SplitMatrix`, block-local preconditioner, HUTI on owned dofs |
 | `linear_registry` → `itermethod_solve` | the same, with BiCGStab(l), GCR or IDR(s) from `elmer-itermethods` in place of HUTI |
+| `feti` → `elmer_dist::feti_solve` | `FetiSolver` with CPG, umfpack and the iterative projection, one dof per node: `Total Feti`, `Feti Fixing Using L.C.` and `Feti Preconditioning`; other choices are refused |
 | `levels::split` (`elmer-mesh-levels` per rank, then a collective numbering) | `SplitMeshEqual` with `SParEdgeNumbering` / `SParFaceNumbering` |
 | `Simulation::set_node_owned` (`elmer-solver`) | `ComputeNorm` with `Nonlinear System Consistent Norm` (owned dofs only) |
 | `elmer_run::result_file` per rank | `SaveResult`'s `<Output File>.<rank>` |

@@ -80,7 +80,7 @@ fn unported_in_parallel(p: &ParamMap) -> Result<(), &'static str> {
 /// What this composition cannot run in parallel, refused before any rank
 /// reads its partition. The serial checks of `elmer-run` that are public
 /// ([`elmer_run::unported::check`]) apply too.
-fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(), SolverError> {
+fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry, np: usize) -> Result<(), SolverError> {
     let sim = &model.simulation;
     // The solver sections go to the Simulation as given; the parallel
     // switches are applied once the variables exist (`prepare_slot`).
@@ -147,6 +147,10 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry) -> Result<(
             }
         }
         let Some(kind) = p.string("linear system solver").map(normalize_key) else { continue };
+        if kind == "feti" {
+            crate::feti::check(model, id, p, np)?;
+            continue;
+        }
         if kind != "iterative" {
             return Err(unsupported(format!("Solver {id}: Linear System Solver = {kind} in parallel")));
         }
@@ -886,7 +890,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // writes the piece of its partition, `<base>_<np>np<rank+1>`, and rank 0
     // the `.pvtu` (VtuOutputSolver.F90:622-633), into the mesh directory.
     let mut outputs = elmer_run::output::prepare_vtu_output(&mut model, &case_dir, &loaded.mesh_dir, np > 1)?;
-    preflight(&model, &registry)?;
+    preflight(&model, &registry, np)?;
     // Later `RUN` blocks, as the serial run composes them.
     elmer_run::case::check_reloads(&model, &reloads, &registry)?;
     // A solver that never runs and owns no variable is left out, as a gap in
