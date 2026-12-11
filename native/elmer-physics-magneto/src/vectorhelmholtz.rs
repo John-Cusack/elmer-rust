@@ -925,6 +925,8 @@ impl Solver for VectorHelmholtz {
             mass_proportional,
             curl_curl_prec,
         };
+        // VectorHelmholtz.F90:372.
+        ctx.default_start()?;
         ctx.default_initialize()?;
         let mut slots = Vec::new();
         for &e in &active {
