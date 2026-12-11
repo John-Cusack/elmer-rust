@@ -706,7 +706,7 @@ impl LinearSolverRegistry {
                 Ok(LinearSolverChoice::Iterative { solver, precond })
             }
             other => match (matrix, self.solvers.get(other)) {
-                (Some(a), Some(f)) => Ok(LinearSolverChoice::Iterative { solver: f(params, a)?, precond: None }),
+                (Some((a, ndeg)), Some(f)) => Ok(LinearSolverChoice::Iterative { solver: f(params, a, ndeg)?, precond: None }),
                 _ => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
             },
         }
