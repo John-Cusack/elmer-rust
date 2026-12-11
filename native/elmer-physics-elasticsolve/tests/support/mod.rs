@@ -54,7 +54,11 @@ pub fn run_sif_with(
     after_setup: impl FnOnce(&mut Simulation),
 ) -> Result<Run, elmer_solver::SolverError> {
     let src = data(case);
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("elasticsolve-{case}-{}", sif.replace('.', "_")));
+    // One directory per run: the tests of a binary run side by side.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("elasticsolve-{case}-{}-{run}", sif.replace('.', "_")));
     let _ = std::fs::remove_dir_all(&scratch);
     copy_dir(&src, &scratch);
     let sif_path = scratch.join(sif);
