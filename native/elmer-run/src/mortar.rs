@@ -168,6 +168,21 @@ fn nitsche_add_matrix(
     Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n], row_owner: Vec::new() })
 }
 
+/// Refuses an edge projector where `GlobalDOFs` would orient an edge other
+/// than the local node numbers do: `GetEdgeBasis` (ElemInfo.F90:9224-9229)
+/// and `EdgeElementInfo` (:3752-3756, 3951-3955) compare the global numbers
+/// in a partitioned run, the projector here, as the assembly of the edge
+/// elements, the local ones. They agree on a partition that lists its nodes
+/// in ascending global order, as ElmerGrid writes them.
+fn check_edge_orientation(gids: Option<&[u64]>) -> Result<(), SolverError> {
+    if gids.is_some_and(|g| g.windows(2).any(|w| w[0] >= w[1])) {
+        return Err(SolverError::Unsupported(
+            "a mortar projector of edge dofs on a partition whose nodes are not in ascending global order".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The rank's part in the solve with Nitsche projectors: `HaveRestrictionMatrix`
 /// (SolveCore.F90:3064-3087) sums over the ranks whether one has an
 /// AddMatrix, and then all of them go through `SolveWithLinearRestriction`.
@@ -216,6 +231,9 @@ impl MortarSolver {
         let sp = ctx.params();
         let on = |k: &str| sp.logical(k) == Some(true);
         let dofs = ctx.solver_dofs().filter(|d| d.n_edges() > 0);
+        if dofs.is_some() && on("hcurl basis") {
+            check_edge_orientation(ctx.sim.node_gids())?;
+        }
         let face_of = |e: elmer_core::ElemId| dofs.and_then(|d| d.boundary_face(e));
         // The global dof index of a boundary face's first face dof:
         // `MaxNDOFs*NumberOfNodes + MaxEdgeDOFs*NumberOfEdges +
@@ -609,6 +627,14 @@ mod tests {
         assert!(b.matrix.values.is_empty() && b.row_owner.is_empty());
         let (a, b) = run(None);
         assert!(a.is_none() && b.is_none());
+    }
+
+    /// Edge projectors need the local node order to be the global one.
+    #[test]
+    fn edge_projectors_need_ascending_global_numbers() {
+        assert!(check_edge_orientation(None).is_ok());
+        assert!(check_edge_orientation(Some(&[3, 7, 8, 20])).is_ok());
+        assert!(matches!(check_edge_orientation(Some(&[3, 8, 7, 20])), Err(SolverError::Unsupported(_))));
     }
 
     /// `GenerateAddMatrix`: Nitsche rows by mesh node go to the node's dof,
