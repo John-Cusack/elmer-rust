@@ -15,7 +15,7 @@ use elmer_physics_elastic::{diagonal_c, CoordSystem, ElasticLaw, IpProps, Spring
 use elmer_solver::sim::VarSpec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
-use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FsiInput, NormalSide, ParentInput};
+use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FsiInput, ParentInput};
 use crate::bulk::{elastic_bulk_local, elastic_bulk_local_p, BulkInput};
 use crate::law::Voigt6;
 use crate::neohooke::{neo_hookean_local, NeoHookeInput};
@@ -209,6 +209,30 @@ fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     }
     if p.get("integration rule probe").is_some() {
         return Err(unsupported("integration rule probe"));
+    }
+    Ok(())
+}
+
+/// `UseUMAT` (ElasticSolve.F90:697): some material names a `UMAT Subroutine`.
+fn any_umat(ctx: &SolverCtx<'_>) -> bool {
+    ctx.sim.model.materials.iter().any(|m| m.get("umat subroutine").is_some())
+}
+
+/// The model-wide Fatals of ElasticSolver about keywords it would drop.
+fn check_model(ctx: &SolverCtx<'_>, model: Model) -> Result<(), SolverError> {
+    let m = &ctx.sim.model;
+    // ElasticSolve.F90:1257: the coupled field is always "Temperature".
+    if m.equations.iter().any(|e| e.get("temperature name").is_some()) {
+        return Err(fatal("\"Temperature Name\" is not implemented here: this solver couples to the variable named \"Temperature\""));
+    }
+    let umat = any_umat(ctx);
+    // ElasticSolve.F90:802-808.
+    if (umat || model.neo_hookean)
+        && m.body_forces.iter().any(|bf| present_prefix(bf, "stress load") || present_prefix(bf, "strain load"))
+    {
+        return Err(fatal(
+            "\"Stress Load\" and \"Strain Load\" are available for the linear elastic material models only, not with UMAT or the neo-Hookean model",
+        ));
     }
     Ok(())
 }
@@ -476,9 +500,6 @@ impl ElasticSolver {
                 if present_prefix(bf, prefix) {
                     return Err(unsupported(&format!("body force '{prefix}'")));
                 }
-            }
-            if model.neo_hookean && (present_prefix(bf, "stress load") || present_prefix(bf, "strain load")) {
-                return Err(unsupported("'Stress Load' / 'Strain Load' with the neo-Hookean material"));
             }
         }
 
@@ -884,7 +905,9 @@ impl ElasticSolver {
                 ip: d.ip.as_ref(),
                 want_strain: flags.strain,
                 want_stress: flags.stress,
-                np: rel_np(&*fe.quad, el.etype, RelOrders::of(ctx.params()).bulk)?,
+                // `GaussPoints( Element )` (ElasticSolve.F90:6073), whatever
+                // rule the assembly is told to use.
+                np: None,
                 large_deflection: model.large,
                 neo_hookean: model.neo_hookean,
                 pressure: pressure.as_deref().filter(|_| model.incompressible),
@@ -913,12 +936,7 @@ impl ElasticSolver {
                 .map_err(fatal)?
             } else {
                 match &pe {
-                    Some((sl, basis, rule)) => {
-                        if inp.np.is_some() {
-                            return Err(unsupported("a relative integration order on p elements"));
-                        }
-                        post::stress_strain_local_p(&**basis, rule, sl.len(), &inp)
-                    }
+                    Some((sl, basis, rule)) => post::stress_strain_local_p(&**basis, rule, sl.len(), &inp),
                     None => stress_strain_local(&*fe.basis, &*fe.quad, &inp),
                 }
                 .map_err(|x| fatal(x.to_string()))?
@@ -976,7 +994,7 @@ impl ElasticSolver {
             let mut ang = vec![0.0; if flags.angle { nslots * 9 } else { 0 }];
             // ElasticSolve.F90:989: with a UMAT no von Mises or principal
             // values are computed.
-            let umat_on = ctx.sim.model.materials.iter().any(|m| m.get("umat subroutine").is_some());
+            let umat_on = any_umat(ctx);
             for s in 0..nslots {
                 if umat_on {
                     break;
@@ -1139,30 +1157,6 @@ impl ElasticSolver {
     }
 }
 
-impl ElasticSolver {
-    /// The side `NormalVector( Element, Nodes, u, v, .TRUE. )` turns the
-    /// normal to (`CheckNormalDirection`, ElementGeometry.F90:455-565): between
-    /// two bodies the normal points into the one of the lower number, or into
-    /// the condition's `Normal Target Body`, whichever of them this solver has.
-    fn normal_side(&self, ctx: &SolverCtx<'_>, e: ElemId, bc: &ParamMap) -> Result<NormalSide, SolverError> {
-        let parents = ctx.mesh.element(e).parents;
-        let body = |p: Option<ElemId>| p.map(|p| ctx.sim.model.body_of_tag(ctx.mesh.element(p).tag).unwrap_or(0));
-        let (l, r) = (body(parents[0]), body(parents[1]));
-        let out_body = bc.integer("normal target body").unwrap_or(0).max(0) as usize;
-        let mut passive = [false; 2];
-        if l.is_some() && l == r {
-            for (v, p) in passive.iter_mut().zip(parents) {
-                *v = p.map_or(Ok(false), |p| ctx.is_passive(p))?;
-            }
-        }
-        let Some((k, into)) = NormalSide::parent(l, r, out_body, passive) else { return Ok(NormalSide::AsIs) };
-        let el = ctx.mesh.element(parents[k].expect("chosen among the parents"));
-        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-        let c = parent_center(&*self.fe().basis, &xyz, el.etype)?;
-        Ok(if into { NormalSide::Into(c) } else { NormalSide::Away(c) })
-    }
-}
-
 fn local_displacement(f: &FieldRef<'_>, nodes: &[u32], cdim: usize) -> Vec<[f64; 3]> {
     nodes
         .iter()
@@ -1243,6 +1237,7 @@ impl Solver for ElasticSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         check_solver_params(ctx.params())?;
         let model = model_of(ctx.params());
+        check_model(ctx, model)?;
         let second_order = transient && ctx.params().integer("time derivative order").unwrap_or(2) == 2;
         let quasi = flag(Some(ctx.params()), "quasi stationary");
         if quasi && !transient {
@@ -1270,7 +1265,7 @@ impl Solver for ElasticSolver {
         // per body, and `UpdateActive`, which the assembly decides.
         let mut staged = elmer_physics_elastic::staged::setup(ctx, model.large)?;
         if staged.is_some()
-            && (model.neo_hookean || ctx.params().get("umat subroutine").is_some() || ctx.solver_dofs().is_some())
+            && (model.neo_hookean || any_umat(ctx) || ctx.solver_dofs().is_some())
         {
             return Err(unsupported("\"Update Reference Displacement\" with the neo-Hookean material, a UMAT or p elements"));
         }
@@ -1366,7 +1361,7 @@ impl Solver for ElasticSolver {
         // ElasticSolve.F90:697-1090, :1565: a UMAT material solves for the
         // displacement increment from the residual of the last converged
         // state.
-        let use_umat = ctx.sim.model.materials.iter().any(|m| m.get("umat subroutine").is_some());
+        let use_umat = any_umat(ctx);
         let scanning = ctx
             .simulation_params()
             .string("simulation type")
@@ -1536,6 +1531,13 @@ impl Solver for ElasticSolver {
                 }
                 let fe = self.fe();
                 let mut local = LocalSystem::zeros(0);
+                // `ElasticGaussPoints` (ElasticSolve.F90:1878-1920): an `Element
+                // Integration Points` count for the family first, else the
+                // relative order.
+                let ngp = match ctx.params().string("element integration points") {
+                    Some(def) => elmer_solver::parse_elemental_gauss_rules(def)?[(el.etype.0 / 100) as usize],
+                    None => 0,
+                };
                 if model.neo_hookean {
                     let ElasticLaw::Isotropic { young, poisson } = &d.law else {
                         return Err(fatal("the neo-Hookean material needs an isotropic law"));
@@ -1582,9 +1584,12 @@ impl Solver for ElasticSolver {
                         ntot: nd + nb,
                         mixed: mixed_p.as_deref(),
                     };
-                    // `ElasticGaussPoints`.
-                    let np = rel_np(&*fe.quad, el.etype, RelOrders::of(ctx.params()).bulk)?;
+                    let np = if ngp > 0 { Some(ngp) } else { rel_np(&*fe.quad, el.etype, RelOrders::of(ctx.params()).bulk)? };
                     let points = match &pe {
+                        Some(_) if ngp > 0 => {
+                            let dd = ctx.solver_dofs().expect("p element");
+                            dd.element_rule_np(e, ngp).map_err(|m| SolverError::fatal("GaussPoints", m))?
+                        }
                         Some(_) if np.is_some() => return Err(unsupported("a relative integration order on p elements")),
                         Some((_, _, rule)) => rule.clone(),
                         None => fe.quad.gauss_points(el.etype, np),
@@ -1599,12 +1604,6 @@ impl Solver for ElasticSolver {
                         local = leading_block(&local, nd * field.dofs);
                     }
                 } else {
-                    // `ElasticGaussPoints`: an `Element Integration Points` count
-                    // for the family first, else the relative order.
-                    let ngp = match ctx.params().string("element integration points") {
-                        Some(def) => elmer_solver::parse_elemental_gauss_rules(def)?[(el.etype.0 / 100) as usize],
-                        None => 0,
-                    };
                     let bulk_np = if ngp > 0 {
                         Some(ngp)
                     } else {
@@ -1716,7 +1715,9 @@ impl Solver for ElasticSolver {
                     let damped = d.damping.as_ref().is_some_and(|v| v.iter().any(|x| *x != 0.0))
                         || d.rayleigh_alpha.is_some()
                         || d.rayleigh_beta.is_some();
-                    if quasi && !damped {
+                    // Only LocalMatrix reads the keyword: the neo-Hookean
+                    // routine keeps its mass (ElasticSolve.F90:5159-5167).
+                    if quasi && !damped && !model.neo_hookean {
                         mass.iter_mut().for_each(|v| *v = 0.0);
                     }
                     let mut damp = local.damp.take().unwrap_or_else(|| vec![0.0; nn]);
@@ -1879,17 +1880,42 @@ impl Solver for ElasticSolver {
                     spring_tensor = spring_tensor.map(|v| at.iter().map(|&k| v[k]).collect());
                 }
                 let pel = ctx.mesh.element(parent);
-                let pxyz: Vec<[f64; 3]> = pel.nodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
-                let pdisp = if model.linear_model {
-                    vec![[0.0; 3]; pel.nodes.len()]
-                } else {
-                    local_displacement(&field, pel.nodes, cdim)
+                // The parent's dofs, p and bubble ones too (`nd =
+                // GetElementDOFs(Indices, ParentElement)`, ElasticSolve.F90:2551-2560),
+                // its nodes in their order.
+                let pp = match ctx.solver_dofs() {
+                    Some(dd) if model.large => {
+                        let mut slots = Vec::new();
+                        dd.element_slots(parent, &mut slots);
+                        Some((slots, dd.element_basis_scalar(parent).map_err(|m| SolverError::fatal("ElementInfo", m))?))
+                    }
+                    _ => None,
+                };
+                let pnodes: Vec<u32> = match (&pp, ctx.solver_dofs()) {
+                    (Some(_), Some(dd)) => dd.element_nodes(parent),
+                    _ => pel.nodes.to_vec(),
+                };
+                let pxyz: Vec<[f64; 3]> = pnodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
+                let pdisp = match &pp {
+                    Some((slots, _)) if model.linear_model => vec![[0.0; 3]; slots.len()],
+                    None if model.linear_model => vec![[0.0; 3]; pnodes.len()],
+                    Some((slots, _)) => slots
+                        .iter()
+                        .map(|&s| {
+                            if s == elmer_core::NO_DOF {
+                                [0.0; 3]
+                            } else {
+                                std::array::from_fn(|a| if a < cdim { field.values[s as usize * field.dofs + a] } else { 0.0 })
+                            }
+                        })
+                        .collect(),
+                    None => local_displacement(&field, &pnodes, cdim),
                 };
                 let table = node_uvw(pel.etype).ok_or_else(|| unsupported(&format!("parent element type {}", pel.etype.0)))?;
                 let node_local: Vec<[f64; 3]> = bnodes
                     .iter()
                     .map(|bn| {
-                        pel.nodes
+                        pnodes
                             .iter()
                             .position(|pn| pn == bn)
                             .and_then(|j| table.get(j).copied())
@@ -1898,7 +1924,7 @@ impl Solver for ElasticSolver {
                     .collect::<Result<_, _>>()?;
                 let fe = self.fe();
                 let center = parent_center(&*fe.basis, &pxyz, pel.etype)?;
-                let side = self.normal_side(ctx, e, &bc)?;
+                let side = elmer_physics_elastic::solver::normal_side(ctx, &*fe.basis, e, &bc)?;
                 let bxyz: Vec<[f64; 3]> = bnodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
                 let fsi_data = if fsi_bc {
                     if pb.is_some() {
@@ -1935,7 +1961,14 @@ impl Solver for ElasticSolver {
                     traction: &traction,
                     normal_traction: &nt,
                     spring,
-                    parent: ParentInput { etype: pel.etype, xyz: &pxyz, disp: &pdisp, node_uvw: &node_local, center },
+                    parent: ParentInput {
+                        etype: pel.etype,
+                        xyz: &pxyz,
+                        disp: &pdisp,
+                        basis: pp.as_ref().map(|(_, b)| &**b as &dyn elmer_core::ElementBasis),
+                        node_uvw: &node_local,
+                        center,
+                    },
                     side,
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
@@ -2073,7 +2106,7 @@ impl Solver for ElasticSolver {
         // (large deflection unless `Large Deflection = False`).
         let p = ctx.params();
         if p.logical("adaptive mesh refinement") == Some(true) {
-            if model.neo_hookean || self.umat.is_some() || p.get("umat subroutine").is_some() {
+            if model.neo_hookean || self.umat.is_some() {
                 ctx.info("ElasticSolver", "Adaptive Mesh Refinement is not available", 4);
             } else if p.logical("library adaptivity") != Some(true) {
                 let ld = p.logical("large deflection").unwrap_or(true);
