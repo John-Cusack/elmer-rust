@@ -10,7 +10,7 @@ use elmer_core::{
     ElemId, ElementBasis, ElementType, LocalSystem, ParamMap, Params, QuadPoint, Quadrature, Value,
     NO_DOF,
 };
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::condense::{condensate_p, condensate_p_transient};
 use elmer_fe::ElementInfoVec;
@@ -1176,7 +1176,13 @@ impl Solver for HeatSolver {
             ));
         }
 
-        for iter in 1..=maxiter {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < maxiter {
+            if !rejected {
+                iter += 1;
+            }
             ctx.info(CALLER, &format!("Heat solver iteration: {iter}"), 4);
             let newton = {
                 let id = ctx.solver_id();
@@ -1387,6 +1393,13 @@ impl Solver for HeatSolver {
             }
 
             ctx.default_dirichlet()?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if ctx.default_converged() {
                 break;

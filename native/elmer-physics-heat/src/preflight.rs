@@ -47,13 +47,6 @@ const fn flag(key: &'static str, reason: &'static str) -> Rule {
     }
 }
 
-const SOLVER: &[Rule] = &[
-    flag(
-        "Nonlinear System Linesearch",
-        "DefaultLinesearch is not implemented",
-    ),
-];
-
 const EQUATION: &[Rule] = &[
     present("Phase Change Model", "phase change is not implemented"),
     present(
@@ -177,7 +170,6 @@ pub(crate) fn stabilized(solver: &dyn Params) -> bool {
 /// solver. The legacy assembly's own bubble is not implemented.
 pub fn check_supported(sections: &HeatSections<'_>) -> Result<(), HeatError> {
     let legacy = sections.solver.logical("Legacy Assembly") == Some(true);
-    scan(sections.solver, "solver", SOLVER)?;
     let dg = sections.solver.logical("Discontinuous Galerkin") == Some(true);
     let db = sections.solver.logical("DG Reduced Basis") == Some(true);
     if (dg || db) && legacy {

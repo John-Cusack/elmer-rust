@@ -253,6 +253,10 @@ impl Solver for WhitneyAv {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // WhitneyAVSolver.F90:1291 (the harmonic solver has no line search).
+        if !self.harmonic && elmer_solver::linesearch_requested(ctx.params()) {
+            return Err(SolverError::Unsupported("WhitneyAVSolver: Nonlinear System Linesearch".into()));
+        }
         // Coil components: the framework-assembled DoSolve, which takes the
         // circuit matrix.
         if self.harmonic && crate::avharmonic::applies(ctx) {

@@ -33,13 +33,13 @@
 //! outside the `xy` plane.
 
 use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, Value, NO_DOF};
-use elmer_solver::{Solver, SolverCtx, SolverError};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError};
 
 const CALLER: &str = "ReynoldsSolver";
 const POST: &str = "ReynoldsPostprocess";
 
 pub fn solver_factory(p: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    for key in ["bubbles", "manning model", "gap sensitivity", "calculate sensitivity", "nonlinear system linesearch"] {
+    for key in ["bubbles", "manning model", "gap sensitivity", "calculate sensitivity"] {
         if p.logical(key) == Some(true) {
             return Err(SolverError::Unsupported(format!("ReynoldsSolver: {key}")));
         }
@@ -318,7 +318,13 @@ impl Solver for Reynolds {
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut be = BasisEval::default();
         ctx.info(CALLER, "-------------------------------------------------", 5);
-        for iter in 1..=iterations {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < iterations {
+            if !rejected {
+                iter += 1;
+            }
             let linear = iter == 1 && p.logical("linear first iteration") == Some(true);
             ctx.info(CALLER, &format!("{:<34}{iter:>5}", "Reynolds iteration:"), 5);
             ctx.default_initialize()?;
@@ -452,6 +458,13 @@ impl Solver for Reynolds {
             }
             ctx.default_finish_boundary_assembly()?;
             ctx.default_dirichlet()?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if ctx.convergence().is_some_and(|c| c.nonlin_converged > 0) {
                 break;

@@ -10,7 +10,7 @@ use elmer_core::{
     ElemId, ElementBasis, ElementType, FieldKind, FieldRef, LocalSystem, MeshView, ParamMap, Params, Quadrature, Value,
 };
 use elmer_solver::sim::VarSpec;
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
 use crate::boundary::{stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
 use crate::bulk::{stress_bulk_local_p, stress_bulk_local, CoordSystem, IpProps, StressBulkInput};
@@ -1080,7 +1080,13 @@ impl Solver for StressSolver {
         if staged.is_some() && ctx.solver_dofs().is_some() {
             return Err(unsupported("\"Update Reference Displacement\" on p elements"));
         }
-        for iter in 1..=iters {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < iters {
+            if !rejected {
+                iter += 1;
+            }
             // `ve_stress % PrevValues = ve_stress % Values` at the first
             // nonlinear and coupled iterate (Stress.F90:320).
             if any_maxwell && iter == 1 && ctx.sim.vars.scalar("coupled iter").unwrap_or(1.0) == 1.0 {
@@ -1452,6 +1458,13 @@ impl Solver for StressSolver {
                 _ => Vec::new(),
             };
             ctx.default_dirichlet_after(&first)?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if let Some(l) = lump.as_mut() {
                 let fe = self.fe();
