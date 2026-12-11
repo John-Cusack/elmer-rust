@@ -44,6 +44,9 @@ pub struct RankContext {
     node_owner: Vec<usize>,
     /// Mesh nodes held by more than one partition (`GInterface`).
     node_shared: Vec<bool>,
+    /// `Mesh % PeriodicPerm` of the nodes: the node each one maps to,
+    /// [`NO_DOF`] (or past the end) where none.
+    conformed: RefCell<Vec<u32>>,
     matrices: RefCell<Vec<Registered>>,
     /// The mesh nodes as dofs, built on first use.
     nodes: RefCell<Option<Rc<DofLayout>>>,
@@ -67,7 +70,7 @@ impl RankContext {
     /// `node_owner` and `node_shared` (held by more than one partition)
     /// describe the local mesh nodes.
     pub fn install(ex: Box<dyn Exchange>, node_gid: Vec<u64>, node_owner: Vec<usize>, node_shared: Vec<bool>) -> (Rc<Self>, ContextGuard) {
-        let ctx = Rc::new(RankContext { ex, node_gid, node_owner, node_shared, matrices: RefCell::new(Vec::new()), nodes: RefCell::new(None) });
+        let ctx = Rc::new(RankContext { ex, node_gid, node_owner, node_shared, conformed: RefCell::new(Vec::new()), matrices: RefCell::new(Vec::new()), nodes: RefCell::new(None) });
         CONTEXT.with(|c| *c.borrow_mut() = Some(Rc::clone(&ctx)));
         (ctx, ContextGuard(()))
     }
@@ -77,17 +80,33 @@ impl RankContext {
         CONTEXT.with(|c| c.borrow().clone())
     }
 
+    /// The conforming map's node partners (`ConformingMap::partner`), for
+    /// the matrices registered from now on.
+    pub fn set_conformed(&self, partner: &[u32]) {
+        *self.conformed.borrow_mut() = partner.to_vec();
+    }
+
     /// Records a matrix created for `perm` (node -> slot, [`NO_DOF`] when
     /// absent) with `dofs` dofs per slot. Global dof `dofs * (gid - 1) + k`
     /// is Elmer's nodal `GlobalDOFs`; the node's owner owns its dofs.
+    ///
+    /// Nodes share a slot under `Apply Conforming BCs`. `Matrix % Perm`
+    /// leaves the mapped ones out (ParallelUtils.F90:154-160), so the row is
+    /// that of the node they map to ([`RankContext::set_conformed`]).
     pub fn register(&self, perm: &[u32], dofs: usize, a: &CsrMatrix<f64>) {
+        let conformed = self.conformed.borrow();
+        // A solver that conforms gives the mapped node the other's slot; in
+        // any other one the node has a slot of its own and keeps its row.
+        let shares = |node: usize, slot: u32| {
+            conformed.get(node).is_some_and(|&p| p != NO_DOF && perm.get(p as usize) == Some(&slot))
+        };
         let mut gid = vec![0u64; a.nrows];
         let mut owner = vec![0usize; a.nrows];
         let mut interface = 0;
         let mut ginterface = vec![false; a.nrows];
         let d = dofs as u64;
         for (node, &slot) in perm.iter().enumerate().take(self.node_gid.len()) {
-            if slot == NO_DOF {
+            if slot == NO_DOF || shares(node, slot) {
                 continue;
             }
             for k in 0..dofs {
@@ -395,5 +414,21 @@ pub(crate) mod tests {
         // A circuit row is, without any shared mesh node.
         ctx.register_global_rows(vec![0, 1], vec![0, 0], &two(), 1);
         assert!(!ctx.nothing_shared(&two()));
+    }
+
+    /// ParallelUtils.F90:154-160: the row two conforming nodes share has the
+    /// global number and owner of the one mapped to, whichever comes last.
+    #[test]
+    fn a_conforming_row_is_the_partner_nodes() {
+        let two = || CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 1, 2], col_idx: vec![0, 1], values: vec![1.0, 1.0], diag: None };
+        let (ctx, _g) = RankContext::install(Box::new(TwoRanks { other: 0.0 }), vec![11, 12, 13], vec![0, 0, 1], vec![false, false, true]);
+        // Node 2 maps to node 0.
+        ctx.set_conformed(&[NO_DOF, NO_DOF, 0]);
+        ctx.register(&[0, 1, 0], 1, &two());
+        assert_eq!(ctx.rows_of(&two()).map(|r| (r.0, r.1)), Some((vec![10, 11], vec![0, 0])));
+        assert_eq!(ctx.ginterface_of(&two()), Some(vec![false, false]));
+        // A solver that does not conform: node 2 has a row of its own.
+        ctx.register(&[0, NO_DOF, 1], 1, &two());
+        assert_eq!(ctx.rows_of(&two()).map(|r| (r.0, r.1)), Some((vec![10, 12], vec![0, 1])));
     }
 }

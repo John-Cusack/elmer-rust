@@ -1408,7 +1408,12 @@ fn periodic_assembly(
     if !model.boundary_conditions.iter().any(|bc| bc.get("periodic bc").is_some()) {
         return Ok(None);
     }
-    let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+    let resolved = model
+        .boundary_conditions
+        .iter()
+        .map(|b| elmer_mortar::constant_projector_section(b, &SifMatc))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
     let bc_of = |tag: i32| model.bc_of_tag(tag);
     let env = ProjectorEnv {
         mesh,
@@ -1647,6 +1652,12 @@ pub struct RunEnv<'a> {
     pub globals: Vec<(String, f64)>,
 }
 
+/// `ScannedFieldSolver_Init` of every section running it: the per-scan and
+/// summed copies of its fields, in a serial or a partitioned run.
+pub fn scanned_field_init_sections(model: &mut Model) -> Result<(), SolverError> {
+    crate::scanned_field::init_sections(&mut model.solvers)
+}
+
 /// `IsosurfaceSolver_init` of every IsosurfaceSolver section (its global
 /// variable), in a serial or a partitioned run.
 pub fn isosurface_init_sections(model: &mut Model) {
@@ -1797,6 +1808,9 @@ pub fn magneto_init_sections(model: &mut Model, dim: usize, log: &dyn Logger) ->
     whitney_init_sections(model);
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
         elmer_physics_magneto::mgdyn2d_steady::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d::is_section(p)) {
+        elmer_physics_magneto::mgdyn2d::init_section(p);
     }
     // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
     circuits_init_sections(model, log)?;
@@ -1992,8 +2006,7 @@ fn run_case_meshes(
         elmer_physics_flow::parstokes::precond_init_section(p);
     }
     magneto_init_sections(&mut model, coords.dim, log)?;
-    // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
-    crate::scanned_field::init_sections(&mut model.solvers)?;
+    scanned_field_init_sections(&mut model)?;
     // The `_Init` routines of BatterySolver, with SolidPhaseCons' own 1D
     // mesh (CreateLineMesh) as a solver mesh.
     let mut solver_meshes = solver_meshes;

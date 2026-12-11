@@ -124,6 +124,20 @@ pub fn periodic_scale(bc: &dyn Params, name: &str) -> Option<f64> {
     }
 }
 
+/// Refuses a `Periodic BC Scale` or `Periodic BC Offset` of `name` that
+/// depends on a variable: SetPeriodicBoundariesPass2 evaluates them at each
+/// call (`ListGetCReal`, BoundaryConditionUtils.F90:2382-2388), which the
+/// constants taken here cannot follow.
+fn refuse_dependent(bc: &dyn Params, name: &str) -> Result<(), MortarError> {
+    for k in ["scale", "offset"] {
+        let key = format!("periodic bc {k} {name}");
+        if matches!(bc.get(&key), Some(elmer_core::Value::Dependent(_))) {
+            return Err(MortarError::Unsupported(format!("a non-constant {key}")));
+        }
+    }
+    Ok(())
+}
+
 /// The explicit branch of `SetPeriodicBoundariesPass1`
 /// (BoundaryConditionUtils.F90:2160-2183): each slave dof of a `Periodic BC
 /// Explicit` boundary becomes a Dirichlet dof with the value
@@ -208,6 +222,9 @@ pub fn set_periodic_boundaries(
     t: &PeriodicTarget<'_>,
     n_nodes: usize,
 ) -> Result<usize, MortarError> {
+    for bc in bcs {
+        refuse_dependent(*bc, t.name)?;
+    }
     // A Lagrange boundary is the solver's constraint, not eliminated here.
     let active: Vec<bool> = bcs
         .iter()
@@ -378,6 +395,25 @@ mod tests {
             child: None,
             nitsche: false,
         }
+    }
+
+    /// A time-dependent `Periodic BC Offset` is refused, not taken as zero.
+    #[test]
+    fn a_dependent_periodic_offset_is_refused() {
+        let mut bc = ParamMap::new();
+        bc.insert("periodic bc temperature", Value::Logical(true));
+        assert!(refuse_dependent(&bc, "temperature").is_ok());
+        bc.insert(
+            "periodic bc offset temperature",
+            Value::Dependent(elmer_core::Dependent {
+                variables: vec!["time".into()],
+                kind: elmer_core::DependentKind::Matc("tx".into()),
+                rows: 1,
+                cols: 1,
+            }),
+        );
+        assert!(refuse_dependent(&bc, "pressure").is_ok());
+        assert!(matches!(refuse_dependent(&bc, "temperature"), Err(MortarError::Unsupported(_))));
     }
 
     /// `Periodic BC Explicit`: the slave node takes the projected master
