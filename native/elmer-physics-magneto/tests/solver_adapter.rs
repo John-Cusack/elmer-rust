@@ -319,3 +319,48 @@ fn a_2d_layer_with_a_component_is_refused() {
     let err = run.err().expect("not refused").to_string();
     assert!(err.contains("Layer Electric Conductivity"), "{err}");
 }
+
+/// `InductionHeating3` with every material changed by `tweak`: CalcFields'
+/// nodal `Relative Permeability` (real and imaginary parts) and the energy.
+fn relative_permeability(tweak: impl Fn(&mut ParamMap)) -> (Vec<f64>, f64) {
+    let (_, sim) = simulate("InductionHeating3", "crucible.sif", 2, |m| {
+        m.solvers[0].0.remove("variable");
+        m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+        m.solvers[1].insert("Calculate Relative Permeability", Value::Logical(true));
+        m.materials.iter_mut().for_each(&tweak);
+        elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+    });
+    let energy = sim.model.simulation.real("res: electromagnetic field energy").unwrap();
+    (sim.vars.get("relative permeability").unwrap().values.to_vec(), energy)
+}
+
+#[test]
+fn a_permeability_table_is_taken_at_the_nodes() {
+    // GetReluctivity's GetReal (Utils.F90:212): a table that is constant
+    // gives the constant's fields.
+    let (mu, w) = relative_permeability(|mt| drop(mt.insert("Relative Permeability", Value::real(2.0))));
+    let table = Value::Dependent(elmer_core::Dependent {
+        variables: vec!["coordinate 1".into()],
+        kind: elmer_core::DependentKind::Table { x: vec![-1.0, 1.0], y: vec![2.0, 2.0], cubic: false, monotone: false },
+        rows: 1,
+        cols: 1,
+    });
+    let (mu_t, w_t) = relative_permeability(|mt| drop(mt.insert("Relative Permeability", table.clone())));
+    assert!(mu.chunks(2).all(|m| (m[0] - 2.0).abs() < 1e-6 && m[1].abs() < 1e-6));
+    assert!(mu_t.iter().zip(&mu).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert!((w_t - w).abs() < 1e-9 * w, "{w_t} {w}");
+}
+
+#[test]
+fn an_imaginary_reluctivity_alone_has_no_real_part() {
+    // GetReluctivityTensorC (Utils.F90:296): `Reluctivity im` found, the
+    // permeability is not read. 1/(i nu mu0) is imaginary.
+    let nu = 1.0 / (4.0e-7 * std::f64::consts::PI);
+    let (_, sim) = simulate("mgdyn_airgap_harmonic", "airgap.sif", 2, |m| {
+        one_word_components(m);
+        m.materials.iter_mut().for_each(|mt| drop(mt.insert("Reluctivity im", Value::real(nu))));
+        airgap_fields(m, &["Calculate Relative Permeability"]);
+    });
+    let mu = &sim.vars.get("relative permeability").unwrap().values;
+    assert!(mu.chunks(2).all(|m| m[0].abs() < 1e-5 && (m[1] + 1.0).abs() < 1e-5), "{:?}", &mu[..4]);
+}

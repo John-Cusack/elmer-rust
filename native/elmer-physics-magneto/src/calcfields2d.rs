@@ -858,23 +858,27 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             (Some(mt), false) => crate::reluct::nodal_tensor(ctx, mt, e, CALLER)?,
             _ => None,
         };
-        let nu = match (&material, mfs.any()) {
-            _ if has_function || hbc.is_some() || tensor.is_some() => Some(0.0),
-            (Some(mt), true) => Some(crate::material::reluctivity(mt, ctx.constants())?),
-            (None, true) => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
+        let needs_nu = mfs.any() || nf.any() || mperm.any();
+        let nu_nodes = match &material {
+            _ if has_function || hbc.is_some() || tensor.is_some() => vec![0.0; n],
+            None if needs_nu => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
             // Only the field energy needs it: without one the energy is
             // not known (and a SaveScalars of it is refused below).
-            (Some(mt), false) => crate::material::reluctivity(mt, ctx.constants()).ok(),
-            (None, false) => None,
+            m => match m.as_ref().map(|mt| scalar_reluctivity(ctx, mt, e, n)) {
+                Some(Ok(v)) => v,
+                Some(Err(err)) if needs_nu => return Err(err),
+                _ => {
+                    energy_known = false;
+                    vec![0.0; n]
+                }
+            },
         };
-        if nu.is_none() {
-            energy_known = false;
-        }
-        let nu_nodes = vec![nu.unwrap_or(0.0); n];
         // `AIMAG(Nu)` of a complex target: `Reluctivity im`, constant over
         // the element (GetReluctivityTensorC, Utils.F90:296).
         let nu_im_el = match &material {
-            Some(mt) if !real && !has_function && hbc.is_none() => {
+            Some(mt)
+                if !real && !has_function && hbc.is_none() && (mt.get("reluctivity im").is_some() || mt.get("relative reluctivity im").is_some()) =>
+            {
                 crate::material::complex_reluctivity(mt, ctx.constants())?.map(|(_, im)| im).filter(|im| im.iter().flatten().any(|v| *v != 0.0))
             }
             _ => None,
@@ -1383,6 +1387,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         energy[0] = reduce(energy[0]);
         energy[1] = reduce(energy[1]);
         energy[2] = reduce(energy[2]);
+        // The same report on every rank.
+        energy_known = reduce(if energy_known { 0.0 } else { 1.0 }) == 0.0;
         if loss_estimation {
             for l in &mut body_loss[1..] {
                 *l = reduce(*l);
@@ -2885,6 +2891,31 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
     ctx.info(CALLER, msg.trim_end(), 4);
     elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: thin line power", total);
     Ok(())
+}
+
+/// The real part of the scalar `R_Z(1:n)` of `GetReluctivity` (CalcFields.F90:
+/// 1333-1349): `GetReluctivityTensorC` (Utils.F90:296), with `Reluctivity
+/// im` alone a zero real part, else `GetReluctivityC` (:212) from the
+/// permeability; every keyword taken at the nodes.
+fn scalar_reluctivity(ctx: &SolverCtx<'_>, mt: &ParamMap, e: ElemId, n: usize) -> Result<Vec<f64>, SolverError> {
+    let mu0 = ctx.constants().real("permeability of vacuum").unwrap_or(crate::material::PI * 4.0e-7);
+    if let Some(nu) = ctx.real_at_nodes(mt, "reluctivity", e)? {
+        return Ok(nu);
+    }
+    if let Some(r) = ctx.real_at_nodes(mt, "relative reluctivity", e)? {
+        let nu_vacuum = 1.0 / mu0;
+        return Ok(r.iter().map(|r| nu_vacuum * r).collect());
+    }
+    if mt.get("reluctivity im").is_some() || mt.get("relative reluctivity im").is_some() {
+        return Ok(vec![0.0; n]);
+    }
+    if let Some(mur) = ctx.real_at_nodes(mt, "relative permeability", e)? {
+        return Ok(mur.iter().map(|mur| 1.0 / (mu0 * mur)).collect());
+    }
+    if let Some(mu) = ctx.real_at_nodes(mt, "permeability", e)? {
+        return Ok(mu.iter().map(|mu| 1.0 / mu).collect());
+    }
+    Err(SolverError::fatal("GetReluctivityC", "Give > Relative Permeability < or > Reluctivity <  for material!"))
 }
 
 /// One face of [`thin_sheet_power`]: `v` the nodal scalar potential of each
