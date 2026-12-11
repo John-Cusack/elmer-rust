@@ -298,6 +298,30 @@ fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError>
     Err(SolverError::fatal(CALLER, "Harmonic solution requires frequency!"))
 }
 
+/// `GetAngularFrequency()` without an element (`ListGetAngularFrequency`,
+/// Lists.F90:10543-10641): `Frequency` (times 2 pi) or `Angular Frequency`
+/// from the simulation, the solver section, then the equation and the
+/// material of the solver's first active element; `None` when none has it
+/// (Elmer warns and goes on with zero).
+pub(crate) fn solver_angular_frequency(ctx: &SolverCtx<'_>) -> Result<Option<f64>, SolverError> {
+    let first = ctx.active_elements().next().and_then(|e| ctx.body_params(e));
+    let lists = [
+        Some(ctx.simulation_params()),
+        Some(ctx.params()),
+        first.and_then(|b| b.equation),
+        first.and_then(|b| b.material),
+    ];
+    for p in lists.into_iter().flatten() {
+        if let Some(f) = ctx.creal(p, "frequency")? {
+            return Ok(Some(2.0 * std::f64::consts::PI * f));
+        }
+        if let Some(w) = ctx.creal(p, "angular frequency")? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
 /// [`reluctivity`] as MagnetoDynamics2DHarmonic's `GetReluctivity` reads
 /// it: through `GetCMPLXTensor` (MagnetoDynamicsUtils.F90), whose
 /// `CMPLX(REAL(TRe), TIm, KIND=dp)` takes the real part through a
@@ -646,6 +670,31 @@ impl Solver for MagnetoDynamics2DHarmonic {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // `TransientSolverInd` (MagnetoDynamics2D.F90:1775-1796, 1890): with
+        // another solver of the module the `harmonic:` keywords stand for
+        // the plain ones during the visit.
+        let other = ctx.sim.model.solvers.iter().position(shares_the_module);
+        let Some(i) = other else { return self.run(ctx, transient) };
+        ctx.info(CALLER, &format!("Transient solver index found: {}", i + 1), 8);
+        let saved = ctx.sim.push_namespace("harmonic:", ctx.log);
+        let done = self.run(ctx, transient);
+        ctx.sim.pop_namespace(saved);
+        done
+    }
+}
+
+/// Whether `Procedure` names `MagnetoDynamics2D` but not
+/// `MagnetoDynamics2DHarmonic` (`INDEX` over the whole value, so any other
+/// routine of the module counts, bSolver too).
+fn shares_the_module(p: &ParamMap) -> bool {
+    elmer_solver::solver::procedure_of(p).is_some_and(|(l, e)| {
+        let has = |name: &str| l.contains(name) || e.contains(name);
+        has("MagnetoDynamics2D") && !has("MagnetoDynamics2DHarmonic")
+    })
+}
+
+impl MagnetoDynamics2DHarmonic {
+    fn run(&mut self, ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
         if transient {
             return Err(unsupported("a transient simulation"));
         }
@@ -666,13 +715,15 @@ impl Solver for MagnetoDynamics2DHarmonic {
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let maxiter = ctx.params().integer("nonlinear system max iterations").map_or(1, |n| n.max(1));
+        // `Omega = GetAngularFrequency()` (:1798), which LocalMatrixSkinBC
+        // takes; LocalMatrix has one of its own per element.
+        let solver_omega = solver_angular_frequency(ctx)?;
         let mut local = LocalSystem::zeros(0);
         let mut dofs = Vec::new();
         // The `Pre Solvers` (the circuit solver bound to this one, say).
         ctx.default_start()?;
         for _ in 0..maxiter {
             ctx.default_initialize()?;
-            let mut omega = 0.0;
             for &e in &elems {
                 let el = ctx.mesh.element(e);
                 let etype = el.etype;
@@ -686,7 +737,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         .ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no material", e.0)))?,
                     bp.body_force,
                 );
-                omega = angular_frequency(ctx, e)?;
+                let omega = angular_frequency(ctx, e)?;
                 let zero = || vec![0.0; n];
                 let at = |p: Option<&ParamMap>, k: &str| -> Result<Vec<f64>, SolverError> {
                     Ok(match p {
@@ -783,7 +834,9 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         }
                     }
                 } else if let Some(cond) = ctx.real_at_nodes(bc, "layer electric conductivity", e)? {
-                    // LocalMatrixSkinBC (:2675), with the last bulk element's omega.
+                    // LocalMatrixSkinBC (:2675).
+                    let omega = solver_omega
+                        .ok_or_else(|| SolverError::fatal(CALLER, "Layer Electric Conductivity requires a frequency!"))?;
                     let mu = ctx.real_at_nodes(bc, "layer relative permeability", e)?.unwrap_or_else(|| vec![0.0; nd]);
                     let mu_vacuum = 4.0 * std::f64::consts::PI * 1e-7;
                     let imu = Complex64::new(0.0, 1.0);
@@ -867,9 +920,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
         ctx.default_finish()?;
         Ok(())
     }
-}
 
-impl MagnetoDynamics2DHarmonic {
     /// `CalculateLumpedHarmonic()` (MagnetoDynamics2D.F90:1906-2224), its
     /// sums over the partitions: per body force
     /// with `Calculate Potential` its area and mean `i omega A`, the air gap
@@ -1072,61 +1123,17 @@ fn set_magnetic_flux_density_bc(
     Ok(())
 }
 
-/// `DefaultDirichletBCs` for the two components by their names
-/// (`ComponentName(name, DOF)`): `Potential re` on the even rows,
-/// `Potential im` on the odd ones, then the body-force values.
+/// `SetMagneticFluxDensityBC` and `DefaultDirichletBCs` (MagnetoDynamics2D.F90:
+/// 1843-1844): the framework's conditions on the two components, whose
+/// values win where both set a dof. They include the point conditions
+/// (`Target Nodes`, `Target Coordinates`, `<name> Single Node`), the soft
+/// limiter, the passive elements and the body-force values.
 fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
-    let ix = slot_index(ctx);
-    let var = ctx.sim.slots[ix].variable.ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
-    let names: Vec<String> = {
-        let v = ctx.sim.vars.by_id(var);
-        let mut comps: Vec<(usize, String)> = ctx
-            .sim
-            .vars
-            .names_in_order()
-            .into_iter()
-            .filter_map(|(name, h)| match h {
-                elmer_solver::VarHandle::Component { parent, component } if parent == var => Some((component, name)),
-                _ => None,
-            })
-            .collect();
-        comps.sort();
-        let comps: Vec<String> = comps.into_iter().map(|(_, n)| n).collect();
-        if comps.len() == v.dofs {
-            comps
-        } else {
-            (1..=v.dofs).map(|k| format!("{} {k}", v.name)).collect()
-        }
-    };
-    let perm = ctx.sim.slots[ix].perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "no perm"))?;
+    let perm = ctx.sim.slots[slot_index(ctx)].perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "no perm"))?;
     let mut fixed = std::collections::BTreeMap::new();
     set_magnetic_flux_density_bc(ctx, &perm, &mut fixed)?;
-    let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
-    for e in bnd {
-        let Some(bc) = ctx.bc_params(e) else { continue };
-        for (k, name) in names.iter().enumerate() {
-            if bc.get(&format!("{name} condition")).is_some() {
-                return Err(unsupported(format!("Dirichlet mask '{name} Condition'")));
-            }
-            let Some(vals) = ctx.real_at_nodes(bc, name, e)? else { continue };
-            for (j, &node) in ctx.mesh.element(e).nodes.iter().enumerate() {
-                let s = perm[node as usize];
-                if s != NO_DOF {
-                    fixed.insert(2 * s + k as u32, vals[j]);
-                }
-            }
-        }
-    }
-    // SetDirichletBoundaries' body-force pass, after the boundaries so its
-    // values win (with its `<name> Condition` mask).
-    fixed.extend(ctx.body_force_dirichlet()?);
     let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
-    // `A % ConstrainedDOF` is recorded for the restriction solve: with
-    // `Enforce Exact Dirichlet BCs` (default) SolveWithLinearRestriction
-    // moves the column of a Dirichlet dof out of the mortar rows, and makes
-    // a row whose own dof is Dirichlet `lambda = 0` (SolveCore.F90:5822-5856,
-    // 5862-5877). The merge of the circuit rows reads it too.
-    ctx.apply_dirichlet_values(&fixed)
+    ctx.default_dirichlet_after(&fixed)
 }
 
 #[cfg(test)]
@@ -1148,5 +1155,193 @@ mod tests {
         let p = diagonal_reluctivity("permeability", [0.1, 0.1], mu0);
         let a = f64::from(0.1f32);
         assert_eq!(p[0][0], 1.0 / (a * a) * a);
+    }
+
+    use crate::test2d::{body1_integral, close, model, run, with_ctx, Twin};
+
+    /// The unit squares with a current in body 1, conducting, the potential
+    /// zero on the bottom.
+    fn harmonic() -> elmer_solver::Model {
+        let mut m = model(PROCEDURE, &[]);
+        m.simulation.insert("Frequency", Value::real(50.0));
+        for mat in &mut m.materials {
+            mat.insert("Electric Conductivity", Value::real(1.0e4));
+        }
+        m.body_forces[0].insert("Current Density", Value::real(1.0e6));
+        m.boundary_conditions[0].insert("Potential re", Value::real(0.0));
+        m.boundary_conditions[0].insert("Potential im", Value::real(0.0));
+        m
+    }
+
+    /// `CalculateLumpedHarmonic`: the mean of `i omega A`, its area, the
+    /// inertia inside the rotor radius, and their sums over two partitions,
+    /// whose second one alone knows the rotor radius.
+    #[test]
+    fn harmonic_lumped_sums() {
+        let mut m = harmonic();
+        m.body_forces[0].insert("Calculate Potential", Value::Logical(true));
+        m.materials[0].insert("Density", Value::real(3.0));
+        m.bodies[0].insert("Calculate Inertial Moment", Value::Logical(true));
+        let (mesh, mut sim) = run(m).unwrap();
+        let v = sim.vars.get("potential").unwrap();
+        let omega = 100.0 * std::f64::consts::PI;
+        let mean = |k: usize| body1_integral(&mesh, |n| v.values[2 * v.slot(n).unwrap() + k]);
+        let (re, im) = (-omega * mean(1), omega * mean(0));
+        assert!(re != 0.0 && im != 0.0);
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        for ranks in [1.0, 2.0] {
+            if ranks > 1.0 {
+                with_ctx(&mesh, &mut sim, &Twin { max: 10.0 }, |ctx| solver.calculate_lumped(ctx)).unwrap();
+            }
+            let res = |k: &str| sim.model.simulation.real(k).unwrap();
+            close(res("res: area / bodyforce 1"), ranks, 1e-12);
+            close(res("res: potential re / bodyforce 1"), re, 1e-10);
+            close(res("res: potential im / bodyforce 1"), im, 1e-10);
+            if ranks > 1.0 {
+                close(res("res: inertial volume"), 2.0, 1e-12);
+                close(res("res: inertial moment"), 2.0 * 3.0 * 0.765_195_716, 1e-3);
+            } else {
+                assert!(sim.model.simulation.get("res: inertial volume").is_none());
+            }
+        }
+    }
+
+    /// The air gap torque of two equal halves is that of the whole: the sum
+    /// doubles and the area correction halves.
+    #[test]
+    fn harmonic_torque_over_the_partitions() {
+        let mut m = harmonic();
+        m.simulation.insert("Rotor Radius", Value::real(0.5));
+        m.simulation.insert("Rotor Air Gap Width", Value::real(0.3));
+        let (mesh, mut sim) = run(m).unwrap();
+        let torque = |sim: &elmer_solver::Simulation| sim.model.simulation.real("res: air gap torque").unwrap();
+        let want = torque(&sim);
+        assert!(want != 0.0);
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        with_ctx(&mesh, &mut sim, &Twin { max: 0.0 }, |ctx| solver.calculate_lumped(ctx)).unwrap();
+        close(torque(&sim), want, 1e-12);
+        // Four rotor periods, known to the other partition only.
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        with_ctx(&mesh, &mut sim, &Twin { max: 4.0 }, |ctx| {
+            ctx.sim.model.simulation.insert("Rotor Radius", Value::real(4.0));
+            ctx.sim.model.simulation.insert("Rotor Air Gap Width", Value::real(8.0));
+            solver.calculate_lumped(ctx)
+        })
+        .unwrap();
+        close(solver.ctorq, 2.0 * std::f64::consts::PI * 32.0 / 4.0 / 4.0, 1e-12);
+    }
+
+    fn potential(m: elmer_solver::Model) -> Vec<f64> {
+        run(m).unwrap().1.vars.get("potential").unwrap().values.to_vec()
+    }
+
+    /// `LocalMatrixSkinBC` takes the frequency of the solver (here its first
+    /// active element's material), not the last bulk element's.
+    #[test]
+    fn the_skin_condition_takes_the_solvers_frequency() {
+        let with = |first: f64, last: f64| {
+            let mut m = harmonic();
+            m.simulation.0.remove("frequency");
+            m.materials[0].insert("Frequency", Value::real(first));
+            m.materials[1].insert("Frequency", Value::real(last));
+            // Only the skin condition sees the second body's frequency.
+            m.materials[1].insert("Electric Conductivity", Value::real(0.0));
+            m.boundary_conditions[1].insert("Layer Electric Conductivity", Value::real(1.0e6));
+            m.boundary_conditions[1].insert("Layer Relative Permeability", Value::real(1.0));
+            potential(m)
+        };
+        let want = with(50.0, 50.0);
+        assert_eq!(with(50.0, 5000.0), want);
+        assert_ne!(with(5000.0, 5000.0), want);
+    }
+
+    /// With a MagnetoDynamics2D solver in the model the `harmonic:` keywords
+    /// replace the plain ones, for the harmonic solver only; without one
+    /// they are not read.
+    #[test]
+    fn the_harmonic_namespace() {
+        let mut twice = harmonic();
+        twice.body_forces[0].insert("Current Density", Value::real(2.0e6));
+        let scoped = |other: Option<(&str, &str)>| {
+            let mut m = harmonic();
+            m.body_forces[0].insert("harmonic: Current Density", Value::real(2.0e6));
+            if let Some((l, e)) = other {
+                let mut s = ParamMap::new();
+                s.insert("Equation", Value::Str("other".into()));
+                s.insert("Procedure", Value::Str(format!("\"{l}\" \"{e}\"")));
+                s.insert("Exec Solver", Value::Str("Never".into()));
+                s.insert("Variable", Value::Str("A".into()));
+                m.solvers.push(s);
+            }
+            let (_, sim) = run(m).unwrap();
+            assert_eq!(sim.model.body_forces[0].real("current density"), Some(1.0e6));
+            sim.vars.get("potential").unwrap().values.to_vec()
+        };
+        assert_eq!(scoped(None), potential(harmonic()));
+        assert_eq!(scoped(Some(("MagnetoDynamics2D", "MagnetoDynamics2D"))), potential(twice));
+        let of = |l: &str, e: &str| {
+            let mut s = ParamMap::new();
+            s.insert("Procedure", Value::Str(format!("\"{l}\" \"{e}\"")));
+            shares_the_module(&s)
+        };
+        assert!(of("MagnetoDynamics2D", "bSolver"));
+        assert!(!of("MagnetoDynamics2D", "MagnetoDynamics2DHarmonic") && !of("MagnetoDynamics", "WhitneyAVSolver"));
+    }
+
+    /// `DefaultDirichletBCs`' point conditions on the two components: by
+    /// node number, by coordinates, and a single node of a boundary.
+    #[test]
+    fn point_conditions_on_the_components() {
+        let grid = crate::test2d::mesh();
+        let node = grid.nodes.iter().position(|x| x[0] == 1.0 && x[1] == 0.5).unwrap();
+        let at = |m: elmer_solver::Model, k: usize| {
+            let (_, sim) = run(m).unwrap();
+            let v = sim.vars.get("potential").unwrap();
+            v.values[2 * v.slot(node as u32).unwrap() + k]
+        };
+        assert_ne!(at(harmonic(), 0), 0.25);
+        let target = |key: &str, value: Value| {
+            let mut m = harmonic();
+            let mut bc = ParamMap::new();
+            bc.insert(key, value);
+            bc.insert("Potential re", Value::real(0.25));
+            bc.insert("Potential im", Value::real(-0.5));
+            m.boundary_conditions.push(bc);
+            m
+        };
+        let nodes = target("Target Nodes", Value::Integer(vec![node as i32 + 1]));
+        close(at(nodes.clone(), 0), 0.25, 1e-12);
+        close(at(nodes, 1), -0.5, 1e-12);
+        let coords = target("Target Coordinates", Value::Real { rows: 1, cols: 2, data: vec![1.0, 0.5] });
+        close(at(coords, 1), -0.5, 1e-12);
+    }
+
+    /// The boundary values win over `Magnetic Flux Density`, which sets `y
+    /// Bx - x By` elsewhere.
+    #[test]
+    fn flux_density_conditions_come_first() {
+        let mut m = harmonic();
+        m.boundary_conditions[1].insert("Magnetic Flux Density 1", Value::real(3.0));
+        m.boundary_conditions[1].insert("Magnetic Flux Density 2", Value::real(0.5));
+        let (mesh, sim) = run(m).unwrap();
+        let v = sim.vars.get("potential").unwrap();
+        for (n, x) in mesh.nodes.iter().enumerate().filter(|(_, x)| x[0] == 2.0) {
+            let want = if x[1] == 0.0 { 0.0 } else { x[1] * 3.0 - 2.0 * 0.5 };
+            assert!((v.values[2 * v.slot(n as u32).unwrap()] - want).abs() < 1e-12);
+        }
+    }
+
+    /// `MagnetoDynamics2DHarmonic_Init0` and `_Init`: the defaults leave
+    /// given values alone.
+    #[test]
+    fn harmonic_init_defaults() {
+        let mut p = ParamMap::new();
+        p.insert("Variable", Value::Str("A".into()));
+        init_section(&mut p);
+        assert_eq!((p.integer("variable dofs"), p.logical("apply mortar bcs")), (Some(2), Some(true)));
+        let mut p = ParamMap::new();
+        p.insert("Apply Mortar BCs", Value::Logical(false));
+        init_section(&mut p);
+        assert_eq!(p.logical("apply mortar bcs"), Some(false));
     }
 }

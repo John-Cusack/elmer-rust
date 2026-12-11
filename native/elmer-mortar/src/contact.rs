@@ -786,19 +786,6 @@ struct SlideFriction {
     timestep: i64,
 }
 
-/// `DistOffset` (CU:1694-1702): on the first call `Mortar BC Initial Contact
-/// Depth`, else `Contact Depth Offset Initial`; `Contact Depth Offset` when
-/// neither is given or later. `ListGetCReal` each: they may depend on time.
-fn depth_offset(first_time: bool, get: impl Fn(&str) -> Result<Option<f64>, SolverError>) -> Result<f64, SolverError> {
-    let initial: &[&str] = &["mortar bc initial contact depth", "contact depth offset initial"];
-    for k in initial.iter().filter(|_| first_time).chain(&["contact depth offset"]) {
-        if let Some(v) = get(k)? {
-            return Ok(v);
-        }
-    }
-    Ok(0.0)
-}
-
 /// `ListGetConstRealArray(list, key)` as the 3-vector `VeloDir(1:3,1)`.
 fn const_vector(p: &dyn Params, key: &str) -> Result<Option<[f64; 3]>, SolverError> {
     match p.get(key) {
@@ -977,6 +964,22 @@ const FIELDS: [&str; 8] = [
     "contact stick",
     "lagrange multiplier",
 ];
+
+/// `DistOffset` of `NormalContactSet` (ContactUtils.F90:1694-1702): the
+/// initial depths at the first call, else `Contact Depth Offset`, each a
+/// `ListGetCReal`, so it may follow the time or another variable.
+fn contact_depth_offset(
+    first_time: bool,
+    creal: &dyn Fn(&str) -> Result<Option<f64>, SolverError>,
+) -> Result<f64, SolverError> {
+    let initial = ["mortar bc initial contact depth", "contact depth offset initial"];
+    for key in initial.iter().filter(|_| first_time).chain(&["contact depth offset"]) {
+        if let Some(x) = creal(key)? {
+            return Ok(x);
+        }
+    }
+    Ok(0.0)
+}
 
 /// `DetermineContact( Solver )` for the ported subset. The loops index the
 /// projector rows and several fields together, as the Fortran does.
@@ -1507,7 +1510,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 
         // NormalContactSet.
         let bc = &ctx.sim.model.boundary_conditions[bc_ind - 1];
-        let offset = depth_offset(first_time, |k| ctx.creal(bc, k))?;
+        let offset = contact_depth_offset(first_time, &|key| ctx.creal(bc, key))?;
         let (mut added, mut removed) = (0usize, 0usize);
         for i in 0..rows {
             let j = projector.inv_perm[i];
@@ -1682,6 +1685,24 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 mod tests {
     use super::*;
 
+    /// The contact depths are evaluated (`ListGetCReal`), the initial ones
+    /// at the first call only, and a failing evaluation is not a zero.
+    #[test]
+    fn contact_depth_offset_evaluates_its_keywords() {
+        let time = std::cell::Cell::new(2.0);
+        let get = |key: &str| match key {
+            "contact depth offset initial" => Ok(Some(5.0)),
+            "contact depth offset" => Ok(Some(0.5 * time.get())),
+            _ => Ok(None),
+        };
+        assert_eq!(contact_depth_offset(true, &get).unwrap(), 5.0);
+        assert_eq!(contact_depth_offset(false, &get).unwrap(), 1.0);
+        time.set(3.0);
+        assert_eq!(contact_depth_offset(false, &get).unwrap(), 1.5);
+        assert_eq!(contact_depth_offset(true, &|_| Ok(None)).unwrap(), 0.0);
+        assert!(contact_depth_offset(false, &|_| Err(fatal("no such variable"))).is_err());
+    }
+
     /// MortarUtils.F90:7955 and 8092: a detected plane normal goes into the
     /// boundary condition once and a stored one is kept; the flat coordinate
     /// is stored over the previous one unless Flat Projector Reduce
@@ -1778,21 +1799,6 @@ mod tests {
             "nonlinear system initial stick contact",
         ]);
         assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
-    }
-
-    /// CU:1694-1702: the initial offsets only on the first call, each read
-    /// through the getter that evaluates dependent values.
-    #[test]
-    fn depth_offset_order() {
-        let get = |k: &str| Ok(match k {
-            "contact depth offset initial" => Some(0.5),
-            "contact depth offset" => Some(0.25),
-            _ => None,
-        });
-        assert_eq!(depth_offset(true, get).unwrap(), 0.5);
-        assert_eq!(depth_offset(false, get).unwrap(), 0.25);
-        assert_eq!(depth_offset(true, |k| Ok((k == "mortar bc initial contact depth").then_some(0.125))).unwrap(), 0.125);
-        assert_eq!(depth_offset(false, |k| Ok((k == "mortar bc initial contact depth").then_some(0.125))).unwrap(), 0.0);
     }
 
     /// CU:1660-1661: `Normal Sign Positive` is read last.

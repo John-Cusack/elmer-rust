@@ -89,9 +89,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     if !harmonic && transient {
         params.insert("Use Global Mass Matrix", Value::Logical(true));
     }
-    // `ListAddNewString(SolverParams, 'Variable', 'AV')`.
-    if !harmonic && params.get("variable").is_none() {
-        params.insert("Variable", Value::Str("AV".into()));
+    // `ListAddNewString(SolverParams, 'Variable', 'AV')`, or the complex one
+    // (WhitneyAVHarmonicSolver.F90:77-82).
+    if params.get("variable").is_none() {
+        let v = if harmonic { "AV[AV re:1 AV im:1]" } else { "AV" };
+        params.insert("Variable", Value::Str(v.into()));
     }
     if !harmonic {
         crate::amsprec::whitney_init(params);
@@ -321,6 +323,27 @@ impl WhitneyAv {
             }
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
+        if !self.harmonic {
+            // `<var> Passive`: the framework leaves the passive elements out
+            // and keeps their DOFs' values.
+            let var = ctx.variable_name().unwrap_or("AV").to_ascii_lowercase();
+            let passive = format!("{var} passive");
+            if ctx.sim.model.body_forces.iter().any(|bf| bf.get(&passive).is_some()) {
+                return crate::piola::solve(ctx, transient, &mut self.kept);
+            }
+            // What DefaultInitialize and DefaultSolve do besides the solve.
+            if let Some(k) = default_solve_keyword(ctx.params()) {
+                if ctx.block_mode() || ctx.block_linear_solver() {
+                    return Err(SolverError::Unsupported(format!("WhitneyAVSolver: '{k}' with a block linear system")));
+                }
+                return crate::piola::solve(ctx, transient, &mut self.kept);
+            }
+            // The coil terms of DoSolve (WhitneyAVSolver.F90:897-916). A
+            // Component without a coil adds nothing.
+            if ctx.sim.model.components.iter().any(|c| c.get("coil type").is_some()) {
+                return Err(SolverError::Unsupported("WhitneyAVSolver: a Component with 'Coil Type' in steady state".into()));
+            }
+        }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
         let id = ctx.solver_id();
         // With `Element = n:1 e:1` (or `n:0 e:1`) from elmer-run, the
@@ -400,6 +423,65 @@ impl WhitneyAv {
     }
 }
 
+/// The first keyword of the section that makes `DefaultInitialize`
+/// (DefUtils.F90:3890-3960), `DefaultDirichletBCs` (:6289, 7125) or
+/// `DefaultSolve` (DefUtils.F90:4470-4660; SolveSystem and
+/// SolveLinearSystem, SolveCore.F90:1186-1780, 3092-3330) do what this
+/// crate's own assemblies leave out.
+fn default_solve_keyword(sp: &ParamMap) -> Option<&'static str> {
+    const ON: &[&str] = &[
+        "apply explicit control",
+        "apply limiter",
+        "apply nonlinear control",
+        "apply source control",
+        "calculate loads",
+        "calculate residual",
+        "constraint modes analysis",
+        "harmonic mode",
+        "linear system normalize guess",
+        "linear system nullify guess",
+        "linear system nullify first guess",
+        "linear system solver disabled",
+        "linear system trialing",
+        "monolithic slave",
+        "nonlinear system acceleration",
+        "nonlinear system aitken relaxation",
+        "nonlinear system compute change in scaled system",
+    ];
+    const GIVEN: &[&str] = &[
+        "after linsolve",
+        "assembly solvers",
+        "before linsolve",
+        "linear system namespace number",
+        "nonlinear post solvers",
+        "nonlinear pre solvers",
+        "slave solvers",
+    ];
+    if let Some(k) = ON.iter().find(|k| sp.logical(k) == Some(true)) {
+        return Some(k);
+    }
+    if let Some(k) = GIVEN.iter().find(|k| sp.get(k).is_some()) {
+        return Some(k);
+    }
+    // `residual` and `solution` need the system or the previous iterate.
+    let measure = "nonlinear system convergence measure";
+    sp.get(measure).filter(|_| sp.string(measure).map(elmer_core::normalize_key).as_deref() != Some("norm")).map(|_| measure)
+}
+
+/// As [`default_solve_keyword`], what the real solve handles or refuses
+/// itself and [`crate::harmonic`]'s complex one does not: the complex flags
+/// (SolveCore.F90:1243-1251, IterSolve.F90:733-742), the skip mask
+/// (SolveCore.F90:1580), the ILU's diagonal factor (IterSolve.F90:1126) and
+/// no preconditioner at all (:1108).
+fn complex_solve_keyword(sp: &ParamMap) -> Option<&'static str> {
+    const ON: &[&str] = &["linear system skip complex", "linear system skip mask", "no precondition recompute"];
+    if let Some(k) = ON.iter().find(|k| sp.logical(k) == Some(true)) {
+        return Some(k);
+    }
+    let factor = "linear system ilu factor";
+    sp.get(factor).filter(|_| sp.real(factor).is_none_or(|f| f > f64::EPSILON)).map(|_| factor)
+}
+
 /// The nonlinear iteration of `WhitneyAVHarmonicSolver`
 /// (WhitneyAVHarmonicSolver.F90:366-395): `DoSolve` until the nonlinear
 /// change converges (at least `Nonlinear System Min Iterations`, at most
@@ -411,8 +493,19 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
     const CALLER: &str = "WhitneyAVHarmonicSolver";
     let id = ctx.solver_id();
     let sp = ctx.params().clone();
+    if let Some(k) = default_solve_keyword(&sp).or_else(|| complex_solve_keyword(&sp)) {
+        return Err(SolverError::Unsupported(format!("{CALLER}: solver option '{k}'")));
+    }
     let max_iter = sp.integer("nonlinear system max iterations").unwrap_or(1);
     let min_iter = sp.integer("nonlinear system min iterations").unwrap_or(1);
+    // A preconditioner kept from an earlier solve (IterSolve.F90:1108-1118);
+    // the first solve computes it whatever `Refactorize` says.
+    let visited = ctx.sim.slots.iter().find(|s| s.id == id).is_some_and(|s| s.times_visited > 0);
+    if (visited || max_iter > 1) && elmer_solver::linsys::precond_reuse(&sp) {
+        return Err(SolverError::Unsupported(format!(
+            "{CALLER}: a preconditioner kept over several solves (Linear System Refactorize, Linear System Precondition Recompute)"
+        )));
+    }
     // `EdgeBasis`: `Linear System Refactorize = False` after the first
     // iteration (:384-385), a preconditioner kept over the iterations.
     if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
@@ -1014,6 +1107,43 @@ mod init_tests {
         let [v, a] = block_parts(&[0, 1, 2, 3, 4], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
         assert_eq!(v, (vec![0, 1, 2, none, none], vec![1.0, 2.0, 3.0]));
         assert_eq!(a, (vec![none, none, none, 0, 1], vec![4.0, 5.0]));
+    }
+
+    #[test]
+    fn the_harmonic_variable_has_a_default() {
+        let section = |entry: &str, var: Option<&str>| {
+            let mut p = ParamMap::new();
+            p.insert("Procedure", Value::Str(format!("MagnetoDynamics {entry}")));
+            if let Some(v) = var {
+                p.insert("Variable", Value::Str(v.into()));
+            }
+            whitney_init_section(&mut p, &[], &[], false);
+            p.string("variable").unwrap().to_string()
+        };
+        assert_eq!(section("WhitneyAVHarmonicSolver", None), "AV[AV re:1 AV im:1]");
+        assert_eq!(section("WhitneyAVHarmonicSolver", Some("P[P re:1 P im:1]")), "P[P re:1 P im:1]");
+        assert_eq!(section("WhitneyAVSolver", None), "AV");
+    }
+
+    #[test]
+    fn keywords_of_default_solve_are_found() {
+        let one = |k: &str, v: Value| {
+            let mut p = ParamMap::new();
+            p.insert(k, v);
+            p
+        };
+        assert_eq!(default_solve_keyword(&ParamMap::new()), None);
+        for k in ["Calculate Loads", "Apply Limiter", "Linear System Nullify Guess", "Linear System Solver Disabled"] {
+            assert_eq!(default_solve_keyword(&one(k, Value::Logical(true))), Some(elmer_core::normalize_key(k).as_str()));
+            assert_eq!(default_solve_keyword(&one(k, Value::Logical(false))), None);
+        }
+        assert!(default_solve_keyword(&one("Nonlinear Post Solvers", Value::Integer(vec![2]))).is_some());
+        let measure = |m: &str| default_solve_keyword(&one("Nonlinear System Convergence Measure", Value::Str(m.into())));
+        assert_eq!(measure("Norm"), None);
+        assert!(measure("solution").is_some());
+        assert!(complex_solve_keyword(&one("Linear System Skip Complex", Value::Logical(true))).is_some());
+        assert!(complex_solve_keyword(&one("Linear System ILU Factor", Value::real(0.1))).is_some());
+        assert!(complex_solve_keyword(&one("Linear System ILU Factor", Value::real(0.0))).is_none());
     }
 
     #[test]

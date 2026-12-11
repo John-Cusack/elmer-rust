@@ -226,6 +226,15 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             return Err(unsupported("a steady 'Laminate Stack Model'"));
         }
     }
+    let var = ctx.variable_name().unwrap_or("av").to_ascii_lowercase();
+    let path = crate::avdirichlet::Path::Framework;
+    if let Some(k) = crate::avdirichlet::refused(model.boundary_conditions.iter(), model.body_forces.iter(), &var, path) {
+        return Err(unsupported(k));
+    }
+    if ctx.comm.size() > 1 && model.body_forces.iter().any(|bf| bf.get(&format!("{var} passive")).is_some()) {
+        // Their node tags are communicated (BoundaryConditionUtils.F90:983).
+        return Err(unsupported(format!("body force '{var} passive' in parallel")));
+    }
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
     // MortarSolver) take the `Mortar BC` boundaries. With an explicit False
     // this solver leaves them to others (the auxiliary space solvers).
@@ -238,6 +247,12 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             // Thin lines: LocalMatrixThinLine in the boundary loop
             // ([`thin_lines`]).
             if *k == "thin line crossection area" {
+                continue;
+            }
+            // The steady stiffness matrix takes neither transfer
+            // coefficient (see `edge_mass_coefficient` of
+            // [`crate::steady`]).
+            if st != "transient" && matches!(*k, "magnetic transfer coefficient" | "electric transfer coefficient") {
                 continue;
             }
             // `Electric Current Density = 0` alone: LocalMatrixBC's
@@ -1003,6 +1018,34 @@ fn released_edges(
     Ok(out)
 }
 
+/// The DOFs past the nodal ones of the passive elements of `active`, with
+/// the variable's values, which they keep (BoundaryConditionUtils.F90:
+/// 994-1030). `PassPerm` spares only nodes, so an edge shared with an
+/// element that is not passive is fixed too. The nodal DOFs are the
+/// framework's (`default_dirichlet`).
+fn passive_edges(
+    ctx: &SolverCtx<'_>,
+    active: &[ElemId],
+    nodal: &std::collections::HashMap<u32, usize>,
+) -> Result<Vec<(u32, f64)>, SolverError> {
+    let mut out = Vec::new();
+    let key = format!("{} passive", ctx.variable_name().unwrap_or("av").to_ascii_lowercase());
+    if !ctx.sim.model.body_forces.iter().any(|bf| bf.get(&key).is_some()) {
+        return Ok(out);
+    }
+    let values = ctx.primary().map(|v| v.values).ok_or_else(|| SolverError::fatal(CALLER, "no solver variable"))?;
+    let mut slots = Vec::new();
+    for &e in active {
+        if !ctx.is_passive(e)? {
+            continue;
+        }
+        ctx.element_slots(e, &mut slots);
+        let np = nodal.get(&e.0).copied().unwrap_or(0);
+        out.extend(slots[np..].iter().filter(|&&s| s != NO_DOF).map(|&s| (s, values[s as usize])));
+    }
+    Ok(out)
+}
+
 /// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
 /// slots and values of the boundary face's edges and square-face DOFs.
 pub(crate) fn edge_dirichlet(
@@ -1018,6 +1061,8 @@ pub(crate) fn edge_dirichlet(
         _ => (1, 0),
     };
     let prefix = format!("{var} {{e}}");
+    let whole = ctx.variable_name().unwrap_or(var);
+    let cond = format!("{} condition", elmer_core::normalize_key(whole.split('[').next().unwrap_or(whole)));
     let nb = ctx.mesh.n_bulk();
     let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
@@ -1030,6 +1075,13 @@ pub(crate) fn edge_dirichlet(
         let Some(bc) = ctx.bc_params(b) else { continue };
         if !has_prefix(bc, &prefix) {
             continue;
+        }
+        // `SUM(GetReal(BC, GetVarName(Solver % Variable)//' Condition'))/n > 0`
+        // skips the element (DefUtils.F90:6759-6760).
+        if let Some(c) = ctx.real_at_nodes(bc, &cond, b)? {
+            if c.iter().sum::<f64>() > 0.0 {
+                continue;
+            }
         }
         // Nonzero values: VectorElementEdgeDOFs, first-order basis only.
         let mut nonzero = false;
@@ -1704,7 +1756,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             }
         }
         ctx.default_finish_boundary_assembly()?;
-        let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
+        // SetDirichletBoundaries' passive elements, then the `{e}` values.
+        let mut fixed = passive_edges(ctx, &active, &nodal)?;
+        fixed.extend(edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?);
         let released = released_edges(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
         ctx.default_dirichlet_released(&fixed, &released)?;
         constrain_unused(ctx)?;

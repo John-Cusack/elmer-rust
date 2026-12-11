@@ -105,6 +105,9 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             "air gap length",
             "thin sheet thickness",
         ]) {
+            if crate::harmonic::UNREAD_BCS.contains(k) {
+                continue;
+            }
             if has_prefix(bc, k) {
                 return Err(unsupported(format!("boundary condition '{k}'")));
             }
@@ -113,6 +116,16 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             if bc.get(name).is_some() || bc.get(&format!("{name} condition")).is_some() {
                 return Err(unsupported(format!("a nodal Dirichlet value '{name}'")));
             }
+        }
+    }
+    let passive = format!("{} passive", crate::harmonic::base_name(sp));
+    if model.body_forces.iter().any(|bf| bf.get(&passive).is_some()) {
+        return Err(unsupported(format!("body force '{passive}'")));
+    }
+    for name in [&re, &im] {
+        let path = crate::avdirichlet::Path::Framework;
+        if let Some(k) = crate::avdirichlet::refused(model.boundary_conditions.iter(), model.body_forces.iter(), name, path) {
+            return Err(unsupported(k));
         }
     }
     for cp in &model.components {
