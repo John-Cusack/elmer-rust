@@ -1787,11 +1787,14 @@ mod tests {
                 p_elements: false,
                 basis: &basis,
                 face_dof0: &|e| Some(26 + 2 * e.0 as usize),
+                p_face: &|_| Err("no p face".into()),
+                n_dofs: 0,
             }),
             halo,
             naxial: 0,
             bc_index: 1,
             bc_values: None,
+            p: None,
         };
         level_projector(&b1, &b2, &o, &NullLogger)
     }
