@@ -71,6 +71,7 @@ mod cyclic;
 mod curve;
 mod matvec;
 mod monolithic;
+mod cmg;
 mod multigrid;
 pub mod model;
 pub mod node_mover;
