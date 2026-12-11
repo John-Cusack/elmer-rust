@@ -369,7 +369,9 @@ fn poisson_solve(
                 Some(f) => f(&p, &a)?,
                 None => Box::new(elmer_core::IdentityPrecond),
             };
-            solver.solve(&a, &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
+            let stats = solver.solve(&a, &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
+            // IterSolve.F90:1640-1665: ends the run at the iteration limit.
+            elmer_solver::lin_status::lin_converged(&stats.status, &p, ctx.simulation_params(), ctx.log, ctx.comm)?;
         }
         LinearSolverChoice::Direct(_) => return Err(SolverError::fatal("PoissonSolve", "CGS selected a direct solver")),
     }
