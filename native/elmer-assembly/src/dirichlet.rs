@@ -353,7 +353,7 @@ fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> 
     let mut d = vec![1.0; n];
     for i in (0..n).step_by(2) {
         let row = &a.values[a.row_ptr[i]..a.row_ptr[i + 1]];
-        if i + 1 >= n || row.len() % 2 != 0 {
+        if i + 1 >= n || !row.len().is_multiple_of(2) {
             return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} is not made of pairs")));
         }
         let sum = row.as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
