@@ -112,6 +112,17 @@ pub(crate) struct GenericEdges<'a> {
     pub face_row0: usize,
     /// The first face dof of a boundary element's mesh face.
     pub face_dof0: crate::projector::FaceDof0<'a>,
+    /// In a parallel run, the parent mesh's elements of other partitions:
+    /// their faces give no face rows.
+    pub halo: Option<&'a [bool]>,
+}
+
+impl GenericEdges<'_> {
+    /// `Parallel .AND. Element % PartIndex /= ParEnv % MyPe` of the slave
+    /// element with parent mesh element `parent` (MortarUtils.F90:5360-5362).
+    fn skips_face_rows(&self, parent: elmer_core::ElemId) -> bool {
+        self.halo.is_some_and(|h| h[parent.0 as usize])
+    }
 }
 
 /// The geometry `LevelProjector` sets up for the integrator.
@@ -698,6 +709,9 @@ pub(crate) fn weak_generic(
                                                     continue;
                                                 }
                                                 ed.edge_row0 + er
+                                            } else if ed.skips_face_rows(b1.parent(ind)) {
+                                                // The partition that owns the face writes its rows.
+                                                continue;
                                             } else {
                                                 ed.face_row0 + bdofs * ind + (j - edofs) + 1
                                             };
