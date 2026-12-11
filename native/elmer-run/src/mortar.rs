@@ -44,18 +44,20 @@ fn is_lagrange(bc: &dyn Params, names: &[String]) -> bool {
         && names.iter().any(|n| periodic_active(bc, n))
 }
 
-/// The `SlaveScale` of a Lagrange periodic boundary: `-Scale` of the last
+/// The `SlaveScale` of a Lagrange periodic boundary: `-Scale` of the first
 /// component SetPeriodicBoundariesPass1 visits. The boundary has one
-/// projector and scale for all its components (BoundaryConditionUtils.F90:
-/// 2262).
+/// projector and scale for all its components, and the later ones return at
+/// "Using existing projector" (BoundaryConditionUtils.F90:2201-2206) before
+/// the scale is set (:2262). The scale of each is read first (:2149).
 fn lagrange_slave_scale(bc: &dyn Params, names: &[String]) -> Result<f64, SolverError> {
-    if let Some(n) = names.iter().rev().find(|n| periodic_active(bc, n)) {
-        return match periodic_scale(bc, n) {
-            Some(s) => Ok(-s),
-            None => Err(SolverError::fatal("ListGetConstReal", format!("Constant cannot depend on variables: periodic bc scale {n}"))),
-        };
+    let mut slave = None;
+    for n in names.iter().filter(|n| periodic_active(bc, n)) {
+        let s = periodic_scale(bc, n).ok_or_else(|| {
+            SolverError::fatal("ListGetConstReal", format!("Constant cannot depend on variables: periodic bc scale {n}"))
+        })?;
+        slave.get_or_insert(-s);
     }
-    Ok(1.0)
+    Ok(slave.unwrap_or(1.0))
 }
 
 /// `section` with the keywords the projector routines read with
@@ -613,7 +615,10 @@ mod tests {
         let names = ["displacement 1".to_string(), "displacement 2".to_string()];
         assert_eq!(lagrange_slave_scale(&bc, &names).unwrap(), 1.0);
         bc.insert("anti periodic bc displacement 2", Value::Logical(true));
-        assert_eq!(lagrange_slave_scale(&bc, &names).unwrap(), -1.0);
+        assert_eq!(lagrange_slave_scale(&bc, &names).unwrap(), 1.0);
+        // The first component's scale goes, whatever the later ones say.
+        let reversed = [names[1].clone(), names[0].clone()];
+        assert_eq!(lagrange_slave_scale(&bc, &reversed).unwrap(), -1.0);
         bc.insert("periodic bc explicit", Value::Logical(true));
         assert!(!lagrange_periodic(&solver, &[bc]));
     }
