@@ -345,6 +345,13 @@ pub fn without_precond_reuse(p: &ParamMap) -> ParamMap {
     q
 }
 
+/// `p` with `No Precondition Recompute` on.
+pub(crate) fn with_precond_kept(p: &ParamMap) -> ParamMap {
+    let mut q = p.clone();
+    q.insert("No Precondition Recompute", elmer_core::Value::Logical(true));
+    q
+}
+
 /// `p` for a solve with `No Precondition Recompute` of a real matrix that
 /// has no ILU yet: IterSolve.F90:1108 skips the factorization, the first
 /// one too, and CRS_LUSolve without `A % ILUValues` divides by the matrix's

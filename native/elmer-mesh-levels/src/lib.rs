@@ -19,7 +19,8 @@
 //! on file tags too; extrusion drops boundary elements tagged 0 and numbers
 //! the new boundaries as BC indices, so it needs the mapped tags.
 //!
-//! Not ported (refused): `Mesh Keep Grading`, `Follow * Boundary` curved
+//! Not ported (refused): `Mesh Keep Grading` here (the runner grades with its
+//! nodal element size, [`split_mesh_equal_h`]), `Follow * Boundary` curved
 //! boundaries, pyramids, higher-order elements, parallel meshes,
 //! `Extruded Mesh Slices` of a 1D mesh, `Extruded Mesh Rotational`,
 //! `Extruded Mesh End Map`, `Extruded Elements`, rotor skew, and the `PrepareMesh` options that
@@ -37,6 +38,6 @@ pub mod split;
 pub mod topology;
 
 pub use error::MeshLevelsError;
-pub use extrude::{extrude, extrude_reduced, ExtrudeOptions};
+pub use extrude::{extrude, extrude_reduced, extrude_with_sources, ExtrudeOptions};
 pub use mesh::{Element, Mesh};
-pub use split::{mesh_levels, split_mesh_equal};
+pub use split::{mesh_levels, split_mesh_equal, split_mesh_equal_h};

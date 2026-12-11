@@ -522,11 +522,11 @@ fn check_body(mat: Option<&ParamMap>, _bf: Option<&ParamMap>) -> Result<(), Solv
         }
         if let Some(v) = m.string("viscosity model") {
             let v = elmer_core::normalize_key(v);
-            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "spalart-allmaras", "sst k-omega"]
+            if !["power law", "carreau", "cross", "powell eyring", "glen", "ke", "k-epsilon", "k-omega", "spalart-allmaras", "sst k-omega"]
                 .contains(&v.as_str())
             {
                 return Err(unsupported(format!(
-                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, spalart-allmaras, sst k-omega)"
+                    "Viscosity Model = {v} (only power law, carreau, cross, powell eyring, glen, ke, k-omega, spalart-allmaras, sst k-omega)"
                 )));
             }
             // Fatal in the pristine solver ("Parameter > Basis < is required").
@@ -623,6 +623,7 @@ fn viscosity_model(ctx: &SolverCtx<'_>, m: &ParamMap, e: ElemId) -> Result<Optio
             ViscosityModel::Turbulent(KeParams { cmu, v2f_ct })
         }
         "spalart-allmaras" => ViscosityModel::SpalartAllmaras,
+        "k-omega" => ViscosityModel::KOmega,
         "sst k-omega" => ViscosityModel::Sst,
         "glen" => {
             if m.get("glen enhancement factor function").is_some() {
@@ -1183,6 +1184,10 @@ impl Solver for IncompressibleNsSolver {
                         };
                         Some((at("kinetic energy")?, at("kinetic dissipation")?, v2))
                     }
+                    Some(ViscosityModel::KOmega) => {
+                        let at = |name: &str| ke_nodal(ctx, name, e).map(|v| reorder(v, el.nodes, nodes));
+                        Some((at("kinetic energy")?, at("kinetic dissipation")?, None))
+                    }
                     _ => None,
                 };
                 // The Spalart-Allmaras `Turbulent Viscosity` (InterpVar).
@@ -1292,7 +1297,7 @@ impl Solver for IncompressibleNsSolver {
                     }
                 }
 
-                let (_mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
+                let (_mk, hk) = { let st = ctx.stab_element(e, dim); elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge) }
                     .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                 let inp = IncompressibleBulkInput {
                     etype: el.etype,
@@ -1443,13 +1448,21 @@ impl Solver for IncompressibleNsSolver {
                 {
                     continue;
                 }
-                // LocalBoundaryMatrix's n-t form (forces and slip in n-t
-                // components) is not ported; without loads the element adds
-                // nothing and the n-t system is the framework's.
-                if bc.is_some_and(|b| {
-                    flag(b, "normal-tangential velocity") || flag(b, &format!("normal-tangential {var_name}"))
-                }) {
-                    return Err(unsupported("normal-tangential velocity with boundary forces or slip"));
+                // LocalBoundaryMatrix's n-t form: `Normal-Tangential
+                // Velocity`, else `Normal-Tangential <var>`. Its normal is
+                // ConsistentNormalVector's, which reads a `Normal Vector`
+                // variable when there is one; without, NormalVector's.
+                let normal_tangential = bc.is_some_and(|b| match b.logical("normal-tangential velocity") {
+                    Some(v) => v,
+                    None => flag(b, &format!("normal-tangential {var_name}")),
+                });
+                if normal_tangential {
+                    let normal_name = ctx.params().string("normal vector name").unwrap_or("normal vector").to_string();
+                    if ctx.component(&normal_name).is_some() {
+                        return Err(unsupported(
+                            "normal-tangential boundary loads or slip with a Normal Vector variable (ConsistentNormalVector)",
+                        ));
+                    }
                 }
                 let parent_center = normal_parent(ctx, e)
                     .map(|pe| elmer_physics_flow::boundary::element_center(&node_xyz(ctx.mesh, ctx.mesh.element(pe).nodes)));
@@ -1473,6 +1486,7 @@ impl Solver for IncompressibleNsSolver {
                     parent_center,
                     np: None,
                     axisymmetric,
+                    normal_tangential,
                 };
                 let mut sums = SlipSums::default();
                 match ctx.solver_dofs() {

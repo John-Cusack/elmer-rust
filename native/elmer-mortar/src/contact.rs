@@ -472,6 +472,8 @@ impl elmer_solver::ContactBackend for MortarContact {
         let moved = displaced(&base, &values, 1.0, &perm, dofs);
         ctx.info("DefaultInitialize", "Displacing mesh for nonlinear projectors", 8);
         m(&moved);
+        // DisplaceMesh(.., 1, ..) recomputes Element % hK.
+        ctx.stab_after_displace(Some(&perm));
         let id = ctx.solver_id();
         self.state.lock().expect("contact state").entry(id).or_default().moved = Some((moved, values, perm, dofs));
         Ok(())

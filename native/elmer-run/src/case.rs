@@ -20,7 +20,9 @@ use elmer_pdofs::PDofsBackend;
 use crate::motion::MovableMesh;
 use crate::output::{is_result_output, prepare_vtu_output, MappedTags};
 use elmer_mortar::{generate_conforming_map, generate_periodic_projectors, PeriodicAssembly, ProjectorEnv};
-use elmer_mesh_levels::{extrude, extrude_reduced, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError};
+use elmer_mesh_levels::{
+    extrude, extrude_reduced, extrude_with_sources, mesh_levels, split_mesh_equal, ExtrudeOptions, Mesh as LevelsMesh, MeshLevelsError,
+};
 use elmer_mesh_ops::{create_discont_mesh_halo, increase_element_order, read_target_names, MeshOpsError};
 
 /// A parsed case and its mesh.
@@ -191,6 +193,8 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
     let materials = model.materials.clone();
     for params in &mut model.solvers {
         reynolds_init(params, cdim);
+        // `RichardsSolver_Init` and `RichardsPostprocess_Init`.
+        elmer_physics_flow::richards::solver_defaults(params, cdim);
         if crate::saveprojection::is_section(params) {
             crate::saveprojection::init_section(params);
         }
@@ -199,6 +203,12 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         }
         if elmer_solver::mesh2mesh::is_section(params) {
             elmer_solver::mesh2mesh::init_section(params);
+        }
+        // `TransientCost_init`: its global cost variable.
+        if procedure_of(params).is_some_and(|(lib, entry)| {
+            lib.eq_ignore_ascii_case(elmer_savedata::TRANSIENT_COST.0) && entry.eq_ignore_ascii_case(elmer_savedata::TRANSIENT_COST.1)
+        }) {
+            elmer_savedata::transient_cost_init(params);
         }
         // `LevelSetIntegrate_init`: its scalar `LevelsetIntegVar`.
         if elmer_physics_advdiff::level_set::is_integrate_section(params) {
@@ -360,8 +370,24 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_heat::SST_PROCEDURE) {
             elmer_physics_heat::sst_solver_defaults(params, serendipity, transient);
         }
+        // `KOmega_Init0` / `_Init`: likewise.
+        if is(params, elmer_physics_heat::KO_PROCEDURE) {
+            elmer_physics_heat::ko_solver_defaults(params, serendipity, transient);
+        }
+        // `FluxSolver_Init` of a DG solver: its variables on the DG indexes.
+        if is(params, elmer_physics_flux::PROCEDURE) {
+            elmer_physics_flux::dg_init_section(params, cdim);
+        }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
+        }
+        // `VorticitySolver_Init`: by CoordinateSystemDimension().
+        if is(params, elmer_physics_flux::VORTICITY_PROCEDURE) {
+            elmer_physics_flux::vorticity_defaults(params, cdim);
+        }
+        // `StructuredFlowLine_init`: no matrix, the `FlowLineDisp` variable.
+        if is(params, elmer_physics_meshtools::STRUCTURED_FLOW_LINE) {
+            elmer_physics_meshtools::flow_line_defaults(params, cdim);
         }
         // `MarchingODESolver_init`: no matrix.
         if is(params, ("MarchingODESolver", "MarchingODESolver")) {
@@ -430,6 +456,15 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `TopoOpt_init0` / `_init`: the elemental topology fields.
         if is(params, elmer_physics_topoopt::PROCEDURE) {
             elmer_physics_topoopt::solver_defaults(params);
+        }
+        // `FlowSolver_init`'s bubble defaults (`Bubbles in Global System`
+        // and the transient iteration counts), of an explicit FlowSolve or
+        // of the `Equation = Navier-Stokes` that AddEquationBasics makes one.
+        let flow = is(params, ("FlowSolve", "FlowSolver"))
+            || (params.get("procedure").is_none()
+                && params.string("equation").is_some_and(|q| normalize_key(q) == "navier-stokes"));
+        if flow {
+            elmer_physics_flow::solver_defaults(params, transient);
         }
         // AddEquationBasics (MainUtils.F90:1231): a legacy `Equation` name
         // gives the `Variable` when there is none, with or without a
@@ -934,13 +969,14 @@ pub fn native_element(params: &ParamMap) -> bool {
     }
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
-    const P_DOFS: [(&str, &str); 41] = [
+    const P_DOFS: &[(&str, &str)] = &[
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),
         ("v2fsolver", "v2f_ldm"),
         ("spalart-allmaras", "spalartallmaras"),
         ("sstkomega", "sstkomega"),
+        ("komega", "komega"),
         // p elements: the classic LocalMatrix with the p dofs' coordinates.
         ("meshsolve", "meshsolver"),
         ("p2ndderivativestest", "testsolver"),
@@ -976,6 +1012,8 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("modelmixedpoisson", "mixedpoisson"),
         ("facefeinterpolationtest", "bestapproximationsolver"),
         ("edgeelementtest", "edgeelementsolver"),
+        // The `EdgeElementInterpolation` plugin.
+        ("edgeelementsolve", "edgeelementsolver"),
         ("edgefeinterpolationtest", "bestapproximationsolver"),
         ("magnetodynamics", "whitneyavsolver"),
         ("hrot", "hrotsolver"),
@@ -1039,7 +1077,16 @@ pub fn discont_mesh(model: &mut Model, mesh: &dyn MeshView, halo: Option<&[bool]
 /// the identity. `None` when the mesh is used as loaded.
 /// `discont_perm` is set to `Mesh % DiscontPerm` when `CreateDiscontMesh`
 /// split the mesh and no later transform renumbered its nodes.
-fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Option<Vec<u32>>) -> Result<Option<LevelsMesh>, SolverError> {
+/// `stab_sources` gets the extruded elements that carry an input element's
+/// stabilization parameters ([`elmer_solver::StabSource`]).
+fn transform_mesh(
+    model: &mut Model,
+    mesh: &dyn MeshView,
+    discont_perm: &mut Option<Vec<u32>>,
+    stab_sources: &mut std::collections::HashMap<u32, elmer_solver::StabSource>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<Option<LevelsMesh>, SolverError> {
     let err = |e: MeshLevelsError| match e {
         MeshLevelsError::Unsupported(m) => SolverError::Unsupported(m),
         MeshLevelsError::Invalid(m) => SolverError::fatal("LoadModel", m),
@@ -1075,6 +1122,14 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
             *discont_perm = None;
         }
         Some(crate::follow::follow_levels(discont, model)?)
+    } else if model.simulation.logical("mesh keep grading") == Some(true)
+        && model.simulation.integer("mesh levels").unwrap_or(1) > 1
+    {
+        // ModelDescription.F90:3071-3075: each split graded by the nodal
+        // element size of the mesh it splits.
+        let cdim = coordinate_system(model, discont)?.dim;
+        *discont_perm = None;
+        Some(crate::nodal_size::graded_mesh_levels(discont, &model.simulation, cdim, log, comm)?)
     } else {
         let split = mesh_levels(discont, &model.simulation, &model.boundary_conditions).map_err(err)?;
         if split.is_some() {
@@ -1105,9 +1160,53 @@ fn transform_mesh(model: &mut Model, mesh: &dyn MeshView, discont_perm: &mut Opt
         return Ok(split);
     };
     *discont_perm = None;
-    let extruded = extrude(&MappedTags::new(current, model), &opts).map_err(err)?;
+    let (extruded, sources) = extrude_with_sources(&MappedTags::new(current, model), &opts).map_err(err)?;
+    if opts.slices {
+        set_extruded_child_bcs(model, &extruded, current.n_bulk())?;
+    }
+    for (e, src) in sources.iter().enumerate() {
+        let Some(src) = src else { continue };
+        let el = current.element(*src);
+        stab_sources.insert(
+            e as u32,
+            elmer_solver::StabSource {
+                etype: el.etype,
+                xyz: el.nodes.iter().map(|&k| current.coord(k)).collect(),
+                cdim: current.dim(),
+            },
+        );
+    }
     identity_targets(model);
     Ok(Some(extruded))
+}
+
+/// `Extruded Child BCs` of MeshExtrudeSlices (MeshExtrusion.F90:1504-1579,
+/// 1628-1658): every body's bottom and top plane BCs, -1 for a body without
+/// elements. `MeshExtrude` sets none. The planes are the last two blocks of
+/// one element per base bulk element (`nb`), the base layer's bulk
+/// elements first.
+fn set_extruded_child_bcs(model: &mut Model, out: &LevelsMesh, nb: usize) -> Result<(), SolverError> {
+    let len = out.elements.len();
+    if len < 3 * nb {
+        return Err(SolverError::fatal("MeshExtrudeSlices", "no bottom and top planes"));
+    }
+    let max_body = out.elements[..nb].iter().map(|e| e.tag).max().unwrap_or(0).max(0) as usize;
+    // `ChildBCs(2*max_body)` read for every body.
+    if model.bodies.len() > max_body {
+        return Err(SolverError::Unsupported("Extruded Mesh Slices with a Body past the mesh's largest body index".into()));
+    }
+    let mut child = vec![-1; 2 * max_body];
+    for (i, el) in out.elements[..nb].iter().enumerate() {
+        if el.tag > 0 {
+            let b = el.tag as usize - 1;
+            child[2 * b] = out.elements[len - 2 * nb + i].tag;
+            child[2 * b + 1] = out.elements[len - nb + i].tag;
+        }
+    }
+    for (b, body) in model.bodies.iter_mut().enumerate() {
+        body.insert("Extruded Child BCs", Value::Integer(child[2 * b..2 * b + 2].to_vec()));
+    }
+    Ok(())
 }
 
 /// `MeshExtrude` (MeshExtrusion.F90:425-1121) of one partition, `None`
@@ -1238,24 +1337,9 @@ pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: us
     // are the last two blocks of one element per base bulk element.
     let nb = mesh.n_bulk();
     let len = out.elements.len();
-    // `Extruded Child BCs` (MeshExtrusion.F90:1504-1579, 1628-1658): each
-    // body's bottom and top plane BCs, -1 for a body without elements; the
-    // MAX over the ranks is what every rank's base mesh gives.
-    let max_body = out.elements[..nb].iter().map(|e| e.tag).max().unwrap_or(0).max(0) as usize;
-    if model.bodies.len() > max_body {
-        return Err(SolverError::Unsupported("Extruded Mesh Slices with a Body past the mesh's largest body index".into()));
-    }
-    let mut child = vec![-1; 2 * max_body];
-    for (i, el) in out.elements[..nb].iter().enumerate() {
-        if el.tag > 0 {
-            let b = el.tag as usize - 1;
-            child[2 * b] = out.elements[len - 2 * nb + i].tag;
-            child[2 * b + 1] = out.elements[len - nb + i].tag;
-        }
-    }
-    for (b, body) in model.bodies.iter_mut().enumerate() {
-        body.insert("Extruded Child BCs", Value::Integer(child[2 * b..2 * b + 2].to_vec()));
-    }
+    // `Extruded Child BCs`: the MAX over the ranks is what every rank's base
+    // mesh gives.
+    set_extruded_child_bcs(model, &out, nb)?;
     if rank + 1 < np {
         out.elements.truncate(len - nb);
     }
@@ -1803,8 +1887,17 @@ fn run_case_meshes(
     if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
     }
+    // `Extruded Mesh Name`: MeshExtrude and MeshExtrudeSlices write the
+    // extruded mesh there (WriteMeshToDisk, MeshIO.F90, not staged). No
+    // result of the run reads it: the meshes are loaded before the
+    // extrusion and a later RUN block keeps them. It is not written.
+    let sim = &model.simulation;
+    if sim.get("extruded mesh name").is_some() && (sim.get("extruded mesh levels").is_some() || sim.get("extruded mesh layers").is_some()) {
+        log.warn("MeshExtrude", "Extruded Mesh Name: the extruded mesh is not written (WriteMeshToDisk is not ported)");
+    }
     let mut discont_perm: Option<Vec<u32>> = None;
-    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm)?;
+    let mut stab_sources = std::collections::HashMap::new();
+    let transformed = transform_mesh(&mut model, mesh, &mut discont_perm, &mut stab_sources, log, comm)?;
     // ReadSurfaceDirector: ShellSolver's `Mesh % Name/mesh.director`.
     // ParticleOutputSolver writes next to the mesh (`SolverOutputDirectory(
     // ..., UseMeshDir = .TRUE. )`).
@@ -1859,12 +1952,12 @@ fn run_case_meshes(
         Some(m) => m,
         None => mesh,
     };
-    let mesh = MovableMesh::new(mesh);
-    let _motion = mesh.install();
+    let movable = MovableMesh::new(mesh);
+    let _motion = movable.install();
     // User functions read `Model % Nodes`: the moving coordinates.
     let current_coords = crate::motion::CurrentCoords::default();
-    current_coords.set(mesh.coords());
-    let mesh: &dyn MeshView = &mesh;
+    current_coords.set(movable.coords());
+    let mesh: &dyn MeshView = &movable;
     let mut outputs = prepare_vtu_output(&mut model, &case_dir, &mesh_dir, size > 1)?;
     // The Output File directory: `Mesh % Name` under the case (the mesh
     // directory itself when the Mesh DB is "." "<name>").
@@ -1895,13 +1988,25 @@ fn run_case_meshes(
         elmer_physics_advdiff::model_pde_cutfem::init_section(p);
     }
     isosurface_init_sections(&mut model);
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_flow::parstokes::is_precond_section(p)) {
+        elmer_physics_flow::parstokes::precond_init_section(p);
+    }
     magneto_init_sections(&mut model, coords.dim, log)?;
     // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
     crate::scanned_field::init_sections(&mut model.solvers)?;
+    // The `_Init` routines of BatterySolver, with SolidPhaseCons' own 1D
+    // mesh (CreateLineMesh) as a solver mesh.
+    let mut solver_meshes = solver_meshes;
+    crate::battery::init_sections(&mut model, &mut solver_meshes, log)?;
     let mut sim = Simulation::new(model);
+    // A multigrid split renumbers the extruded elements.
+    if mg_fine.is_none() {
+        sim.set_stab_sources(stab_sources);
+    }
     let mesh_names: Vec<String> = solver_meshes.iter().map(|(n, _)| n.clone()).collect();
+    // Movable: `Displace Mesh` of a solver on it moves its nodes.
     for (name, m) in solver_meshes {
-        sim.add_solver_mesh(&name, Arc::from(m));
+        sim.add_solver_mesh(&name, movable.solver_mesh(m));
     }
     sim.backends.fe = Some(fe_backend(coords.dim));
     // Solver sections with a non-nodal `Element`; `p:%f` degrees are
@@ -1924,6 +2029,7 @@ fn run_case_meshes(
     }
     sim.set_live_coords(Some(current_coords.source()));
     elmer_fixtures::registry::install_live(&fixture_case, &mut sim, mesh);
+    elmer_fixtures::registry::install_matc(&fixture_case, &mut sim, mesh, Arc::new(SifMatc));
     // UMAT_StVenant_2D's `MyUMAT.F90` is UMATLib's `stvenant_kirchhoff`
     // verbatim (only a `USE Messages` line differs).
     if fixture_case == "UMAT_StVenant_2D" {
@@ -1944,6 +2050,7 @@ fn run_case_meshes(
         );
     }
     install_statelec_boundary(&mut sim, mesh);
+    crate::artery_outlet::install_udfs(&mut sim, mesh)?;
     install_level_set_timestep(&mut sim, mesh, coords.dim);
     install_harmonic_signals(&mut sim)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
@@ -2040,6 +2147,10 @@ fn run_case_meshes(
         }
         if crate::gmsh_reader::is_section(params) {
             slot.set_instance(Box::new(crate::gmsh_reader::GmshOutputReader { case_dir: case_dir.to_path_buf() }));
+            continue;
+        }
+        if crate::find_optimum::is_section(params) {
+            slot.set_instance(Box::new(crate::find_optimum::with_case_dir(case_dir.to_path_buf())));
             continue;
         }
         // SaveProjection uses the projectors itself, without constraints.
@@ -2141,6 +2252,66 @@ mod job_globals_tests {
     fn parallel_slices_need_single_mesh() {
         let mut p = sim(&[("Parallel Slices", Value::Logical(true))]);
         assert!(matches!(job_globals(&mut p, 0, 2), Err(SolverError::Fatal { .. })));
+    }
+}
+
+#[cfg(test)]
+mod extruded_child_bcs_tests {
+    use super::*;
+    use elmer_core::ElementType;
+    use elmer_mesh_levels::Element;
+
+    /// The unit square as two triangles of bodies 1 and 2.
+    fn square() -> LevelsMesh {
+        let tri = |nodes: Vec<u32>, tag| Element { etype: ElementType(303), nodes, tag, parents: [None, None] };
+        LevelsMesh {
+            dim: 2,
+            coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            elements: vec![tri(vec![0, 1, 2], 1), tri(vec![0, 2, 3], 2)],
+            n_bulk: 2,
+        }
+    }
+
+    fn model(bodies: usize, slices: bool) -> Model {
+        let mut model = Model::default();
+        model.simulation.insert("Extruded Mesh Levels", Value::Integer(vec![3]));
+        if slices {
+            model.simulation.insert("Extruded Mesh Slices", Value::Logical(true));
+        }
+        for b in 1..=bodies {
+            let mut body = ParamMap::new();
+            body.insert("Target Bodies", Value::Integer(vec![b as i32]));
+            model.bodies.push(body);
+        }
+        model
+    }
+
+    fn transform(m: &mut Model) -> Result<Option<LevelsMesh>, SolverError> {
+        transform_mesh(m, &square(), &mut None, &mut Default::default(), &elmer_core::NullLogger, &elmer_core::SerialComm)
+    }
+
+    #[test]
+    fn slices_name_each_body_its_planes() {
+        let mut m = model(2, true);
+        let out = transform(&mut m).unwrap().unwrap();
+        // The bottom planes are BCs 1 and 2, the top ones 3 and 4.
+        assert_eq!(m.bodies[0].get("extruded child bcs"), Some(&Value::Integer(vec![1, 3])));
+        assert_eq!(m.bodies[1].get("extruded child bcs"), Some(&Value::Integer(vec![2, 4])));
+        let tags: Vec<i32> = out.elements[out.n_bulk..].iter().map(|e| e.tag).collect();
+        assert_eq!(&tags[tags.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mesh_extrude_sets_none() {
+        let mut m = model(2, false);
+        transform(&mut m).unwrap().unwrap();
+        assert!(m.bodies.iter().all(|b| b.get("extruded child bcs").is_none()));
+    }
+
+    #[test]
+    fn a_body_past_the_mesh_is_refused() {
+        let mut m = model(3, true);
+        assert!(matches!(transform(&mut m), Err(SolverError::Unsupported(_))));
     }
 }
 

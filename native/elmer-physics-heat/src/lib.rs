@@ -36,10 +36,10 @@
 //! `Convection = Computed` and `Compressibility Model` wait for the solve, so
 //! a solver with `Exec Solver = Never` passes setup as it does in Elmer.
 //!
-//! The k-epsilon, V2-F, Spalart-Allmaras and SST k-omega turbulence solvers
-//! (`KESolver`, `V2F_LDM`, `SpalartAllmaras`, `SSTKomega`,
+//! The k-epsilon, V2-F, Spalart-Allmaras, SST k-omega and k-omega turbulence
+//! solvers (`KESolver`, `V2F_LDM`, `SpalartAllmaras`, `SSTKomega`, `KOmega`,
 //! fem/src/modules/TurbulenceModels) live here too, in [`KeSolver`],
-//! [`V2fSolver`], [`SaSolver`] and [`SstSolver`]: their vectorised
+//! [`V2fSolver`], [`SaSolver`], [`SstSolver`] and [`KoSolver`]: their vectorised
 //! assembly shares `LinearForms` and `CondensateP` with HeatSolveVec. So
 //! does the `Wall Distance` they read, `DistanceSolver1`
 //! (DistanceSolve.F90, [`DistanceSolver1`]).
@@ -75,15 +75,15 @@ pub use factor_mesh::{FACTORS_MESH_KEY, SNAPSHOT_FILE};
 pub use elmer_fe::ElementInfoVec;
 pub use material::{
     CompressModel, Compressibility, Conductivity, HeatBcAtNodes, HeatBcConstants, HeatBoundaryConfig, InfinityBc,
-    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, Stabilization,
+    HeatBulkConfig, HeatMaterialAtNodes, JouleHeat, PhaseChange, Stabilization,
 };
 pub use preflight::{check_supported, HeatSections, PROCEDURE};
 pub use solver::{factory, install_fe, register, solver_defaults, FeProvider, HeatSolver};
 pub use turbulence::{
-    ke_bulk_local_vec, sa_bulk_local_vec, sst_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput, SaBulkInput,
-    SstBulkInput, V2fBulkInput,
+    ke_bulk_local_vec, ko_bulk_local_vec, sa_bulk_local_vec, sst_bulk_local_vec, v2f_bulk_local_vec, KeBulkInput,
+    KoBulkInput, SaBulkInput, SstBulkInput, V2fBulkInput,
 };
 pub use turbulence_solver::{
-    ke_solver_defaults, sa_solver_defaults, sst_solver_defaults, v2f_solver_defaults, KeSolver, SaSolver,
-    SstSolver, V2fSolver, KE_PROCEDURE, SA_PROCEDURE, SST_PROCEDURE, V2F_PROCEDURE,
+    ke_solver_defaults, ko_solver_defaults, sa_solver_defaults, sst_solver_defaults, v2f_solver_defaults, KeSolver,
+    KoSolver, SaSolver, SstSolver, V2fSolver, KE_PROCEDURE, KO_PROCEDURE, SA_PROCEDURE, SST_PROCEDURE, V2F_PROCEDURE,
 };

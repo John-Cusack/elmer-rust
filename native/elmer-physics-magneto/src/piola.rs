@@ -362,7 +362,7 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
 
 /// `Mesh % Edges(k) % NodeIndexes` of the edge between `a` and `b` of
 /// element `parent`: the order of the element that created the edge.
-fn edge_nodes(ctx: &SolverCtx<'_>, parent: ElemId, a: u32, b: u32) -> [u32; 2] {
+pub(crate) fn edge_nodes(ctx: &SolverCtx<'_>, parent: ElemId, a: u32, b: u32) -> [u32; 2] {
     ctx.solver_dofs()
         .and_then(|d| d.element_edges(parent))
         .and_then(|es| es.into_iter().map(|(_, n)| n).find(|&n| n == [a, b] || n == [b, a]))
