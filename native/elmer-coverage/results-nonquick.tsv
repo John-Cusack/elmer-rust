@@ -1,463 +1,463 @@
-# commit 8b450cf date 2026-12-03
-test	nprocs	verdict	secs	libs	blockers	detail
-1sttime	1	refused	0.01	timeintegrate	plugin: source || plugin: timeintegrate || solver: timeintegrate timeinttest	unsupported: Solver 1: Procedure "TimeIntegrate" "TimeIntTest"
-2ndtime	1	refused	0.01	timeintegrate	plugin: source || plugin: timeintegrate || solver: timeintegrate timeinttest	unsupported: Solver 1: Procedure "TimeIntegrate" "TimeIntTest"
-AdvDiffFCT	1	mismatch	2.59	advectiondiffusion,savedata		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 2.63182511E-01 RefNorm = 2.58982000E-01 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-AnglePartitionLayer_np4	4	match	0.71	heatsolve,savedata		
-ArteryOutlet	1	refused	0.01	arteryoutlet,elasticsolve,flowsolve,meshsolve,savedata	plugin: motion || solver: arteryoutlet outletcompute || userfunc: arteryoutlet outletdx || userfunc: arteryoutlet outletinit || userfunc: arteryoutlet outletpres	unsupported: Solver 1: Procedure "ArteryOutlet" "OutletCompute"
-BDM3D	1	refused	0.01	computeerror,modelmixedpoisson	plugin: computeerror || plugin: source || solver: computeerror integrateerror	unsupported: Solver 2: Procedure "ComputeError" "IntegrateError"
-BatteryDischarge	1	refused	0.01	batterysolver,savedata	solver: batterysolver batterypost || solver: batterysolver electrolytecons || solver: batterysolver electrolytepot || solver: batterysolver solidphasecons || solver: batterysolver solidphasepot	unsupported: Solver 1: Procedure "BatterySolver" "SolidphasePot"
-Beam_3D_Cantilever_Eigen	1	refused	0.01	beamsolver3d,savedata	solver: beamsolver3d timoshenkosolver	unsupported: Solver 1: Procedure "BeamSolver3D" "TimoshenkoSolver"
-Beam_3D_Spring	1	refused	0.01	beamsolver3d	solver: beamsolver3d timoshenkosolver	unsupported: Solver 1: Procedure "BeamSolver3D" "TimoshenkoSolver"
-BlockDomainsVtuParts	1	refused	0.02	heatsolve	runtime: Solver N: VTU output: vtu time/part collection (.pvd)	unsupported: Solver 2: VTU output: vtu time/part collection (.pvd)
-BlockLinElast3	1	refused	0.17	stresssolve	runtime: block 11: Linear System Solver = multigrid	unsupported: block 11: Linear System Solver = multigrid
-BlockLinElast3c	1	match	0.59	stresssolve		
-BlockLinElast3d	1	refused	0.18	stresssolve	runtime: block 11: Linear System Solver = multigrid	unsupported: block 11: Linear System Solver = multigrid
-BlockPoisson3	1	refused	0.01		runtime: sif:34: problem reading logical keyword: additive namespaces: trues [in case.sif]	sif:34: problem reading logical keyword: additive namespaces: trues [in case.sif]
-BlockRotatingBCPoisson3D	1	refused	0.03	heatsolve,rigidmeshmapper,savedata	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 2: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-CapacitanceMatrix2	1	match	0.04	statelecsolve		
-CavityLid2	1	match	0.85	flowsolve		
-Classical2DShell	1	refused	0.01	benchmarkshell,savedata	plugin: benchmarkshell || solver: benchmarkshell shellsolver	unsupported: Solver 1: Procedure "BenchmarkShell" "ShellSolver"
-CoilSolverTwoLoops	1	refused	0.05	coilsolver,divergencesolver,fluxsolver	runtime: CoilSolver: save coil index	unsupported: CoilSolver: save coil index
-CoilSolverTwoLoops_np2	2	refused	1.63	coilsolver,divergencesolver,fluxsolver	runtime: CoilSolver: save coil index	unsupported: CoilSolver: save coil index
-CoilSolverTwoLoops_np4	4	refused	0.61	coilsolver,divergencesolver,fluxsolver	runtime: CoilSolver: save coil index	unsupported: CoilSolver: save coil index
-CombPoissonInternalFETI_np2	2	refused	4.84	statcurrentsolve	runtime: Solver N: Linear System Solver = feti in parallel	case.sif: unsupported: Solver 1: Linear System Solver = feti in parallel
-CompressIdealGas2	1	refused	0.01	flowsolve,meshsolve,savedata	plugin: densityfun || runtime: FlowSolver: Mesh Velocity	unsupported: FlowSolver: Mesh Velocity
-ConformingDisplacementCube	1	match	0.16	stresssolve		
-ConstantBCDisplacement	1	mismatch	0.60	elasticsolve,savedata		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 9.39101655E-03 RefNorm = 7.74550915E-03 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-ConstantParamFunc	1	match	0.14	heatsolve		
-ContactBlunt2D	1	refused	0.02	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'initial slip contact' (boundary condition 1)	unsupported: DetermineContact: 'initial slip contact' (boundary condition 1)
-ContactBlunt2Djump	1	refused	0.02	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'contact passive condition' (boundary condition 1)	unsupported: DetermineContact: 'contact passive condition' (boundary condition 1)
-ContactBlunt2Dresmode	1	mismatch	0.91	elasticsolve,savedata	feature: mortar / periodic / contact BC	fields: mesh/case.result: displacement 1 step 0: ExceedsTolerance { error: 3.3702150363260834e-7, allowed: 1e-10 }
-ContactBlunt2Dslide	1	refused	0.02	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'dynamic friction coefficient' (boundary condition 1)	unsupported: DetermineContact: 'dynamic friction coefficient' (boundary condition 1)
-ContactBlunt2Dstick	1	refused	0.02	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'apply contact velocity' with Apply Contact BCs	unsupported: DetermineContact: 'apply contact velocity' with Apply Contact BCs
-ContactBlunt3DLevelProj	1	refused	0.04	elasticsolve	feature: mortar / periodic / contact BC || runtime: Solver N: VTU output: vtu time/part collection (.pvd)	unsupported: Solver 2: VTU output: vtu time/part collection (.pvd)
-ContactBlunt3DNormalProj	1	refused	0.03	elasticsolve	feature: mortar / periodic / contact BC || runtime: Solver N: VTU output: vtu time/part collection (.pvd)	unsupported: Solver 2: VTU output: vtu time/part collection (.pvd)
-ContactFriction	1	match	0.29	stresssolve		
-ContactFrictionHeating	1	refused	0.03	elasticsolve,heatsolve	runtime: Apply Limiter with apply limiter loads after	unsupported: Apply Limiter with apply limiter loads after
-ContactFrictionNonlin	1	mismatch	1.13	elasticsolve		fields: blunt/case.result: disp 1 step 0: ExceedsTolerance { error: 5.90011674202772e-10, allowed: 1e-10 }
-ContactPatch2DntQuadratic	1	match	0.02	elasticsolve,rigidmeshmapper,savedata	feature: mortar / periodic / contact BC	
-ContactPatch2Dtwo	1	refused	0.01	elasticsolve,rigidmeshmapper,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'contact bc' (boundary condition 2)	unsupported: DetermineContact: 'contact bc' (boundary condition 2)
-ContactPatch3D	1	refused	0.01	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: normal-tangential mortar or contact boundaries in 3D	unsupported: normal-tangential mortar or contact boundaries in 3D
-ContactPatch3DNames	1	refused	0.01	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: normal-tangential mortar or contact boundaries in 3D	unsupported: normal-tangential mortar or contact boundaries in 3D
-ContactPatch3DNamesAndAutonum2	1	mismatch	3.67	elasticsolve,savedata	feature: mortar / periodic / contact BC	WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 8.68636950E+11 RefNorm = 6.69344800E-03 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-ContactPatch3DNames_np4	4	refused	0.01	elasticsolve,savedata	feature: mortar / periodic / contact BC	static screen only
-ContactPatch3D_np4	4	refused	0.01	elasticsolve,savedata	feature: mortar / periodic / contact BC	static screen only
-ContactPatch3Delim	1	refused	0.04	elasticsolve,savedata	feature: mortar / periodic / contact BC || runtime: DetermineContact: 'eliminate linear constraints' with Apply Contact BCs	unsupported: DetermineContact: 'eliminate linear constraints' with Apply Contact BCs
-ContactPatch3Delim_np4	4	refused	0.01	elasticsolve,savedata	feature: mortar / periodic / contact BC	static screen only
-ConvergenceControl	1	match	1.40	heatsolve,savedata		
-CooksMembrane	1	refused	0.11	elasticsolve,savedata	runtime: ElasticSolver: unsupported: Large Deflection boundary loads on p elements	ElasticSolver: unsupported: Large Deflection boundary loads on p elements
-CooksMembrane3D	1	refused	1.46	elasticsolve,savedata	runtime: ElasticSolver: unsupported: Large Deflection boundary loads on p elements	ElasticSolver: unsupported: Large Deflection boundary loads on p elements
-CoupledPoisson2	1	refused	0.01	savedata	runtime: Nonlinear System Linesearch in an assembly solver	unsupported: Nonlinear System Linesearch in an assembly solver
-CurvedBoundaryCylH	1	refused	0.01	savedata,statelecsolvevec	runtime: Boundary Condition N: follow cylinder boundary	unsupported: Boundary Condition 1: follow cylinder boundary
-CurvedBoundaryCylH_np3	3	refused	0.68	savedata,statelecsolvevec	runtime: Follow * Boundary with Mesh Levels	unsupported: Follow * Boundary with Mesh Levels
-CurvedBoundaryCylH_np8	8	refused	0.76	savedata,statelecsolvevec	runtime: Follow * Boundary with Mesh Levels	unsupported: Follow * Boundary with Mesh Levels
-CurvedBoundaryCylHquadratic	1	refused	0.01	savedata,statelecsolvevec	runtime: Boundary Condition N: follow cylinder boundary	unsupported: Boundary Condition 1: follow cylinder boundary
-CurvedBoundaryCylPH	1	refused	0.01	savedata,statelecsolvevec	runtime: Boundary Condition N: follow cylinder boundary	unsupported: Boundary Condition 1: follow cylinder boundary
-CylComAxi	1	refused	0.01	stresssolve	runtime: StressSolver: coordinate system 'cylindric symmetric'	unsupported: StressSolver: coordinate system 'cylindric symmetric'
-CylComStruct	1	refused	0.14	stresssolve	runtime: VTU output: Lagrange Element Degree with elements other than 2D triangles and quadrilaterals	unsupported: VTU output: Lagrange Element Degree with elements other than 2D triangles and quadrilaterals
-DNS_WaveSimulation	1	refused	0.01	compressiblens,filtertimeseries	solver: compressiblens compressiblens || solver: filtertimeseries filtertimeseries || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "CompressibleNS" "CompressibleNS"
-DisContBoundaryDoubleMortar_np4	4	mismatch	0.57	fluxsolver,heatsolve,rigidmeshmapper		WARNING:: CompareToReferenceSolution: Solver 2 FAILED:  Norm = 4.88947418E+00  RefNorm = 4.76437120E+00 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-DisContBoundaryDoubleMortar_np8	8	mismatch	0.68	fluxsolver,heatsolve,rigidmeshmapper		WARNING:: CompareToReferenceSolution: Solver 2 FAILED:  Norm = 4.88947418E+00  RefNorm = 4.76437120E+00 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-DisContBoundaryMortarContElim_np2	2	refused	1.52	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarContElim_np4	4	refused	0.63	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarContElim_np8	8	refused	0.75	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarCont_np2	2	refused	1.50	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarCont_np4	4	refused	0.60	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarCont_np8	8	refused	0.78	fluxsolver,heatsolve	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJumpB	1	match	0.01	heatsolve,savedata		
-DisContBoundaryMortarJumpB_np2	2	refused	1.52	heatsolve,savedata	runtime: HeatSolver without Discontinuous Galerkin on a halo partitioning	unsupported: HeatSolver without Discontinuous Galerkin on a halo partitioning
-DisContBoundaryMortarJumpB_np4	4	refused	0.64	heatsolve,savedata	runtime: HeatSolver without Discontinuous Galerkin on a halo partitioning	unsupported: HeatSolver without Discontinuous Galerkin on a halo partitioning
-DisContBoundaryMortarJumpB_np8	8	refused	0.73	heatsolve,savedata	runtime: HeatSolver without Discontinuous Galerkin on a halo partitioning	unsupported: HeatSolver without Discontinuous Galerkin on a halo partitioning
-DisContBoundaryMortarJumpC_np2	2	refused	1.54	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJumpC_np4	4	refused	0.62	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJumpC_np8	8	refused	0.72	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJump_np2	2	refused	2.53	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJump_np4	4	refused	0.64	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisContBoundaryMortarJump_np8	8	refused	0.76	heatsolve,savedata	runtime: Solver N: VTU output: skip halo elements	unsupported: Solver 3: VTU output: skip halo elements
-DisplacementPlaneBC	1	mismatch	0.34	stresssolve		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 2.95225932E-02 RefNorm = 2.95908462E-02 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-DistributeSourceMgdyn	1	refused	0.01	distributesource,magnetodynamics	solver: distributesource distributesource	unsupported: Solver 1: Procedure "DistributeSource" "DistributeSource"
-DivergenceAnalytic2D	1	match	0.20	divergencesolver		
-EMWaveBoxHexasEigen	1	refused	0.01	emwavesolver,savedata	runtime: Solver N: VTU output: Eigen Vector Component other than re	unsupported: Solver 4: VTU output: Eigen Vector Component other than re
-EMWaveBoxHexasPiola	1	refused	0.04	emwavesolver,savedata	runtime: EMWaveSolver: ND	unsupported: EMWaveSolver: 3D
-EM_port_eigen	1	refused	0.10	emport,savedata	runtime: EMPortSolver: the formulation without the potential (Use Potential = False)	unsupported: EMPortSolver: the formulation without the potential (Use Potential = False)
-EM_port_eigen_2ndorder	1	refused	0.36	emport,savedata	runtime: EMPortSolver: the formulation without the potential (Use Potential = False)	unsupported: EMPortSolver: the formulation without the potential (Use Potential = False)
-EM_port_eigen_3D	1	refused	0.01	emport,savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	unsupported: Solver 2: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-EM_port_eigen_3D_prisms	1	refused	0.02	dcrcomplexsolve,emport,savedata,vectorhelmholtz,vectorhelmholtznodal	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	unsupported: Solver 2: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-EdgeElementInterpolation	1	refused	0.01	edgeelementsolve	plugin: edgeelementsolve || solver: edgeelementsolve edgeelementsolver || feature: edge elements	unsupported: Solver 1: Procedure "EdgeElementSolve" "EdgeElementSolver"
-ElastPelem	1	mismatch	1.62	stresssolve		fields: coarse/case.result: displacement 1 step 0: ExceedsTolerance { error: 1.4764116087266382e-9, allowed: 1e-10 }
-ElastPelem2dPmultg	1	refused	0.95	savedata,stresssolve	runtime: multigrid preconditioner with MG Method = p	unsupported: multigrid preconditioner with MG Method = p
-ElasticBeam2DDampingBetaP2	1	match	0.32	elasticsolve,stresssolve		
-ElasticBeamHinged	1	match	0.02	stresssolve		
-ElasticBeamHinged2	1	mismatch	0.33	elasticsolve		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 3.04524715E+33 RefNorm = 4.75093489E-01 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-ElasticBeamHinged3D	1	mismatch	0.26	stresssolve		fields: hinge/case.result: stress_yy step 0: ExceedsTolerance { error: 1.021025576256855e-10, allowed: 1e-10 }
-ElasticBeamRestart	1	refused	1.33	stresssolve	runtime: LoadRestartFile: Transient Restart	restart.sif: unsupported: LoadRestartFile: Transient Restart
-ElasticLubrication	1	refused	0.12	elasticsolve,flowsolve,meshsolve,savedata	runtime: MeshSolve: a Displacement field to combine with (TPerm)	unsupported: MeshSolve: a Displacement field to combine with (TPerm)
-ElasticMaxwell	1	refused	0.02	elasticsolve	runtime: ElasticSolver: a Maxwell material with "Incompressible"	unsupported: ElasticSolver: a Maxwell material with "Incompressible"
-ElasticStagedSim	1	refused	0.02	elasticsolve,heatsolve	runtime: ElasticSolver: body force 'update reference displacement'	unsupported: ElasticSolver: body force 'update reference displacement'
-ElasticTaylorHood3D	1	mismatch	18.19	elasticsolve,savedata		fields: cube/case.result: mp step 0: ExceedsTolerance { error: 1.542083106137299, allowed: 1e-10 }
-ExpVariableDer	1	refused	0.01	fluxsolver,heatsolve,savedata	runtime: unsupported temperature flux calculate velocity = True: time derivatives of the flux fields are not ported	unsupported: unsupported temperature flux calculate velocity = True: time derivatives of the flux fields are not ported
-ExtrudedMesh5	1	match	0.45	heatsolve,structuredmeshmapper		
-ExtrudedMeshSlices	1	refused	0.01	heatsolve,structuredmeshmapper	runtime: Extruded Mesh Slices	unsupported: Extruded Mesh Slices
-ExtrudedMeshSlices_np2	2	refused	1.53	heatsolve,structuredmeshmapper	runtime: Extruded Mesh Slices	unsupported: Extruded Mesh Slices
-ExtrudedMeshSlices_np6	6	refused	0.69	heatsolve,structuredmeshmapper	runtime: Extruded Mesh Slices	unsupported: Extruded Mesh Slices
-ExtrusionStructured2D	1	refused	0.01	flowsolve,nonphysicalmeshsolve,savedata,structuredflowline	solver: nonphysicalmeshsolve meshsolver || solver: structuredflowline structuredflowline	unsupported: Solver 1: Procedure "StructuredFlowLine" "StructuredFlowLine"
-FlowResNoslip	1	refused	0.02	flowsolve,fluidicforce,savedata	solver: fluidicforce forcecompute	unsupported: Solver 2: Procedure "FluidicForce" "ForceCompute"
-FlowResSlip	1	refused	0.02	flowsolve,fluidicforce,savedata	solver: fluidicforce forcecompute	unsupported: Solver 2: Procedure "FluidicForce" "ForceCompute"
-FourierLoss	1	refused	0.01	fourierloss,modelpde,savedata	solver: fourierloss fourierlosssolver	unsupported: Solver 2: Procedure "FourierLoss" "FourierLossSolver"
-H1BasisEvaluation	1	refused	0.01	h1basisevaluation	plugin: h1basisevaluation || solver: h1basisevaluation h1basisevaluation	unsupported: Solver 1: Procedure "H1BasisEvaluation" "H1BasisEvaluation"
-HarmonicNS	1	refused	0.01	acoustics	solver: acoustics acousticssolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "Acoustics" "AcousticsSolver"
-HeatAniso	1	match	0.02	fluxsolver,heatsolve		
-HeatAnisoMATC	1	match	0.08	fluxsolver,heatsolve		
-HeatAnisoTable	1	match	0.02	fluxsolver,heatsolve		
-HeatAnisoUDF	1	match	0.02	fluxsolver,heatsolve		
-HeatPlateSym	1	mismatch	0.52	stresssolve		fields: sym/case.result: displacement 1 step 0: ExceedsTolerance { error: 2.3483011749289707e-7, allowed: 1e-10 }
-HeatSolveVecDGandMortarElim	1	refused	0.02	heatsolve	runtime: biorthogonal or dual level projectors	unsupported: biorthogonal or dual level projectors
-HelmholtzFEM_np2	2	refused	1.56	helmholtzsolve	runtime: a complex linear system in parallel	unsupported: a complex linear system in parallel
-HelmholtzFEM_np4	4	refused	0.63	helmholtzsolve	runtime: a complex linear system in parallel	unsupported: a complex linear system in parallel
-HelmholtzPlaneWavesParam	1	refused	0.01		feature: Control section	Control section
-HelmholtzPlaneWavesScan	1	refused	0.01	helmholtzsolve,savedata	runtime: Save Scanning Modes	unsupported: Save Scanning Modes
-HelmholtzSolveImpMatrix	1	refused	0.01	helmholtzsolve	feature: complex linear system || runtime: Calculate Loads after boundary contributions: call default_finish_bulk_assembly after the bulk loop	unsupported: Calculate Loads after boundary contributions: call default_finish_bulk_assembly after the bulk loop
-HelmholtzStructure3	1	error	0.03	helmholtzsolve,savedata,stresssolve	feature: harmonic analysis || fatal: SolveHarmonicSystem: > Frequency < must be given for harmonic analysis.	fatal: SolveHarmonicSystem: > Frequency < must be given for harmonic analysis.
-Hybrid2dMeshPartitionCyl_np8	8	match	0.83	savedata		
-Hybrid2dMeshPartitionMetisConnect_np8	8	match	0.74	savedata		
-Hybrid2dMeshPartitionMetis_np8	8	match	0.81	savedata		
-HydrostaticNSVec-ISMIP-HOM-C	1	refused	0.02	hydrostaticns,savedata,structuredmeshmapper	plugin: ismip_c || solver: hydrostaticns hydrostaticnssolver	unsupported: Solver 2: Procedure "HydrostaticNS" "HydrostaticNSSolver"
-IntegralConstraintHartmann	1	refused	0.01	flowsolve,magneticsolve,savedata	solver: magneticsolve magneticsolver	unsupported: Solver 1: Procedure "MagneticSolve" "MagneticSolver"
-InternalPartitioning	1	refused	0.26	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver	part.sif: unsupported: Solver 1: Procedure "PartitionMesh" "PartitionMeshSolver"
-InternalPartitioning2	1	refused	0.35	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver	part.sif: unsupported: Solver 1: Procedure "PartitionMesh" "PartitionMeshSolver"
-InternalPartitioning2_np6	6	error	0.59	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver || fatal: LoadMesh: /home/john/elmer-laptop-lanes/elmer-lane-nonquick/cov-bin-v-nonquick/s/InternalPartitioning2_np6/./angle/partitioning.6/part.1.header: No such file or directory (os error 2)	part.sif: static screen only
-InternalPartitioning3	1	refused	0.31	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver	part.sif: unsupported: Solver 1: Procedure "PartitionMesh" "PartitionMeshSolver"
-InternalPartitioning3_np6	6	error	0.66	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver || fatal: LoadMesh: /home/john/elmer-laptop-lanes/elmer-lane-nonquick/cov-bin-v-nonquick/s/InternalPartitioning3_np6/./angle/partitioning.6/part.1.header: No such file or directory (os error 2)	part.sif: static screen only
-InternalPartitioning4	1	refused	0.03	partitionmesh	solver: partitionmesh partitionmeshsolver	unsupported: Solver 1: Procedure "PartitionMesh" "PartitionMeshSolver"
-InternalPartitioning5	1	refused	0.03	partitionmesh	solver: partitionmesh partitionmeshsolver	unsupported: Solver 1: Procedure "PartitionMesh" "PartitionMeshSolver"
-InternalPartitioning_np8	8	error	0.77	heatsolve,partitionmesh	solver: partitionmesh partitionmeshsolver || fatal: LoadMesh: /home/john/elmer-laptop-lanes/elmer-lane-nonquick/cov-bin-v-nonquick/s/InternalPartitioning_np8/./angle/partitioning.8/part.1.header: No such file or directory (os error 2)	part.sif: static screen only
-IsolineGmshParallel_np4	4	refused	0.60	heatsolve,isosurface	runtime: IsosurfaceSolver: parallel runs	unsupported: IsosurfaceSolver: parallel runs
-IsosurfaceParallel_np4	4	refused	0.62	heatsolve,isosurface	runtime: Simulation extruded mesh levels in parallel	unsupported: Simulation extruded mesh levels in parallel
-IsosurfaceSTL	1	refused	0.02	heatsolve,isosurface	runtime: IsosurfaceSolver: 'save stl file'	unsupported: IsosurfaceSolver: 'save stl file'
-KeywordCompare	1	refused	0.02	keywordcompare	plugin: keywordcompare || solver: keywordcompare keywordcompare	unsupported: Solver 1: Procedure "./KeywordCompare" "KeywordCompare"
-KeywordCompare2	1	refused	0.02	keywordcomparereal	plugin: keywordcomparereal || plugin: realfunctiontests || solver: keywordcomparereal keywordcompare	unsupported: Solver 1: Procedure "./KeywordCompareReal" "KeywordCompare"
-KeywordCompare3	1	refused	0.02	keywordcomparerealvec	plugin: keywordcomparerealvec || plugin: realvecfunctiontests || solver: keywordcomparerealvec keywordcompare	unsupported: Solver 1: Procedure "./KeywordCompareRealVec" "KeywordCompare"
-KeywordCompare4	1	refused	0.02	keywordcomparebc	plugin: keywordcomparebc || solver: keywordcomparebc keywordcompare	unsupported: Solver 1: Procedure "./KeywordCompareBC" "KeywordCompare"
-KeywordCompare5	1	refused	0.02	keywordcomparetensor	plugin: keywordcomparetensor || solver: keywordcomparetensor keywordcompare	unsupported: Solver 1: Procedure "./KeywordCompareTensor" "KeywordCompare"
-L2norm	1	refused	0.03	difference,stresssolve	plugin: difference || solver: difference differencesolver	unsupported: Solver 3: Procedure "./Difference" "DifferenceSolver"
-LevelsetFallingDrop	1	refused	0.02	flowsolve,levelset,savedata	plugin: dropstuff || solver: levelset levelsetcurvature || solver: levelset levelsetdistance || solver: levelset levelsetintegrate || solver: levelset levelsetsolver	unsupported: Solver 1: Procedure "LevelSet" "LevelSetSolver"
-LimitDisplacement	1	match	0.63	stresssolve		
-LimitDisplacement2	1	match	0.67	stresssolve		
-LimitDisplacement3	1	match	0.44	stresssolve		
-LimitDisplacementAdjoint	1	refused	0.66	savedata,stresssolve	runtime: Solve Adjoint Equation	unsupported: Solve Adjoint Equation
-LimitPlate	1	refused	0.07	smitc	runtime: Apply Limiter with save limiter	unsupported: Apply Limiter with save limiter
-LimitTemperature	1	match	1.26	heatsolve		
-LimitTemperature_MPRGP1	1	refused	0.14	heatsolve	runtime: Apply Limiter with linear system limiter	unsupported: Apply Limiter with linear system limiter
-LimitTemperature_MPRGP2	1	refused	0.12	heatsolve	runtime: Apply Limiter with linear system limiter	unsupported: Apply Limiter with linear system limiter
-LinearFormsAssembly	1	refused	0.01	linearformsassembly	plugin: linearformsassembly || solver: linearformsassembly linearformsassembly	unsupported: Solver 1: Procedure "LinearFormsAssembly" "LinearFormsAssembly"
-MagnetoDynamicsNodalPrec	1	refused	0.54	amsprecsolver,coilsolver,magnetodynamics,rigidmeshmapper,savedata	runtime: CoilSolver: fix input current density	unsupported: CoilSolver: fix input current density
-MagnetoDynamicsNodalPrecMortar	1	refused	0.49	amsprecsolver,coilsolver,magnetodynamics,rigidmeshmapper,savedata	runtime: CoilSolver: fix input current density	unsupported: CoilSolver: fix input current density
-MeshRefineGrading	1	refused	0.01	flowsolve	runtime: Mesh Keep Grading	unsupported: Mesh Keep Grading
-MeshSolverCubeToSphere	1	refused	0.01	nonphysicalmeshsolve	plugin: spheredistance || solver: nonphysicalmeshsolve meshsolver	unsupported: Solver 1: Procedure "NonphysicalMeshSolve" "MeshSolver"
-MeshSwap1	1	mismatch	0.02	heatsolve,savedata		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 7.78240309E-02 RefNorm = 7.88144861E-02 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-ModelPDEevol	1	refused	0.01	modelpdeevol	plugin: modelpdeevol || solver: modelpdeevol advdiffsolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "ModelPDEevol" "AdvDiffSolver"
-ModelPDEipadapt	1	refused	0.01	modelpdehandle	plugin: capacity || solver: modelpdehandle advdiffsolver	unsupported: Solver 1: Procedure "ModelPDEhandle" "AdvDiffSolver"
-ModelPDEipsplit	1	refused	0.01	modelpdehandle,savedata	solver: modelpdehandle advdiffsolver	unsupported: Solver 1: Procedure "ModelPDEhandle" "AdvDiffSolver"
-ModelPDEthreaded	1	refused	0.01	modelpdethreaded	plugin: modelpdethreaded || solver: modelpdethreaded advdiffsolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "ModelPDEthreaded" "AdvDiffSolver"
-MortarAndPeriodicPoisson2D	1	mismatch	0.02	heatsolve,savedata	feature: mortar / periodic / contact BC	fields: pieces/case.result: mesh piece step 0: MissingVariable
-MortarPoisson2Dpriority	1	match	0.02	heatsolve,savedata		
-MortarPoisson2Dsum	1	match	0.02	heatsolve,savedata		
-NaturalConvection	1	refused	0.01	flowsolve,heatsolve	runtime: FlowSolver: Boussinesq body force	unsupported: FlowSolver: Boussinesq body force
-NaturalConvection2	1	refused	0.01	flowsolve,heatsolve	runtime: FlowSolver: Boussinesq body force	unsupported: FlowSolver: Boussinesq body force
-NaturalConvectionRestart	1	refused	0.02	flowsolve,heatsolve	runtime: FlowSolver: Boussinesq body force	init.sif: unsupported: FlowSolver: Boussinesq body force
-NaturalConvection_vec	1	match	1.27	heatsolve,incompressiblens		
-NonconformingRestart	1	refused	0.01	allocatesolver,heatsolve	runtime: Solver N: Restart File (a solver-specific restart)	unsupported: Solver 2: Restart File (a solver-specific restart)
-NonconformingRestart2	1	refused	0.01	flowsolve,mesh2meshsolver,savedata	solver: mesh2meshsolver mesh2meshsolver	unsupported: Solver 2: Procedure "Mesh2MeshSolver" "Mesh2MeshSolver"
-NonconformingRestart4	1	refused	0.01	allocatesolver,heatsolve	runtime: Solver N: Restart File (a solver-specific restart)	unsupported: Solver 2: Restart File (a solver-specific restart)
-NonconformingRestartStructmap	1	refused	0.01	heatsolve,mesh2meshsolver,structuredmeshmapper	solver: mesh2meshsolver mesh2meshsolver	unsupported: Solver 1: Procedure "Mesh2MeshSolver" "Mesh2MeshSolver"
-NonconformingRestartStructmap_np4	4	refused	0.01	heatsolve,mesh2meshsolver,structuredmeshmapper	solver: mesh2meshsolver mesh2meshsolver	static screen only
-NonlinControlFourHeaters	1	mismatch	0.02	heatsolve		WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 1.83811348E+00 RefNorm = 2.20281802E+01 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-NormalTangentialBC	1	refused	0.01	flowsolve	runtime: FlowSolver: Stabilization Method = p2p1	unsupported: FlowSolver: Stabilization Method = p2p1
-NtCartesianBC	1	match	1.09	elasticsolve		
-OptimizeSimplexFourHeaters	1	refused	0.01	findoptimum,heatsolve	plugin: costfunction || runtime: FindOptimum: Optimization Method simplex (only secant is ported)	unsupported: FindOptimum: Optimization Method simplex (only secant is ported)
-OptimizeSimplexFourHeatersInt	1	refused	0.01		runtime: sif:114: MATC: MATC ERROR: Undeclared identifier: [rpar].	sif:114: MATC: MATC ERROR: Undeclared identifier: [rpar].
-P2ndDerivatives	1	error	0.02	p2ndderivativestest	fatal: TestSolver: ddx did not match (element N, function N of N, N points): [[1.9081958235744878e-16, N.31249999999999983, N.38378239159465e-16], [0.31249999999999967, N.37257477290143e-17, N.440892098500626e-16], [0.21219608419814506, N.21219608419814512, N.1440869700768843]] vs [[-1.0765845471647199e-17, N.703635714212028, N.331181085224982], [15.703635714212028, -8.824927424838527e-16, N.331181085224982], [4.331181085224982, N.331181085224982, N.4238799480458861]]	fatal: TestSolver: ddx did not match (element 605, function 1 of 5, 576 points): [[1.9081958235744878e-16, 0.31249999999999983, 6.38378239159465e-16], [0.31249999999999967, 7.37257477290143e-17, 4.440892098500626e-16], [0.21219608419814506, 0.21219608419814512, 0.1440869700768843]] vs [[-1.0765845471647199e-17, 15.703635714212028, 4.331181085224982], [15.703635714212028, -8.824927424838527e-16, 4.331181085224982], [4.331181085224982, 4.331181085224982, 0.4238799480458861]]
-ParStokes_ISMIP_HOM_A010	1	refused	0.11	parstokes,pressureprecond,velocityprecond	runtime: ParStokes StokesSolver: Viscosity Model	unsupported: ParStokes StokesSolver: Viscosity Model
-ParallelBoundaryMapGmsh	1	refused	0.02	gmshoutputreader,heatsolve	runtime: GmshOutputReader: Filename Partitions	unsupported: GmshOutputReader: Filename Partitions
-ParallelBoundaryMapGmsh_np4	4	refused	0.68	gmshoutputreader,heatsolve	runtime: GmshOutputReader: Filename Partitions	unsupported: GmshOutputReader: Filename Partitions
-ParallelBoundaryMapGmsh_np8	8	refused	0.74	gmshoutputreader,heatsolve	runtime: GmshOutputReader: Filename Partitions	unsupported: GmshOutputReader: Filename Partitions
-ParticleAdvector	1	refused	0.01	flowsolve,particleadvector	solver: particleadvector particleadvector	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvector2	1	refused	0.01	flowsolve,particleadvector	solver: particleadvector particleadvector	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvector3	1	refused	0.01	flowsolve,particleadvector	solver: particleadvector particleadvector	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvector3dg	1	refused	0.02	flowsolve,incompressiblens,particleadvector	solver: particleadvector particleadvector	stabilized.sif: unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvector3ip	1	refused	0.01	flowsolve,particleadvector	solver: particleadvector particleadvector	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvectorPathIntegral	1	refused	0.01	particleadvector,savedata	solver: particleadvector particleadvector	unsupported: Solver 1: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleAdvectorZalesak	1	refused	0.01	levelset,particleadvector,savedata	plugin: zalesak || solver: levelset levelsetintegrate || solver: particleadvector particleadvector	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-ParticleFalling2	1	refused	0.01	datatofieldsolver,particledynamics	runtime: ParticleDynamics: Coordinate Initialization Method =	unsupported: ParticleDynamics: Coordinate Initialization Method =
-ParticleFallingBlock	1	refused	0.01	calculatefraction,flowsolve,particledynamics,savegriddata	plugin: calculatefraction || solver: calculatefraction calculatefraction	unsupported: Solver 2: Procedure "CalculateFraction" "CalculateFraction"
-PartitioningDirectionalQuads_np4	4	error	0.66	heatsolve	fatal: LoadMesh: /home/john/elmer-laptop-lanes/elmer-lane-nonquick/cov-bin-v-nonquick/s/PartitioningDirectionalQuads_np4/./angle/partitioning.4/part.1.header: No such file or directory (os error 2)	fatal: LoadMesh: /home/john/elmer-laptop-lanes/elmer-lane-nonquick/cov-bin-v-nonquick/s/PartitioningDirectionalQuads_np4/./angle/partitioning.4/part.1.header: No such file or directory (os error 2)
-PeriodicTime	1	match	0.41	heatsolve,savedata		
-PhaseChangeB	1	refused	0.01	heatsolve,savedata	runtime: unsupported equation keyword "Phase Change Model": phase change is not implemented	unsupported: unsupported equation keyword "Phase Change Model": phase change is not implemented
-PlatesHarmonic2	1	refused	0.01	smitc	runtime: SmitcSolver: Harmonic Mode outside an eigen analysis	unsupported: SmitcSolver: Harmonic Mode outside an eigen analysis
-PlatesHarmonic3	1	refused	0.01	smitc	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-PoissonDB	1	match	0.02	poissondg		
-PoissonDB_np4	4	match	0.58	poissondg		
-PoissonDB_np8	8	match	0.80	poissondg		
-PoissonThreaded	1	refused	0.08	poisson	plugin: poisson || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "./Poisson" "PoissonSolver"
-PoissonThreaded2	1	refused	0.09	poisson	plugin: poisson || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "./Poisson" "PoissonSolver"
-PoissonThreaded3	1	refused	0.10	poisson	plugin: poisson || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "./Poisson" "PoissonSolver"
-ResultOutputMaskName	1	refused	0.01	heatsolve	runtime: Solver N: VTU output: mask name	unsupported: Solver 2: VTU output: mask name
-RichardsDyke	1	refused	0.02	richardssolver	solver: richardssolver richardssolver	unsupported: Solver 1: Procedure "RichardsSolver" "RichardsSolver"
-RichardsDyke2	1	refused	0.02	richardssolver,rigidmeshmapper	solver: richardssolver richardssolver	unsupported: Solver 2: Procedure "RichardsSolver" "RichardsSolver"
-RigidMeshMapperCatenary	1	match	0.02	heatsolve,rigidmeshmapper		
-RotatingBCMagnetoDynamics2	1	refused	0.72	magnetodynamics,rigidmeshmapper,savedata	runtime: edge level projectors on other than linear triangles	unsupported: edge level projectors on other than linear triangles
-RotatingBCMagnetoDynamicsConfRelease	1	refused	0.01	coilsolver,magnetodynamics,rigidmeshmapper,savedata	runtime: Extruded Mesh Slices || runtime: Solver N: VTU output: vtu time/part collection (.pvd)	unsupported: Extruded Mesh Slices
-RotatingBCMagnetoDynamicsConforming	1	refused	0.04	magnetodynamics,rigidmeshmapper,savedata	runtime: Conforming BC with radial projector (only the plane and the overlaid generic interface are ported)	unsupported: Conforming BC with radial projector (only the plane and the overlaid generic interface are ported)
-RotatingBCMagnetoDynamicsConformingAnti	1	refused	0.03	magnetodynamics,rigidmeshmapper,savedata	runtime: Conforming BC with anti radial projector (only the plane and the overlaid generic interface are ported)	unsupported: Conforming BC with anti radial projector (only the plane and the overlaid generic interface are ported)
-RotatingBCMagnetoDynamicsGeneric	1	refused	0.47	magnetodynamics,rigidmeshmapper,savedata	runtime: edge level projectors of other than the lowest-order Piola basis	unsupported: edge level projectors of other than the lowest-order Piola basis
-RotatingBCNavier2D	1	refused	0.02	rigidmeshmapper,savedata,stresssolve	runtime: a repeating or rotational level projector of a 2D mesh	unsupported: a repeating or rotational level projector of a 2D mesh
-RotatingBCPoisson2D	1	refused	0.02	heatsolve,rigidmeshmapper,savedata	runtime: the strong (node-to-segment) level projector	unsupported: the strong (node-to-segment) level projector
-RotatingBCPoisson2DNitsche	1	refused	0.02	heatsolve,rigidmeshmapper,savedata	runtime: Nitsche Projector	unsupported: Nitsche Projector
-RotatingBCPoisson2Dnormal	1	refused	0.02	heatsolve,rigidmeshmapper,savedata	runtime: normal projector (only the generic, radial, flat and plane projectors are ported)	unsupported: normal projector (only the generic, radial, flat and plane projectors are ported)
-RotatingBCPoisson3D	1	mismatch	1.44	heatsolve,rigidmeshmapper,savedata		WARNING:: CompareToReferenceSolution: Solver 2 FAILED: Norm = 7.91328311E+00 RefNorm = 7.86621106E+00 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-RotatingBCPoisson3DGeneric	1	mismatch	1.96	heatsolve,rigidmeshmapper,savedata		WARNING:: CompareToReferenceSolution: Solver 2 FAILED: Norm = 1.51276843E+00 RefNorm = 1.49702482E+00 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-RotatingBCPoisson3DNT	1	refused	0.05	heatsolve,rigidmeshmapper,savedata	runtime: normal projector (only the generic, radial, flat and plane projectors are ported)	unsupported: normal projector (only the generic, radial, flat and plane projectors are ported)
-RotatingBCPoisson3Daxial	1	refused	0.07	heatsolve,rigidmeshmapper,savedata	runtime: anti axial projector (only the generic, radial, flat and plane projectors are ported)	unsupported: anti axial projector (only the generic, radial, flat and plane projectors are ported)
-RotatingBCPoisson3Daxial_np6	6	error	600.03	heatsolve,rigidmeshmapper,savedata	crash: timeout	timeout after 600s
-RotatingBCPoisson3Dp2	1	refused	0.03	poisson,rigidmeshmapper	solver: poisson poissonsolver	unsupported: Solver 2: Procedure "Poisson" "PoissonSolver"
-RotatingBeamFlow	1	refused	0.04	flowsolve,rigidmeshmapper,savedata	runtime: a repeating or rotational level projector of a 2D mesh	unsupported: a repeating or rotational level projector of a 2D mesh
-RotatingBeamFlow2	1	mismatch	0.59	flowsolve,rigidmeshmapper,savedata		WARNING:: CompareToReferenceSolution: Solver 3 FAILED: Norm = 2.80000000E+01 RefNorm = 1.70630082E-02 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 3!
-SD_CylComStruct	1	refused	0.08	stresssolve	runtime: VTU output: Lagrange Element Degree with elements other than 2D triangles and quadrilaterals	unsupported: VTU output: Lagrange Element Degree with elements other than 2D triangles and quadrilaterals
-SD_DNS_WaveSimulation	1	refused	0.01	compressiblens,filtertimeseries	solver: compressiblens compressiblens || solver: filtertimeseries filtertimeseries || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "CompressibleNS" "CompressibleNS"
-SD_ElasticBeam2DDampingBetaP2	1	match	4.74	elasticsolve,stresssolve		
-SD_H1BasisEvaluation	1	refused	0.01	h1basisevaluation	plugin: h1basisevaluation || solver: h1basisevaluation h1basisevaluation	unsupported: Solver 1: Procedure "H1BasisEvaluation" "H1BasisEvaluation"
-SD_LinearFormsAssembly	1	refused	0.01	linearformsassembly	plugin: linearformsassembly || solver: linearformsassembly linearformsassembly	unsupported: Solver 1: Procedure "LinearFormsAssembly" "LinearFormsAssembly"
-SD_ModelPDEevol	1	refused	0.01	modelpdeevol	plugin: modelpdeevol || solver: modelpdeevol advdiffsolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "ModelPDEevol" "AdvDiffSolver"
-SD_ModelPDEthreaded	1	refused	0.01	modelpdethreaded	plugin: modelpdethreaded || solver: modelpdethreaded advdiffsolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "ModelPDEthreaded" "AdvDiffSolver"
-SD_NaturalConvectionRestartCycle	1	refused	0.03	flowsolve,heatsolve,modelpde	runtime: FlowSolver: Boussinesq body force	init.sif: unsupported: FlowSolver: Boussinesq body force
-SD_Shell_BenchmarkCase2_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:8 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:8 for Solver 1 (p-, bubble, edge or DG elements)
-SD_Shell_Cantilever_Couple_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:4 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:4 for Solver 1 (p-, bubble, edge or DG elements)
-SD_Shell_OpenHemisphere_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:8 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:8 for Solver 1 (p-, bubble, edge or DG elements)
-SD_Shell_OpenHemisphere_High_Order_Blending	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:2 b:1 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:2 b:1 for Solver 1 (p-, bubble, edge or DG elements)
-SD_SinPlane	1	match	0.65	savedata,stresssolve		
-SD_Step_stokes_vec	1	match	0.05	incompressiblens		
-SD_ViscoElasticMaxwell	1	refused	0.02	stresssolve	runtime: StressSolver: a Maxwell material with "Incompressible"	unsupported: StressSolver: a Maxwell material with "Incompressible"
-SD_pmultg	1	refused	0.01	poisson	plugin: poisson || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "./Poisson" "PoissonSolver"
-SecondOrderEdgeElement3D_BCs	1	refused	0.03	edgefeinterpolationtest	solver: edgefeinterpolationtest bestapproximationsolver	unsupported: Solver 1: Procedure "EdgeFEInterpolationTest" "BestApproximationSolver"
-ShallowWaterNS	1	refused	0.01	shallowwaterns	solver: shallowwaterns shallowwaternssolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "ShallowWaterNS" "ShallowWaterNSSolver"
-Shell_BenchmarkCase1_Tria	1	refused	0.01	shellsolver	runtime: ShellSolver: background element type N	unsupported: ShellSolver: background element type 303
-Shell_BenchmarkCase2_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:8 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:8 for Solver 1 (p-, bubble, edge or DG elements)
-Shell_BenchmarkCase2_Tria	1	refused	0.01	shellsolver	runtime: ShellSolver: background element type N	unsupported: ShellSolver: background element type 303
-Shell_Cantilever_Couple_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:4 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:4 for Solver 1 (p-, bubble, edge or DG elements)
-Shell_Cantilever_High_Order	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:4 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:4 for Solver 1 (p-, bubble, edge or DG elements)
-Shell_Eigenanalysis_L-shaped	1	refused	0.01	savedata,shellsolver	runtime: ShellSolver: drilling dofs	unsupported: ShellSolver: drilling dofs
-Shell_Eigenanalysis_Spherical	1	refused	0.01	savedata,shellsolver	runtime: ShellSolver: eigen analysis	unsupported: ShellSolver: eigen analysis
-Shell_OpenHemisphere	1	match	2.84	savedata,shellsolver		
-Shell_OpenHemisphere_High_Order_Blending	1	refused	0.01	savedata,shellsolver	feature: p-hierarchic elements || runtime: Solver section N: Element = p:2 b:1 for Solver N (p-, bubble, edge or DG elements)	unsupported: Solver section 1: Element = p:2 b:1 for Solver 1 (p-, bubble, edge or DG elements)
-Shell_PinchedCylinder	1	match	14.99	savedata,shellsolver		
-Shell_With_NormalSolver	1	refused	0.01	cylindernormalsolver,shellsolver	plugin: cylindernormalsolver || solver: cylindernormalsolver normalsolver	unsupported: Solver 1: Procedure "CylinderNormalSolver" "NormalSolver"
-Shell_With_NormalSolver_np2	2	refused	0.01	cylindernormalsolver,shellsolver	plugin: cylindernormalsolver	static screen only
-Shell_with_Solid_Beam	1	refused	0.02	savedata,shellsolver,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-Shell_with_Solid_Beam_Eigen	1	refused	0.01	savedata,shellsolver,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-Shell_with_Solid_BenchmarkCase1	1	refused	0.02	savedata,shellsolver,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-Shell_with_Solid_BenchmarkCase2	1	refused	0.02	savedata,shellsolver,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-Shell_with_Solid_Eigenanalysis	1	refused	0.02	savedata,shellsolver,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-ShoeboxFsiHarmonicPlate	1	refused	0.02	helmholtzsolve,savedata,smitc	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-ShoeboxFsiStatic	1	refused	0.02	modelpde,savedata,stresssolve	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-ShoeboxFsiStaticPlate	1	refused	0.02	modelpde,savedata,smitc	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-ShoeboxFsiStaticShell	1	refused	0.02	modelpde,savedata,shellsolver	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-ShoeboxHarmonicPlate	1	refused	0.02	savedata,smitc	runtime: SmitcSolver: Harmonic Mode outside an eigen analysis	unsupported: SmitcSolver: Harmonic Mode outside an eigen analysis
-SinusFlowTunedVelo	1	refused	0.01		runtime: sif:153: MATC: MATC ERROR: Undeclared identifier: [rpar].	sif:153: MATC: MATC ERROR: Undeclared identifier: [rpar].
-SolidCylinderSymmConf	1	refused	0.01	stresssolve	runtime: Conforming BC with radial projector (only the plane and the overlaid generic interface are ported)	unsupported: Conforming BC with radial projector (only the plane and the overlaid generic interface are ported)
-StatCurrentVecResMatrix3	1	refused	0.04	savedata,statcurrentsolve	runtime: Constraint Modes Analysis with constraint modes rhs	unsupported: Constraint Modes Analysis with constraint modes rhs
-Step_flow_transient	1	mismatch	0.07	flowsolve	feature: p-hierarchic elements	WARNING:: CompareToReferenceSolution: Solver 1 FAILED: Norm = 1.44222719E+00 RefNorm = 3.99147670E-01 | WARNING:: CompareToReferenceSolution: FAILED 1 tests out of 1!
-Step_heat_transient	1	mismatch	0.50	heatsolve,incompressiblens		fields: Step/case.result: velocity 1 step 0: ExceedsTolerance { error: 3.159474348812808e-10, allowed: 1e-10 }
-Step_ke	1	refused	0.01	flowsolve,kesolver	solver: kesolver kesolver	unsupported: Solver 1: Procedure "KESolver" "KESolver"
-Step_ke_vec	1	refused	0.01	incompressiblens,kesolver	solver: kesolver kesolver || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "KESolver" "KESolver"
-Step_ko_vec	1	refused	0.01	incompressiblens,komega	solver: komega komega || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "Komega" "KOmega"
-Step_ns_vec_transient	1	match	1.63	incompressiblens		
-Step_sa_vec	1	refused	0.01	distancesolve,incompressiblensvec,savedata,spalart-allmaras	solver: distancesolve distancesolver1 || solver: spalart-allmaras spalartallmaras	unsupported: Solver 1: Procedure "Spalart-Allmaras" "SpalartAllmaras"
-Step_sa_vec_transient	1	refused	0.01	distancesolve,incompressiblens,spalart-allmaras	solver: distancesolve distancesolver1 || solver: spalart-allmaras spalartallmaras || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "Spalart-Allmaras" "SpalartAllmaras"
-Step_sst-kw-wf	1	refused	0.01	distancesolve,flowsolve,sstkomega	solver: distancesolve distancesolver1 || solver: sstkomega sstkomega	unsupported: Solver 1: Procedure "DistanceSolve" "DistanceSolver1"
-Step_sst-kw-wf_vec	1	refused	0.01	distancesolve,incompressiblens,sstkomega	solver: distancesolve distancesolver1 || solver: sstkomega sstkomega	unsupported: Solver 1: Procedure "DistanceSolve" "DistanceSolver1"
-Step_stokes_heat	1	match	0.03	flowsolve,heatsolve		
-Step_stokes_heat_vec	1	mismatch	0.31	heatsolve,incompressiblens		fields: Step/case.result: velocity 1 step 0: ExceedsTolerance { error: 3.159474348812808e-10, allowed: 1e-10 }
-Step_stokes_vec	1	match	0.11	incompressiblens		
-Step_v2f	1	refused	0.01	flowsolve,kesolver,savedata,v2fsolver	solver: kesolver kesolver || solver: v2fsolver v2f_ldm	unsupported: Solver 1: Procedure "V2FSolver" "V2F_LDM"
-Step_v2f_vec	1	refused	0.01	incompressiblens,kesolver,savedata,v2fsolver	solver: kesolver kesolver || solver: v2fsolver v2f_ldm || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "V2FSolver" "V2F_LDM"
-Step_v2f_vec_transient	1	refused	0.01	incompressiblens,kesolver,v2fsolver	solver: kesolver kesolver || solver: v2fsolver v2f_ldm || feature: p-hierarchic elements	unsupported: Solver 1: Procedure "V2FSolver" "V2F_LDM"
-StrainCalculation03	1	refused	0.01	stresssolve	runtime: StressSolver: eigen or harmonic analysis with stress postprocessing or in a transient run	unsupported: StressSolver: eigen or harmonic analysis with stress postprocessing or in a transient run
-StressConstraintModes3	1	refused	0.01	craigbamptonsolver,savedata,stresssolve	solver: craigbamptonsolver craigbamptonsolver	unsupported: Solver 4: Procedure "CraigBamptonSolver" "CraigBamptonSolver"
-StressEigen3D	1	match	5.13	savedata,stresssolve		
-StructuredHeightDepth	1	match	0.49	heatsolve,structuredprojecttoplane		
-TemperatureCyclicParallel_np2	2	refused	1.62	heatsolve,savedata	runtime: Simulation: Parallel Timestepping	unsupported: Simulation: Parallel Timestepping
-TemperatureFromOpenFOAM	1	refused	0.07	openfoam2elmerio	solver: openfoam2elmerio openfoam2elmerfit	unsupported: Solver 1: Procedure "OpenFoam2ElmerIO" "OpenFoam2ElmerFit"
-ThermalPipe3D	1	refused	0.33	heatsolve	runtime: Dirichlet mask > temperature Condition <	unsupported: Dirichlet mask > temperature Condition <
-TimeAdapt	1	refused	0.01	heatsolve	runtime: Timestepping Method = runge-kutta	unsupported: Timestepping Method = runge-kutta
-TimeFunc	1	match	0.38	heatsolve		
-TimeProfileBC	1	refused	0.01	heatsolve,savedata	plugin: timeprofile || solver: savedata saveboundaryvalues	unsupported: Solver 2: Procedure "SaveData" "SaveBoundaryValues"
-TopoOptHeat2DCompMin	1	refused	0.03	heatsolve,savedata,topoopt	runtime: Local Matrix Storage with local matrix identical	unsupported: Local Matrix Storage with local matrix identical
-TransientCostFourHeaters	1	refused	0.01	heatsolve,transientcost	solver: transientcost transientcost	unsupported: Solver 2: Procedure "TransientCost" "TransientCost"
-TravellingHeater	1	match	1.08	heatsolve,savedata		
-TravellingHeater2	1	match	1.32	heatsolve,savedata		
-VectorHelmholtzImpMatrix	1	refused	0.01		feature: Control section	Control section
-VectorHelmholtzWaveguide	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguide2	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguide3	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguide4	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguide5	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguideCsgsPar	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguideCsgsPar_np2	2	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	static screen only
-VectorHelmholtzWaveguideCsgsPar_np3	3	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	static screen only
-VectorHelmholtzWaveguidePar_np2	2	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	static screen only
-VectorHelmholtzWaveguidePar_np4	4	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	static screen only
-VectorHelmholtzWaveguideQuadBlock	1	refused	0.01	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver || feature: complex linear system	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-VectorHelmholtzWaveguide_TM	1	refused	0.02	savedata,vectorhelmholtz	solver: vectorhelmholtz vectorhelmholtzcalcfields || solver: vectorhelmholtz vectorhelmholtzsolver	unsupported: Solver 1: Procedure "VectorHelmholtz" "VectorHelmholtzSolver"
-ViscoElasticMaxwell	1	refused	0.02	stresssolve	runtime: StressSolver: a Maxwell material with "Incompressible"	unsupported: StressSolver: a Maxwell material with "Incompressible"
-ViscoElasticMaxwellAxi	1	refused	0.02	stresssolve	runtime: StressSolver: a Maxwell material in a steady run or with Model Lumping, the Constant keywords, geometric stiffness or p elements	unsupported: StressSolver: a Maxwell material in a steady run or with Model Lumping, the Constant keywords, geometric stiffness or p elements
-ViscoElasticMaxwellP2	1	refused	0.02	stresssolve	runtime: StressSolver: a Maxwell material with "Incompressible"	unsupported: StressSolver: a Maxwell material with "Incompressible"
-ViscoElasticMaxwellStabilizedP2	1	refused	0.03	savedata,stresssolve	runtime: StressSolver: a Maxwell material with "Incompressible"	unsupported: StressSolver: a Maxwell material with "Incompressible"
-WaveEquEigen	1	refused	0.01	savedata,wavesolver	runtime: unsupported WaveSolver harmonic or eigen mode: DefaultUpdateMass/Damp are not ported here	unsupported: unsupported WaveSolver harmonic or eigen mode: DefaultUpdateMass/Damp are not ported here
-WinkelBmPoissonIdrsIlu0_np2	2	refused	1.95	savedata,statcurrentsolve	runtime: SaveScalars: operator dofs in parallel	unsupported: SaveScalars: operator dofs in parallel
-WinkelBmPoissonIdrsIlu0_np8	8	refused	0.93	savedata,statcurrentsolve	runtime: SaveScalars: operator dofs in parallel	unsupported: SaveScalars: operator dofs in parallel
-WinkelPartitionMetisConnect_np8	8	match	0.64	savedata		
-WinkelPartitionRecursiveHaloBC_np8	8	match	0.65	savedata		
-WinkelPartitionRecursiveLevel2_np8	8	match	0.73	savedata		
-WinkelPartitionRecursive_np8	8	match	0.69	savedata		
-WinkelPartitionUniformHaloBC_np4	4	match	0.68	savedata		
-WinkelPartitionUniform_np4	4	match	0.64	savedata		
-WinkelPoissonMetisKwayDual	1	match	8.33	heatsolve,savedata		
-WinkelPoissonMetisKwayDual_np2	2	match	6.30	heatsolve,savedata		
-WinkelPoissonMetisKwayDual_np4	4	match	4.90	heatsolve,savedata		
-WinkelPoissonMetisKwayDual_np8	8	match	3.80	heatsolve,savedata		
-WinkelPoissonMetisKwayNodal_np2	2	match	5.89	heatsolve,savedata		
-WinkelPoissonMetisKwayNodal_np4	4	match	4.59	heatsolve,savedata		
-WinkelPoissonMetisKwayNodal_np8	8	match	4.00	heatsolve,savedata		
-Zirka	1	error	0.01	magnetodynamics,magnetodynamics2d,savedata,zirkatest	plugin: udfs || fatal: MAIN: procedure "udfs" "a" is not registered	fatal: MAIN: procedure "udfs" "a" is not registered
-adv_diff3	1	match	0.55	advectiondiffusion,flowsolve		
-adv_diff4	1	refused	0.01	advectiondiffusion,flowsolve	runtime: unsupported equation keyword "Concentration Units": mass to max solubility needs the mixed bulk-boundary assembly	unsupported: unsupported equation keyword "Concentration Units": mass to max solubility needs the mixed bulk-boundary assembly
-bodydir2	1	match	0.90	flowsolve		
-channel_v2f	1	refused	0.01	flowsolve,kesolver,savedata,v2fsolver	solver: kesolver kesolver || solver: v2fsolver v2f_ldm	unsupported: Solver 1: Procedure "V2FSolver" "V2F_LDM"
-channel_v2f_vec	1	refused	0.01	incompressiblens,kesolver,savedata,v2fsolver	solver: kesolver kesolver || solver: v2fsolver v2f_ldm	unsupported: Solver 1: Procedure "V2FSolver" "V2F_LDM"
-circuits2D_harmonic_foil	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-circuits2D_harmonic_london	1	refused	0.01	circuitsanddynamics,magnetodynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || feature: complex linear system	unsupported: Solver 1: Procedure "CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"
-circuits2D_harmonic_massive	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-circuits2D_harmonic_stranded	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-circuits2D_harmonic_stranded_homogenization	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || feature: complex linear system	unsupported: Solver 1: Procedure "CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"
-circuits2D_harmonic_stranded_parallel	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-circuits2D_harmonic_stranded_parallel_np2	2	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: poisson poissonsolver || feature: complex linear system	static screen only
-circuits2D_scan_harmonics	1	refused	0.01	circuitsanddynamics,directionsolver,magnetodynamics2d,savedata,scannedfieldsolver	solver: directionsolver directionsolver || feature: complex linear system	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits2D_transient_foil	1	refused	0.01	circuitsanddynamics,directionsolver,magnetodynamics2d	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: directionsolver directionsolver || solver: magnetodynamics2d bsolver	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits2D_transient_london	1	refused	0.01	circuitsanddynamics,magnetodynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput	unsupported: Solver 1: Procedure "CircuitsAndDynamics" "CircuitsAndDynamics"
-circuits2D_transient_massive	1	refused	0.01	circuitsanddynamics,magnetodynamics2d	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver	unsupported: Solver 1: Procedure "CircuitsAndDynamics" "CircuitsAndDynamics"
-circuits2D_transient_variable_resistor	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver	unsupported: Solver 1: Procedure "CircuitsAndDynamics" "CircuitsAndDynamics"
-circuits2D_two_circuit_solvers	1	refused	0.01	circuitsanddynamics,magnetodynamics2d,poisson	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-circuits2D_with_hysteresis	1	refused	0.02	circuitsanddynamics,directionsolver,magnetodynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: directionsolver directionsolver	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits2D_with_hysteresis_axi	1	refused	0.01	circuitsanddynamics,directionsolver,magnetodynamics,magnetodynamics2d,savedata	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: directionsolver directionsolver	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits_harmonic_foil_anl_rotm	1	refused	0.02	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: coordinatetransform rotmsolver || solver: directionsolver directionsolver || solver: wpotentialsolver wsolve || feature: complex linear system	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits_harmonic_massive	1	refused	0.01	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: wpotentialsolver wsolve || feature: complex linear system	unsupported: Solver 1: Procedure "WPotentialSolver" "Wsolve"
-circuits_harmonic_massive_flux_linkage	1	refused	0.01	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: wpotentialsolver wsolve || feature: complex linear system	unsupported: Solver 1: Procedure "WPotentialSolver" "Wsolve"
-circuits_transient_foil	1	refused	0.02	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: coordinatetransform rotmsolver || solver: directionsolver directionsolver || solver: wpotentialsolver wsolve || userfunc: harmonicsignals source	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits_transient_massive	1	refused	0.02	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: wpotentialsolver wsolve || userfunc: harmonicsignals source	unsupported: Solver 1: Procedure "WPotentialSolver" "Wsolve"
-circuits_transient_stranded	1	refused	0.02	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: coordinatetransform rotmsolver || solver: directionsolver directionsolver || solver: wpotentialsolver wsolve || userfunc: harmonicsignals source	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-circuits_transient_stranded_full_coil	1	refused	0.02	circuitsanddynamics,coilsolver,magnetodynamics,savedata	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput	unsupported: Solver 2: Procedure "CircuitsAndDynamics" "CircuitsAndDynamics"
-circuits_transient_stranded_wvector	1	refused	0.02	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	solver: circuitsanddynamics circuitsanddynamics || solver: circuitsanddynamics circuitsoutput || solver: coordinatetransform rotmsolver || solver: directionsolver directionsolver || solver: wpotentialsolver wsolve || userfunc: harmonicsignals source	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-coating	1	refused	0.01	flowsolve,fluidicforce,freesurfacereduced,meshsolve,savedata	solver: fluidicforce forcecompute || solver: freesurfacereduced freesurfacereduced	unsupported: Solver 2: Procedure "FreeSurfaceReduced" "FreeSurfaceReduced"
-coordinate_transform	1	refused	0.01	coordinatetransform,directionsolver	solver: coordinatetransform rotmsolver || solver: directionsolver directionsolver	unsupported: Solver 1: Procedure "DirectionSolver" "DirectionSolver"
-diffuser_sa	1	refused	0.01	distancesolve,flowsolve,savedata,spalart-allmaras	solver: distancesolve distancesolver1 || solver: spalart-allmaras spalartallmaras	unsupported: Solver 1: Procedure "DistanceSolve" "DistanceSolver1"
-elstat	1	match	1.61	electricforce,savedata,statelecsolve		
-elstat_infty	1	refused	0.03	electricforce,savedata,statelecsolve	runtime: unsupported Boundary Condition "Electric Infinity BC": needs NormalVector(Element, Nodes, u, v, check orientation), which the element basis lacks	unsupported: unsupported Boundary Condition "Electric Infinity BC": needs NormalVector(Element, Nodes, u, v, check orientation), which the element basis lacks
-fluxsolver3	1	refused	0.02	fluxsolver,heatsolve	runtime: unsupported Discontinuous Galerkin = True: elemental DG solver variables and face terms are not ported	unsupported: unsupported Discontinuous Galerkin = True: elemental DG solver variables and face terms are not ported
-freesurf	1	match	0.41	flowsolve,freesurfacesolver,meshsolve		
-freesurf_axi	1	refused	0.01	flowsolve	runtime: FlowSolver: Coordinate System = axi symmetric	unsupported: FlowSolver: Coordinate System = axi symmetric
-freesurf_ltd	1	refused	0.02	flowsolve,freesurfacesolver,meshsolve	runtime: FlowSolver: Mesh Velocity	unsupported: FlowSolver: Mesh Velocity
-freesurf_maxd	1	refused	0.02	freesurfacesolver,meshsolve	runtime: FreeSurfaceSolver: Maximum Displacement	unsupported: FreeSurfaceSolver: Maximum Displacement
-freesurf_maxd_np2	2	refused	1.76	freesurfacesolver,meshsolve	runtime: FreeSurfaceSolver: Maximum Displacement	unsupported: FreeSurfaceSolver: Maximum Displacement
-freesurf_maxd_np4	4	error	600.06	freesurfacesolver,meshsolve	crash: timeout	timeout after 600s
-freesurf_sloshing_2d	1	refused	0.03	flowsolve,freesurfacesolver,meshsolve,savedata	runtime: FlowSolver: Mesh Velocity	unsupported: FlowSolver: Mesh Velocity
-fsi_beam	1	refused	0.07	elasticsolve,flowsolve,meshsolve	runtime: ElasticSolver: FSI boundary condition	unsupported: ElasticSolver: FSI boundary condition
-fsi_beam_nodalforce	1	refused	0.06	elasticsolve,flowsolve,meshsolve	runtime: MeshSolve: a Displacement field to combine with (TPerm)	unsupported: MeshSolve: a Displacement field to combine with (TPerm)
-fsi_beam_optimize	1	refused	0.03	elasticsolve,findoptimum,flowsolve,nonphysicalmeshsolve,savedata	plugin: wallprofiles || solver: nonphysicalmeshsolve meshsolver	unsupported: Solver 4: Procedure "NonphysicalMeshSolve" "MeshSolver"
-fsi_box	1	refused	0.01	artificialcompressibility,elasticsolve,flowsolve,meshsolve,savedata	solver: artificialcompressibility compressibilityscale	unsupported: Solver 4: Procedure "ArtificialCompressibility" "CompressibilityScale"
-heateq_infty	1	match	0.76	heatsolve		
-heateq_infty_np2	2	mismatch	1.43	heatsolve		fields: cubes/case.result.0: temp step 0: ExceedsTolerance { error: 4.0283962832177155e-10, allowed: 1e-10 }
-heateq_infty_np4	4	mismatch	1.07	heatsolve		fields: cubes/case.result.0: temp step 0: ExceedsTolerance { error: 5.635414544006396e-10, allowed: 1e-10 }
-levelset1	1	refused	0.01	flowsolve,levelset,savedata	plugin: initsquare || solver: levelset levelsetcurvature || solver: levelset levelsetdistance || solver: levelset levelsetintegrate || solver: levelset levelsetsolver || userfunc: levelset levelsettimestep	unsupported: Solver 1: Procedure "LevelSet" "LevelSetSolver"
-levelset2	1	refused	0.02	flowsolve,levelset	plugin: mystuff || solver: levelset levelsetdistance || solver: levelset levelsetsolver || userfunc: levelset levelsettimestep	unsupported: Solver 1: Procedure "LevelSet" "LevelSetSolver"
-levelset3	1	refused	0.01	flowsolve,levelset,particleadvector,savedata	solver: levelset levelsetdistance || solver: particleadvector particleadvector || userfunc: levelset levelsettimestep	unsupported: Solver 2: Procedure "ParticleAdvector" "ParticleAdvector"
-levelset3b	1	refused	0.02	flowsolve,levelset,particleadvector,savedata	solver: levelset levelsetdistance || solver: levelset levelsetsolver || userfunc: levelset levelsettimestep	unsupported: Solver 1: Procedure "LevelSet" "LevelSetSolver"
-mgdyn2D_bh_relfun	1	refused	0.06	magnetodynamics,magnetodynamics2d	plugin: reluctivity || runtime: MagnetoDynamics2D: solver option 'handle assembly'	unsupported: MagnetoDynamics2D: solver option 'handle assembly'
-mgdyn2D_compute_bodycurrent	1	refused	0.02	circuitsanddynamics,magnetodynamics2d,poisson,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-mgdyn2D_compute_complex_power	1	refused	0.02	circuitsanddynamics,magnetodynamics2d,poisson,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-mgdyn2D_em	1	refused	0.02	magnetodynamics,magnetodynamics2d,rigidmeshmapper,savedata	runtime: a repeating or rotational level projector of a 2D mesh	unsupported: a repeating or rotational level projector of a 2D mesh
-mgdyn2D_em_harmonic	1	refused	0.06	magnetodynamics,magnetodynamics2d,rigidmeshmapper,savedata	runtime: a repeating or rotational level projector of a 2D mesh	unsupported: a repeating or rotational level projector of a 2D mesh
-mgdyn2D_harmonic_anisotropic_permeability	1	refused	0.01	magnetodynamics2d,poisson	solver: magnetodynamics2d bsolver || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-mgdyn2D_scan_homogenization_elementary_solutions	1	refused	0.04	circuitsanddynamics,magnetodynamics2d,poisson,savedata	solver: circuitsanddynamics circuitsanddynamicsharmonic || solver: circuitsanddynamics circuitsoutput || solver: magnetodynamics2d bsolver || solver: poisson poissonsolver || feature: complex linear system	unsupported: Solver 1: Procedure "Poisson" "PoissonSolver"
-mgdyn2D_steady_wire	1	refused	0.03	magnetodynamics,magnetodynamics2d,savedata	runtime: SaveData: variable 'magnetic flux density e' of kind Dg	unsupported: SaveData: variable 'magnetic flux density e' of kind Dg
-mgdyn_3phase	1	match	0.98	magnetodynamics		
-mgdyn_angular_steady	1	refused	0.96	magnetodynamics,savedata	runtime: WhitneyAVSolver: Elmer's DOF layout has another number of DOFs	unsupported: WhitneyAVSolver: Elmer's DOF layout has another number of DOFs
-mgdyn_angular_steady_np2	2	refused	1.68	magnetodynamics,savedata	runtime: body force 'angular velocity'	unsupported: body force 'angular velocity'
-mgdyn_anisotropic_cond	1	refused	0.11	magnetodynamics	plugin: currents || runtime: transient WhitneyAVSolver without the Piola basis	unsupported: transient WhitneyAVSolver without the Piola basis
-mgdyn_anisotropic_rel	1	refused	0.32	magnetodynamics,savedata	plugin: reluctivity || runtime: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'	unsupported: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'
-mgdyn_anisotropic_rel2	1	refused	0.39	magnetodynamics,savedata	plugin: reluctivity || runtime: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'	unsupported: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'
-mgdyn_bh	1	refused	0.80	magnetodynamics,savedata,statcurrentsolve	runtime: Fix Input Current Density (JFixPotentialSolver)	unsupported: Fix Input Current Density (JFixPotentialSolver)
-mgdyn_bh_gauge	1	refused	0.69	magnetodynamics,savedata,statcurrentsolve	runtime: WhitneyAVSolver option 'use lagrange gauge'	unsupported: WhitneyAVSolver option 'use lagrange gauge'
-mgdyn_bh_gauge2	1	refused	0.71	magnetodynamics,savedata,statcurrentsolve	runtime: WhitneyAVSolver option 'use lagrange gauge'	unsupported: WhitneyAVSolver option 'use lagrange gauge'
-mgdyn_bh_gauge_np2	2	error	1.71	magnetodynamics,savedata,statcurrentsolve	fatal: StatCurrentSolver_post: Flux cannot be controlled without pot. difference	fatal: StatCurrentSolver_post: Flux cannot be controlled without pot. difference
-mgdyn_bh_relfun	1	refused	0.04	magnetodynamics,savedata,statcurrentsolve	plugin: reluctivity || runtime: Solver N: VTU output: vtu time/part collection (.pvd)	unsupported: Solver 4: VTU output: vtu time/part collection (.pvd)
-mgdyn_core_wire_line_element	1	refused	0.07	magnetodynamics,savedata	runtime: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'	unsupported: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'
-mgdyn_faraday_disc	1	refused	0.37	magnetodynamics,savedata	runtime: WhitneyAVSolver (Piola): body force 'angular velocity'	unsupported: WhitneyAVSolver (Piola): body force 'angular velocity'
-mgdyn_faraday_wheel	1	refused	0.02	helmholtzprojection,magnetodynamics	solver: helmholtzprojection helmholtzprojector	unsupported: Solver 4: Procedure "HelmholtzProjection" "HelmholtzProjector"
-mgdyn_harmonic	1	refused	1.38	magnetodynamics	runtime: imaginary material values	unsupported: imaginary material values
-mgdyn_harmonic_wire_Cgauge	1	refused	0.02	helmholtzprojectionharmonic,magnetodynamics,savedata	plugin: helmholtzprojectionharmonic || solver: helmholtzprojectionharmonic helmholtzprojector	unsupported: Solver 2: Procedure "HelmholtzProjectionHarmonic" "HelmHoltzProjector"
-mgdyn_harmonic_wire_Cgauge_automatic	1	refused	0.43	magnetodynamics,savedata	runtime: WhitneyAVHarmonicSolver option 'helmholtz projection'	unsupported: WhitneyAVHarmonicSolver option 'helmholtz projection'
-mgdyn_harmonic_wire_impedanceBC_circuit	1	refused	0.01		runtime: sif:15: cannot find include file: "circuit.definition"	sif:15: cannot find include file: "circuit.definition"
-mgdyn_jfix_manypart	1	refused	0.04	magnetodynamics,savedata	runtime: WhitneyAVSolver (Piola): Fix Input Current Density (JFixPotentialSolver)	unsupported: WhitneyAVSolver (Piola): Fix Input Current Density (JFixPotentialSolver)
-mgdyn_jfix_manypart_np8	8	refused	0.88	magnetodynamics,savedata	runtime: Solver N: Element (bubble, edge or DG elements)	unsupported: Solver 1: Element (bubble, edge or DG elements)
-mgdyn_lamstack_lowfreq_harmonic	1	refused	0.19	magnetodynamics,savedata	runtime: material 'laminate stack model'	unsupported: material 'laminate stack model'
-mgdyn_lamstack_lowfreq_transient	1	refused	0.11	magnetodynamics,savedata	plugin: currents || runtime: transient WhitneyAVSolver without the Piola basis	unsupported: transient WhitneyAVSolver without the Piola basis
-mgdyn_lamstack_widefreq_harmonic	1	refused	0.21	magnetodynamics,savedata	runtime: material 'laminate stack model'	unsupported: material 'laminate stack model'
-mgdyn_steady	1	refused	1.04	magnetodynamics,savedata	runtime: boundary condition 'magnetic flux density'	unsupported: boundary condition 'magnetic flux density'
-mgdyn_steady_periodic	1	refused	1.01	magnetodynamics	runtime: edge level projectors of other than the lowest-order Piola basis	unsupported: edge level projectors of other than the lowest-order Piola basis
-mgdyn_steady_plate	1	refused	0.02	magnetodynamics	runtime: Solver N: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented	unsupported: Solver 1: Linear System Block Mode: a block system of other solvers' matrices (BlockSolveExt) is not implemented
-mgdyn_steady_quad_extruded	1	refused	0.01	magnetodynamics,savedata	runtime: Extruded Mesh Slices	unsupported: Extruded Mesh Slices
-mgdyn_steady_quad_extruded_np3	3	refused	0.69	magnetodynamics,savedata	runtime: Extruded Mesh Slices	unsupported: Extruded Mesh Slices
-mgdyn_steady_wire2	1	refused	0.32	magnetodynamics,savedata	runtime: WhitneyAVSolver: Elmer's DOF layout has another number of DOFs	unsupported: WhitneyAVSolver: Elmer's DOF layout has another number of DOFs
-mgdyn_steady_wire_conforming	1	refused	0.03	magnetodynamics	runtime: Solver N: Apply Conforming BCs with p element dofs	unsupported: Solver 1: Apply Conforming BCs with p element dofs
-mgdyn_stump_jfix	1	refused	0.69	magnetodynamics	runtime: Fix Input Current Density (JFixPotentialSolver)	unsupported: Fix Input Current Density (JFixPotentialSolver)
-mgdyn_torus_harmonic	1	refused	0.69	magnetodynamics	runtime: WhitneyAVHarmonicSolver option 'nonlinear system relaxation factor'	unsupported: WhitneyAVHarmonicSolver option 'nonlinear system relaxation factor'
-mgdyn_transient	1	refused	1.05	magnetodynamics	runtime: transient WhitneyAVSolver without the Piola basis	unsupported: transient WhitneyAVSolver without the Piola basis
-mgdyn_transient_loss	1	refused	0.05	fourierloss,magnetodynamics	solver: fourierloss fourierlosssolver	unsupported: Solver 3: Procedure "FourierLoss" "FourierLossSolver"
-mgdyn_wave_harmonic	1	refused	0.12	magnetodynamics	runtime: WhitneyAVHarmonicSolver option 'electrodynamics model'	unsupported: WhitneyAVHarmonicSolver option 'electrodynamics model'
-mgdyn_wire_dbdt_line_element	1	refused	0.10	magnetodynamics,savedata	runtime: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'	unsupported: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'
-mgdyn_wire_line_element	1	refused	0.03	magnetodynamics,savedata	runtime: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'	unsupported: WhitneyAVSolver (Piola): option 'nonlinear system relaxation factor'
-mhd	1	refused	0.02	flowsolve,magneticsolve	plugin: exmag || solver: magneticsolve magneticsolver	unsupported: Solver 2: Procedure "MagneticSolve" "MagneticSolver"
-mhd2	1	refused	0.01	flowsolve,magneticsolve	solver: magneticsolve magneticsolver	unsupported: Solver 2: Procedure "MagneticSolve" "MagneticSolver"
-periodic_explicit	1	error	0.03	flowsolve,heatsolve	fatal: SetPeriodicBoundaries: no permutation recorded for temperature	fatal: SetPeriodicBoundaries: no permutation recorded for temperature
-periodic_normal	1	refused	0.02	flowsolve,savedata	runtime: Save Averaged Normals	unsupported: Save Averaged Normals
-pmultg	1	refused	0.01	poisson	plugin: poisson || solver: poisson poissonsolver	unsupported: Solver 1: Procedure "./Poisson" "PoissonSolver"
-pointload2	1	match	0.02	flowsolve		
-radiation2d	1	refused	0.01	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation2dAA	1	refused	0.01	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation2d_deform	1	refused	0.01	heatsolve,rigidmeshmapper	runtime: Exec Solver = when created	unsupported: Exec Solver = when created
-radiation2d_spectral	1	refused	0.02	heatsolve,savedata	runtime: unsupported solver keyword "Radiosity Model": radiation is not implemented	unsupported: unsupported solver keyword "Radiosity Model": radiation is not implemented
-radiation2d_spectral_np2	2	refused	1.71	heatsolve,savedata	runtime: unsupported solver keyword "Radiosity Model": radiation is not implemented	unsupported: unsupported solver keyword "Radiosity Model": radiation is not implemented
-radiation2d_spectral_np4	4	refused	0.77	heatsolve,savedata	runtime: unsupported solver keyword "Radiosity Model": radiation is not implemented	unsupported: unsupported solver keyword "Radiosity Model": radiation is not implemented
-radiation2dsymm	1	refused	0.01	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation3d	1	refused	0.01	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation3d_np2	2	refused	1.60	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation3d_np4	4	refused	0.77	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation3d_np8	8	refused	0.93	heatsolve	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiation_viewfactor_methods	1	refused	0.05	heatsolve,rigidmeshmapper,savedata	prestep: BIN || prestep: CMAKE_COMMAND	numrays.sif: static screen only
-radiator2d	1	refused	0.01	heatsolve	runtime: radiators on a mesh that is not three dimensional	unsupported: radiators on a mesh that is not three dimensional
-radiator2d_np2	2	refused	0.01	heatsolve	prestep: Radiators	static screen only
-radiator2d_np4	4	refused	0.01	heatsolve	prestep: Radiators	static screen only
-radiator3d_box2	1	refused	0.02	heatsolve,savedata	runtime: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported	unsupported: diffuse gray radiation outside axisymmetric geometry: the Cartesian view factors (view3d) are not ported
-radiator3d_open	1	match	0.44	heatsolve,savedata		
-radiator3d_radiosity	1	refused	0.03	heatsolve,savedata	runtime: unsupported solver keyword "Radiosity Model": radiation is not implemented	unsupported: unsupported solver keyword "Radiosity Model": radiation is not implemented
-radiator3d_radiosity_np2	2	refused	0.01	heatsolve,savedata	prestep: Radiators	static screen only
-radiator3d_radiosity_np4	4	refused	0.01	heatsolve,savedata	prestep: Radiators	static screen only
-radiator3d_radiosity_np8	8	refused	0.01	heatsolve,savedata	prestep: Radiators	static screen only
-reynolds1	1	refused	0.01	reynoldssolver,savedata	runtime: ReynoldsSolver: a surface velocity on line elements or elements outside the xy plane	unsupported: ReynoldsSolver: a surface velocity on line elements or elements outside the xy plane
-reynolds3b	1	refused	0.01	reynoldssolver,savedata	runtime: ReynoldsSolver: a surface velocity on line elements or elements outside the xy plane	unsupported: ReynoldsSolver: a surface velocity on line elements or elements outside the xy plane
-rot_aniso	1	mismatch	3.95	stresssolve		fields: beam3d/case.result: displacement 1 step 0: ExceedsTolerance { error: 2.204258479005016e-9, allowed: 1e-10 }
-structmap2	1	match	0.19	heatsolve,structuredmeshmapper		
-structmap3	1	match	2.32	heatsolve,structuredmeshmapper		
-structmap_multilayer	1	match	0.03	heatsolve,structuredmeshmapper		
-vortex3d	1	refused	0.11	flowsolve,incompressiblens,vorticitysolver	solver: vorticitysolver vorticitysolver	stabilized.sif: unsupported: Solver 2: Procedure "VorticitySolver" "VorticitySolver"
+# commit 69a5f861 date 2026-12-10
+test	nprocs	verdict	secs	libs	blockers	detail	steps
+1sttime	1	match	0.16	timeintegrate			
+2ndtime	1	match	0.16	timeintegrate			
+AdvDiffFCT	1	match	2.84	advectiondiffusion,savedata			
+AnglePartitionLayer_np4	4	match	0.53	heatsolve,savedata			
+ArteryOutlet	1	match	2.50	arteryoutlet,elasticsolve,flowsolve,meshsolve,savedata	userfunc: arteryoutlet outletdx || userfunc: arteryoutlet outletinit || userfunc: arteryoutlet outletpres		
+BDM3D	1	match	0.85	computeerror,modelmixedpoisson			
+BatteryDischarge	1	match	2.02	batterysolver,savedata			
+Beam_3D_Cantilever_Eigen	1	match	0.01	beamsolver3d,savedata			
+Beam_3D_Spring	1	match	0.03	beamsolver3d			
+BlockDomainsVtuParts	1	match	0.44	heatsolve			
+BlockLinElast3	1	match	0.33	stresssolve			
+BlockLinElast3c	1	match	0.52	stresssolve			
+BlockLinElast3d	1	match	0.74	stresssolve			
+BlockPoisson3	1	match	0.02	savedata			
+BlockRotatingBCPoisson3D	1	match	0.17	heatsolve,rigidmeshmapper,savedata			
+CapacitanceMatrix2	1	match	0.04	statelecsolve			
+CavityLid2	1	match	0.88	flowsolve			
+Classical2DShell	1	match	2.05	benchmarkshell,savedata			
+CoilSolverTwoLoops	1	match	0.21	coilsolver,divergencesolver,fluxsolver			
+CoilSolverTwoLoops_np2	2	match	0.63	coilsolver,divergencesolver,fluxsolver			
+CoilSolverTwoLoops_np4	4	match	0.66	coilsolver,divergencesolver,fluxsolver			
+CombPoissonInternalFETI_np2	2	mismatch	1.37	statcurrentsolve		fields: comb/case.result.0: potential step 0: ExceedsTolerance { error: 1.147666165034802e-9, allowed: 1e-10 }	case.sif: Solver 1 PASSED: Norm = 1.58045488E-01 RefNorm = 1.58045490E-01 || case.sif: Solver 1 PASSED: Norm = 1.58045489E-01 RefNorm = 1.58045490E-01
+CompressIdealGas2	1	match	0.44	flowsolve,meshsolve,savedata			
+ConformingDisplacementCube	1	match	0.13	stresssolve			
+ConstantBCDisplacement	1	match	0.44	elasticsolve,savedata			
+ConstantParamFunc	1	match	0.12	heatsolve			
+ContactBlunt2D	1	match	2.09	elasticsolve,savedata			
+ContactBlunt2Djump	1	match	9.00	elasticsolve,savedata			
+ContactBlunt2Dresmode	1	match	0.74	elasticsolve,savedata			
+ContactBlunt2Dslide	1	match	4.02	elasticsolve,savedata			
+ContactBlunt2Dstick	1	match	2.54	elasticsolve,savedata			
+ContactBlunt3DLevelProj	1	match	42.32	elasticsolve			
+ContactBlunt3DNormalProj	1	match	37.25	elasticsolve			
+ContactFriction	1	match	0.28	stresssolve			
+ContactFrictionHeating	1	match	0.31	elasticsolve,heatsolve			
+ContactFrictionNonlin	1	match	0.92	elasticsolve			
+ContactPatch2DntQuadratic	1	match	0.03	elasticsolve,rigidmeshmapper,savedata			
+ContactPatch2Dtwo	1	match	0.01	elasticsolve,rigidmeshmapper,savedata			
+ContactPatch3D	1	match	0.48	elasticsolve,savedata			
+ContactPatch3DNames	1	match	0.48	elasticsolve,savedata			
+ContactPatch3DNamesAndAutonum2	1	match	0.48	elasticsolve,savedata			
+ContactPatch3DNames_np4	4	match	0.89	elasticsolve,savedata			
+ContactPatch3D_np4	4	match	0.94	elasticsolve,savedata			
+ContactPatch3Delim	1	match	1.43	elasticsolve,savedata			
+ContactPatch3Delim_np4	4	match	1.89	elasticsolve,savedata			
+ConvergenceControl	1	match	1.16	heatsolve,savedata			
+CooksMembrane	1	match	0.73	elasticsolve,savedata			
+CooksMembrane3D	1	match	23.15	elasticsolve,savedata			
+CoupledPoisson2	1	match	0.30	savedata			
+CurvedBoundaryCylH	1	match	0.12	savedata,statelecsolvevec			
+CurvedBoundaryCylH_np3	3	match	0.56	savedata,statelecsolvevec			
+CurvedBoundaryCylH_np8	8	match	0.72	savedata,statelecsolvevec			
+CurvedBoundaryCylHquadratic	1	match	0.02	savedata,statelecsolvevec			
+CurvedBoundaryCylPH	1	match	0.31	savedata,statelecsolvevec			
+CylComAxi	1	match	0.06	stresssolve			
+CylComStruct	1	match	0.14	stresssolve			
+DNS_WaveSimulation	1	match	3.22	compressiblens,filtertimeseries			
+DisContBoundaryDoubleMortar_np4	4	match	0.62	fluxsolver,heatsolve,rigidmeshmapper			
+DisContBoundaryDoubleMortar_np8	8	match	0.73	fluxsolver,heatsolve,rigidmeshmapper			
+DisContBoundaryMortarContElim_np2	2	match	0.41	fluxsolver,heatsolve			
+DisContBoundaryMortarContElim_np4	4	match	0.45	fluxsolver,heatsolve			
+DisContBoundaryMortarContElim_np8	8	match	0.55	fluxsolver,heatsolve			
+DisContBoundaryMortarCont_np2	2	match	0.49	fluxsolver,heatsolve			
+DisContBoundaryMortarCont_np4	4	match	0.48	fluxsolver,heatsolve			
+DisContBoundaryMortarCont_np8	8	match	0.67	fluxsolver,heatsolve			
+DisContBoundaryMortarJumpB	1	match	0.01	heatsolve,savedata			
+DisContBoundaryMortarJumpB_np2	2	match	0.45	heatsolve,savedata			
+DisContBoundaryMortarJumpB_np4	4	match	0.56	heatsolve,savedata			
+DisContBoundaryMortarJumpB_np8	8	match	0.61	heatsolve,savedata			
+DisContBoundaryMortarJumpC_np2	2	match	0.46	heatsolve,savedata			
+DisContBoundaryMortarJumpC_np4	4	match	0.58	heatsolve,savedata			
+DisContBoundaryMortarJumpC_np8	8	match	0.66	heatsolve,savedata			
+DisContBoundaryMortarJump_np2	2	match	0.43	heatsolve,savedata			
+DisContBoundaryMortarJump_np4	4	match	0.46	heatsolve,savedata			
+DisContBoundaryMortarJump_np8	8	match	0.55	heatsolve,savedata			
+DisplacementPlaneBC	1	match	0.28	stresssolve			
+DistributeSourceMgdyn	1	match	0.31	distributesource,magnetodynamics			
+DivergenceAnalytic2D	1	match	0.17	divergencesolver			
+EMWaveBoxHexasEigen	1	match	0.15	emwavesolver,savedata			
+EMWaveBoxHexasPiola	1	match	0.52	emwavesolver,savedata			
+EM_port_eigen	1	match	7.34	emport,savedata			
+EM_port_eigen_2ndorder	1	match	59.93	emport,savedata			
+EM_port_eigen_3D	1	match	6.17	emport,savedata,vectorhelmholtz			
+EM_port_eigen_3D_prisms	1	match	27.20	dcrcomplexsolve,emport,savedata,vectorhelmholtz,vectorhelmholtznodal			
+EdgeElementInterpolation	1	match	0.49	edgeelementsolve			
+ElastPelem	1	match	0.82	stresssolve			
+ElastPelem2dPmultg	1	match	3.04	savedata,stresssolve			
+ElasticBeam2DDampingBetaP2	1	match	0.26	elasticsolve,stresssolve			
+ElasticBeamHinged	1	match	0.02	stresssolve			
+ElasticBeamHinged2	1	match	0.10	elasticsolve			
+ElasticBeamHinged3D	1	match	0.18	stresssolve			
+ElasticBeamRestart	1	match	2.25	stresssolve			
+ElasticLubrication	1	match	0.57	elasticsolve,flowsolve,meshsolve,savedata			
+ElasticMaxwell	1	match	7.96	elasticsolve			
+ElasticStagedSim	1	match	0.18	elasticsolve,heatsolve			
+ElasticTaylorHood3D	1	match	9.02	elasticsolve,savedata			
+ExpVariableDer	1	match	0.13	fluxsolver,heatsolve,savedata			
+ExtrudedMesh5	1	match	0.36	heatsolve,structuredmeshmapper			
+ExtrudedMeshSlices	1	match	0.09	heatsolve,structuredmeshmapper			
+ExtrudedMeshSlices_np2	2	match	0.55	heatsolve,structuredmeshmapper			
+ExtrudedMeshSlices_np6	6	match	0.66	heatsolve,structuredmeshmapper			
+ExtrusionStructured2D	1	match	0.51	flowsolve,nonphysicalmeshsolve,savedata,structuredflowline			
+FlowResNoslip	1	match	1.61	flowsolve,fluidicforce,savedata			
+FlowResSlip	1	match	1.63	flowsolve,fluidicforce,savedata			
+FourierLoss	1	match	0.35	fourierloss,modelpde,savedata			
+H1BasisEvaluation	1	match	0.08	h1basisevaluation			
+HarmonicNS	1	match	0.47	acoustics			
+HeatAniso	1	match	0.02	fluxsolver,heatsolve			
+HeatAnisoMATC	1	match	0.06	fluxsolver,heatsolve			
+HeatAnisoTable	1	match	0.02	fluxsolver,heatsolve			
+HeatAnisoUDF	1	match	0.02	fluxsolver,heatsolve			
+HeatPlateSym	1	match	0.74	stresssolve			
+HeatSolveVecDGandMortarElim	1	match	0.02	heatsolve			
+HelmholtzFEM_np2	2	match	0.55	helmholtzsolve			
+HelmholtzFEM_np4	4	match	0.59	helmholtzsolve			
+HelmholtzPlaneWavesParam	1	match	0.40	helmholtzsolve,savedata			
+HelmholtzPlaneWavesScan	1	match	0.40	helmholtzsolve,savedata			
+HelmholtzSolveImpMatrix	1	match	0.02	helmholtzsolve			
+HelmholtzStructure3	1	match	0.29	helmholtzsolve,savedata,stresssolve	feature: harmonic analysis		
+Hybrid2dMeshPartitionCyl_np8	8	match	0.71	savedata			
+Hybrid2dMeshPartitionMetisConnect_np8	8	match	0.70	savedata			
+Hybrid2dMeshPartitionMetis_np8	8	match	0.55	savedata			
+HydrostaticNSVec-ISMIP-HOM-C	1	match	4.71	hydrostaticns,savedata,structuredmeshmapper			
+IntegralConstraintHartmann	1	match	2.06	flowsolve,magneticsolve,savedata			
+InternalPartitioning	1	match	0.34	heatsolve,partitionmesh			
+InternalPartitioning2	1	match	0.33	heatsolve,partitionmesh			
+InternalPartitioning2_np6	6	match	0.65	heatsolve,partitionmesh			
+InternalPartitioning3	1	match	0.34	heatsolve,partitionmesh			part.sif: Solver 1 FAILED: Norm = 3.81365041E+00 RefNorm = 3.77775139E+00
+InternalPartitioning3_np6	6	match	0.83	heatsolve,partitionmesh			part.sif: Solver 1 FAILED: Norm = 3.81365041E+00 RefNorm = 3.77775139E+00
+InternalPartitioning4	1	match	0.10	partitionmesh			
+InternalPartitioning5	1	match	0.10	partitionmesh			
+InternalPartitioning_np8	8	match	0.87	heatsolve,partitionmesh			
+IsolineGmshParallel_np4	4	match	0.49	heatsolve,isosurface			
+IsosurfaceParallel_np4	4	match	0.52	heatsolve,isosurface			
+IsosurfaceSTL	1	match	0.06	heatsolve,isosurface			
+KeywordCompare	1	match	0.83	keywordcompare			
+KeywordCompare2	1	match	4.12	keywordcomparereal			
+KeywordCompare3	1	match	4.11	keywordcomparerealvec			
+KeywordCompare4	1	match	0.03	keywordcomparebc			
+KeywordCompare5	1	match	0.93	keywordcomparetensor			
+L2norm	1	match	0.33	difference,stresssolve			
+LevelsetFallingDrop	1	match	3.13	flowsolve,levelset,savedata			
+LimitDisplacement	1	match	0.54	stresssolve			
+LimitDisplacement2	1	match	0.55	stresssolve			
+LimitDisplacement3	1	match	0.34	stresssolve			
+LimitDisplacementAdjoint	1	match	0.58	savedata,stresssolve			
+LimitPlate	1	match	1.78	smitc			
+LimitTemperature	1	match	1.12	heatsolve			
+LimitTemperature_MPRGP1	1	match	0.12	heatsolve			
+LimitTemperature_MPRGP2	1	match	0.12	heatsolve			
+LinearFormsAssembly	1	match	49.92	linearformsassembly			
+MagnetoDynamicsNodalPrec	1	match	2.79	amsprecsolver,coilsolver,magnetodynamics,rigidmeshmapper,savedata			
+MagnetoDynamicsNodalPrecMortar	1	match	3.43	amsprecsolver,coilsolver,magnetodynamics,rigidmeshmapper,savedata			
+MeshRefineGrading	1	match	0.58	flowsolve			
+MeshSolverCubeToSphere	1	match	0.94	nonphysicalmeshsolve			
+MeshSwap1	1	match	0.02	heatsolve,savedata			
+ModelPDEevol	1	match	0.02	modelpdeevol			
+ModelPDEipadapt	1	match	0.36	modelpdehandle			
+ModelPDEipsplit	1	match	0.03	modelpdehandle,savedata			
+ModelPDEthreaded	1	match	0.02	modelpdethreaded			
+MortarAndPeriodicPoisson2D	1	match	0.02	heatsolve,savedata	feature: mortar / periodic / contact BC		
+MortarPoisson2Dpriority	1	match	0.02	heatsolve,savedata			
+MortarPoisson2Dsum	1	match	0.02	heatsolve,savedata			
+NaturalConvection	1	match	1.11	flowsolve,heatsolve			
+NaturalConvection2	1	match	0.99	flowsolve,heatsolve			
+NaturalConvectionRestart	1	match	1.72	flowsolve,heatsolve			
+NaturalConvection_vec	1	match	0.99	heatsolve,incompressiblens			
+NonconformingRestart	1	match	0.02	allocatesolver,heatsolve			
+NonconformingRestart2	1	match	0.03	flowsolve,mesh2meshsolver,savedata			
+NonconformingRestart4	1	match	0.09	allocatesolver,heatsolve			
+NonconformingRestartStructmap	1	match	0.04	heatsolve,mesh2meshsolver,structuredmeshmapper			
+NonconformingRestartStructmap_np4	4	match	0.57	heatsolve,mesh2meshsolver,structuredmeshmapper			
+NonlinControlFourHeaters	1	match	0.03	heatsolve			
+NormalTangentialBC	1	match	0.40	flowsolve			
+NtCartesianBC	1	match	0.70	elasticsolve			
+OptimizeSimplexFourHeaters	1	match	0.21	findoptimum,heatsolve			
+OptimizeSimplexFourHeatersInt	1	match	0.31	heatsolve			
+P2ndDerivatives	1	match	6.77	p2ndderivativestest			
+ParStokes_ISMIP_HOM_A010	1	match	67.35	parstokes,pressureprecond,velocityprecond			
+ParallelBoundaryMapGmsh	1	match	0.05	gmshoutputreader,heatsolve			
+ParallelBoundaryMapGmsh_np4	4	match	0.60	gmshoutputreader,heatsolve			
+ParallelBoundaryMapGmsh_np8	8	match	0.71	gmshoutputreader,heatsolve			
+ParticleAdvector	1	match	0.28	flowsolve,particleadvector			
+ParticleAdvector2	1	mismatch	0.55	flowsolve,particleadvector		fields: mesh/case.result: adv pressure step 0: ExceedsTolerance { error: 0.014812285884599447, allowed: 1e-10 }	
+ParticleAdvector3	1	match	0.31	flowsolve,particleadvector			
+ParticleAdvector3dg	1	match	1.35	flowsolve,incompressiblens,particleadvector			stabilized.sif: Solver 1 PASSED: Norm = 3.74617020E-01 RefNorm = 3.74617020E-01 || stabilized.sif: Solver 2 PASSED: Norm = 7.29526450E-01 RefNorm = 7.29526450E-01
+ParticleAdvector3ip	1	match	0.70	flowsolve,particleadvector			
+ParticleAdvectorPathIntegral	1	match	3.21	particleadvector,savedata			
+ParticleAdvectorZalesak	1	match	1.35	levelset,particleadvector,savedata			
+ParticleFalling2	1	match	0.03	datatofieldsolver,particledynamics			
+ParticleFallingBlock	1	match	0.48	calculatefraction,flowsolve,particledynamics,savegriddata			
+PartitioningDirectionalQuads_np4	4	match	0.67	heatsolve			
+PeriodicTime	1	match	0.29	heatsolve,savedata			
+PhaseChangeB	1	match	0.56	heatsolve,savedata			
+PlatesHarmonic2	1	match	0.03	smitc			
+PlatesHarmonic3	1	match	0.07	smitc			
+PoissonDB	1	match	0.01	poissondg			
+PoissonDB_np4	4	match	0.50	poissondg			
+PoissonDB_np8	8	match	0.69	poissondg			
+PoissonThreaded	1	match	0.55	poisson			
+PoissonThreaded2	1	match	0.56	poisson			
+PoissonThreaded3	1	match	0.56	poisson			
+ResultOutputMaskName	1	match	0.02	heatsolve			
+RichardsDyke	1	match	1.29	richardssolver			
+RichardsDyke2	1	match	1.92	richardssolver,rigidmeshmapper			
+RigidMeshMapperCatenary	1	match	0.02	heatsolve,rigidmeshmapper			
+RotatingBCMagnetoDynamics2	1	match	5.59	magnetodynamics,rigidmeshmapper,savedata			
+RotatingBCMagnetoDynamicsConfRelease	1	match	32.79	coilsolver,magnetodynamics,rigidmeshmapper,savedata			
+RotatingBCMagnetoDynamicsConforming	1	match	14.61	magnetodynamics,rigidmeshmapper,savedata			
+RotatingBCMagnetoDynamicsConformingAnti	1	match	1.40	magnetodynamics,rigidmeshmapper,savedata			
+RotatingBCMagnetoDynamicsGeneric	1	match	7.64	magnetodynamics,rigidmeshmapper,savedata			
+RotatingBCNavier2D	1	match	0.18	rigidmeshmapper,savedata,stresssolve			
+RotatingBCPoisson2D	1	match	0.16	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson2DNitsche	1	match	0.08	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson2Dnormal	1	match	0.19	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson3D	1	match	1.22	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson3DGeneric	1	match	2.17	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson3DNT	1	mismatch	0.27	heatsolve,rigidmeshmapper,savedata		fields: mortar3d/case.result: temperature step 0: ExceedsTolerance { error: 2.123003747731776e-9, allowed: 1e-10 }	
+RotatingBCPoisson3Daxial	1	match	1.95	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson3Daxial_np6	6	match	1.48	heatsolve,rigidmeshmapper,savedata			
+RotatingBCPoisson3Dp2	1	match	1.31	poisson,rigidmeshmapper			
+RotatingBeamFlow	1	match	3.06	flowsolve,rigidmeshmapper,savedata			
+RotatingBeamFlow2	1	match	0.61	flowsolve,rigidmeshmapper,savedata			
+SD_CylComStruct	1	match	0.08	stresssolve			
+SD_DNS_WaveSimulation	1	match	3.14	compressiblens,filtertimeseries			
+SD_ElasticBeam2DDampingBetaP2	1	match	3.91	elasticsolve,stresssolve			
+SD_H1BasisEvaluation	1	match	0.05	h1basisevaluation			
+SD_LinearFormsAssembly	1	match	4.17	linearformsassembly			
+SD_ModelPDEevol	1	match	0.02	modelpdeevol			
+SD_ModelPDEthreaded	1	match	0.02	modelpdethreaded			
+SD_NaturalConvectionRestartCycle	1	match	1.76	flowsolve,heatsolve,modelpde			
+SD_Shell_BenchmarkCase2_High_Order	1	match	31.60	savedata,shellsolver			
+SD_Shell_Cantilever_Couple_High_Order	1	match	16.30	savedata,shellsolver			
+SD_Shell_OpenHemisphere_High_Order	1	match	127.99	savedata,shellsolver			
+SD_Shell_OpenHemisphere_High_Order_Blending	1	match	6.95	savedata,shellsolver			
+SD_SinPlane	1	match	0.44	savedata,stresssolve			
+SD_Step_stokes_vec	1	match	0.05	incompressiblens			stabilized.sif: Solver 1 PASSED: Norm = 7.55401834E-02 RefNorm = 7.55401834E-02
+SD_ViscoElasticMaxwell	1	match	7.62	stresssolve			
+SD_pmultg	1	match	0.37	poisson			
+SecondOrderEdgeElement3D_BCs	1	match	8.62	edgefeinterpolationtest			
+ShallowWaterNS	1	match	0.58	shallowwaterns			
+Shell_BenchmarkCase1_Tria	1	match	1.10	shellsolver			
+Shell_BenchmarkCase2_High_Order	1	match	93.08	savedata,shellsolver			
+Shell_BenchmarkCase2_Tria	1	match	1.16	shellsolver			
+Shell_Cantilever_Couple_High_Order	1	match	61.35	savedata,shellsolver			
+Shell_Cantilever_High_Order	1	match	128.51	savedata,shellsolver			
+Shell_Eigenanalysis_L-shaped	1	match	0.14	savedata,shellsolver			
+Shell_Eigenanalysis_Spherical	1	match	0.53	savedata,shellsolver			
+Shell_OpenHemisphere	1	match	2.03	savedata,shellsolver			
+Shell_OpenHemisphere_High_Order_Blending	1	match	6.93	savedata,shellsolver			
+Shell_PinchedCylinder	1	match	9.20	savedata,shellsolver			
+Shell_With_NormalSolver	1	match	2.79	cylindernormalsolver,shellsolver			
+Shell_With_NormalSolver_np2	2	match	2.49	cylindernormalsolver,shellsolver			
+Shell_with_Solid_Beam	1	match	1.09	savedata,shellsolver,stresssolve			
+Shell_with_Solid_Beam_Eigen	1	match	0.27	savedata,shellsolver,stresssolve			
+Shell_with_Solid_BenchmarkCase1	1	match	4.18	savedata,shellsolver,stresssolve			
+Shell_with_Solid_BenchmarkCase2	1	match	1.84	savedata,shellsolver,stresssolve			
+Shell_with_Solid_Eigenanalysis	1	match	2.42	savedata,shellsolver,stresssolve			
+ShoeboxFsiHarmonicPlate	1	match	0.87	helmholtzsolve,savedata,smitc			
+ShoeboxFsiStatic	1	match	0.32	modelpde,savedata,stresssolve			
+ShoeboxFsiStaticPlate	1	match	0.23	modelpde,savedata,smitc			
+ShoeboxFsiStaticShell	1	match	0.27	modelpde,savedata,shellsolver			
+ShoeboxHarmonicPlate	1	match	0.24	savedata,smitc			
+SinusFlowTunedVelo	1	match	1.21	flowsolve,savedata			
+SolidCylinderSymmConf	1	match	0.29	stresssolve			
+StatCurrentVecResMatrix3	1	match	0.10	savedata,statcurrentsolve			
+Step_flow_transient	1	match	1.10	flowsolve	feature: p-hierarchic elements		
+Step_heat_transient	1	match	0.41	heatsolve,incompressiblens			stabilized.sif: Solver 1 PASSED: Norm = 3.08821397E-01 RefNorm = 3.08821397E-01 || stabilized.sif: Solver 2 PASSED: Norm = 6.39530529E-02 RefNorm = 6.39530529E-02
+Step_ke	1	match	0.30	flowsolve,kesolver			
+Step_ke_vec	1	match	0.30	incompressiblens,kesolver			
+Step_ko_vec	1	match	0.23	incompressiblens,komega			
+Step_ns_vec_transient	1	match	1.22	incompressiblens			case_singleiter.sif: Solver 1 PASSED: Norm = 7.34014282E-02 RefNorm = 7.34014280E-02
+Step_sa_vec	1	match	0.71	distancesolve,incompressiblensvec,savedata,spalart-allmaras			
+Step_sa_vec_transient	1	match	6.00	distancesolve,incompressiblens,spalart-allmaras			
+Step_sst-kw-wf	1	match	2.57	distancesolve,flowsolve,sstkomega			
+Step_sst-kw-wf_vec	1	match	2.04	distancesolve,incompressiblens,sstkomega			
+Step_stokes_heat	1	match	0.03	flowsolve,heatsolve			
+Step_stokes_heat_vec	1	match	0.26	heatsolve,incompressiblens			stabilized.sif: Solver 1 PASSED: Norm = 3.08798725E-01 RefNorm = 3.08798725E-01 || stabilized.sif: Solver 2 PASSED: Norm = 6.31053794E-01 RefNorm = 6.31053794E-01 || taylorhood.sif: Solver 1 PASSED: Norm = 1.79576246E-01 RefNorm = 1.79576246E-01 || taylorhood.sif: Solver 2 PASSED: Norm = 6.27608314E-01 RefNorm = 6.27608314E-01
+Step_stokes_vec	1	match	0.11	incompressiblens			stabilized.sif: Solver 1 PASSED: Norm = 7.55401834E-02 RefNorm = 7.55401834E-02 || taylorhood.sif: Solver 1 PASSED: Norm = 4.40003751E-02 RefNorm = 4.40003751E-02
+Step_v2f	1	match	6.31	flowsolve,kesolver,savedata,v2fsolver			
+Step_v2f_vec	1	match	4.73	incompressiblens,kesolver,savedata,v2fsolver			
+Step_v2f_vec_transient	1	match	5.99	incompressiblens,kesolver,v2fsolver			
+StrainCalculation03	1	match	0.79	stresssolve			
+StressConstraintModes3	1	match	3.27	craigbamptonsolver,savedata,stresssolve			
+StressEigen3D	1	match	3.25	savedata,stresssolve			
+StructuredHeightDepth	1	match	0.41	heatsolve,structuredprojecttoplane			
+TemperatureCyclicParallel_np2	2	match	0.96	heatsolve,savedata			
+TemperatureFromOpenFOAM	1	match	0.27	openfoam2elmerio			
+ThermalPipe3D	1	match	0.40	heatsolve			
+TimeAdapt	1	match	0.39	heatsolve			
+TimeFunc	1	match	0.30	heatsolve			
+TimeProfileBC	1	match	0.10	heatsolve,savedata			
+TopoOptHeat2DCompMin	1	match	0.39	heatsolve,savedata,topoopt			
+TransientCostFourHeaters	1	match	0.22	heatsolve,transientcost			
+TravellingHeater	1	match	0.79	heatsolve,savedata			
+TravellingHeater2	1	match	1.11	heatsolve,savedata			
+VectorHelmholtzImpMatrix	1	match	3.00	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide	1	match	0.75	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide2	1	match	0.24	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide3	1	match	0.32	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide4	1	match	2.33	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide5	1	match	0.38	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguideCsgsPar	1	match	3.39	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguideCsgsPar_np2	2	match	3.45	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguideCsgsPar_np3	3	match	3.09	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguidePar_np2	2	match	1.07	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguidePar_np4	4	match	0.95	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguideQuadBlock	1	match	15.81	savedata,vectorhelmholtz			
+VectorHelmholtzWaveguide_TM	1	match	15.54	savedata,vectorhelmholtz			
+ViscoElasticMaxwell	1	match	7.69	stresssolve			
+ViscoElasticMaxwellAxi	1	match	4.22	stresssolve			
+ViscoElasticMaxwellP2	1	match	12.37	stresssolve			
+ViscoElasticMaxwellStabilizedP2	1	match	12.28	savedata,stresssolve			
+WaveEquEigen	1	match	0.02	savedata,wavesolver			
+WinkelBmPoissonIdrsIlu0_np2	2	match	0.68	savedata,statcurrentsolve			
+WinkelBmPoissonIdrsIlu0_np8	8	match	0.78	savedata,statcurrentsolve			
+WinkelPartitionMetisConnect_np8	8	match	0.55	savedata			
+WinkelPartitionRecursiveHaloBC_np8	8	match	0.60	savedata			
+WinkelPartitionRecursiveLevel2_np8	8	match	0.64	savedata			
+WinkelPartitionRecursive_np8	8	match	0.55	savedata			
+WinkelPartitionUniformHaloBC_np4	4	match	0.46	savedata			
+WinkelPartitionUniform_np4	4	match	0.46	savedata			
+WinkelPoissonMetisKwayDual	1	match	4.02	heatsolve,savedata			
+WinkelPoissonMetisKwayDual_np2	2	match	3.24	heatsolve,savedata			
+WinkelPoissonMetisKwayDual_np4	4	match	2.80	heatsolve,savedata			
+WinkelPoissonMetisKwayDual_np8	8	match	2.66	heatsolve,savedata			
+WinkelPoissonMetisKwayNodal_np2	2	match	3.21	heatsolve,savedata			
+WinkelPoissonMetisKwayNodal_np4	4	match	2.81	heatsolve,savedata			
+WinkelPoissonMetisKwayNodal_np8	8	match	2.64	heatsolve,savedata			
+Zirka	1	match	1.79	magnetodynamics,magnetodynamics2d,savedata,zirkatest			
+adv_diff3	1	match	0.52	advectiondiffusion,flowsolve			
+adv_diff4	1	match	0.75	advectiondiffusion,flowsolve			
+bodydir2	1	match	0.76	flowsolve			
+channel_v2f	1	match	1.66	flowsolve,kesolver,savedata,v2fsolver			
+channel_v2f_vec	1	match	1.33	incompressiblens,kesolver,savedata,v2fsolver			
+circuits2D_harmonic_foil	1	match	0.03	circuitsanddynamics,magnetodynamics2d,poisson			
+circuits2D_harmonic_london	1	match	0.22	circuitsanddynamics,magnetodynamics,magnetodynamics2d,savedata			
+circuits2D_harmonic_massive	1	match	0.03	circuitsanddynamics,magnetodynamics2d,poisson			
+circuits2D_harmonic_stranded	1	match	0.03	circuitsanddynamics,magnetodynamics2d,poisson			
+circuits2D_harmonic_stranded_homogenization	1	match	0.03	circuitsanddynamics,magnetodynamics2d,savedata			
+circuits2D_harmonic_stranded_parallel	1	match	0.02	circuitsanddynamics,magnetodynamics2d,poisson,savedata			
+circuits2D_harmonic_stranded_parallel_np2	2	match	0.49	circuitsanddynamics,magnetodynamics2d,poisson,savedata			
+circuits2D_scan_harmonics	1	match	0.19	circuitsanddynamics,directionsolver,magnetodynamics2d,savedata,scannedfieldsolver			
+circuits2D_transient_foil	1	match	0.07	circuitsanddynamics,directionsolver,magnetodynamics2d			
+circuits2D_transient_london	1	match	0.17	circuitsanddynamics,magnetodynamics,magnetodynamics2d,savedata			
+circuits2D_transient_massive	1	match	0.07	circuitsanddynamics,magnetodynamics2d			
+circuits2D_transient_variable_resistor	1	match	0.07	circuitsanddynamics,magnetodynamics2d,savedata			
+circuits2D_two_circuit_solvers	1	match	0.03	circuitsanddynamics,magnetodynamics2d,poisson			
+circuits2D_with_hysteresis	1	match	2.38	circuitsanddynamics,directionsolver,magnetodynamics,magnetodynamics2d,savedata			
+circuits2D_with_hysteresis_axi	1	match	2.76	circuitsanddynamics,directionsolver,magnetodynamics,magnetodynamics2d,savedata			
+circuits_harmonic_foil_anl_rotm	1	match	2.03	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver			
+circuits_harmonic_massive	1	match	0.14	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver			
+circuits_harmonic_massive_flux_linkage	1	match	0.14	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver			
+circuits_transient_foil	1	match	2.03	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	userfunc: harmonicsignals source		
+circuits_transient_massive	1	match	1.09	circuitsanddynamics,magnetodynamics,savedata,wpotentialsolver	userfunc: harmonicsignals source		
+circuits_transient_stranded	1	match	1.38	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	userfunc: harmonicsignals source		
+circuits_transient_stranded_full_coil	1	match	1.34	circuitsanddynamics,coilsolver,magnetodynamics,savedata			
+circuits_transient_stranded_wvector	1	match	1.45	circuitsanddynamics,coordinatetransform,directionsolver,magnetodynamics,savedata,wpotentialsolver	userfunc: harmonicsignals source		
+coating	1	match	0.69	flowsolve,fluidicforce,freesurfacereduced,meshsolve,savedata			
+coordinate_transform	1	match	0.03	coordinatetransform,directionsolver			
+diffuser_sa	1	match	1.16	distancesolve,flowsolve,savedata,spalart-allmaras			
+elstat	1	match	0.56	electricforce,savedata,statelecsolve			
+elstat_infty	1	match	0.34	electricforce,savedata,statelecsolve			
+fluxsolver3	1	match	0.06	fluxsolver,heatsolve			
+freesurf	1	match	0.23	flowsolve,freesurfacesolver,meshsolve			
+freesurf_axi	1	match	0.24	flowsolve			
+freesurf_ltd	1	match	0.98	flowsolve,freesurfacesolver,meshsolve			
+freesurf_maxd	1	match	0.26	freesurfacesolver,meshsolve			
+freesurf_maxd_np2	2	match	0.65	freesurfacesolver,meshsolve			
+freesurf_maxd_np4	4	match	0.69	freesurfacesolver,meshsolve			
+freesurf_sloshing_2d	1	match	1.43	flowsolve,freesurfacesolver,meshsolve,savedata			
+fsi_beam	1	match	0.33	elasticsolve,flowsolve,meshsolve			
+fsi_beam_nodalforce	1	match	0.41	elasticsolve,flowsolve,meshsolve			
+fsi_beam_optimize	1	match	1.23	elasticsolve,findoptimum,flowsolve,nonphysicalmeshsolve,savedata			
+fsi_box	1	match	0.41	artificialcompressibility,elasticsolve,flowsolve,meshsolve,savedata			
+heateq_infty	1	match	0.24	heatsolve			
+heateq_infty_np2	2	match	0.63	heatsolve			
+heateq_infty_np4	4	match	0.65	heatsolve			
+levelset1	1	match	0.95	flowsolve,levelset,savedata	userfunc: levelset levelsettimestep		
+levelset2	1	match	0.51	flowsolve,levelset	userfunc: levelset levelsettimestep		
+levelset3	1	match	1.76	flowsolve,levelset,particleadvector,savedata	userfunc: levelset levelsettimestep		
+levelset3b	1	match	1.52	flowsolve,levelset,particleadvector,savedata	userfunc: levelset levelsettimestep		
+mgdyn2D_bh_relfun	1	match	0.26	magnetodynamics,magnetodynamics2d			
+mgdyn2D_compute_bodycurrent	1	match	0.24	circuitsanddynamics,magnetodynamics2d,poisson,savedata			
+mgdyn2D_compute_complex_power	1	match	0.24	circuitsanddynamics,magnetodynamics2d,poisson,savedata			
+mgdyn2D_em	1	match	0.77	magnetodynamics,magnetodynamics2d,rigidmeshmapper,savedata			
+mgdyn2D_em_harmonic	1	match	0.26	magnetodynamics,magnetodynamics2d,rigidmeshmapper,savedata			
+mgdyn2D_harmonic_anisotropic_permeability	1	match	0.04	magnetodynamics2d,poisson			
+mgdyn2D_scan_homogenization_elementary_solutions	1	match	1.50	circuitsanddynamics,magnetodynamics2d,poisson,savedata			
+mgdyn2D_steady_wire	1	match	0.02	magnetodynamics,magnetodynamics2d,savedata			
+mgdyn_3phase	1	match	0.39	magnetodynamics			
+mgdyn_angular_steady	1	match	1.41	magnetodynamics,savedata			
+mgdyn_angular_steady_np2	2	match	1.32	magnetodynamics,savedata			
+mgdyn_anisotropic_cond	1	match	0.99	magnetodynamics			
+mgdyn_anisotropic_rel	1	match	0.55	magnetodynamics,savedata			
+mgdyn_anisotropic_rel2	1	match	0.76	magnetodynamics,savedata			
+mgdyn_bh	1	match	4.79	magnetodynamics,savedata,statcurrentsolve			
+mgdyn_bh_gauge	1	match	6.44	magnetodynamics,savedata,statcurrentsolve			
+mgdyn_bh_gauge2	1	match	6.44	magnetodynamics,savedata,statcurrentsolve			
+mgdyn_bh_gauge_np2	2	match	4.51	magnetodynamics,savedata,statcurrentsolve			
+mgdyn_bh_relfun	1	match	4.97	magnetodynamics,savedata,statcurrentsolve			
+mgdyn_core_wire_line_element	1	match	0.32	magnetodynamics,savedata			
+mgdyn_faraday_disc	1	match	2.16	magnetodynamics,savedata			
+mgdyn_faraday_wheel	1	match	7.70	helmholtzprojection,magnetodynamics			
+mgdyn_harmonic	1	match	2.11	magnetodynamics			
+mgdyn_harmonic_wire_Cgauge	1	match	1.30	helmholtzprojectionharmonic,magnetodynamics,savedata			
+mgdyn_harmonic_wire_Cgauge_automatic	1	match	1.30	magnetodynamics,savedata			
+mgdyn_harmonic_wire_impedanceBC_circuit	1	match	2.75	circuitsanddynamics,magnetodynamics,wpotentialsolver			
+mgdyn_jfix_manypart	1	match	0.06	magnetodynamics,savedata			
+mgdyn_jfix_manypart_np8	8	match	0.72	magnetodynamics,savedata			
+mgdyn_lamstack_lowfreq_harmonic	1	match	1.09	magnetodynamics,savedata			
+mgdyn_lamstack_lowfreq_transient	1	match	2.24	magnetodynamics,savedata			
+mgdyn_lamstack_widefreq_harmonic	1	match	1.13	magnetodynamics,savedata			
+mgdyn_steady	1	match	1.56	magnetodynamics,savedata			
+mgdyn_steady_periodic	1	match	2.85	magnetodynamics			
+mgdyn_steady_plate	1	match	0.27	magnetodynamics			
+mgdyn_steady_quad_extruded	1	match	0.98	magnetodynamics,savedata			
+mgdyn_steady_quad_extruded_np3	3	match	0.97	magnetodynamics,savedata			
+mgdyn_steady_wire2	1	match	3.36	magnetodynamics,savedata			
+mgdyn_steady_wire_conforming	1	match	0.21	magnetodynamics			
+mgdyn_stump_jfix	1	match	1.73	magnetodynamics			
+mgdyn_torus_harmonic	1	match	1.37	magnetodynamics			
+mgdyn_transient	1	match	5.08	magnetodynamics			
+mgdyn_transient_loss	1	match	6.80	fourierloss,magnetodynamics			
+mgdyn_wave_harmonic	1	match	1.07	magnetodynamics			
+mgdyn_wire_dbdt_line_element	1	match	0.56	magnetodynamics,savedata			
+mgdyn_wire_line_element	1	match	0.06	magnetodynamics,savedata			
+mhd	1	match	0.55	flowsolve,magneticsolve			
+mhd2	1	match	0.65	flowsolve,magneticsolve			
+periodic_explicit	1	match	0.20	flowsolve,heatsolve			
+periodic_normal	1	match	0.03	flowsolve,savedata			
+pmultg	1	match	1.26	poisson			
+pointload2	1	match	0.02	flowsolve			
+radiation2d	1	match	0.12	heatsolve			
+radiation2dAA	1	match	0.10	heatsolve			
+radiation2d_deform	1	match	0.12	heatsolve,rigidmeshmapper			
+radiation2d_spectral	1	match	0.91	heatsolve,savedata			
+radiation2d_spectral_np2	2	match	1.33	heatsolve,savedata			
+radiation2d_spectral_np4	4	match	1.42	heatsolve,savedata			
+radiation2dsymm	1	match	0.03	heatsolve			
+radiation3d	1	match	1.06	heatsolve			
+radiation3d_np2	2	match	1.50	heatsolve			
+radiation3d_np4	4	match	1.63	heatsolve			
+radiation3d_np8	8	match	1.68	heatsolve			
+radiation_viewfactor_methods	1	unverified	2.09	heatsolve,rigidmeshmapper,savedata		7 compare_files steps of the test were not performed (the factors are computed in process)	not checked: compare_files vf_culloff.dat vf_cullon.dat (the factors are computed in process) || not checked: compare_files vf_numrays.dat vf_cfrays.dat (the factors are computed in process) || not checked: compare_files vf_numrays.dat vf_cfclip.dat (the factors are computed in process) || not checked: compare_files vf_numrays.dat vf_numclip.dat (the factors are computed in process) || not checked: compare_files vf_cfrays.dat vf_cfclip.dat (the factors are computed in process) || not checked: compare_files vf_cfrays.dat vf_numclip.dat (the factors are computed in process) || not checked: compare_files vf_cfclip.dat vf_numclip.dat (the factors are computed in process) || numrays.sif: Solver 1 PASSED: Norm = 3.10617243E+02 RefNorm = 3.10613983E+02 || numrays.sif: Solver 2 PASSED: Norm = 3.41242059E+02 RefNorm = 3.41172909E+02 || numrays.sif: Solver 3 PASSED: Norm = 9.99946547E+02 RefNorm = 9.99946786E+02 || cfrays.sif: Solver 1 PASSED: Norm = 3.10610722E+02 RefNorm = 3.10613983E+02 || cfrays.sif: Solver 2 PASSED: Norm = 3.41104065E+02 RefNorm = 3.41172909E+02 || cfrays.sif: Solver 3 PASSED: Norm = 9.99947024E+02 RefNorm = 9.99946786E+02 || cfclip.sif: Solver 1 PASSED: Norm = 3.10610938E+02 RefNorm = 3.10613983E+02 || cfclip.sif: Solver 2 PASSED: Norm = 3.41103758E+02 RefNorm = 3.41172909E+02 || cfclip.sif: Solver 3 PASSED: Norm = 9.99946962E+02 RefNorm = 9.99946786E+02
+radiator2d	1	match	0.02	heatsolve			
+radiator2d_np2	2	match	0.49	heatsolve			
+radiator2d_np4	4	match	0.57	heatsolve			
+radiator3d_box2	1	match	14.44	heatsolve,savedata			
+radiator3d_open	1	match	0.27	heatsolve,savedata			
+radiator3d_radiosity	1	match	7.48	heatsolve,savedata			
+radiator3d_radiosity_np2	2	match	8.03	heatsolve,savedata			
+radiator3d_radiosity_np4	4	match	8.65	heatsolve,savedata			
+radiator3d_radiosity_np8	8	match	10.01	heatsolve,savedata			
+reynolds1	1	match	0.58	reynoldssolver,savedata			
+reynolds3b	1	match	0.87	reynoldssolver,savedata			
+rot_aniso	1	match	0.42	stresssolve			
+structmap2	1	match	0.12	heatsolve,structuredmeshmapper			
+structmap3	1	match	1.39	heatsolve,structuredmeshmapper			
+structmap_multilayer	1	match	0.02	heatsolve,structuredmeshmapper			
+vortex3d	1	match	12.85	flowsolve,incompressiblens,vorticitysolver			stabilized.sif: Solver 1 PASSED: Norm = 1.63082540E-01 RefNorm = 1.63082540E-01 || stabilized.sif: Solver 2 PASSED: Norm = 8.83414964E-01 RefNorm = 8.83414964E-01 || taylorhood.sif: Solver 1 PASSED: Norm = 8.26764444E-02 RefNorm = 8.26764444E-02 || taylorhood.sif: Solver 2 PASSED: Norm = 8.49546950E-01 RefNorm = 8.49546950E-01
