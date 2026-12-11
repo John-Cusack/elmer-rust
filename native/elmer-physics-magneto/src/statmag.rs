@@ -389,6 +389,7 @@ impl StatMag {
             &format!("Joule Heating (W): {}", elmer_solver::fortran_fmt::es(total_heating, 15, 4)),
             4,
         );
+        elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Joule heating", total_heating);
         for (name, vals) in [("joule field", abs_joule), ("joule heating", heat)] {
             if let Some(f) = ctx.variable_mut(name) {
                 f.values.copy_from_slice(&vals);
@@ -398,5 +399,54 @@ impl StatMag {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test2d::{close, model, run};
+
+    /// The unit squares as an axisymmetric coil and load, 50 Hz from `put`.
+    fn heating(put: impl Fn(&mut elmer_solver::Model)) -> elmer_solver::Simulation {
+        let mut m = model(
+            PROCEDURE,
+            &[
+                ("Variable", Value::Str("A".into())),
+                ("Harmonic Simulation", Value::Logical(true)),
+                ("Calculate Joule Heating", Value::Logical(true)),
+            ],
+        );
+        for mat in &mut m.materials {
+            mat.insert("Electric Conductivity", Value::real(1.0e5));
+        }
+        m.body_forces[0].insert("Current Density", Value::real(1.0e6));
+        for bc in &mut m.boundary_conditions {
+            bc.insert("A 1", Value::real(0.0));
+            bc.insert("A 2", Value::real(0.0));
+        }
+        put(&mut m);
+        m.solvers.iter_mut().for_each(init_section);
+        run(m).unwrap().1
+    }
+
+    /// `res: Joule heating` is the unscaled power, which `Desired Heating
+    /// Power` then divides out of the fields.
+    #[test]
+    fn joule_heating_is_a_result() {
+        let hz = |m: &mut elmer_solver::Model| {
+            m.simulation.insert("Frequency", Value::real(50.0));
+        };
+        let free = heating(hz);
+        let set = heating(|m| {
+            hz(m);
+            m.solvers[0].insert("Desired Heating Power", Value::real(7.0));
+        });
+        let res = |s: &elmer_solver::Simulation| s.model.simulation.real("res: joule heating").unwrap();
+        let (p, q) = (res(&free), res(&set));
+        assert!(p > 0.0);
+        close(q, p, 1e-12);
+        let peak = |s: &elmer_solver::Simulation| s.vars.get("joule heating").unwrap().values.iter().copied().fold(0.0, f64::max);
+        close(peak(&set), peak(&free) * 7.0 / p, 1e-12);
     }
 }
