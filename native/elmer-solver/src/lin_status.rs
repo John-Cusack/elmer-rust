@@ -9,8 +9,13 @@ use elmer_core::{Communicator, Logger, ParamMap, Params, SolveStatus};
 use crate::error::SolverError;
 
 /// The fatal message `HUTI_INFO = status` gives for the section `p`, before
-/// `Global Abort Not Converged`; `None` when the run goes on.
+/// `Global Abort Not Converged`; `None` when the run goes on. FetiSolver is
+/// not called by IterSolver (SolveCore.F90:1685): it ends the run itself, and
+/// only where `Linear System Abort Not Converged` is true (Feti.F90:1533).
 fn numerical_error(status: &SolveStatus, p: &ParamMap) -> Option<&'static str> {
+    if p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "feti") {
+        return None;
+    }
     match status {
         SolveStatus::Diverged => Some("System diverged over maximum tolerance."),
         SolveStatus::MaxIterations if p.logical("linear system abort not converged").unwrap_or(true) => {
@@ -78,5 +83,16 @@ mod tests {
         assert!(!run(Diverged, None, Some(false)).unwrap());
         // HUTI_HALTED only warns.
         assert!(!run(Breakdown("rho0".into()), None, None).unwrap());
+    }
+
+    /// Feti.F90:1531-1535: FetiSolver's own rule, not IterSolver's.
+    #[test]
+    fn feti_goes_on_without_converging() {
+        let mut p = ParamMap::new();
+        p.insert("Linear System Solver", Value::Str("Feti".into()));
+        let run = |p: &ParamMap| lin_converged(&SolveStatus::MaxIterations, p, &ParamMap::new(), &NullLogger, &SerialComm);
+        assert!(!run(&p).unwrap());
+        p.insert("Linear System Solver", Value::Str("Iterative".into()));
+        assert!(run(&p).is_err());
     }
 }
