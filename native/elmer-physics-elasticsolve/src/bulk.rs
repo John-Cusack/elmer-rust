@@ -165,7 +165,9 @@ pub fn elastic_bulk_local_p(
     }
     // Dimension of the state of stress: three for axisymmetry (r, z, hoop).
     let dim = if axi { 3 } else { cdim };
-    let plane_stress = inp.plane_stress && !axi && cdim == 2;
+    // The Lame1 of an isotropic law takes "Plane Stress" in 3D and under axial
+    // symmetry too (ElasticSolve.F90:3835, 4128); the rest asks for `dim == 2`.
+    let plane_stress = inp.plane_stress;
     // `DOFs`: the pressure follows the displacement of each dof.
     let dofs = cdim + usize::from(inp.incompressible);
     let ndof = ntot * dofs;

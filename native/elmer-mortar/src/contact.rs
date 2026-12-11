@@ -19,17 +19,18 @@
 //! Contact`), `Contact Active|Passive Condition`, the contact velocity
 //! (`Apply Contact Velocity`, by default in a transient run), the slide
 //! friction of a slip contact (`Dynamic Friction Coefficient`,
-//! `SetSlideFriction`) and `Debug Normals`. Refused: friction contact, the
-//! stick coefficient, the rotational and normal projectors, p-elements with
+//! `SetSlideFriction`), `Debug Normals`, the normal projector, the
+//! rotational ones with a given `Normal Sign`, `Use Nodal Normal`. Refused:
+//! friction contact, the stick coefficient, p-elements with
 //! dofs beyond the nodes, conservative active sets, `Contact Active Set
-//! Minimum`, the stick conditions, `Normal Sign`, linear gaps and loads,
-//! Lagrange-multiplier based contact, nodal normals, dual projectors.
+//! Minimum`, linear gaps and loads,
+//! Lagrange-multiplier based contact, dual projectors.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{normalize_key, BasisEval, ElemId, ElementRef, FieldKind, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_solver::{SolverCtx, SolverError, Variable};
 
@@ -227,7 +228,6 @@ fn check_solver(p: &dyn Params, simulation: &dyn Params) -> Result<(), SolverErr
     for k in [
         "apply mortar bcs",
         "apply integral bcs",
-        "use nodal normal",
         "use lagrange multiplier for contact",
         "contact linear basis",
     ] {
@@ -252,26 +252,59 @@ fn check_solver(p: &dyn Params, simulation: &dyn Params) -> Result<(), SolverErr
     Ok(())
 }
 
+/// `RotationalProjector` (CU:252-253).
+fn rotational_projector(bc: &dyn Params) -> bool {
+    flag(bc, "rotational projector") || flag(bc, "cylindrical projector")
+}
+
+/// `DistSign` as `Normal Sign Negative` / `Normal Sign Positive` enforce it
+/// (CU:1660-1661), the positive one last.
+fn normal_sign(bc: &dyn Params) -> Option<i32> {
+    if flag(bc, "normal sign positive") {
+        Some(1)
+    } else if flag(bc, "normal sign negative") {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// CU:1074-1106, `Use Nodal Normal`: the row's normal and tangents as the
+/// average of its columns' n-t frames (`(coefficient, frame)`), weighted by
+/// the projector and normalised. The second tangent is divided by the length
+/// of the first one, already 1 then, as the Fortran has it.
+fn nodal_normal(cols: impl Iterator<Item = (f64, [[f64; 3]; 3])>, cdofs: usize) -> [[f64; 3]; 3] {
+    let mut v = [[0.0f64; 3]; 3];
+    for (coeff, a) in cols {
+        for (c, vc) in v.iter_mut().enumerate().take(cdofs) {
+            for (d, vd) in vc.iter_mut().enumerate() {
+                *vd += coeff * a[d][c];
+            }
+        }
+    }
+    let len = |a: [f64; 3]| (a[0].powi(2) + a[1].powi(2) + a[2].powi(2)).sqrt();
+    for c in 0..cdofs {
+        let l = len(v[c.min(1)]);
+        v[c].iter_mut().for_each(|x| *x /= l);
+    }
+    v
+}
+
 /// Boundary-level keywords of a contact boundary whose code is not ported.
 fn check_bc(bc: &dyn Params) -> Result<(), SolverError> {
-    for k in [
-        "rotational projector",
-        "cylindrical projector",
-        "normal projector",
-        "create dual projector",
-        "stick contact global",
-    ] {
-        if flag(bc, k) {
-            return Err(unsupported(&format!("'{k}' on a contact boundary")));
-        }
+    if flag(bc, "create dual projector") {
+        return Err(unsupported("'create dual projector' on a contact boundary"));
+    }
+    // CU:1646-1661: CalculateContactPressure finds no sign of the distance
+    // for a rotational projector; without `Normal Sign` the Fortran uses an
+    // unset variable.
+    let found_sign = ["flat projector", "plane projector", "normal projector"].iter().any(|k| flag(bc, k));
+    if !found_sign && rotational_projector(bc) && normal_sign(bc).is_none() {
+        return Err(unsupported("a rotational contact projector without Normal Sign Negative or Normal Sign Positive"));
     }
     for k in [
         "stick contact coefficient",
-        "stick active condition",
-        "stick passive condition",
         "contact active set minimum",
-        "normal sign negative",
-        "normal sign positive",
     ] {
         if bc.get(k).is_some() {
             return Err(unsupported(&format!("'{k}'")));
@@ -287,6 +320,9 @@ enum ContactType {
     Tie,
     Stick,
     Friction,
+    /// The first of the type keywords is there and false: CU:364-373 looks
+    /// no further, and no type is set.
+    None,
 }
 
 impl ContactType {
@@ -296,11 +332,12 @@ impl ContactType {
             ContactType::Tie => "Tie Contact",
             ContactType::Stick => "Stick Contact",
             ContactType::Friction => "Friction Contact",
+            ContactType::None => "No Contact Type",
         }
     }
 }
 
-fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, SolverError> {
+fn contact_type(bc: &dyn Params, warn: &dyn Fn()) -> Result<ContactType, SolverError> {
     if let Some(t) = bc.string("contact type") {
         return match t.to_ascii_lowercase().as_str() {
             "slip" | "slide" => Ok(ContactType::Slip),
@@ -316,15 +353,15 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
         ("friction contact", ContactType::Friction),
     ] {
         if let Some(v) = bc.logical(k) {
-            return Ok(if v { t } else { ContactType::Slip });
+            return Ok(if v { t } else { ContactType::None });
         }
     }
     for k in ["slip contact", "slide contact"] {
-        if bc.logical(k).is_some() {
-            return Ok(ContactType::Slip);
+        if let Some(v) = bc.logical(k) {
+            return Ok(if v { ContactType::Slip } else { ContactType::None });
         }
     }
-    ctx.warn(CALLER, "No contact type given, assuming > Slip Contact <");
+    warn();
     Ok(ContactType::Slip)
 }
 
@@ -512,8 +549,13 @@ impl elmer_solver::ContactBackend for MortarContact {
         let load = format!("{name} contact load");
         if ctx.sim.vars.id(&load).is_none() {
             let v = ctx.sim.vars.get(&name).ok_or_else(|| fatal("no solver variable"))?;
-            let var = Variable::new(&load, FieldKind::Nodal, v.dofs, v.perm.clone(), vec![0.0; v.values.len()]);
-            ctx.sim.vars.add(var)?;
+            let dofs = v.dofs;
+            let var = Variable::new(&load, FieldKind::Nodal, dofs, v.perm.clone(), vec![0.0; v.values.len()]);
+            if dofs > 1 {
+                ctx.sim.vars.add_with_components(var, &component_names(&load, dofs))?;
+            } else {
+                ctx.sim.vars.add(var)?;
+            }
         }
         for (i, bc) in ctx.sim.model.boundary_conditions.iter().enumerate() {
             if bc.get("mortar bc").is_some() || bc.get("contact bc").is_some() {
@@ -640,9 +682,94 @@ impl elmer_solver::ContactBackend for MortarContact {
                 tvalues: c.tvalues,
             }
         });
+        // ProjectorUtils.F90:956-984: the multipliers of the previous set
+        // follow their dofs to the new rows, as the next initial guess.
+        let mult = multiplier_name(ctx.params());
+        if let (Some(prev), Some(new)) = (ctx.generated_constraints().map(|p| p.inv_perm.clone()), &c) {
+            if let Some(v) = ctx.sim.vars.get_mut(&mult) {
+                let k = carry_multipliers(&prev, &new.inv_perm, &mut v.values);
+                ctx.info(
+                    "GenerateConstraintMatrix",
+                    &format!("Previous Lagrange multipliers utilized: {k} out of {}", new.inv_perm.len()),
+                    8,
+                );
+            }
+        }
         ctx.set_generated_constraints(c);
         Ok(())
     }
+}
+
+/// `ComponentName( name, k )` of a field with several dofs.
+fn component_names(name: &str, dofs: usize) -> Vec<String> {
+    (1..=dofs).map(|k| format!("{name} {k}")).collect()
+}
+
+/// `LagrangeMultiplierName` (SolverBasics.F90:1329-1347).
+fn multiplier_name(p: &dyn Params) -> String {
+    match p.string("lagrange multiplier name") {
+        Some(n) => normalize_key(n),
+        None => normalize_key(&format!("lagrange multiplier {}", p.string("equation").unwrap_or(""))),
+    }
+}
+
+/// The redistribution of the multipliers when the constraint rows change
+/// (ProjectorUtils.F90:966-979): row `i` takes the value of the first
+/// previous row of the same dof, 0 without one. The number of rows found.
+fn carry_multipliers(prev: &[u32], new: &[u32], values: &mut Vec<f64>) -> usize {
+    let mut first: HashMap<u32, usize> = HashMap::new();
+    for (j, &d) in prev.iter().enumerate() {
+        first.entry(d).or_insert(j);
+    }
+    let old = std::mem::take(values);
+    values.resize(old.len().max(new.len()), 0.0);
+    let mut k = 0;
+    for (v, d) in values.iter_mut().zip(new) {
+        if let Some(&x) = first.get(d).and_then(|&j| old.get(j)) {
+            *v = x;
+            k += 1;
+        }
+    }
+    k
+}
+
+/// The loop of PickLagrangeMultiplier (CU:644-656): the multipliers of the
+/// rows of the first component, into `out` over the contact nodes
+/// (`bperm`). The Fortran takes the row's place in the matrix, not its
+/// node, as the index of `Perm`; the two are the same only for a solver
+/// without bandwidth optimization. That is kept.
+fn pick_multipliers(inv_perm: &[u32], dofs: usize, bperm: &[u32], lin: &[f64], out: &mut [f64]) {
+    out.iter_mut().for_each(|v| *v = 0.0);
+    for (&j, &x) in inv_perm.iter().zip(lin) {
+        if j == NO_DOF || !(j as usize).is_multiple_of(dofs) {
+            continue;
+        }
+        if let Some(&k) = bperm.get(j as usize / dofs).filter(|&&k| k != NO_DOF) {
+            out[k as usize] = x;
+        }
+    }
+}
+
+/// PickLagrangeMultiplier (CU:594-664): `<var> Lagrange Multiplier` from the
+/// multipliers of the last solve (`Export Lagrange Multiplier`), whose rows
+/// are those of the constraint matrix it was solved with.
+fn pick_lagrange_multiplier(ctx: &mut SolverCtx<'_>, name: &str, dofs: usize) -> Result<(), SolverError> {
+    ctx.info(CALLER, "Pick lagrange coefficient from the active set to whole set", 10);
+    let Some(lin) = ctx.sim.vars.get(&multiplier_name(ctx.params())).map(|v| v.values.clone()) else {
+        ctx.info(CALLER, &format!("No Lagrange multiplier field to pick from, skipping: {name}"), 8);
+        return Ok(());
+    };
+    let inv_perm = ctx.generated_constraints().map(|c| c.inv_perm.clone());
+    let v = ctx
+        .sim
+        .vars
+        .get_mut(&format!("{name} lagrange multiplier"))
+        .ok_or_else(|| fatal(format!("No Lagrange multiplier field associated with: {name}")))?;
+    let inv_perm = inv_perm.ok_or_else(|| fatal(format!("No constraint matrix associated with: {name}")))?;
+    let bperm = v.perm.clone().ok_or_else(|| fatal("contact fields have no permutation"))?;
+    pick_multipliers(&inv_perm, dofs, &bperm, &lin, &mut v.values);
+    v.values_changed = true;
+    Ok(())
 }
 
 /// What `SetSlideFriction` takes from `DetermineContact`'s boundary loop.
@@ -881,6 +1008,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
     let (nonlin_iter, timestep) = (global("nonlin iter"), global("timestep"));
     let easy_iters = ctx.params().integer("nonlinear system initial friction iterations").map_or(1, i64::from);
     let debug_normals = flag(ctx.params(), "debug normals");
+    let use_nodal_normal = flag(ctx.params(), "use nodal normal");
     // CU:194-199: `Apply Contact Velocity`, by default in a transient run.
     let calculate_velocity = ctx.params().logical("apply contact velocity").unwrap_or_else(|| {
         ctx.simulation_params().string("simulation type").is_some_and(|t| t.eq_ignore_ascii_case("transient"))
@@ -897,6 +1025,8 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
     } else {
         None
     };
+
+    pick_lagrange_multiplier(ctx, &name, dofs)?;
 
     // GetContactFields: on the first call the fields over the nodes of the
     // mortar boundaries and their targets.
@@ -937,7 +1067,8 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
             // multiplier.
             if f == "lagrange multiplier" && calculate_velocity {
                 let n = cdofs * j as usize;
-                ctx.sim.vars.add(Variable::new(&velo_name, FieldKind::Nodal, cdofs, Some(perm.clone()), vec![0.0; n]))?;
+                let var = Variable::new(&velo_name, FieldKind::Nodal, cdofs, Some(perm.clone()), vec![0.0; n]);
+                ctx.sim.vars.add_with_components(var, &component_names(&velo_name, cdofs))?;
             }
             let var = Variable::new(&format!("{name} {f}"), FieldKind::Nodal, 1, Some(perm.clone()), vec![0.0; j as usize]);
             ctx.sim.vars.add(var)?;
@@ -1004,10 +1135,22 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                     .flatten()
                     .ok_or_else(|| fatal("Plane Projector Normal not set"))?,
             )
+        } else if rotational_projector(bc) || flag(bc, "normal projector") {
+            None
         } else {
             return Err(fatal("Projector must be current either flat, plane, cylindrical or rotational!"));
         };
+        // CU:275-279 and 1274-1280: the rotational and normal projectors, the
+        // active direction the normal of the n-t system.
+        let (flat_bc, rotational) = (flag(bc, "flat projector"), rotational_projector(bc));
+        let normal_proj = flag(bc, "normal projector");
         let active_dir = match plane {
+            None if !flat_bc => {
+                if !rotated {
+                    ctx.warn(CALLER, "Rotational and normal projectors should only work with N-T coordinates!");
+                }
+                1
+            }
             None => match s.flat_dim.get(bc_ind - 1).copied().filter(|&d| d > 0) {
                 Some(d) => d,
                 None => bc.integer("flat projector coordinate").map_or(cdofs, |d| d as usize),
@@ -1024,7 +1167,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 a
             }
         };
-        let ctype = contact_type(bc, ctx)?;
+        let ctype = contact_type(bc, &|| ctx.warn(CALLER, "No contact type given, assuming > Slip Contact <"))?;
         ctx.info(CALLER, &format!("Using \"{}\" for displacement", ctype.name()), 10);
         if nonlin_iter <= 1 && timestep <= 1 {
             warn_plain_initial(bc, ctx);
@@ -1033,8 +1176,14 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         if skip_friction {
             ctx.info(CALLER, &format!("Reverting to \"{}\" for the start", ctype.name()), 10);
         }
+        // Both go through the stick set of TangentContactSet (CU:1944-2030),
+        // whose tangent rows `indT1 = ind - DofN + DofT1` come from a local
+        // `ind` that is never set (CU:1886, 1959): no result to reproduce.
         if ctype == ContactType::Friction {
             return Err(unsupported(&format!("{} (boundary condition {bc_ind})", ctype.name())));
+        }
+        if ctype == ContactType::None {
+            return Err(unsupported(&format!("a contact type keyword that is False, which leaves no contact type (boundary condition {bc_ind})")));
         }
         // CU:299-310: an n-t contact boundary works in the n-t components,
         // the normal first, and its master side enters with -1.
@@ -1176,14 +1325,19 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 nload_v[j as usize] /= w.powi(2);
             }
         }
-        let dist_sign = if count == 0 {
-            ctx.info(CALLER, "All normals are consistently signed", 10);
-            sign
-        } else {
-            ctx.warn(CALLER, &format!("There are normals with conflicting signs: {count}"));
-            1
-        };
-        ctx.info(CALLER, &format!("Normal direction for distance measure: {dist_sign}"), 8);
+        // CU:1646-1661.
+        let mut dist_sign = 0;
+        if flat_bc || plane.is_some() || normal_proj {
+            dist_sign = if count == 0 {
+                ctx.info(CALLER, "All normals are consistently signed", 10);
+                sign
+            } else {
+                ctx.warn(CALLER, &format!("There are normals with conflicting signs: {count}"));
+                1
+            };
+            ctx.info(CALLER, &format!("Normal direction for distance measure: {dist_sign}"), 8);
+        }
+        let dist_sign = normal_sign(&ctx.sim.model.boundary_conditions[bc_ind - 1]).unwrap_or(dist_sign);
 
         // CalculateMortarDistance (one pass: no dual projector).
         // CU:1030-1034: `Debug Normals` prints the flags; its other checks
@@ -1196,9 +1350,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 l(ctype == ContactType::Tie),
                 l(residual),
                 l(rotated),
-                l(false),
+                l(use_nodal_normal),
                 l(ctype == ContactType::Stick),
-                l(false)
+                l(rotational)
             );
         }
         let mut slave = vec![false; field_perm.len()];
@@ -1222,6 +1376,22 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                 ([a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]])
             } else {
                 (normal, contact_t1, contact_t2)
+            };
+            // LocalNormal, LocalT1, LocalT2. On a Cartesian boundary
+            // ContactVec keeps the contact normal and tangents (CU:1213-1267)
+            // and only the velocity and a normal projector's distance take
+            // the local ones.
+            let (gap_normal, t1, t2, local) = if use_nodal_normal && (ctype != ContactType::Tie || residual) {
+                let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                let cols = projector.row(i).filter(|&(k, _)| field_perm[k as usize] != NO_DOF);
+                let v = nodal_normal(cols.map(|(k, c)| (c, ctx.nt_solution_rotation(k).unwrap_or(id))), cdofs);
+                if rotated {
+                    (v[0], v[1], v[2], v)
+                } else {
+                    (gap_normal, t1, t2, v)
+                }
+            } else {
+                (gap_normal, t1, t2, [gap_normal, t1, t2])
             };
             let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let (mut wsum, mut wsum_m) = (0.0f64, 0.0f64);
@@ -1297,12 +1467,18 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
                             c[d] += disp[d];
                         }
                     }
-                    dist += coeff * dot(normal, c);
+                    dist += if rotational {
+                        coeff * (c[0].powi(2) + c[1].powi(2) + c[2].powi(2)).sqrt()
+                    } else if normal_proj {
+                        coeff * dot(local[0], c)
+                    } else {
+                        coeff * dot(normal, c)
+                    };
                     if prev_disp.is_some() {
                         let velo = [disp[0] - prev[0], disp[1] - prev[1], disp[2] - prev[2]];
-                        cvelo[0] += coeff * dot(velo, gap_normal);
-                        cvelo[1] += coeff * dot(velo, t1);
-                        cvelo[2] += coeff * dot(velo, t2);
+                        cvelo[0] += coeff * dot(velo, local[0]);
+                        cvelo[1] += coeff * dot(velo, local[1]);
+                        cvelo[2] += coeff * dot(velo, local[2]);
                     }
                 }
                 for v in cv.iter_mut() {
@@ -1573,6 +1749,23 @@ mod tests {
         assert!(reduced[0].get("flat projector coordinate").is_none());
     }
 
+    /// CU:364-373: the first type keyword given decides, also when False:
+    /// then no type is set (and the stick set of a friction contact runs).
+    #[test]
+    fn a_false_type_keyword_leaves_no_type() {
+        let t = |k: &[(&str, bool)]| {
+            let mut p = ParamMap::new();
+            for (k, v) in k {
+                p.insert(k, Value::Logical(*v));
+            }
+            contact_type(&p, &|| ()).unwrap()
+        };
+        assert_eq!(t(&[("stick contact", false), ("tie contact", true)]), ContactType::None);
+        assert_eq!(t(&[("slip contact", false)]), ContactType::None);
+        assert_eq!(t(&[("slide contact", true)]), ContactType::Slip);
+        assert_eq!(t(&[]), ContactType::Slip);
+    }
+
     fn bc(keys: &[&str]) -> ParamMap {
         let mut p = ParamMap::new();
         for k in keys {
@@ -1606,6 +1799,69 @@ mod tests {
             "nonlinear system initial stick contact",
         ]);
         assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
+    }
+
+    /// CU:1660-1661: `Normal Sign Positive` is read last.
+    #[test]
+    fn normal_sign_keywords() {
+        assert_eq!(normal_sign(&bc(&[])), None);
+        assert_eq!(normal_sign(&bc(&["normal sign negative"])), Some(-1));
+        assert_eq!(normal_sign(&bc(&["normal sign negative", "normal sign positive"])), Some(1));
+    }
+
+    /// A rotational projector has no distance sign of its own (CU:1646);
+    /// flat, plane and normal ones do.
+    #[test]
+    fn rotational_contact_needs_its_sign() {
+        assert!(matches!(check_bc(&bc(&["rotational projector"])), Err(SolverError::Unsupported(_))));
+        assert!(check_bc(&bc(&["rotational projector", "normal sign positive"])).is_ok());
+        assert!(check_bc(&bc(&["normal projector"])).is_ok());
+    }
+
+    /// CU:1074-1106 by hand: frames (3,4)/5 and (1,0) with weights 5 and -2
+    /// sum to the normal (1, 4) and the tangent (-4, 1), both over sqrt(17).
+    /// Rows of the dofs (slot 2, x), (slot 2, y) and (slot 0, x) of a
+    /// 2-dof field; contact nodes 0 and 2. Only the x rows are picked.
+    #[test]
+    fn the_first_components_multipliers_are_picked() {
+        let mut out = vec![9.0; 2];
+        pick_multipliers(&[4, 5, 0, NO_DOF], 2, &[0, NO_DOF, 1], &[3.0, 4.0, 5.0, 6.0], &mut out);
+        assert_eq!(out, vec![5.0, 3.0]);
+        // Slot 1 is no contact node.
+        pick_multipliers(&[2], 2, &[0, NO_DOF, 1], &[7.0], &mut out);
+        assert_eq!(out, vec![0.0, 0.0]);
+    }
+
+    /// Dof 4 moves from row 0 to row 1, dof 8 leaves and dof 6 is new.
+    #[test]
+    fn multipliers_follow_their_dofs() {
+        let mut v = vec![1.0, 2.0];
+        assert_eq!(carry_multipliers(&[4, 8], &[6, 4, 10], &mut v), 1);
+        assert_eq!(v, vec![0.0, 1.0, 0.0]);
+        // A smaller set leaves zeros behind.
+        assert_eq!(carry_multipliers(&[6, 4, 10], &[4], &mut v), 1);
+        assert_eq!(v, vec![1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn multiplier_and_component_names() {
+        let mut p = ParamMap::new();
+        p.insert("Equation", Value::Str("Elast Solver".into()));
+        assert_eq!(multiplier_name(&p), "lagrange multiplier elast solver");
+        p.insert("Lagrange Multiplier Name", Value::Str("LM".into()));
+        assert_eq!(multiplier_name(&p), "lm");
+        assert_eq!(component_names("disp contact load", 2), ["disp contact load 1", "disp contact load 2"]);
+    }
+
+    #[test]
+    fn nodal_normal_averages_the_frames() {
+        let frame = |c: f64, s: f64| [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let v = nodal_normal([(5.0, frame(0.6, 0.8)), (-2.0, frame(1.0, 0.0))].into_iter(), 2);
+        let l = 17.0f64.sqrt();
+        for (got, want) in v[0].iter().zip([1.0 / l, 4.0 / l, 0.0]).chain(v[1].iter().zip([-4.0 / l, 1.0 / l, 0.0])) {
+            assert!((got - want).abs() < 1e-15, "{v:?}");
+        }
+        assert_eq!(v[2], [0.0; 3]);
     }
 
     /// `VeloDir(1:3,1)` of a column vector, the first column of a matrix.

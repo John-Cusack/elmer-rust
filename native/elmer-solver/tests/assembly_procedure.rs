@@ -135,3 +135,38 @@ fn missing_and_unregistered_routines_are_fatal() {
     let err = Simulation::new(m).setup(&mesh, &SolverRegistry::new(), &log, &SerialComm).unwrap_err();
     assert_eq!(err.to_string(), "BlockSolver: No variables, nothing to do!");
 }
+
+/// `fem/tests/CoupledPoisson2`: the same case with the source `1 - 20 TempA`
+/// and the line search. The explicit source diverges without it. The norm is
+/// the case's reference norm.
+#[test]
+fn coupled_poisson2_converges_with_the_line_search() {
+    let mut m = model();
+    let solver = &mut m.solvers[0];
+    solver.insert("Nonlinear System Linesearch", Value::Logical(true));
+    solver.insert("Nonlinear System Linesearch Iterations", i(&[30]));
+    solver.insert("Nonlinear System Linesearch Factor", r(0.5));
+    solver.insert("Nonlinear System Linesearch Limit", r(0.5));
+    solver.insert("Reference Norm", r(0.26405675e-01));
+    // `Variable TempA; Real MATC "1.0-20*tx"` as a straight line.
+    let line = Dependent {
+        variables: vec!["tempa".into()],
+        kind: DependentKind::Table { x: vec![0.0, 1.0], y: vec![1.0, -19.0], cubic: false, monotone: false },
+        rows: 1,
+        cols: 1,
+    };
+    m.materials[0].insert("Source", Value::Dependent(line));
+    let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/angle"), 2);
+    let mut reg = SolverRegistry::new();
+    reg.register_assembly("PoissonAssembly", "BulkAssembly", Arc::new(|_| Ok(Box::new(Bulk::default()))));
+    let mut sim = Simulation::new(m);
+    let log = Capture::default();
+    sim.setup(&mesh, &reg, &log, &SerialComm).unwrap();
+    sim.run(&mesh, &log, &SerialComm).unwrap();
+    assert_eq!((sim.reference.test_count, sim.reference.pass_count), (1, 1));
+    let lines = log.lines(&["CheckStepSize"]);
+    assert!(lines.iter().any(|l| l.contains("rejected, trying new extent:")), "{lines:#?}");
+    assert!(log.lines(&["ComputeChange: NS"]).is_empty());
+    let id = sim.slots[0].variable.unwrap();
+    assert_eq!(sim.vars.by_id(id).conv.nonlin_converged, 1);
+}

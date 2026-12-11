@@ -20,7 +20,6 @@ use elmer_core::{normalize_key, BasisEval, CsrMatrix, ElemId, FieldKind, LocalSy
 use crate::error::SolverError;
 use crate::sim::LinearSystem;
 use crate::solver::{procedure_value, ElementAssembly, Solver, SolverCtx, SolverRegistry};
-use crate::step_size::check_step_size;
 use crate::variable::{VarId, Variable};
 
 const CALLER: &str = "CoupledSolver";
@@ -145,7 +144,6 @@ impl Solver for AssemblySolver {
         let tol = ctx.creal(ctx.params(), "nonlinear system convergence tolerance")?.unwrap_or(0.0);
 
         ctx.info(CALLER, LONG_RULE, 5);
-        let mut step = None;
         for iter in 1..=iterations {
             // WRITE(Message,'(A,T35,I5)') 'Coupled iteration:',iter
             ctx.info(CALLER, &format!("{:<34}{:>5}", "Coupled iteration:", iter), 5);
@@ -153,9 +151,9 @@ impl Solver for AssemblySolver {
                 ctx.default_initialize()?;
                 self.assemble(ctx, dt, transient)?;
                 ctx.default_dirichlet()?;
-                // MainUtils.F90:3894-3901: a rejected step is assembled
-                // again (`GOTO 100`) with the shorter one.
-                if !robust || !check_step_size(ctx, &mut step, iter == 1)? {
+                // A rejected step assembles again (`GOTO 100`,
+                // MainUtils.F90:3894).
+                if !robust || !ctx.check_step_size(iter == 1)? {
                     break;
                 }
             }

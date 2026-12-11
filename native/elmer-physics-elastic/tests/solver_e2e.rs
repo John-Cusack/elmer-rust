@@ -223,10 +223,13 @@ fn model(plane_stress: bool, extra_solver: &[(&str, Value)]) -> Model {
 }
 
 fn run(model: Model) -> Result<(Simulation, Mesh), SolverError> {
+    run_on(model, bar_mesh())
+}
+
+fn run_on(model: Model, mesh: Mesh) -> Result<(Simulation, Mesh), SolverError> {
     let _ = install_fe(FeServices { basis: Box::new(P1Basis), quad: Box::new(Gauss) });
     let mut reg = SolverRegistry::new();
     register(&mut reg);
-    let mesh = bar_mesh();
     let mut sim = Simulation::new(model);
     sim.backends.assembly = Some(Box::new(DenseAssembly));
     sim.backends.linear.register_direct("umfpack", dense_factory);
@@ -267,4 +270,70 @@ fn unimplemented_options_are_refused() {
     assert!(matches!(r, Err(SolverError::Unsupported(_))), "{:?}", r.err());
     let r = run(model(true, &[("Calculate Loads", Value::Logical(true))]));
     assert!(matches!(r, Err(SolverError::Unsupported(_))));
+}
+
+/// GetVoigtLoad (ElasticSolve.F90:2943): `Strain Load 1 = e0` alone is the
+/// initial strain of the free bar, so `ux = (s/E + e0) x` and the lateral
+/// strain stays `-nu s/E`.
+#[test]
+fn componentwise_strain_load_is_an_initial_strain() {
+    let mut m = model(true, &[]);
+    m.bodies[0].insert("Body Force", Value::Integer(vec![1]));
+    m.body_forces = vec![sec(&[("Strain Load 1", Value::real(0.01))])];
+    let (sim, mesh) = run(m).unwrap();
+    let u = sim.vars.get("displacement").unwrap();
+    for n in 0..mesh.n_nodes() as u32 {
+        let (k, x) = (u.slot(n).unwrap(), mesh.coord(n));
+        assert!((u.values[2 * k] - 0.06 * x[0]).abs() < 1e-12, "node {n}: {}", u.values[2 * k]);
+        assert!((u.values[2 * k + 1] + 0.015 * x[1]).abs() < 1e-12, "node {n}: {}", u.values[2 * k + 1]);
+    }
+}
+
+/// ElasticSolve.F90:1302-1327: the keyword is a body force's; without a
+/// `Reference Displacement` variable it is fatal, with one a non-negative
+/// value makes the solution the reference (:2693-2706).
+#[test]
+fn update_reference_displacement_is_read_from_the_body_force() {
+    let staged = |extra: &[(&str, Value)]| {
+        let mut m = model(true, extra);
+        m.bodies[0].insert("Body Force", Value::Integer(vec![1]));
+        m.body_forces = vec![sec(&[("Update Reference Displacement", Value::real(1.0))])];
+        run(m)
+    };
+    let e = staged(&[]).err().expect("fatal without the variable");
+    assert!(e.to_string().contains("Reference Displacement"), "{e}");
+    let var = [("Exported Variable 1", Value::Str("-dofs 2 Reference Displacement".into()))];
+    let (sim, mesh) = staged(&var).unwrap();
+    let (u, r) = (sim.vars.get("displacement").unwrap(), sim.vars.get("reference displacement").unwrap());
+    let (k, j) = (u.slot(8).unwrap(), r.slot(8).unwrap());
+    assert!((r.values[2 * j] - 0.05 * mesh.coord(8)[0]).abs() < 1e-12);
+    assert_eq!(r.values[2 * j + 1], u.values[2 * k + 1]);
+}
+
+/// CheckNormalDirection (ElementGeometry.F90:455-565): between body 1 (below, the
+/// left parent) and body 2 the normal points into body 1, or into the `Normal
+/// Target Body`.
+#[test]
+fn normal_force_between_two_bodies_points_into_the_lower_one() {
+    let uy = |target: Option<i32>| -> f64 {
+        let mut mesh = bar_mesh();
+        mesh.elems[2].1 = 2;
+        mesh.elems[3].1 = 2;
+        for (i, below, above) in [(3u32, 0, 2), (4, 1, 3)] {
+            mesh.elems.push((202, 4, vec![i, i + 1], [Some(ElemId(below)), Some(ElemId(above))]));
+        }
+        let mut m = model(true, &[]);
+        m.bodies.push(m.bodies[0].clone());
+        m.boundary_conditions.pop();
+        let mut keys = vec![("Target Boundaries", Value::Integer(vec![4])), ("Normal Force", Value::real(1.0))];
+        keys.extend(target.map(|b| ("Normal Target Body", Value::Integer(vec![b]))));
+        m.boundary_conditions.push(sec(&keys));
+        let (sim, _) = run_on(m, mesh).unwrap();
+        let u = sim.vars.get("displacement").unwrap();
+        u.values.chunks(2).map(|c| c[1]).sum()
+    };
+    let default = uy(None);
+    assert!(default < -1e-6, "{default:e}");
+    assert!((uy(Some(1)) - default).abs() < 1e-12);
+    assert!((uy(Some(2)) + default).abs() < 1e-12);
 }

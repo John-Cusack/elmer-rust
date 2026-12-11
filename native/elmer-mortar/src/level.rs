@@ -793,6 +793,10 @@ pub fn level_projector(
                 return Err(MortarError::Unsupported("edge level projectors on other than linear triangles and quadrilaterals".into()));
             }
         }
+        // It applies to a weak projector too (MortarUtils.F90:3803).
+        if flag(bc, "level projector conforming edges strong") {
+            return Err(MortarError::Unsupported("Level Projector Conforming Edges Strong".into()));
+        }
         if flag(bc, "level projector eliminate edges greedy") {
             return Err(MortarError::Unsupported("Level Projector Eliminate Edges Greedy".into()));
         }
