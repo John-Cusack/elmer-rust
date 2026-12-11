@@ -763,7 +763,8 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         let mut q = p.clone();
         q.insert("Linear System Scaling", elmer_core::Value::Logical(false));
         let mut inner = |b: &[Complex64], x: &mut [Complex64]| -> Result<(), SolverError> {
-            crate::linsys::solve_complex_elmer_product(&q, &a, b, x, log, comm)
+            let status = crate::linsys::solve_complex_elmer_product(&q, &a, b, x, log, comm)?;
+            crate::lin_status::lin_converged(&status, &q, &sim.model.simulation, log, comm).map(|_| ())
         };
         if cfg.shift != 0.0 {
             return Err(unsupported("a shifted complex eigen system (Eigen System Shift)"));
