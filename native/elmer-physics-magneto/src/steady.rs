@@ -68,6 +68,10 @@ pub(crate) const REFUSED_SOLVER_KEYS: &[&str] = &[
     "constant bulk system",
     "linear system residual mode",
     "nonlinear system relaxation factor",
+    // DefaultSolve (DefUtils.F90:4510) and IterSolver (IterSolve.F90:741),
+    // which elmer-solver does not read.
+    "linear system remove zeros",
+    "linear system pseudo complex",
 ];
 
 /// `Precomputed Source Term` and `Precomputed Fixing Term`

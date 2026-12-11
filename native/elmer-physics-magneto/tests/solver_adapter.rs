@@ -265,3 +265,35 @@ fn steady_coil_component_is_refused() {
     let e = with(true).map(|_| ()).unwrap_err();
     assert!(e.to_string().contains("Coil Type"), "{e}");
 }
+
+/// The boundary keywords only `WhitneyAVSolver` reads change nothing in the
+/// harmonic one, and the keywords of DefaultSolve that its own solve lacks
+/// are refused.
+#[test]
+fn harmonic_keywords_unread_or_refused() {
+    let run = |tweak: &dyn Fn(&mut Model)| {
+        try_simulate("mgdyn_airgap_harmonic", "airgap.sif", 1, |m| {
+            let s = &mut m.solvers[0];
+            s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
+            tweak(m);
+        })
+        .map(|(_, sim)| sim.vars.by_id(sim.slot(1).unwrap().variable.unwrap()).conv.norm)
+    };
+    let plain = run(&|_| {}).unwrap();
+    let unread = run(&|m| {
+        let bc = &mut m.boundary_conditions[0];
+        bc.insert("Perfect Electric Conductor", Value::Logical(true));
+        bc.insert("Outflow BC", Value::Logical(true));
+        bc.insert("Thin Line Crossection Area", Value::real(1.0));
+    });
+    assert_eq!(unread.unwrap(), plain);
+    for k in ["Calculate Loads", "Linear System Skip Complex", "Linear System Solver Disabled"] {
+        let e = run(&|m| drop(m.solvers[0].insert(k, Value::Logical(true)))).unwrap_err();
+        assert!(e.to_string().contains(&elmer_core::normalize_key(k)), "{k}: {e}");
+    }
+    let e = run(&|m| {
+        m.solvers[0].insert("Linear System Refactorize", Value::Logical(false));
+        m.solvers[0].insert("Nonlinear System Max Iterations", Value::Integer(vec![2]));
+    });
+    assert!(e.unwrap_err().to_string().contains("preconditioner kept"));
+}

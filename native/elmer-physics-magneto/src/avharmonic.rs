@@ -105,6 +105,9 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
             "air gap length",
             "thin sheet thickness",
         ]) {
+            if crate::harmonic::UNREAD_BCS.contains(k) {
+                continue;
+            }
             if has_prefix(bc, k) {
                 return Err(unsupported(format!("boundary condition '{k}'")));
             }

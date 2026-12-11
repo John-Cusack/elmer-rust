@@ -95,10 +95,17 @@ fn permittivity(material: &ParamMap, constants: &ParamMap) -> Result<f64, Magnet
     Ok(const_real(material, "permittivity")?.unwrap_or(pvac))
 }
 
+/// Boundary conditions of `WhitneyAVSolver` (WhitneyAVSolver.F90:1091-1120)
+/// that the harmonic boundary loop (WhitneyAVHarmonicSolver.F90:603-677)
+/// does not read. Nor does it read `Component` without `Layer Electric
+/// Conductivity`, which is refused.
+pub(crate) const UNREAD_BCS: [&str; 3] = ["perfect electric conductor", "outflow bc", "thin line crossection area"];
+
 fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
     for k in REFUSED_SOLVER_KEYS.iter().chain(&["h-b curve variable", "use lagrange gauge"]) {
         // `Electrodynamics Model`: the permittivity terms of `LocalMatrix`.
-        if *k == "electrodynamics model" {
+        // Read for a system that is not complex only (IterSolve.F90:743).
+        if matches!(*k, "electrodynamics model" | "linear system pseudo complex") {
             continue;
         }
         match sp.get(k) {
@@ -145,10 +152,10 @@ fn check(case: &Case, sp: &ParamMap) -> Result<(), MagnetoError> {
         }
     }
     for bc in case.bcs.iter().flatten() {
-        for k in REFUSED_BC_PREFIXES
-            .iter()
-            .chain(&["layer electric conductivity", "component"])
-        {
+        for k in REFUSED_BC_PREFIXES.iter().chain(&["layer electric conductivity"]) {
+            if UNREAD_BCS.contains(k) {
+                continue;
+            }
             if has_prefix(bc, k) {
                 return Err(MagnetoError::unsupported(format!("boundary condition '{k}'")));
             }
