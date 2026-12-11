@@ -11,8 +11,6 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{Model, SolverError};
 
 enum Test {
-    // No rule tests a bare presence at the moment.
-    #[allow(dead_code)]
     Present,
     True,
 }
@@ -23,7 +21,6 @@ struct Rule {
     reason: &'static str,
 }
 
-#[allow(dead_code)]
 const fn present(key: &'static str, reason: &'static str) -> Rule {
     Rule { key, test: Test::Present, reason }
 }
@@ -32,11 +29,22 @@ const fn flag(key: &'static str, reason: &'static str) -> Rule {
     Rule { key, test: Test::True, reason }
 }
 
-const SIMULATION: &[Rule] = &[];
+const SIMULATION: &[Rule] = &[
+    // ModelDescription.F90:3118 (SplitMeshLevelset).
+    flag("Mesh Split Levelset", "splitting the mesh along a levelset is not implemented"),
+    // MeshTagging.F90:1101, 1121: the conditions are numbered from 1.
+    present("Body Define Condition 1", "bodies defined by geometric conditions are not implemented"),
+    // ElmerSolver.F90:468 (RigidMeshMapping).
+    flag("Internal Rigid Mesh Mapping", "use the RigidMeshMapper solver"),
+];
 
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
 const SOLVER: &[Rule] = &[
     flag("Adaptive Mesh Refinement", "mesh refinement is not implemented"),
+    // CompleteModelKeywords (ModelDescription.F90:3669-3724) adds the block
+    // keywords of the coupling.
+    flag("Automated Structure-Structure Coupling", "the coupling keywords it stands for are not added"),
+    flag("Automated Fluid-Structure Coupling", "the coupling keywords it stands for are not added"),
 ];
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
@@ -243,7 +251,31 @@ mod tests {
             ..Model::default()
         };
         assert!(check(&model).is_ok());
+    }
 
+    /// Keywords whose effect would be missing without a word.
+    #[test]
+    fn mesh_and_coupling_keywords_are_refused_by_name() {
+        let on = Value::Logical(true);
+        for (key, v) in [
+            ("Mesh Split Levelset", on.clone()),
+            ("Body Define Condition 1", Value::real(1.0)),
+            ("Internal Rigid Mesh Mapping", on.clone()),
+        ] {
+            let model = Model { simulation: pm(&[(key, v)]), ..Model::default() };
+            assert!(check(&model).unwrap_err().to_string().contains(key), "{key}");
+        }
+        for key in ["Automated Structure-Structure Coupling", "Automated Fluid-Structure Coupling"] {
+            let model = Model { solvers: vec![heat(&[(key, on.clone())])], ..Model::default() };
+            assert!(check(&model).unwrap_err().to_string().contains(key), "{key}");
+        }
+        let off = Value::Logical(false);
+        let model = Model {
+            simulation: pm(&[("Mesh Split Levelset", off.clone()), ("Internal Rigid Mesh Mapping", off.clone())]),
+            solvers: vec![heat(&[("Automated Fluid-Structure Coupling", off)])],
+            ..Model::default()
+        };
+        assert!(check(&model).is_ok());
     }
 
     #[test]
