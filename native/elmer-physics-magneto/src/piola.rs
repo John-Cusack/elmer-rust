@@ -1003,6 +1003,22 @@ fn released_edges(
 
 /// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
 /// slots and values of the boundary face's edges and square-face DOFs.
+/// The `{e}` and `{f}` values of a boundary condition whose `<Variable>
+/// Condition` is positive are left out (DefUtils.F90:6759): refused, for
+/// the wave solvers' variable `var` (its name without components).
+pub(crate) fn refuse_edge_condition(bcs: &[ParamMap], var: &str) -> Result<(), SolverError> {
+    let key = format!("{var} condition");
+    for bc in bcs {
+        let edge = |k: &String| k.starts_with(var) && (k.contains(" {e}") || k.contains(" {f}"));
+        if bc.get(&key).is_some() && bc.0.keys().any(edge) {
+            return Err(SolverError::Unsupported(format!("boundary condition '{key}' of edge or face values")));
+        }
+    }
+    Ok(())
+}
+
+/// `DefaultDirichletBCs` for `<var> {e}`: the slots of the boundary face's
+/// edges and face DOFs in the parent, all zero.
 pub(crate) fn edge_dirichlet(
     ctx: &SolverCtx<'_>,
     var: &str,
@@ -1617,14 +1633,17 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         constrain_unused(ctx)?;
         if keeps_prec {
             let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix.values;
-            match &first_matrix {
-                None => first_matrix = Some(a.clone()),
-                Some(f) if f == a => {}
-                Some(_) => {
-                    return Err(unsupported(
-                        "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
-                    ))
-                }
+            // Every rank learns of a change on one of them, so that none
+            // goes on into the solve alone.
+            let mut changed = [f64::from(u8::from(first_matrix.as_ref().is_some_and(|f| f != a)))];
+            if first_matrix.is_none() {
+                first_matrix = Some(a.clone());
+            }
+            ctx.comm.max_f64(&mut changed);
+            if changed[0] != 0.0 {
+                return Err(unsupported(
+                    "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
+                ));
             }
         }
         ctx.default_solve()?;
@@ -1699,5 +1718,16 @@ mod tests {
             }
         }
         assert!(creating_face(605, 0).is_none());
+    }
+
+    /// `E Condition` is refused beside edge values only.
+    #[test]
+    fn a_condition_of_edge_values_is_refused() {
+        let mut bc = ParamMap::new();
+        bc.insert("E Condition", Value::real(1.0));
+        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_ok());
+        bc.insert("E re {e}", Value::real(0.0));
+        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_err());
+        assert!(refuse_edge_condition(&[bc], "eport").is_ok());
     }
 }
