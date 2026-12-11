@@ -731,6 +731,11 @@ pub fn level_projector(
     let mut edge_perm: Vec<usize> = Vec::new();
     let mut rows_total = m;
     if let Some(ed) = &o.edges {
+        // StrongConformingEdges goes before the weak projector
+        // (MortarUtils.F90:3417, 3805-3812).
+        if flag(bc, "level projector conforming edges strong") {
+            return Err(MortarError::Unsupported("Level Projector Conforming Edges Strong".into()));
+        }
         if !weak {
             return Err(MortarError::Unsupported("the strong edge level projector".into()));
         }
@@ -1767,6 +1772,17 @@ mod tests {
         assert_eq!(p.n_rows(), 4 + 4);
         assert_eq!(faces(&p), vec![26, 27, elmer_core::NO_DOF, elmer_core::NO_DOF]);
         assert!(p.row(4).count() > 0 && p.row(6).count() == 0 && p.row(7).count() == 0);
+    }
+
+    /// `Level Projector Conforming Edges Strong` with edge dofs is refused,
+    /// not answered with the weak projector.
+    #[test]
+    fn conforming_strong_edges_are_refused() {
+        let mut bc = ParamMap::new();
+        bc.insert("galerkin projector", Value::Logical(true));
+        bc.insert("level projector conforming edges strong", Value::Logical(true));
+        let e = piola_quads(&bc, None).unwrap_err();
+        assert!(matches!(&e, MortarError::Unsupported(m) if m.contains("Conforming Edges Strong")), "{e:?}");
     }
 
     /// The Nitsche projector's rows are the mesh nodes up to the largest
