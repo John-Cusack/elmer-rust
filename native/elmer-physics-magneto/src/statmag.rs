@@ -145,23 +145,6 @@ fn points(ctx: &SolverCtx<'_>, e: ElemId, status: &mut MetricStatus) -> Result<V
     Ok(out)
 }
 
-/// `ListGetAngularFrequency()` without a value list or element: the
-/// simulation, the solver, then the equation of the first active element.
-fn angular_frequency(ctx: &SolverCtx<'_>) -> Result<f64, SolverError> {
-    let two_pi = 2.0 * std::f64::consts::PI;
-    let first = ctx.active_elements().next();
-    let eq = first.and_then(|e| ctx.body_params(e)).and_then(|b| b.equation);
-    for p in [Some(ctx.simulation_params()), Some(ctx.params()), eq].into_iter().flatten() {
-        if let Some(f) = ctx.creal(p, "frequency")? {
-            return Ok(two_pi * f);
-        }
-        if let Some(w) = ctx.creal(p, "angular frequency")? {
-            return Ok(w);
-        }
-    }
-    Ok(0.0)
-}
-
 impl StatMag {
     fn run(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
         if transient {
@@ -191,7 +174,13 @@ impl StatMag {
                     "For harmonic simulation there must be two components for the vector potential!",
                 ));
             }
-            omega = angular_frequency(ctx)?;
+            omega = match crate::mgdyn2d::solver_angular_frequency(ctx)? {
+                Some(w) => w,
+                None => {
+                    ctx.warn("ListGetAngularFrequency", "Angular frequency could not be determined!");
+                    0.0
+                }
+            };
         } else if dofs != 1 {
             return Err(SolverError::fatal(
                 "StatMagSolver",
@@ -448,5 +437,30 @@ mod tests {
         close(q, p, 1e-12);
         let peak = |s: &elmer_solver::Simulation| s.vars.get("joule heating").unwrap().values.iter().copied().fold(0.0, f64::max);
         close(peak(&set), peak(&free) * 7.0 / p, 1e-12);
+    }
+
+    /// The frequency of the first active element's equation or material,
+    /// the simulation's before both.
+    #[test]
+    fn frequency_from_the_first_elements_sections() {
+        let res = |s: elmer_solver::Simulation| s.model.simulation.real("res: joule heating").unwrap();
+        let want = res(heating(|m| {
+            m.simulation.insert("Frequency", Value::real(50.0));
+        }));
+        let material = res(heating(|m| {
+            m.materials[0].insert("Frequency", Value::real(50.0));
+            m.materials[1].insert("Frequency", Value::real(70.0));
+        }));
+        assert_eq!(material, want);
+        let equation = res(heating(|m| {
+            m.equations[0].insert("Angular Frequency", Value::real(100.0 * std::f64::consts::PI));
+            m.materials[0].insert("Frequency", Value::real(70.0));
+        }));
+        assert_eq!(equation, want);
+        let simulation = res(heating(|m| {
+            m.simulation.insert("Frequency", Value::real(50.0));
+            m.equations[0].insert("Frequency", Value::real(70.0));
+        }));
+        assert_eq!(simulation, want);
     }
 }

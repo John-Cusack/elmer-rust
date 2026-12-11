@@ -298,6 +298,30 @@ fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError>
     Err(SolverError::fatal(CALLER, "Harmonic solution requires frequency!"))
 }
 
+/// `GetAngularFrequency()` without an element (`ListGetAngularFrequency`,
+/// Lists.F90:10543-10641): `Frequency` (times 2 pi) or `Angular Frequency`
+/// from the simulation, the solver section, then the equation and the
+/// material of the solver's first active element; `None` when none has it
+/// (Elmer warns and goes on with zero).
+pub(crate) fn solver_angular_frequency(ctx: &SolverCtx<'_>) -> Result<Option<f64>, SolverError> {
+    let first = ctx.active_elements().next().and_then(|e| ctx.body_params(e));
+    let lists = [
+        Some(ctx.simulation_params()),
+        Some(ctx.params()),
+        first.and_then(|b| b.equation),
+        first.and_then(|b| b.material),
+    ];
+    for p in lists.into_iter().flatten() {
+        if let Some(f) = ctx.creal(p, "frequency")? {
+            return Ok(Some(2.0 * std::f64::consts::PI * f));
+        }
+        if let Some(w) = ctx.creal(p, "angular frequency")? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
 /// [`reluctivity`] as MagnetoDynamics2DHarmonic's `GetReluctivity` reads
 /// it: through `GetCMPLXTensor` (MagnetoDynamicsUtils.F90), whose
 /// `CMPLX(REAL(TRe), TIm, KIND=dp)` takes the real part through a
