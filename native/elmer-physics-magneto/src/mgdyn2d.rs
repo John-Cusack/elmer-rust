@@ -1123,61 +1123,17 @@ fn set_magnetic_flux_density_bc(
     Ok(())
 }
 
-/// `DefaultDirichletBCs` for the two components by their names
-/// (`ComponentName(name, DOF)`): `Potential re` on the even rows,
-/// `Potential im` on the odd ones, then the body-force values.
+/// `SetMagneticFluxDensityBC` and `DefaultDirichletBCs` (MagnetoDynamics2D.F90:
+/// 1843-1844): the framework's conditions on the two components, whose
+/// values win where both set a dof. They include the point conditions
+/// (`Target Nodes`, `Target Coordinates`, `<name> Single Node`), the soft
+/// limiter, the passive elements and the body-force values.
 fn apply_dirichlet(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
-    let ix = slot_index(ctx);
-    let var = ctx.sim.slots[ix].variable.ok_or_else(|| SolverError::fatal(CALLER, "no variable"))?;
-    let names: Vec<String> = {
-        let v = ctx.sim.vars.by_id(var);
-        let mut comps: Vec<(usize, String)> = ctx
-            .sim
-            .vars
-            .names_in_order()
-            .into_iter()
-            .filter_map(|(name, h)| match h {
-                elmer_solver::VarHandle::Component { parent, component } if parent == var => Some((component, name)),
-                _ => None,
-            })
-            .collect();
-        comps.sort();
-        let comps: Vec<String> = comps.into_iter().map(|(_, n)| n).collect();
-        if comps.len() == v.dofs {
-            comps
-        } else {
-            (1..=v.dofs).map(|k| format!("{} {k}", v.name)).collect()
-        }
-    };
-    let perm = ctx.sim.slots[ix].perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "no perm"))?;
+    let perm = ctx.sim.slots[slot_index(ctx)].perm.clone().ok_or_else(|| SolverError::fatal(CALLER, "no perm"))?;
     let mut fixed = std::collections::BTreeMap::new();
     set_magnetic_flux_density_bc(ctx, &perm, &mut fixed)?;
-    let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
-    for e in bnd {
-        let Some(bc) = ctx.bc_params(e) else { continue };
-        for (k, name) in names.iter().enumerate() {
-            if bc.get(&format!("{name} condition")).is_some() {
-                return Err(unsupported(format!("Dirichlet mask '{name} Condition'")));
-            }
-            let Some(vals) = ctx.real_at_nodes(bc, name, e)? else { continue };
-            for (j, &node) in ctx.mesh.element(e).nodes.iter().enumerate() {
-                let s = perm[node as usize];
-                if s != NO_DOF {
-                    fixed.insert(2 * s + k as u32, vals[j]);
-                }
-            }
-        }
-    }
-    // SetDirichletBoundaries' body-force pass, after the boundaries so its
-    // values win (with its `<name> Condition` mask).
-    fixed.extend(ctx.body_force_dirichlet()?);
     let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
-    // `A % ConstrainedDOF` is recorded for the restriction solve: with
-    // `Enforce Exact Dirichlet BCs` (default) SolveWithLinearRestriction
-    // moves the column of a Dirichlet dof out of the mortar rows, and makes
-    // a row whose own dof is Dirichlet `lambda = 0` (SolveCore.F90:5822-5856,
-    // 5862-5877). The merge of the circuit rows reads it too.
-    ctx.apply_dirichlet_values(&fixed)
+    ctx.default_dirichlet_after(&fixed)
 }
 
 #[cfg(test)]
@@ -1330,6 +1286,49 @@ mod tests {
         };
         assert!(of("MagnetoDynamics2D", "bSolver"));
         assert!(!of("MagnetoDynamics2D", "MagnetoDynamics2DHarmonic") && !of("MagnetoDynamics", "WhitneyAVSolver"));
+    }
+
+    /// `DefaultDirichletBCs`' point conditions on the two components: by
+    /// node number, by coordinates, and a single node of a boundary.
+    #[test]
+    fn point_conditions_on_the_components() {
+        let grid = crate::test2d::mesh();
+        let node = grid.nodes.iter().position(|x| x[0] == 1.0 && x[1] == 0.5).unwrap();
+        let at = |m: elmer_solver::Model, k: usize| {
+            let (_, sim) = run(m).unwrap();
+            let v = sim.vars.get("potential").unwrap();
+            v.values[2 * v.slot(node as u32).unwrap() + k]
+        };
+        assert_ne!(at(harmonic(), 0), 0.25);
+        let target = |key: &str, value: Value| {
+            let mut m = harmonic();
+            let mut bc = ParamMap::new();
+            bc.insert(key, value);
+            bc.insert("Potential re", Value::real(0.25));
+            bc.insert("Potential im", Value::real(-0.5));
+            m.boundary_conditions.push(bc);
+            m
+        };
+        let nodes = target("Target Nodes", Value::Integer(vec![node as i32 + 1]));
+        close(at(nodes.clone(), 0), 0.25, 1e-12);
+        close(at(nodes, 1), -0.5, 1e-12);
+        let coords = target("Target Coordinates", Value::Real { rows: 1, cols: 2, data: vec![1.0, 0.5] });
+        close(at(coords, 1), -0.5, 1e-12);
+    }
+
+    /// The boundary values win over `Magnetic Flux Density`, which sets `y
+    /// Bx - x By` elsewhere.
+    #[test]
+    fn flux_density_conditions_come_first() {
+        let mut m = harmonic();
+        m.boundary_conditions[1].insert("Magnetic Flux Density 1", Value::real(3.0));
+        m.boundary_conditions[1].insert("Magnetic Flux Density 2", Value::real(0.5));
+        let (mesh, sim) = run(m).unwrap();
+        let v = sim.vars.get("potential").unwrap();
+        for (n, x) in mesh.nodes.iter().enumerate().filter(|(_, x)| x[0] == 2.0) {
+            let want = if x[1] == 0.0 { 0.0 } else { x[1] * 3.0 - 2.0 * 0.5 };
+            assert!((v.values[2 * v.slot(n as u32).unwrap()] - want).abs() < 1e-12);
+        }
     }
 
     /// `MagnetoDynamics2DHarmonic_Init0` and `_Init`: the defaults leave
