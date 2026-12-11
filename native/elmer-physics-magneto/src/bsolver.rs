@@ -6,15 +6,15 @@
 //! heating `sigma |E|^2 / 2` and the current density `sigma E`, `E = -i
 //! omega A`, less `grads_coeff V` in a massive coil and `grads_coeff
 //! V(alpha)` in a foil winding, or `N_j I / sigma` in a stranded coil (the
-//! circuit unknowns from the target solver's Lagrange multiplier). Each is
+//! circuit unknowns from the target solver's Lagrange multiplier; `sigma`
+//! the complex `sigma 33` of a stranded homogenization model). Each is
 //! the L2 projection onto the solver's own variable (DG with
 //! `Discontinuous Galerkin`), one `DefaultSolve` per component of the same
 //! mass matrix, the solver norm the root of the sum of their squared
 //! norms. `Calculate Complex Power` and `Calculate Body Current` (with the
 //! Joule heating) give the per-body and per-component `res:` values.
 //!
-//! [`init_section`] is `Bsolver_init`. Refused: the stranded
-//! homogenization model, foil in-plane proximity, `Loss Estimation`, the
+//! [`init_section`] is `Bsolver_init`. Refused: foil in-plane proximity, `Loss Estimation`, the
 //! homogenization parameters, average flux density, Lorentz forces, the
 //! extended Bertotti and user core losses, slices and times, and Dirichlet
 //! conditions on the solver's variable (Elmer applies them to the last load
@@ -111,15 +111,8 @@ pub(crate) fn angular_frequency(ctx: &SolverCtx<'_>) -> Result<f64, SolverError>
 
 fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     let sp = ctx.params();
-    for k in [
-        "loss estimation",
-        "calculate homogenization parameters",
-        "calculate average magnetic flux density",
-        "calculate component lorentz force",
-    ] {
-        if sp.logical(k) == Some(true) {
-            return Err(unsupported(format!("'{k}'")));
-        }
+    if sp.logical("loss estimation") == Some(true) {
+        return Err(unsupported("'loss estimation'"));
     }
     let m = &ctx.sim.model;
     if ctx.comm.size() > 1 {
@@ -142,14 +135,36 @@ enum Coil {
     /// The 1-based `Circuit Current Variable Id`, `Stranded Coil N_j` and
     /// the current multiplier.
     Stranded(usize, f64, Complex64),
-    /// The 1-based `Circuit Voltage Variable Id`, its dofs and the `Coil
-    /// Thickness`.
-    Foil(usize, usize, f64),
+    /// The 1-based `Circuit Voltage Variable Id`, its dofs, the `Coil
+    /// Thickness` and, with `Foil In Plane Proximity`, the
+    /// `LaminateThickness` (`Coil Thickness / Number of Turns`) of the
+    /// laminate loss model.
+    Foil(usize, usize, f64, Option<f64>),
+}
+
+/// `StrandedHomogenization` of a stranded coil (MagnetoDynamics2D.F90:
+/// 3285-3298): the component's `sigma 33` and `sigma 33 im` at the
+/// element's nodes (zero where not given), `None` without the model.
+#[allow(clippy::type_complexity)]
+fn homogenization_sigma(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<(Vec<f64>, Vec<f64>)>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let coil = cp.string("coil type").map(elmer_core::normalize_key).unwrap_or_default();
+    if coil != "stranded" || cp.logical("homogenization model") != Some(true) {
+        return Ok(None);
+    }
+    let n = ctx.mesh.element(e).nodes.len();
+    let re = ctx.real_at_nodes(cp, "sigma 33", e)?;
+    let imv = ctx.real_at_nodes(cp, "sigma 33 im", e)?;
+    if re.is_none() && imv.is_none() {
+        return Err(SolverError::fatal(CALLER, "Homogenization Model Sigma 33 not found!"));
+    }
+    Ok(Some((re.unwrap_or_else(|| vec![0.0; n]), imv.unwrap_or_else(|| vec![0.0; n]))))
 }
 
 /// The coil of a bulk element (`GetComponentParams(Element)`, the body's
-/// `Component`), `None` outside coils. The stranded homogenization model
-/// and foil in-plane proximity (laminate losses) are refused.
+/// `Component`), `None` outside coils.
 fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<Coil>, SolverError> {
     let Some(bp) = ctx.body_params(e) else { return Ok(None) };
     let Some(k) = bp.body.integer("component") else { return Ok(None) };
@@ -169,24 +184,62 @@ fn element_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<Coil>, SolverEr
             let n_j = real("stranded coil n_j", "Stranded Coil N_j")?;
             let re = ctx.creal(cp, "current multiplier re")?.unwrap_or(0.0);
             let imv = ctx.creal(cp, "current multiplier im")?.unwrap_or(0.0);
-            if cp.logical("homogenization model") == Some(true) {
-                return Err(unsupported("the stranded coil Homogenization Model"));
-            }
             Ok(Some(Coil::Stranded(ivar, n_j, Complex64::new(re, 0.0) + Complex64::new(0.0, 1.0) * imv)))
         }
         "massive" => Ok(Some(Coil::Massive(int("circuit voltage variable id", "Circuit Voltage Variable Id")?))),
         "foil winding" => {
             let vvar = int("circuit voltage variable id", "Circuit Voltage Variable Id")?;
             let thickness = real("coil thickness", "Foil Winding: Coil Thickness")?;
-            real("number of turns", "Foil Winding: Number of Turns")?;
+            let turns = real("number of turns", "Foil Winding: Number of Turns")?;
             let dofs = int("circuit voltage variable dofs", "Circuit Voltage Variable dofs")?;
-            if cp.logical("foil in plane proximity") == Some(true) {
-                return Err(unsupported("Foil In Plane Proximity"));
-            }
-            Ok(Some(Coil::Foil(vvar, dofs, thickness)))
+            // LaminateThickness = coilthickness/nofturns (:3319-3323).
+            let laminate = (cp.logical("foil in plane proximity") == Some(true)).then_some(thickness / turns);
+            Ok(Some(Coil::Foil(vvar, dofs, thickness, laminate)))
         }
         _ => Err(SolverError::fatal(CALLER, "Non existent Coil Type Chosen!")),
     }
+}
+
+/// `GetComponentHomogenizationBodyIds`: `Homogenization Parameters Body`,
+/// else `GetComponentBodyIds` (`Body`, else `Master Bodies`).
+fn homogenization_body_ids(cp: &ParamMap) -> Option<Vec<i32>> {
+    ["homogenization parameters body", "body", "master bodies"].iter().find_map(|k| match cp.get(k) {
+        Some(Value::Integer(v)) => Some(v.clone()),
+        _ => None,
+    })
+}
+
+/// `ComputeHomogenizationParams` (MagnetoDynamics2D.F90:3964-4006): the
+/// skin-effect conductivity `1 / (P V / |I|^2)` and the proximity
+/// reluctivity `P / i / V / omega / (|B_1|^2 + |B_2|^2)` (its imaginary
+/// part negated) from the current, average flux density (`av[re/im][i]`),
+/// volume and complex power; `TINY` and `HUGE` where the current or the
+/// flux density is not positive.
+fn homogenization_params(current: [f64; 2], av: [[f64; 2]; 2], volume: f64, power: [f64; 2], omega: f64) -> ([f64; 2], [f64; 2]) {
+    use elmer_itermethods::IterScalar;
+    let real = |x: f64| Complex64::new(x, 0.0);
+    let skin = if current[0] > f64::MIN_POSITIVE || current[1] > f64::MIN_POSITIVE {
+        let i = Complex64::new(current[0], current[1]);
+        let a = i.norm();
+        let z = (Complex64::new(power[0], power[1]) * real(volume)).fortran_div(real(a * a));
+        let z2 = real(1.0).fortran_div(z);
+        [z2.re, z2.im]
+    } else {
+        [f64::MIN_POSITIVE; 2]
+    };
+    let prox = if av[0][0] > f64::MIN_POSITIVE || av[0][1] > f64::MIN_POSITIVE || av[1][0] > f64::MIN_POSITIVE || av[1][1] > f64::MIN_POSITIVE {
+        let b1 = Complex64::new(av[0][0], av[1][0]).norm();
+        let b2 = Complex64::new(av[0][1], av[1][1]).norm();
+        let z = Complex64::new(power[0], power[1])
+            .fortran_div(Complex64::new(0.0, 1.0))
+            .fortran_div(real(volume))
+            .fortran_div(real(omega))
+            .fortran_div(real(b1 * b1 + b2 * b2));
+        [z.re, (-z).im]
+    } else {
+        [f64::MAX; 2]
+    };
+    (skin, prox)
 }
 
 impl Solver for BSolver {
@@ -280,19 +333,47 @@ impl Solver for BSolver {
         // Calculate Complex Power / Calculate Body Current (MagnetoDynamics2D.F90:
         // 3011-3022, 3186-3199), per body; both read BAtIp(7:8), which only
         // Joule heating computes.
+        let homogenization = ctx.params().logical("calculate homogenization parameters") == Some(true);
+        if homogenization && flux_dofs != 4 {
+            return Err(SolverError::fatal(CALLER, "Real solution, Calculate Homogenization Parameters omitted"));
+        }
         let complex_power = ctx.params().logical("calculate complex power") == Some(true);
-        let body_current = ctx.params().logical("calculate body current") == Some(true);
         if complex_power && flux_dofs != 4 {
             return Err(SolverError::fatal(CALLER, "Real solution, Complex Power omitted"));
         }
-        if (complex_power || body_current) && !joule {
-            return Err(unsupported("Calculate Complex Power or Body Current without Calculate Joule Heating"));
+        // Calculate Homogenization Parameters turns on the body currents,
+        // complex powers and average flux densities (:3168-3184).
+        let complex_power = complex_power || homogenization;
+        let body_current = ctx.params().logical("calculate body current") == Some(true) || homogenization;
+        let average_b = ctx.params().logical("calculate average magnetic flux density") == Some(true) || homogenization;
+        // BodyId = GetBody() is set by the Joule heating branch.
+        if (complex_power || body_current || average_b) && !joule {
+            return Err(unsupported(
+                "Calculate Complex Power, Body Current, Average Magnetic Flux Density or Homogenization Parameters without Calculate Joule Heating",
+            ));
+        }
+        if homogenization {
+            elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Angular Frequency", omega);
+        }
+        // Calculate Component Lorentz Force (MagnetoDynamics2D.F90:3023,
+        // 3491-3516, 3686-3746) reads BAtIp(1:4) and BAtIp(7:8).
+        let lorentz = ctx.params().logical("calculate component lorentz force") == Some(true);
+        if lorentz && (!joule || flux_dofs != 4) {
+            return Err(unsupported("Calculate Component Lorentz Force without the harmonic Joule heating"));
         }
         let n_bodies = ctx.sim.model.bodies.len();
         let mut body_power = vec![[0.0f64; 2]; n_bodies];
         let mut body_currents = vec![[0.0f64; 2]; n_bodies];
-        // ModelDepth = GetCircuitModelDepth().
-        let depth = if complex_power { crate::circuits::circuit_model_depth(ctx)? } else { 1.0 };
+        let mut body_lorentz = vec![[[0.0f64; 2]; 2]; n_bodies];
+        // BodyVolumes and BodyAvBre / BodyAvBim (:3214-3245), with
+        // `Compute Average Magnetic Flux Density` of each body (default
+        // true).
+        let mut body_volumes = vec![0.0f64; n_bodies];
+        let mut body_av_b = vec![[[0.0f64; 2]; 2]; n_bodies];
+        let body_av_on: Vec<bool> =
+            ctx.sim.model.bodies.iter().map(|b| b.logical("compute average magnetic flux density") != Some(false)).collect();
+        // ModelDepth = GetCircuitModelDepth() (:3146).
+        let depth = crate::circuits::circuit_model_depth(ctx)?;
         let elems: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < ctx.mesh.n_bulk()).collect();
         let mut slots = Vec::new();
         for &e in &elems {
@@ -328,6 +409,13 @@ impl Solver for BSolver {
             } else {
                 None
             };
+            let sigma33 = if matches!(coil, Some(Coil::Stranded(..))) { homogenization_sigma(ctx, e)? } else { None };
+            if complex_power && sigma33.is_some() {
+                return Err(SolverError::fatal(
+                    CALLER,
+                    "Calculate Complex Power for Stranded & Homogenization model is not implemented.",
+                ));
+            }
             // LagrangeVar % Values(Id), 1-based.
             let lag = |id: usize| -> Result<f64, SolverError> {
                 let l = lagrange.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "Lagrange multiplier of the circuits not found"))?;
@@ -342,7 +430,7 @@ impl Solver for BSolver {
                     Some(Coil::Massive(id)) => coil_values = vec![0.0 + lag(id)?, 0.0 + lag(id + 1)?],
                     Some(Coil::Stranded(id, ..)) => coil_values = vec![lag(id)?, lag(id + 1)?],
                     // V0, V1, ... of a foil winding, re and im.
-                    Some(Coil::Foil(id, dofs, _)) => {
+                    Some(Coil::Foil(id, dofs, ..)) => {
                         for k in 1..dofs {
                             coil_values.push(lag(id + 2 * k)?);
                             coil_values.push(lag(id + 2 * k + 1)?);
@@ -424,9 +512,14 @@ impl Solver for BSolver {
                     }
                 }
                 if tot_dofs > 4 {
-                    // CondAtIp (real), PotAtIp = -i omega A (0 in a
+                    // CondAtIp (complex under the stranded homogenization
+                    // model's sigma 33), PotAtIp = -i omega A (0 in a
                     // stranded coil), with the coil's circuit term.
-                    let c = interp(basis, &cond);
+                    let (c, c_im) = match &sigma33 {
+                        Some((re, imv)) => (interp(basis, re), interp(basis, imv)),
+                        None => (interp(basis, &cond), 0.0),
+                    };
+                    let cond_c = Complex64::new(c, 0.0) + Complex64::new(0.0, 1.0) * c_im;
                     let (mut p1, mut p2) = if matches!(coil, Some(Coil::Stranded(..))) {
                         (0.0, 0.0)
                     } else {
@@ -439,11 +532,10 @@ impl Solver for BSolver {
                     match coil {
                         Some(Coil::Stranded(_, n_j, mult)) => {
                             let current = Complex64::new(coil_values[0], coil_values[1]);
-                            let cond_at_ip = Complex64::new(c, 0.0);
                             let v = if mult != Complex64::new(0.0, 0.0) {
-                                crate::circuits::cdiv(mult * current * n_j, cond_at_ip)
+                                crate::circuits::cdiv(mult * current * n_j, cond_c)
                             } else {
-                                crate::circuits::cdiv(current * n_j, cond_at_ip)
+                                crate::circuits::cdiv(current * n_j, cond_c)
                             };
                             p1 += v.re;
                             p2 += v.im;
@@ -452,7 +544,7 @@ impl Solver for BSolver {
                             p1 -= grads_coeff * coil_values[0];
                             p2 -= grads_coeff * coil_values[1];
                         }
-                        Some(Coil::Foil(_, _, thickness)) => {
+                        Some(Coil::Foil(_, _, thickness, _)) => {
                             let local_alpha = thickness * sum(&alpha, &|k| basis[k]);
                             let (mut v1, mut v2) = (0.0, 0.0);
                             for (k, pair) in coil_values.chunks(2).enumerate() {
@@ -465,11 +557,54 @@ impl Solver for BSolver {
                         None => {}
                     }
                     b_at[4] = 0.5 * (p1 * p1 + p2 * p2);
+                    // REAL(CondAtIp * BAtIp(5)), CondAtIp * (p1 + i p2).
                     b_at[5] = c * b_at[4];
                     total_heating += weight * b_at[5];
-                    b_at[6] = c * p1;
-                    b_at[7] = c * p2;
+                    if sigma33.is_some() {
+                        let j = cond_c * Complex64::new(p1, p2);
+                        b_at[6] = j.re;
+                        b_at[7] = j.im;
+                    } else {
+                        b_at[6] = c * p1;
+                        b_at[7] = c * p2;
+                    }
+                    // BMagnAtIP = SQRT(ABS(Bx*Bx) + ABS(By*By)).
+                    let bx = Complex64::new(b_at[0], b_at[2]);
+                    let by = Complex64::new(b_at[1], b_at[3]);
+                    let bmagn = ((bx * bx).norm() + (by * by).norm()).sqrt();
                     let bid = body_id.unwrap_or(0);
+                    if lorentz && (1..=n_bodies).contains(&bid) {
+                        // LorentzForceDensX = ModelDepth*Weight*By/Jz*ABS(Jz)*ABS(Jz),
+                        // Y = -ModelDepth*Weight*Bx/Jz*ABS(Jz)*ABS(Jz), 0 where Jz = 0.
+                        let jz = Complex64::new(b_at[6], b_at[7]);
+                        let (fx, fy) = if jz != Complex64::new(0.0, 0.0) {
+                            let a = jz.norm();
+                            let f = |b: Complex64| crate::circuits::cdiv(b * (depth * weight), jz) * a * a;
+                            (f(by), -f(bx))
+                        } else {
+                            (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0))
+                        };
+                        let bl = &mut body_lorentz[bid - 1];
+                        bl[0][0] += fx.re;
+                        bl[0][1] += fy.re;
+                        bl[1][0] += fx.im;
+                        bl[1][1] += fy.im;
+                    }
+                    // The laminate loss model of a foil winding with in-plane
+                    // proximity (:3518-3527), real conductivity assumed.
+                    let laminate_power = match coil {
+                        Some(Coil::Foil(_, _, _, Some(lt))) => {
+                            let mu0 = 4.0e-7 * std::f64::consts::PI;
+                            let skindepth = (2.0 / (omega * c * mu0)).sqrt();
+                            let lambda = lt / skindepth;
+                            let fsk = 3.0 / lambda * (lambda.sinh() - lambda.sin()) / (lambda.cosh() - lambda.cos());
+                            let t = lt * omega * bmagn;
+                            let lpd = 1.0 / 24.0 * c * (t * t) * fsk;
+                            total_heating += weight * depth * lpd;
+                            Some(lpd)
+                        }
+                        _ => None,
+                    };
                     if complex_power && (1..=n_bodies).contains(&bid) {
                         let mut power = Complex64::new(0.0, 0.0);
                         let current = Complex64::new(b_at[6], b_at[7]);
@@ -481,6 +616,9 @@ impl Solver for BSolver {
                         }
                         let (b1, b2) = (Complex64::new(b_at[0], b_at[2]).norm(), Complex64::new(b_at[1], b_at[3]).norm());
                         power += Complex64::new(0.0, 1.0) * depth * weight * omega / mu_at_ip * (b1 * b1 + b2 * b2);
+                        if let Some(lpd) = laminate_power {
+                            power.re += depth * weight * lpd;
+                        }
                         body_power[bid - 1][0] += power.re;
                         body_power[bid - 1][1] += power.im;
                     }
@@ -488,6 +626,18 @@ impl Solver for BSolver {
                         body_currents[bid - 1][0] += weight * b_at[6];
                         if flux_dofs == 4 {
                             body_currents[bid - 1][1] += weight * b_at[7];
+                        }
+                    }
+                    if average_b && (1..=n_bodies).contains(&bid) {
+                        body_volumes[bid - 1] += weight * depth;
+                        if body_av_on[bid - 1] {
+                            let av = &mut body_av_b[bid - 1];
+                            av[0][0] += weight * b_at[0];
+                            av[0][1] += weight * b_at[1];
+                            if flux_dofs == 4 {
+                                av[1][0] += weight * b_at[2];
+                                av[1][1] += weight * b_at[3];
+                            }
                         }
                     }
                 }
@@ -531,6 +681,53 @@ impl Solver for BSolver {
             }
         }
         let es = |v: f64| elmer_solver::fortran_fmt::es(v, 12, 3);
+        if lorentz {
+            for (j, bl) in body_lorentz.iter_mut().enumerate() {
+                for part in bl.iter_mut() {
+                    for v in part.iter_mut() {
+                        if v.is_nan() {
+                            *v = 0.0;
+                        }
+                    }
+                }
+                for (i, (part, name)) in [(0, "re"), (1, "re"), (0, "im"), (1, "im")].into_iter().enumerate() {
+                    let v = bl[i / 2][part];
+                    let key = format!("Lorentz Force {} {name}", part + 1);
+                    let sim = &mut ctx.sim.model.simulation;
+                    elmer_solver::results::add_result(sim, &format!("res: {key} in Body {}:", j + 1), v);
+                    ctx.info(&key, &format!("Body {} : {}", j + 1, es(v)), 6);
+                }
+            }
+            // GetComponentBodyIds: `Body`, else `Master Bodies`.
+            for j in 0..ctx.sim.model.components.len() {
+                let cp = &ctx.sim.model.components[j];
+                let ids = ["body", "master bodies"].iter().find_map(|k| match cp.get(k) {
+                    Some(Value::Integer(v)) => Some(v.clone()),
+                    _ => None,
+                });
+                let Some(ids) = ids else { continue };
+                let mut total = [[0.0f64; 2]; 2];
+                for (part, t) in total.iter_mut().enumerate() {
+                    for (i, ti) in t.iter_mut().enumerate() {
+                        for &bid in &ids {
+                            let bl = body_lorentz
+                                .get((bid as usize).wrapping_sub(1))
+                                .ok_or_else(|| SolverError::fatal(CALLER, format!("Component {} names no body {bid}", j + 1)))?;
+                            *ti += bl[part][i];
+                        }
+                    }
+                }
+                let sim = &mut ctx.sim.model.simulation;
+                for (part, name) in [(0, "re"), (1, "im")] {
+                    for (i, v) in total[part].iter().enumerate() {
+                        // The Fortran literal is continued without a leading
+                        // `&`, so the next line's indentation is part of it.
+                        let key = format!("res: Lorentz Force {} {name}{:18}in Component {}", i + 1, "", j + 1);
+                        elmer_solver::results::add_result(sim, &key, *v);
+                    }
+                }
+            }
+        }
         if complex_power {
             for (j, pw) in body_power.iter().enumerate() {
                 let sim = &mut ctx.sim.model.simulation;
@@ -573,6 +770,126 @@ impl Solver for BSolver {
                     let sim = &mut ctx.sim.model.simulation;
                     elmer_solver::results::add_result(sim, &format!("res: Body Current im in Body {}:", j + 1), bc[1]);
                     ctx.info("Body Current im", &format!("Body {} : {}", j + 1, es(bc[1])), 6);
+                }
+            }
+        }
+        // The components' sums over GetComponentHomogenizationBodyIds
+        // (:3787-3830): volumes, currents and complex powers.
+        let n_comp = ctx.sim.model.components.len();
+        let comp_bodies: Vec<Option<Vec<i32>>> = ctx.sim.model.components.iter().map(homogenization_body_ids).collect();
+        let body = |v: &[f64], bid: i32, j: usize| -> Result<f64, SolverError> {
+            v.get((bid as usize).wrapping_sub(1))
+                .copied()
+                .ok_or_else(|| SolverError::fatal(CALLER, format!("Component {} names no body {bid}", j + 1)))
+        };
+        let mut comp_volumes = vec![0.0f64; n_comp];
+        let mut comp_currents = vec![[0.0f64; 2]; n_comp];
+        let mut comp_power = vec![[0.0f64; 2]; n_comp];
+        if average_b {
+            let vols = body_volumes.clone();
+            for (j, ids) in comp_bodies.iter().enumerate() {
+                for &bid in ids.iter().flatten() {
+                    comp_volumes[j] += body(&vols, bid, j)?;
+                }
+            }
+        }
+        if body_current {
+            for (j, ids) in comp_bodies.iter().enumerate() {
+                let Some(ids) = ids else { continue };
+                for i in 0..2 {
+                    let col: Vec<f64> = body_currents.iter().map(|c| c[i]).collect();
+                    for &bid in ids {
+                        comp_currents[j][i] += body(&col, bid, j)?;
+                    }
+                }
+            }
+        }
+        if complex_power {
+            for (j, ids) in comp_bodies.iter().enumerate() {
+                let Some(ids) = ids else { continue };
+                for i in 0..2 {
+                    let col: Vec<f64> = body_power.iter().map(|c| c[i]).collect();
+                    for &bid in ids {
+                        comp_power[j][i] += body(&col, bid, j)?;
+                    }
+                }
+            }
+        }
+        // Average Magnetic Flux Density (:3832-3877): the body averages
+        // times ModelDepth, then the components' volume-weighted sums.
+        let mut comp_av_b = vec![[[0.0f64; 2]; 2]; n_comp];
+        if average_b {
+            for j in 0..n_bodies {
+                if !body_av_on[j] {
+                    continue;
+                }
+                for i in 0..2 {
+                    body_av_b[j][0][i] = body_av_b[j][0][i] * depth / body_volumes[j];
+                    let key = format!("Average Magnetic Flux Density {}", i + 1);
+                    let sim = &mut ctx.sim.model.simulation;
+                    elmer_solver::results::add_result(sim, &format!("res: {key} in Body {}:", j + 1), body_av_b[j][0][i]);
+                    ctx.info(&key, &format!("Body {} : {}", j + 1, es(body_av_b[j][0][i])), 6);
+                    if flux_dofs == 4 {
+                        body_av_b[j][1][i] = body_av_b[j][1][i] * depth / body_volumes[j];
+                        let sim = &mut ctx.sim.model.simulation;
+                        elmer_solver::results::add_result(sim, &format!("res: {key} im in Body {}:", j + 1), body_av_b[j][1][i]);
+                        ctx.info(&format!("{key} im"), &format!("Body {} : {}", j + 1, es(body_av_b[j][1][i])), 6);
+                    }
+                }
+            }
+            for (j, ids) in comp_bodies.iter().enumerate() {
+                let Some(ids) = ids else { continue };
+                for i in 0..2 {
+                    for &bid in ids {
+                        let b = (bid as usize).wrapping_sub(1);
+                        let (vol, av) = match (body_volumes.get(b), body_av_b.get(b)) {
+                            (Some(v), Some(a)) => (*v, a),
+                            _ => return Err(SolverError::fatal(CALLER, format!("Component {} names no body {bid}", j + 1))),
+                        };
+                        comp_av_b[j][0][i] += vol / comp_volumes[j] * av[0][i];
+                        comp_av_b[j][1][i] += vol / comp_volumes[j] * av[1][i];
+                    }
+                }
+            }
+        }
+        if homogenization {
+            for j in 0..n_bodies {
+                let (skin, prox) = homogenization_params(
+                    body_currents[j],
+                    [body_av_b[j][0], body_av_b[j][1]],
+                    body_volumes[j],
+                    body_power[j],
+                    omega,
+                );
+                let bp = &ctx.sim.model.bodies[j];
+                let cond_comp = bp.string("homogenization conductivity output component").map(|c| c.trim().to_string());
+                let nu_comp = bp.string("homogenization reluctivity output component").map(|c| c.trim().to_string());
+                for (what, comp, v) in [("Conductivity", cond_comp, skin), ("Reluctivity", nu_comp, prox)] {
+                    let Some(comp) = comp else { continue };
+                    for (part, x) in [("re", v[0]), ("im", v[1])] {
+                        let key = format!("Homogenization {what} {comp} {part}");
+                        let sim = &mut ctx.sim.model.simulation;
+                        elmer_solver::results::add_result(sim, &format!("res: {key} in Body {}:", j + 1), x);
+                        ctx.info(&key, &format!("Body {} : {}", j + 1, es(x)), 6);
+                    }
+                }
+            }
+            for j in 0..n_comp {
+                let (skin, prox) = homogenization_params(
+                    comp_currents[j],
+                    [comp_av_b[j][0], comp_av_b[j][1]],
+                    comp_volumes[j],
+                    comp_power[j],
+                    omega,
+                );
+                let cp = &ctx.sim.model.components[j];
+                let cond_comp = cp.string("homogenization conductivity output component").map(|c| c.trim().to_string());
+                let nu_comp = cp.string("homogenization reluctivity output component").map(|c| c.trim().to_string());
+                for (what, comp, v) in [("sigma", cond_comp, skin), ("nu", nu_comp, prox)] {
+                    let Some(comp) = comp else { continue };
+                    let sim = &mut ctx.sim.model.simulation;
+                    elmer_solver::results::add_result(sim, &format!("res: {what}_{comp}_component({}) re ", j + 1), v[0]);
+                    elmer_solver::results::add_result(sim, &format!("res: {what}_{comp}_component({}) im ", j + 1), v[1]);
                 }
             }
         }

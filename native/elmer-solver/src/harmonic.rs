@@ -122,7 +122,9 @@ pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverEr
         *v -= w2 * m;
     }
     let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &slot.params)?;
+    // The solver's own matrix, with its `A % COMPLEX`.
+    let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+    backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, &fixed, &dp)?;
     Ok(())
 }
 
@@ -136,7 +138,7 @@ pub(crate) fn harmonic_mode_real(ctx: &mut SolverCtx<'_>) -> Result<(), SolverEr
 /// parts go back to the variable, the imaginary ones to `<name> im`.
 pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     const CALLER: &str = "ChangeToHarmonicSystem";
-    let (log, comm, ix) = (ctx.log, ctx.comm, ctx.slot);
+    let (log, comm, ix, mesh) = (ctx.log, ctx.comm, ctx.slot, ctx.mesh);
     if comm.size() > 1 {
         return Err(SolverError::Unsupported("Harmonic Mode in parallel".into()));
     }
@@ -189,6 +191,13 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
         return Err(SolverError::Unsupported("Harmonic Mode of a block diagonal (undamped) system".into()));
     }
     let complex = p.logical("linear system complex").unwrap_or(!diagonal);
+    // `Aharm % COMPLEX` is set when the child matrix is created
+    // (SolveCore.F90:4930-4931), so EnforceDirichletConditions scales by
+    // the complex diagonal from the first solve on. `Linear System Skip
+    // Complex` would clear it in SolveLinearSystem for the next visit.
+    if p.logical("linear system skip complex") == Some(true) {
+        return Err(SolverError::Unsupported("Harmonic Mode with Linear System Skip Complex".into()));
+    }
     let w2 = omega * omega;
     let mut a = doubled_coupled(
         g,
@@ -208,7 +217,8 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
     }
     if !fixed2.is_empty() {
         let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-        backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, complex);
+        backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &dp)?;
     }
     // The harmonic variable's values are the initial guess: the real parts
     // from the variable, the imaginary ones from `<name> im`.
@@ -225,12 +235,22 @@ pub(crate) fn harmonic_mode(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError>
             }
         }
     }
-    let mut cp = slot.params.clone();
-    cp.insert("Linear System Complex", elmer_core::Value::Logical(complex));
-    let converged = crate::solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, &cp, &mut a, &mut b, &mut x, None, log, comm)?;
-    if !converged && slot.params.logical("linear system abort not converged").unwrap_or(true) {
-        return Err(SolverError::fatal("SolveLinearSystem", "Failed convergence tolerances."));
+    if crate::block_mode::active(&slot.params) {
+        // SolveSystem's BlockMode on the harmonic system (SolveCore.F90:3242).
+        if slot.params.get("block solvers").is_some() {
+            return Err(SolverError::Unsupported("Harmonic Mode with Block Solvers".into()));
+        }
+        crate::block_own::solve_harmonic(sim, ix, mesh, &a, &b, &mut x, 2 * dofs, complex, log, comm)?;
+        crate::block_own::mark_block_matrix(sim, ix);
+    } else {
+        let mut cp = slot.params.clone();
+        cp.insert("Linear System Complex", elmer_core::Value::Logical(complex));
+        let converged = crate::solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, &cp, &mut a, &mut b, &mut x, None, log, comm)?;
+        if !converged && slot.params.logical("linear system abort not converged").unwrap_or(true) {
+            return Err(SolverError::fatal("SolveLinearSystem", "Failed convergence tolerances."));
+        }
     }
+    let slot = &mut sim.slots[ix];
     let spec = crate::norm::NormSpec::from_params(&slot.params, 2 * dofs);
     let norm = crate::norm::compute_norm(&spec, &x, 2 * n, comm);
     let (vperm, vlen) = {
@@ -330,7 +350,11 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         // `RHS_im`: the solvers that get here assemble no imaginary load.
     }
     let backend = sim.backends.assembly.as_ref().ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-    backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &slot.params)?;
+    // `A % COMPLEX = .TRUE.` when the harmonic matrix is created
+    // (SolveCore.F90:4693), before EnforceDirichletConditions (:4786) of
+    // its one frequency.
+    let dp = crate::assembly::with_matrix_complex(&slot.params, true);
+    backend.try_apply_dirichlet(&mut a, &mut b, &fixed2, &dp)?;
     let mut x = vec![0.0f64; 2 * n];
     // `A % COMPLEX = .TRUE.`: SolveLinearSystem solves it as the complex
     // system it interleaves.

@@ -140,10 +140,20 @@ impl Communicator for TwoPartitions {
 fn mpi_runs_need_parallel_reduce_and_reducible_operators() {
     let mut c = Case::bare(mesh(), mesh_model());
     c.field("Temperature", 1, |x| vec![x[0]]);
-    // Per-partition files (a Filename without Parallel Reduce) and
-    // SaveLine's gathering to one partition (Parallel Reduce) stay refused.
+    // A Filename without Parallel Reduce writes this partition's rows to
+    // `<file>.<rank>` (SaveScalars.F90:1364-1371); its Live Graph `.csv`,
+    // which every rank would write, and SaveLine's gathering to one
+    // partition (Parallel Reduce) stay refused.
+    let out = tmp("scalars-per-rank");
     let mut f = with_oper("max");
     f.insert("Filename", st("scalars.dat"));
+    f.insert("Output Directory", dir_str(&out));
+    let a = c.hook("SaveScalars", f.clone()).unwrap();
+    c.visit_with(a, &TwoPartitions).unwrap();
+    assert!(out.join("scalars.dat.0").exists());
+    assert!(out.join("scalars.dat.names").exists());
+    assert!(!out.join("scalars.dat").exists());
+    f.insert("Live Graph", yes());
     let a = c.hook("SaveScalars", f).unwrap();
     let b = c.hook("SaveLine", sec(&[("Variable 1", st("temperature")), ("Parallel Reduce", yes())])).unwrap();
     for (ix, why) in [(a, "Parallel Reduce"), (b, "Parallel Reduce")] {

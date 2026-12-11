@@ -19,11 +19,12 @@
 //! Permeability(2)`, say) through `GetCMPLXTensor`; `LocalMatrixInfinityBC`
 //! on linear boundary lines; coil bodies (a stranded coil drops the `i
 //! omega sigma` term; the circuit couplings come from
-//! `crate::circuits` as the slot's `AddMatrix`); the body-force Dirichlet
+//! `crate::circuits` as the slot's `AddMatrix`); the London term
+//! `(a/LondonLambda, a')`; the stranded homogenization model (the
+//! component's complex `nu 11`, `nu 22`); the body-force Dirichlet
 //! values; `CalculateLumpedHarmonic` (potentials, air gap torque, inertial
-//! moment as `res:` values). Refused: H-B curves,
-//! London equations, velocities, electrodynamics, the stranded
-//! homogenization model, foil in-plane proximity, full reluctivity
+//! moment as `res:` values). Refused: H-B curves, velocities,
+//! electrodynamics, foil in-plane proximity, full reluctivity
 //! tensors, imaginary material values and transient restarts.
 
 use std::sync::Arc;
@@ -83,7 +84,7 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
     }
     let m = &ctx.sim.model;
     for mat in &m.materials {
-        for k in ["h-b curve", "london lambda", "permittivity"] {
+        for k in ["h-b curve", "permittivity"] {
             if mat.get(k).is_some() {
                 return Err(unsupported(format!("material '{k}'")));
             }
@@ -104,34 +105,65 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
 
 /// `LocalMatrix`'s coil branch (MagnetoDynamics2D.F90:2279-2332): whether
 /// the element is in a stranded coil (`GetComponentParams`, a `Coil Type`
-/// of the component its body names). Refused: the stranded homogenization
-/// model and the in-plane proximity of a foil winding.
-fn stranded_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<bool, SolverError> {
-    let Some(bp) = ctx.body_params(e) else { return Ok(false) };
-    let Some(k) = bp.body.integer("component") else { return Ok(false) };
-    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(false) };
-    let Some(coil) = cp.string("coil type") else { return Ok(false) };
+/// of the component its body names), and `LondonEquations`, which starts
+/// `.TRUE.` and a massive coil replaces with its component's `London
+/// Equations` (GetLogical: `.FALSE.` when absent), and the
+/// `foilthickness` (`Coil Thickness / Number Of Turns`) of a foil winding
+/// with `Foil In Plane Proximity`.
+fn stranded_coil(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(bool, bool, Option<f64>), SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok((false, true, None)) };
+    let Some(k) = bp.body.integer("component") else { return Ok((false, true, None)) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok((false, true, None)) };
+    let Some(coil) = cp.string("coil type") else { return Ok((false, true, None)) };
     match elmer_core::normalize_key(coil).as_str() {
-        "stranded" => {
-            if cp.logical("homogenization model") == Some(true) {
-                return Err(unsupported("the stranded coil Homogenization Model"));
-            }
-            Ok(true)
-        }
-        // `London Equations` only gates reading the material's `London
-        // Lambda`, refused in `check_supported`.
-        "massive" => Ok(false),
+        "stranded" => Ok((true, true, None)),
+        "massive" => Ok((false, cp.logical("london equations") == Some(true), None)),
         "foil winding" => {
-            if cp.logical("foil in plane proximity") == Some(true) {
-                return Err(unsupported("Foil In Plane Proximity"));
+            if cp.logical("foil in plane proximity") != Some(true) {
+                return Ok((false, true, None));
             }
-            Ok(false)
+            let thickness = ctx
+                .creal(cp, "coil thickness")?
+                .ok_or_else(|| SolverError::fatal("LocalMatrix", "Coil Thickness not found!"))?;
+            let turns = ctx
+                .creal(cp, "number of turns")?
+                .ok_or_else(|| SolverError::fatal("LocalMatrix", "Number of Turns not found!"))?;
+            Ok((false, true, Some(thickness / turns)))
         }
         other => {
             ctx.info(CALLER, &format!("Coil Type: {other}"), 4);
             Err(SolverError::fatal(CALLER, "Non existent Coil Type Chosen 3!"))
         }
     }
+}
+
+/// `StrandedHomogenization` of a stranded coil (MagnetoDynamics2D.F90:
+/// 2298-2311): the component's `nu 11` + i `nu 11 im` and `nu 22` + i `nu
+/// 22 im` at the element's nodes, which replace `GetReluctivity`.
+#[allow(clippy::type_complexity)]
+fn homogenization_nu(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<(Vec<Complex64>, Vec<Complex64>)>, SolverError> {
+    let Some(bp) = ctx.body_params(e) else { return Ok(None) };
+    let Some(k) = bp.body.integer("component") else { return Ok(None) };
+    let Some(cp) = ctx.sim.model.components.get((k as usize).wrapping_sub(1)) else { return Ok(None) };
+    let Some(coil) = cp.string("coil type") else { return Ok(None) };
+    if elmer_core::normalize_key(coil) != "stranded" || cp.logical("homogenization model") != Some(true) {
+        return Ok(None);
+    }
+    let n = ctx.mesh.element(e).nodes.len();
+    let mut nu = Vec::with_capacity(2);
+    for key in ["nu 11", "nu 22"] {
+        let re = ctx.real_at_nodes(cp, key, e)?;
+        let imv = ctx.real_at_nodes(cp, &format!("{key} im"), e)?;
+        if re.is_none() && imv.is_none() {
+            return Err(SolverError::fatal("LocalMatrix", format!("Homogenization Model {key} not found!")));
+        }
+        let re = re.unwrap_or_else(|| vec![0.0; n]);
+        let imv = imv.unwrap_or_else(|| vec![0.0; n]);
+        nu.push((0..n).map(|j| Complex64::new(re[j], imv[j])).collect::<Vec<_>>());
+    }
+    let nu22 = nu.pop().expect("nu 22");
+    let nu11 = nu.pop().expect("nu 11");
+    Ok(Some((nu11, nu22)))
 }
 
 /// `GetAngularFrequency(UElement=Element)`: `Frequency` (times 2 pi) or
@@ -260,7 +292,7 @@ pub(crate) fn interp(basis: &[f64], v: &[f64]) -> f64 {
 /// Complex `nd x nd` matrix and vector into Elmer's interleaved real local
 /// system (`(2p, 2q) = re`, `(2p, 2q+1) = -im`, `(2p+1, 2q) = im`,
 /// `(2p+1, 2q+1) = re`).
-fn interleave(stiff: &[Complex64], force: &[Complex64], nd: usize, out: &mut LocalSystem) {
+pub(crate) fn interleave(stiff: &[Complex64], force: &[Complex64], nd: usize, out: &mut LocalSystem) {
     let n = 2 * nd;
     *out = LocalSystem::zeros(n);
     for p in 0..nd {
@@ -329,6 +361,12 @@ struct Bulk {
     omega: f64,
     /// A stranded coil element: no `i omega sigma` term.
     stranded: bool,
+    /// `London Lambda` per node where `LondonEquations` holds.
+    london: Option<Vec<f64>>,
+    /// The complex `nu 11` and `nu 22` of a stranded homogenization model.
+    homogenization: Option<(Vec<Complex64>, Vec<Complex64>)>,
+    /// `foilthickness` of a foil winding with `Foil In Plane Proximity`.
+    proximity: Option<f64>,
 }
 
 /// `LocalMatrix` (MagnetoDynamics2D.F90:2230), linear isotropic case.
@@ -352,6 +390,15 @@ fn bulk_local(etype: ElementType, xyz: &[[f64; 3]], axi: bool, c: &Bulk) -> Resu
                 }
             }
         }
+        if let Some(l) = &c.london {
+            // (LondonLambda a, a'): IP%s*detJ/LondonLambda_ip*Basis(q)*Basis(p).
+            let l_ip = interp(b, l);
+            for p in 0..nd {
+                for q in 0..nd {
+                    stiff[p * nd + q] += pt.s_detj / l_ip * b[q] * b[p];
+                }
+            }
+        }
         // Bt = curl of the basis (with the 1/r term), Ht = nu Bt.
         let bt: Vec<[f64; 2]> = (0..nd)
             .map(|p| {
@@ -362,7 +409,61 @@ fn bulk_local(etype: ElementType, xyz: &[[f64; 3]], axi: bool, c: &Bulk) -> Resu
                 v
             })
             .collect();
-        if let Some(r) = &c.nu_tensor {
+        if let Some((n11, n22)) = &c.homogenization {
+            // nu_tensor(1,1) = CMPLX(SUM(Basis*nu_11), SUM(Basis*nuim_11)),
+            // nu_tensor(2,2) likewise, Ht(p,:) = MATMUL(nu_tensor, Bt(p,:)).
+            let interp_c = |v: &[Complex64]| {
+                let re: Vec<f64> = v.iter().map(|z| z.re).collect();
+                let imv: Vec<f64> = v.iter().map(|z| z.im).collect();
+                Complex64::new(interp(b, &re), interp(b, &imv))
+            };
+            let (t11, t22) = (interp_c(n11), interp_c(n22));
+            let zero = Complex64::new(0.0, 0.0);
+            for p in 0..nd {
+                let ht = [t11 * bt[p][0] + zero * bt[p][1], zero * bt[p][0] + t22 * bt[p][1]];
+                for q in 0..nd {
+                    let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
+                    stiff[p * nd + q] += pt.s_detj * k;
+                }
+            }
+        } else if let Some(ft) = c.proximity {
+            // The in-plane proximity reluctivity (MagnetoDynamics2D.F90:
+            // 2464-2473): FR added to nu_tensor(1,1) and (2,2) less 1/mu0,
+            // in complex arithmetic with the complex C_ip.
+            let mut t = [[Complex64::new(0.0, 0.0); 2]; 2];
+            match &c.nu_tensor {
+                Some(r) => {
+                    for (i, ti) in t.iter_mut().enumerate() {
+                        for (j, tij) in ti.iter_mut().enumerate() {
+                            let comp: Vec<f64> = r.iter().map(|m| m[i][j]).collect();
+                            *tij = Complex64::new(interp(b, &comp), 0.0);
+                        }
+                    }
+                }
+                None => {
+                    t[0][0] = Complex64::new(nu, 0.0);
+                    t[1][1] = Complex64::new(nu, 0.0);
+                }
+            }
+            let mu0 = 4.0e-7 * std::f64::consts::PI;
+            let c_ip = Complex64::new(sigma, 0.0);
+            let skindepth = elmer_itermethods::IterScalar::fortran_div(Complex64::new(2.0, 0.0), c_ip * c.omega * mu0).sqrt().re;
+            let one_im = Complex64::new(1.0, 1.0);
+            let mut fr = c_ip * ft * skindepth * c.omega * one_im / 8.0;
+            let arg = im * one_im * ft / skindepth;
+            fr = fr * (-im) * arg.sin();
+            let den = (-im * (arg / 2.0).sin()).powc(Complex64::new(2.0, 0.0));
+            fr = elmer_itermethods::IterScalar::fortran_div(fr, den);
+            t[0][0] = t[0][0] + fr - 1.0 / mu0;
+            t[1][1] = t[1][1] + fr - 1.0 / mu0;
+            for p in 0..nd {
+                let ht = [t[0][0] * bt[p][0] + t[0][1] * bt[p][1], t[1][0] * bt[p][0] + t[1][1] * bt[p][1]];
+                for q in 0..nd {
+                    let k = ht[0] * bt[q][0] + ht[1] * bt[q][1];
+                    stiff[p * nd + q] += pt.s_detj * k;
+                }
+            }
+        } else if let Some(r) = &c.nu_tensor {
             // nu_tensor(p,q) = SUM(Basis * R(p,q,:)), Ht(p,:) = MATMUL(nu_tensor, Bt(p,:)).
             let mut t = [[0.0f64; 2]; 2];
             for (i, ti) in t.iter_mut().enumerate() {
@@ -483,11 +584,24 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         None => zero(),
                     })
                 };
-                let nu_tensor = harmonic_reluctivity_tensor(ctx, material, e, mu0)?;
+                let (stranded, london_eq, proximity) = stranded_coil(ctx, e)?;
+                let homogenization = homogenization_nu(ctx, e)?;
+                // GetReluctivity is skipped under the homogenization model.
+                let nu_tensor = match homogenization {
+                    Some(_) => None,
+                    None => harmonic_reluctivity_tensor(ctx, material, e, mu0)?,
+                };
+                // IF (LondonEquations) LondonLambda(:) = GetReal(Material,
+                // 'London Lambda', LondonEquations, Element).
+                let london = if london_eq && material.get("london lambda").is_some() {
+                    Some(at(Some(material), "london lambda")?)
+                } else {
+                    None
+                };
                 let c = Bulk {
-                    nu: match nu_tensor {
-                        Some(_) => vec![0.0; n],
-                        None => harmonic_reluctivity(ctx, material, e, mu0)?,
+                    nu: match (&nu_tensor, &homogenization) {
+                        (None, None) => harmonic_reluctivity(ctx, material, e, mu0)?,
+                        _ => vec![0.0; n],
                     },
                     nu_tensor,
                     sigma: at(Some(material), "electric conductivity")?,
@@ -495,7 +609,10 @@ impl Solver for MagnetoDynamics2DHarmonic {
                     m2: at(Some(material), "magnetization 2")?,
                     load: at(body_force, "current density")?,
                     omega,
-                    stranded: stranded_coil(ctx, e)?,
+                    stranded,
+                    london,
+                    homogenization,
+                    proximity,
                 };
                 if body_force.is_some_and(|b| b.get("current density im").is_some()) {
                     return Err(unsupported("Current Density im"));

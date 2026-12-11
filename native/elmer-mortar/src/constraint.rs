@@ -22,6 +22,9 @@ pub struct ConstraintMatrix {
     /// constrained node's matrix row and `rowoffset` grows by the matrix size
     /// for each projector added before this one.
     pub inv_perm: Vec<usize>,
+    /// `TValues` on the pattern of `values` when a projector has a dual
+    /// (`Atmp % Child`): `Scale` times the dual entry, else the entry.
+    pub tvalues: Option<Vec<f64>>,
 }
 
 impl ConstraintMatrix {
@@ -50,6 +53,10 @@ pub struct ConstraintTarget<'a> {
     pub perm: &'a [u32],
     /// `Solver % Matrix % NumberOfRows`.
     pub n_rows: usize,
+    /// `Mesh % PeriodicFlip` while `Solver % PeriodicFlipActive` (`Apply
+    /// Conforming BCs`): an entry whose column and row dofs differ in it
+    /// changes sign (ProjectorUtils.F90:1165-1169).
+    pub flip: Option<&'a [bool]>,
 }
 
 fn flag(p: &dyn Params, k: &str) -> bool {
@@ -153,6 +160,15 @@ pub fn generate_constraint_matrix(
     }
 
     let mut rows: Vec<Vec<(u32, f64)>> = Vec::new();
+    // `TValues` by row, alongside `rows` (ProjectorUtils.F90:815-823,
+    // 1185-1191), when any projector has a dual.
+    let transpose = projectors.iter().flatten().any(|p| p.child.is_some());
+    let mut trows: Vec<Vec<f64>> = Vec::new();
+    // A projector without a dual gives its own values. On a vector field
+    // the `TValues` are not ported.
+    if transpose && t.dofs > 1 {
+        return Err(MortarError::Unsupported("a biorthogonal projector on a vector field".into()));
+    }
     let mut rhs: Vec<f64> = Vec::new();
     let mut inv_perm: Vec<usize> = Vec::new();
     let mut sum_perm: Vec<i64> = vec![0; t.n_rows];
@@ -243,6 +259,9 @@ pub fn generate_constraint_matrix(
         // MasterScale and SlaveScale: 1 unless the projector is a
         // Lagrange periodic constraint.
         let create_self = !p.galerkin;
+        if transpose && (create_self || p.diag.is_some()) {
+            return Err(MortarError::Unsupported("TValues of a nodal projector or MortarBC Diag".into()));
+        }
         if summed && create_self {
             return Err(MortarError::Fatal(format!(
                 "{CALLER}: It is impossible to sum up nodal projectors!"
@@ -276,6 +295,7 @@ pub fn generate_constraint_matrix(
             for kk in (0..p.n_rows()).filter_map(slot) {
                 if sum_perm[kk] == 0 {
                     rows.push(Vec::new());
+                    trows.push(Vec::new());
                     rhs.push(0.0);
                     inv_perm.push(0);
                     sum_perm[kk] = rows.len() as i64;
@@ -307,6 +327,7 @@ pub fn generate_constraint_matrix(
                 row as usize - 1
             } else {
                 rows.push(Vec::new());
+                trows.push(Vec::new());
                 rhs.push(0.0);
                 inv_perm.push(0);
                 rows.len() - 1
@@ -317,7 +338,8 @@ pub fn generate_constraint_matrix(
                 valsum += v.abs();
             }
             let mut wsum = 0.0;
-            for (col, val) in p.row(i) {
+            for l in p.rows[i]..p.rows[i + 1] {
+                let (col, val) = (p.cols[l], p.values[l]);
                 if val.abs() < eps * valsum {
                     continue;
                 }
@@ -348,7 +370,12 @@ pub fn generate_constraint_matrix(
                     wsum += val;
                     1.0
                 };
+                // If we sum up to an antiperiodic dof use the other sign,
+                // unless the row's dof is antiperiodic too.
+                let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
+                let scale = if t.flip.is_some() && flipped(col) != flipped(p.inv_perm[i]) { -scale } else { scale };
                 rows[row].push((col2, scale * val));
+                trows[row].push(scale * p.child.as_ref().map_or(val, |c| c[l]));
             }
             if create_self {
                 rows[row].push((kk as u32, p.slave_scale * wsum));
@@ -382,8 +409,8 @@ pub fn generate_constraint_matrix(
             6,
         );
         if eliminated > 0 {
-            for r in &mut rows {
-                pack_row(r);
+            for (r, t) in rows.iter_mut().zip(&mut trows) {
+                pack_row(r, t);
             }
         }
     }
@@ -397,6 +424,7 @@ pub fn generate_constraint_matrix(
         values: Vec::new(),
         rhs,
         inv_perm,
+        tvalues: transpose.then(|| trows.concat()),
     };
     for r in rows {
         for (col, v) in r {
@@ -500,6 +528,9 @@ fn add_vector(
                 } else {
                     1.0
                 };
+                // ProjectorUtils.F90:1595-1599.
+                let flipped = |i: u32| t.flip.and_then(|f| f.get(i as usize).copied()).unwrap_or(false);
+                let scale = if t.flip.is_some() && flipped(col) != flipped(k) { -scale } else { scale };
                 rows[row].push(((dofs * col2 as usize + j) as u32, scale * val));
             }
             if create_self {
@@ -533,23 +564,42 @@ fn add_vector(
     Ok(())
 }
 
-/// `CRS_PackMatrix` on one row: repeated columns merged into their first
-/// occurrence, summed in order.
-fn pack_row(r: &mut Vec<(u32, f64)>) {
+/// `CRS_PackMatrix` on one row and its `TValues`: repeated columns merged
+/// into their first occurrence, summed in order.
+fn pack_row(r: &mut Vec<(u32, f64)>, t: &mut Vec<f64>) {
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(r.len());
-    for &(c, v) in r.iter() {
-        match out.iter_mut().find(|e| e.0 == c) {
-            Some(e) => e.1 += v,
-            None => out.push((c, v)),
+    let mut tout: Vec<f64> = Vec::with_capacity(t.len());
+    for (&(c, v), &tv) in r.iter().zip(t.iter()) {
+        match out.iter().position(|e| e.0 == c) {
+            Some(k) => {
+                out[k].1 += v;
+                tout[k] += tv;
+            }
+            None => {
+                out.push((c, v));
+                tout.push(tv);
+            }
         }
     }
     *r = out;
+    *t = tout;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use elmer_core::{NullLogger, ParamMap, Value};
+
+    /// `CRS_PackMatrix` sums the `TValues` of a repeated column with its
+    /// values, both at the column's first place.
+    #[test]
+    fn packing_a_row_packs_its_dual_values() {
+        let mut r = vec![(4, 1.0), (2, 0.5), (4, 2.0), (7, -1.0), (2, 0.25)];
+        let mut t = vec![10.0, 5.0, 20.0, -10.0, 2.5];
+        pack_row(&mut r, &mut t);
+        assert_eq!(r, vec![(4, 3.0), (2, 0.75), (7, -1.0)]);
+        assert_eq!(t, vec![30.0, 7.5, -10.0]);
+    }
 
     /// The contact case of `AddVectorConstraint`: `MortarBC % Active` picks
     /// the rows, `MortarBC % Perm` gives the slave columns `SlaveScale` and
@@ -571,13 +621,15 @@ mod tests {
             rhs: Some(vec![1.0, 2.0, 3.0, 4.0]),
             diag: None,
             active: Some(vec![true, false, false, true]),
+            child: None,
+            nitsche: false,
         };
         let mut solver = ParamMap::new();
         solver.insert("Apply Contact BCs", Value::Logical(true));
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1, 2, 3];
-        let t = ConstraintTarget { solver: &solver, name: "displacement", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 8 };
+        let t = ConstraintTarget { solver: &solver, name: "displacement", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 8, flip: None };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         // Row 0: node 0, x; row 1: node 1, y.
@@ -607,6 +659,8 @@ mod tests {
             rhs: None,
             diag: None,
             active: None,
+            child: None,
+            nitsche: false,
         };
         let solver = ParamMap::new();
         let mut bc = ParamMap::new();
@@ -616,7 +670,7 @@ mod tests {
         let perm: Vec<u32> = vec![0, 1];
         let names = ["velocity 1", "velocity 2", "pressure"].map(String::from);
         let rows = |components: &[String]| {
-            let t = ConstraintTarget { solver: &solver, name: "flow solution", components, dofs: 3, dim: 2, perm: &perm, n_rows: 6 };
+            let t = ConstraintTarget { solver: &solver, name: "flow solution", components, dofs: 3, dim: 2, perm: &perm, n_rows: 6, flip: None };
             generate_constraint_matrix(&bcs, &[Some(p.clone())], &t, &NullLogger).unwrap().unwrap().n_rows()
         };
         assert_eq!(rows(&names), 2);
@@ -640,6 +694,8 @@ mod tests {
             master_scale: 1.0,
             mortar_perm: false,
             rhs: None,
+            child: None,
+            nitsche: false,
             diag: None,
             active: None,
         };
@@ -648,7 +704,7 @@ mod tests {
         let bc = ParamMap::new();
         let bcs: Vec<&dyn Params> = vec![&bc];
         let perm: Vec<u32> = vec![0, 1];
-        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, n_rows: 4 };
+        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 2, perm: &perm, flip: None, n_rows: 4 };
         let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
         assert_eq!(c.n_rows(), 2);
         assert_eq!(c.inv_perm, vec![0, 1]);

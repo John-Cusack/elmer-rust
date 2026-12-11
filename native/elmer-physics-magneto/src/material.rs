@@ -64,6 +64,48 @@ pub fn reluctivity(material: &ParamMap, constants: &ParamMap) -> Result<f64, Mag
     ))
 }
 
+/// The array of `keys[0]`, else `keys[1]` times `1/mu0`, as a 3x3 tensor
+/// (`GetRealArray` in `GetReluctivityTensorC`, Utils.F90:296): its declared
+/// size and the tensor, a scalar or a column on the diagonal.
+#[allow(clippy::type_complexity)]
+fn const_tensor(material: &ParamMap, constants: &ParamMap, keys: [&str; 2]) -> Result<Option<((usize, usize), [[f64; 3]; 3])>, MagnetoError> {
+    let (key, factor) = if material.get(keys[0]).is_some() {
+        (keys[0], None)
+    } else if material.get(keys[1]).is_some() {
+        (keys[1], Some(1.0 / mu_vacuum(constants)?))
+    } else {
+        return Ok(None);
+    };
+    let Some((rows, cols, d)) = const_array(material, key)? else { return Ok(None) };
+    let at = |k: usize| factor.map_or(d[k], |f| f * d[k]);
+    let mut t = [[0.0; 3]; 3];
+    match (rows, cols) {
+        (1, 1) => (0..3).for_each(|i| t[i][i] = at(0)),
+        (3, 1) => (0..3).for_each(|i| t[i][i] = at(i)),
+        (3, 3) => (0..9).for_each(|k| t[k / 3][k % 3] = at(k)),
+        (3, _) => return Err(MagnetoError::unsupported(format!("a 3x{cols} '{key}'"))),
+        _ => return Err(MagnetoError::Input("Reluctivity tensor should be of size 3x3".into())),
+    }
+    Ok(Some(((rows, cols), t)))
+}
+
+/// The complex reluctivity of `GetReluctivityTensorC` (Utils.F90:296) where
+/// a material gives an array `Reluctivity` or a `Reluctivity im` (or their
+/// `Relative` forms): its real and imaginary parts. `None` for a real
+/// scalar, or none, which [`reluctivity`] reads.
+#[allow(clippy::type_complexity)]
+pub fn complex_reluctivity(material: &ParamMap, constants: &ParamMap) -> Result<Option<([[f64; 3]; 3], [[f64; 3]; 3])>, MagnetoError> {
+    let re = const_tensor(material, constants, ["reluctivity", "relative reluctivity"])?;
+    let im = const_tensor(material, constants, ["reluctivity im", "relative reluctivity im"])?;
+    match (re, im) {
+        (None, None) | (Some(((1, 1), _)), None) => Ok(None),
+        (Some((a, _)), Some((b, _))) if a != b => {
+            Err(MagnetoError::Input("GetReluctivityTensorC: Reluctivity and Reluctivity im of different size".into()))
+        }
+        (re, im) => Ok(Some((re.map_or([[0.0; 3]; 3], |r| r.1), im.map_or([[0.0; 3]; 3], |i| i.1)))),
+    }
+}
+
 /// `GetElectricConductivityTensor(..., 're', ...)` (MagnetoDynamicsUtils.F90:37):
 /// a scalar fills the diagonal, a row or column vector the first three
 /// diagonal entries, a matrix the leading 3x3 block.
@@ -144,11 +186,29 @@ impl HbCurve {
     }
 }
 
-/// The [`HbCurve`] of a material, `None` without `H-B Curve`. Only the
-/// historical real array of two columns is taken.
+/// The [`HbCurve`] of a material, `None` without `H-B Curve`: the
+/// historical real array of two columns (`ListRealArrayToDepReal` in
+/// WhitneyAVSolver_Init, with `Cubic spline for H-B curve`), or a scalar
+/// table of any variable (`Variable dummy; Real ... End`), which
+/// `ListGetFun` interpolates whatever it names (`ListAddDepReal`: cubic
+/// with `Real Cubic`).
 pub fn hb_curve(material: &ParamMap) -> Result<Option<HbCurve>, MagnetoError> {
-    if material.get("h-b curve").is_none() {
-        return Ok(None);
+    match material.get("h-b curve") {
+        None => return Ok(None),
+        Some(Value::Dependent(d)) => {
+            let elmer_core::DependentKind::Table { x, y, cubic, monotone } = &d.kind else {
+                return Err(MagnetoError::unsupported("an H-B Curve that is not a table"));
+            };
+            if d.rows * d.cols != 1 {
+                return Err(MagnetoError::unsupported("an H-B Curve table of array values"));
+            }
+            if !elmer_solver::elmer_expr::curve::is_strictly_increasing(x) {
+                return Err(MagnetoError::Input("ListAddDepReal: Values x in > h-b curve < not monotonically ordered!".into()));
+            }
+            let cubic = (x.len() > 3 && *cubic).then(|| elmer_solver::elmer_expr::curve::cubic_spline(x, y, *monotone));
+            return Ok(Some(HbCurve { tv: x.clone(), fv: y.clone(), cubic }));
+        }
+        Some(_) => {}
     }
     let Some((n, m, data)) = const_array(material, "h-b curve")? else {
         return Ok(None);
@@ -186,6 +246,24 @@ mod tests {
         let m = map(&[("Reluctivity", Value::real(2.0)), ("Relative Permeability", Value::real(3.0))]);
         assert_eq!(reluctivity(&m, &ParamMap::new()).unwrap(), 2.0);
         assert!(reluctivity(&ParamMap::new(), &ParamMap::new()).is_err());
+    }
+
+    #[test]
+    fn complex_reluctivity_takes_arrays_and_the_imaginary_part() {
+        let none = ParamMap::new();
+        let arr = |rows, cols, data: &[f64]| Value::Real { rows, cols, data: data.to_vec() };
+        // A real scalar is `reluctivity`'s.
+        assert!(complex_reluctivity(&map(&[("Reluctivity", Value::real(2.0))]), &none).unwrap().is_none());
+        let full = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let m = map(&[("Reluctivity", arr(3, 3, &full)), ("Reluctivity Im", arr(3, 3, &[0.5; 9]))]);
+        let (re, im) = complex_reluctivity(&m, &none).unwrap().unwrap();
+        assert_eq!(re, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]);
+        assert_eq!(im, [[0.5; 3]; 3]);
+        let m = map(&[("Reluctivity Im", Value::real(0.25))]);
+        let (re, im) = complex_reluctivity(&m, &none).unwrap().unwrap();
+        assert_eq!((re, im[0][0], im[0][1], im[2][2]), ([[0.0; 3]; 3], 0.25, 0.0, 0.25));
+        let m = map(&[("Reluctivity", arr(3, 3, &full)), ("Reluctivity Im", Value::real(0.0))]);
+        assert!(complex_reluctivity(&m, &none).is_err());
     }
 
     #[test]

@@ -1,22 +1,23 @@
 //! `FollowCurvedBoundary(Model, Mesh, SetP = .TRUE.)` (MeshBasics.F90:2893,
 //! from a solver's `Follow P Curvature`, e.g. StatElecSolve.F90:363): on
-//! each boundary element with p dofs of a BC following a circle, the
-//! displacement of its straight geometry onto the circle is fitted in the
+//! each boundary element with p dofs of a BC following a circle or a
+//! cylinder, the displacement of its straight geometry onto it is fitted
+//! in the
 //! element's p basis (the nodes held, `LUDecomp` / `LUSolve`), and the edge
 //! dofs' coefficients become their coordinates (`Mesh % Nodes` past the
 //! nodes). Elements built on those dofs then map isoparametrically.
 //!
-//! The circle is the one the mesh-load follow kept in the BC (`Cylinder
-//! Center`, `Cylinder Radius`). A cylinder whose boundary elements have no
-//! p dofs (`Nd == n`: the Fortran skips each of them) needs nothing.
-//! Refused: a cylinder with p dofs on its boundary (the 3D fit; on
-//! CurvedBoundaryCylPH this port's fit was 2.6e-5 off Elmer's, with the
-//! fields equal to 4e-15 when the curvature is off), and the other
-//! `Follow` modes.
+//! The circle or cylinder is the one the mesh-load follow kept in the BC
+//! (`Cylinder Center`, `Cylinder Radius`, the given `Cylinder Normal`), as
+//! `CylinderFit` reuses them from the list. Boundary elements without p
+//! dofs (`Nd == n`) are skipped. The coefficients go to the element's own
+//! dofs in its own order (`mGetElementDOFs`): edge `k` joins its nodes `k`
+//! and `k + 1`, which the mesh face's edges need not follow. Refused: the
+//! other `Follow` modes.
 
 use std::collections::BTreeMap;
 
-use elmer_core::{BasisEval, ElemId, Params, Value};
+use elmer_core::{BasisEval, ElemId, Params, Value, NO_DOF};
 
 use crate::error::SolverError;
 use crate::solver::SolverCtx;
@@ -89,6 +90,39 @@ pub(crate) fn lu_solve(a: &[f64], n: usize, x: &mut [f64], pivot: &[usize]) {
     }
 }
 
+/// The surface a BC follows: `SetCurvedBoundary`'s mode 1 (circle) or 2
+/// (cylinder, in the frame of its axis and the axis' `TangentDirections`).
+enum Shape {
+    Circle { center: [f64; 2], r: f64 },
+    Cylinder { orig: [f64; 3], nrm: [f64; 3], t1: [f64; 3], t2: [f64; 3], r: f64 },
+}
+
+impl Shape {
+    /// `SetCurvedBoundary`'s `SetP` branch (MeshBasics.F90:3178-3193):
+    /// the point `c` radially onto the circle or the cylinder.
+    fn follow(&self, c: &mut [f64; 3]) {
+        let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        match self {
+            Shape::Circle { center, r } => {
+                let (cx, cy) = (c[0] - center[0], c[1] - center[1]);
+                let rat = r / (cx * cx + cy * cy).sqrt();
+                c[0] = rat * cx + center[0];
+                c[1] = rat * cy + center[1];
+            }
+            Shape::Cylinder { orig, nrm, t1, t2, r } => {
+                let x = [c[0] - orig[0], c[1] - orig[1], c[2] - orig[2]];
+                let mut nt = [dot(nrm, &x), dot(t1, &x), dot(t2, &x)];
+                let rat = r / (nt[1] * nt[1] + nt[2] * nt[2]).sqrt();
+                nt[1] *= rat;
+                nt[2] *= rat;
+                for a in 0..3 {
+                    c[a] = nt[0] * nrm[a] + nt[1] * t1[a] + nt[2] * t2[a] + orig[a];
+                }
+            }
+        }
+    }
+}
+
 /// `FollowCurvedBoundary(.., SetP = .TRUE.)` for the running solver.
 pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let model = &ctx.sim.model;
@@ -102,46 +136,51 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     let mut geometry: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
     let nb = ctx.mesh.n_bulk();
     for (b, bc) in model.boundary_conditions.iter().enumerate() {
-        if bc.logical("follow circle boundary") != Some(true) {
-            if bc.logical("follow cylinder boundary") == Some(true) {
-                let mut extra = Vec::new();
-                let p_dofs = (nb..nb + ctx.mesh.n_boundary()).map(|t| ElemId(t as u32)).filter(|&e| ctx.bc_id(e) == Some(b + 1)).any(|e| {
-                    d.boundary_extra_slots(e, &mut extra);
-                    !extra.is_empty()
-                });
-                if !p_dofs {
-                    continue;
-                }
+        let shape = if bc.logical("follow circle boundary") == Some(true) {
+            let center = match bc.get("cylinder center") {
+                Some(Value::Real { data, .. }) if data.len() >= 2 => [data[0], data[1]],
+                _ => return Err(SolverError::fatal(CALLER, "the circle of the mesh-load follow is missing")),
+            };
+            let r = bc.real("cylinder radius").ok_or_else(|| SolverError::fatal(CALLER, "no Cylinder Radius"))?;
+            Shape::Circle { center, r }
+        } else if bc.logical("follow cylinder boundary") == Some(true) {
+            // CylinderFit's list branch: `Cylinder Normal` (given) with the
+            // `Cylinder Center` and `Cylinder Radius` the mesh-load follow
+            // kept in the BC.
+            let vec3 = |k: &str| match bc.get(k) {
+                Some(Value::Real { data, .. }) if data.len() >= 3 => Some([data[0], data[1], data[2]]),
+                _ => None,
+            };
+            let (Some(nrm), Some(orig), Some(r)) = (vec3("cylinder normal"), vec3("cylinder center"), bc.real("cylinder radius")) else {
+                return Err(SolverError::fatal(CALLER, "the cylinder of the mesh-load follow is missing"));
+            };
+            let (t1, t2) = crate::nt::tangent_directions(nrm);
+            Shape::Cylinder { orig, nrm, t1, t2, r }
+        } else {
+            if bc.0.keys().any(|k| k.starts_with("follow") && k.ends_with("boundary")) {
                 return Err(SolverError::Unsupported(format!(
-                    "Boundary Condition {}: Follow P Curvature on a cylinder with p dofs on its boundary",
+                    "Boundary Condition {}: Follow P Curvature with a boundary other than a circle or a cylinder",
                     b + 1
                 )));
             }
-            if bc.0.keys().any(|k| k.starts_with("follow") && k.ends_with("boundary")) {
-                return Err(SolverError::Unsupported(format!("Boundary Condition {}: Follow P Curvature with a boundary other than a circle", b + 1)));
-            }
             continue;
-        }
-        let center = match bc.get("cylinder center") {
-            Some(Value::Real { data, .. }) if data.len() >= 2 => [data[0], data[1]],
-            _ => return Err(SolverError::fatal(CALLER, "the circle of the mesh-load follow is missing")),
         };
-        let r = bc.real("cylinder radius").ok_or_else(|| SolverError::fatal(CALLER, "no Cylinder Radius"))?;
-        let mut extra = Vec::new();
+        let mut slots = Vec::new();
         let mut ev = BasisEval::default();
         for t in nb..nb + ctx.mesh.n_boundary() {
             let e = ElemId(t as u32);
             if ctx.bc_id(e) != Some(b + 1) {
                 continue;
             }
-            d.boundary_extra_slots(e, &mut extra);
-            if extra.is_empty() {
+            // mGetElementDOFs( pIndexes, Element, CurrentModel % Solver )
+            d.element_slots(e, &mut slots);
+            let nodes = d.element_nodes(e);
+            let n = nodes.len();
+            let nd = slots.len();
+            if nd <= n {
                 continue;
             }
             let etype = ctx.mesh.element(e).etype;
-            let nodes = d.element_nodes(e);
-            let n = nodes.len();
-            let nd = n + extra.len();
             let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
             let basis = d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?;
             let rule = d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?;
@@ -155,11 +194,7 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
                     *ca = (0..n).fold(0.0, |s, i| s + xyz[i][a] * ev.basis[i]);
                 }
                 let c0 = c;
-                // Mode 1: radially onto the circle.
-                let (cx, cy) = (c[0] - center[0], c[1] - center[1]);
-                let rat = r / (cx * cx + cy * cy).sqrt();
-                c[0] = rat * cx + center[0];
-                c[1] = rat * cy + center[1];
+                shape.follow(&mut c);
                 let disp = [c[0] - c0[0], c[1] - c0[1], c[2] - c0[2]];
                 for q in 0..nd {
                     for i in 0..nd {
@@ -187,8 +222,8 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
             }
             for (a, f) in force.iter_mut().enumerate() {
                 lu_solve(&mass, nd, f, &pivot);
-                for (k, &s) in extra.iter().enumerate() {
-                    geometry.entry(s).or_insert([0.0; 3])[a] = f[n + k];
+                for (k, &s) in slots.iter().enumerate().skip(n).filter(|&(_, &s)| s != NO_DOF) {
+                    geometry.entry(s).or_insert([0.0; 3])[a] = f[k];
                 }
             }
         }
@@ -205,4 +240,38 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cylinder_mode_moves_points_radially_off_its_axis() {
+        // Axis z: the circle mode's result, the axial coordinate kept.
+        let c = [0.5, -0.25, 0.0];
+        let (t1, t2) = crate::nt::tangent_directions([0.0, 0.0, 1.0]);
+        let cyl = Shape::Cylinder { orig: c, nrm: [0.0, 0.0, 1.0], t1, t2, r: 2.0 };
+        let circ = Shape::Circle { center: [c[0], c[1]], r: 2.0 };
+        let (mut p, mut q) = ([1.3, 0.4, 0.7], [1.3, 0.4, 0.7]);
+        cyl.follow(&mut p);
+        circ.follow(&mut q);
+        for a in 0..3 {
+            assert!((p[a] - q[a]).abs() < 1e-14, "{p:?} {q:?}");
+        }
+        // A tilted axis: the point lands at the radius from it, at the
+        // same position along it.
+        let s = 1.0 / 3.0f64.sqrt();
+        let nrm = [s, s, s];
+        let (t1, t2) = crate::nt::tangent_directions(nrm);
+        let cyl = Shape::Cylinder { orig: [0.0; 3], nrm, t1, t2, r: 1.5 };
+        let x = [0.2, -0.9, 0.4];
+        let mut y = x;
+        cyl.follow(&mut y);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let along = dot(y, nrm);
+        assert!((along - dot(x, nrm)).abs() < 1e-14);
+        let off: [f64; 3] = std::array::from_fn(|a| y[a] - along * nrm[a]);
+        assert!((dot(off, off).sqrt() - 1.5).abs() < 1e-14);
+    }
 }

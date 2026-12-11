@@ -143,6 +143,9 @@ pub struct SolverCtx<'a> {
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
     pub(crate) slot: usize,
+    /// The run's first mesh while this solver runs on a solver mesh of
+    /// its own ([`SolverCtx::main_mesh`]).
+    first: Option<&'a dyn MeshView>,
 }
 
 /// A local system of `n` rows over `slots` slots: `dofs` rows per slot.
@@ -162,7 +165,53 @@ impl<'a> SolverCtx<'a> {
         log: &'a dyn Logger,
         comm: &'a dyn Communicator,
     ) -> Self {
-        Self { sim, mesh, log, comm, slot }
+        Self { sim, mesh, log, comm, slot, first: None }
+    }
+
+    /// The context of a solver on a solver mesh (`mesh`), with `first` the
+    /// run's first mesh.
+    pub(crate) fn with_first_mesh(mut self, first: Option<&'a dyn MeshView>) -> Self {
+        self.first = first;
+        self
+    }
+
+    /// `Model % Meshes` seen from a solver on a solver mesh of its own
+    /// (`Solver % Mesh`, DistributeSource's `GlobalMesh`): the run's first
+    /// mesh, its variable list and the solvers on it, read-only. `None` for
+    /// a solver on the first mesh. Its variables change only through
+    /// [`Self::set_main_mesh_values`].
+    pub fn main_mesh(&self) -> Option<crate::multimesh::MainMesh<'_>> {
+        let mesh = self.first?;
+        let vars = self.sim.meshes.parked_vars(0)?;
+        Some(crate::multimesh::MainMesh { mesh, vars, slots: &self.sim.slots })
+    }
+
+    /// `VariableGet( Model % Meshes % Variables, name ) % Values = values`
+    /// from a solver on a solver mesh: the values of an existing variable
+    /// of the run's first mesh, replaced whole (same length; its `Perm`
+    /// stays).
+    pub fn set_main_mesh_values(&mut self, name: &str, values: Vec<f64>) -> Result<(), SolverError> {
+        if self.first.is_none() {
+            return Err(SolverError::fatal("set_main_mesh_values", "the solver runs on the first mesh"));
+        }
+        let store = self
+            .sim
+            .meshes
+            .parked_vars_mut(0)
+            .ok_or_else(|| SolverError::fatal("set_main_mesh_values", "the first mesh's variables are not parked"))?;
+        let id = store
+            .id(&elmer_core::normalize_key(name))
+            .ok_or_else(|| SolverError::fatal("set_main_mesh_values", format!("no variable {name} on the first mesh")))?;
+        let v = store.by_id_mut(id);
+        if v.values.len() != values.len() {
+            return Err(SolverError::fatal(
+                "set_main_mesh_values",
+                format!("{name} has {} values, not {}", v.values.len(), values.len()),
+            ));
+        }
+        v.values = values;
+        v.values_changed = true;
+        Ok(())
     }
 
     /// 1-based Elmer solver id.
@@ -197,6 +246,12 @@ impl<'a> SolverCtx<'a> {
     /// The first value of a global variable (`time`, `timestep size`, ...).
     pub fn scalar(&self, name: &str) -> Option<f64> {
         self.sim.vars.scalar(name)
+    }
+
+    /// Registers the solver's `BoundaryWaveFlux` for its `Constraint Modes
+    /// EM Wave` fluxes ([`crate::WaveFluxFn`]).
+    pub fn set_wave_flux(&mut self, f: crate::constraint_modes::WaveFluxFn) {
+        self.sim.slots[self.slot].wave_flux = Some(f);
     }
 
     /// The solver's primary variable name, if it has one.
@@ -455,6 +510,30 @@ impl<'a> SolverCtx<'a> {
         Ok(true)
     }
 
+    /// The element blocks of `VankaCreate` (VankaCreate.F90:111, `Vanka
+    /// Mode = 0`) when the section asks for the Vanka preconditioner: each
+    /// active element's rows `DOFs*(Perm(Indexes)-1)+dof`.
+    fn vanka_blocks(&self) -> Option<crate::vanka::Blocks> {
+        if !crate::vanka::wanted(self.params()) {
+            return None;
+        }
+        let id = self.sim.slots[self.slot].variable?;
+        let dofs = self.sim.vars.by_id(id).dofs;
+        let mut slots = Vec::new();
+        let blocks = self
+            .active_elements()
+            .map(|e| {
+                self.element_slots(e, &mut slots);
+                slots
+                    .iter()
+                    .filter(|&&s| s != NO_DOF)
+                    .flat_map(|&s| (0..dofs as u32).map(move |d| dofs as u32 * s + d))
+                    .collect()
+            })
+            .collect();
+        Some(blocks)
+    }
+
     /// Perm slot of each element node, [`NO_DOF`] where the node is not in
     /// the system (Elmer `Perm(Indexes)`), as the assembly glue takes it.
     pub fn element_slots(&self, e: ElemId, out: &mut Vec<u32>) {
@@ -476,11 +555,74 @@ impl<'a> SolverCtx<'a> {
         );
     }
 
+    /// `Mesh % PeriodicFlip(Indexes(1:nd))` of element `e`'s local
+    /// functions while `Solver % PeriodicFlipActive` (`Apply Conforming
+    /// BCs` with an antisymmetric or flipped pair in the field): by the
+    /// layout's dof indexes, else by the element nodes. `None` otherwise.
+    pub fn conforming_flips(&self, e: ElemId) -> Option<Vec<bool>> {
+        let slot = &self.sim.slots[self.slot];
+        if !slot.conforming_flip {
+            return None;
+        }
+        match &slot.dofs {
+            Some(d) => {
+                let mut f = Vec::new();
+                d.element_flips(e, &mut f);
+                Some(f)
+            }
+            None => {
+                let map = self.sim.backends.conforming.as_ref()?;
+                Some(self.mesh.element(e).nodes.iter().map(|&n| map.flipped(n)).collect())
+            }
+        }
+    }
+
+    /// `Mesh % PeriodicFlip` (by dof index) while `Solver %
+    /// PeriodicFlipActive`; `None` otherwise.
+    pub fn periodic_flip(&self) -> Option<Vec<bool>> {
+        if !self.sim.slots[self.slot].conforming_flip {
+            return None;
+        }
+        self.sim.backends.conforming.as_ref().map(|m| m.flip.clone())
+    }
+
     /// The solver's non-nodal dofs (`Element = "p:..."`), when a
     /// [`crate::DofsBackend`] numbered them: kernels take the element basis,
     /// rule, node order and bubble count from it.
     pub fn solver_dofs(&self) -> Option<&dyn crate::SolverDofs> {
         self.sim.slots[self.slot].dofs.as_deref()
+    }
+
+    /// `Linear System Block Mode` without `Block Solvers` (BlockSolveExt
+    /// splitting the solver's own matrix) for a system the solver assembled
+    /// and keeps itself, in its slot's dof order (or `Linear System Solver =
+    /// Block` with such a split, SolveLinearSystem's scaling included): `x` holds the initial
+    /// guess and gets the solution. Call
+    /// [`block_solve_own_done`](Self::block_solve_own_done) after it.
+    pub fn block_solve_own_system(
+        &self,
+        a: &elmer_core::CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+    ) -> Result<(), SolverError> {
+        crate::block_own::solve_system(self, a, b, x)
+    }
+
+    /// BlockSolveInt allocated the solver's block matrix (`TotMatrix`).
+    pub fn block_solve_own_done(&mut self) {
+        crate::block_own::mark_block_matrix(self.sim, self.slot);
+    }
+
+    /// Whether SolveLinearSystem calls BlockSolveExt (`Linear System Solver
+    /// = Block`): [`block_solve_own_system`](Self::block_solve_own_system)
+    /// then scales the system around the block solve.
+    pub fn block_linear_solver(&self) -> bool {
+        crate::block_alias::is_block(self.params())
+    }
+
+    /// Whether `default_solve` goes through `Linear System Block Mode`.
+    pub fn block_mode(&self) -> bool {
+        crate::block_mode::active(self.params())
     }
 
     /// [`solver_dofs`](Self::solver_dofs) of solver `id` (1-based): what
@@ -1097,6 +1239,7 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1107,7 +1250,11 @@ impl<'a> SolverCtx<'a> {
         if n * n != damp.len() {
             return Err(SolverError::fatal("DefaultUpdateDamp", "element damping matrix is not square"));
         }
-        let local = LocalSystem { n, stiff: damp.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
+        let mut local = LocalSystem { n, stiff: damp.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
+        // DefaultUpdateDampR flips the antisymmetric conforming couplings.
+        if let Some(f) = &flips {
+            crate::conforming::flip_local_by(&mut local, f);
+        }
         let slot = &mut sim.slots[self.slot];
         // `Matrix % DampValues`: a `Harmonic Mode` solver's (eigen or not),
         // or of a second-order solver with `Use Global Mass Matrix`.
@@ -1138,6 +1285,7 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1153,8 +1301,8 @@ impl<'a> SolverCtx<'a> {
         }
         let mut local = LocalSystem { n, stiff: mass.to_vec(), mass: None, damp: None, force: vec![0.0; n] };
         // DefaultUpdateMass flips the antisymmetric conforming couplings too.
-        if let (Some(map), true) = (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            crate::conforming::flip_local(&mut local, self.mesh.element(e).nodes, map);
+        if let Some(f) = &flips {
+            crate::conforming::flip_local_by(&mut local, f);
         }
         let Some(m) = sim.slots[self.slot].system.as_mut().and_then(|s| s.mass.as_mut()) else {
             return Ok(());
@@ -1368,6 +1516,7 @@ impl<'a> SolverCtx<'a> {
         // in the n-t coordinates of the element's n-t nodes.
         let rotated = self.rotate_nt(local, e, idx.len())?;
         let local = rotated.as_ref().unwrap_or(local);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
@@ -1376,13 +1525,10 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
         // FlipPeriodicLocalMatrix / FlipPeriodicLocalForce: antisymmetric
         // conforming nodes enter with the opposite sign.
-        let flipped = match (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            (Some(map), true) => {
-                let mut l = local.clone();
-                crate::conforming::flip_local(&mut l, self.mesh.element(e).nodes, map).then_some(l)
-            }
-            _ => None,
-        };
+        let flipped = flips.and_then(|f| {
+            let mut l = local.clone();
+            crate::conforming::flip_local_by(&mut l, &f).then_some(l)
+        });
         let local = flipped.as_ref().unwrap_or(local);
         let sys = sim.slots[self.slot]
             .system
@@ -1405,19 +1551,17 @@ impl<'a> SolverCtx<'a> {
         }
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
+        let flips = self.conforming_flips(e);
         let sim = &mut *self.sim;
         let backend = sim
             .backends
             .assembly
             .as_ref()
             .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
-        let flipped = match (&sim.backends.conforming, sim.slots[self.slot].conforming_flip) {
-            (Some(map), true) => {
-                let mut l = local.clone();
-                crate::conforming::flip_local(&mut l, self.mesh.element(e).nodes, map).then_some(l)
-            }
-            _ => None,
-        };
+        let flipped = flips.and_then(|f| {
+            let mut l = local.clone();
+            crate::conforming::flip_local_by(&mut l, &f).then_some(l)
+        });
         let local = flipped.as_ref().unwrap_or(local);
         let slot = &mut sim.slots[self.slot];
         let sys = slot
@@ -2502,6 +2646,37 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].asm.constrained.iter().map(|&(r, _)| r).collect()
     }
 
+    /// `A % ConstrainedDOF(row) = .TRUE.` for rows a solver fixed itself
+    /// after the Dirichlet conditions (`ConstrainUnused`), with value 0.
+    pub fn mark_constrained(&mut self, rows: &[u32]) {
+        let c = &mut self.sim.slots[self.slot].asm.constrained;
+        let mut have: std::collections::HashSet<u32> = c.iter().map(|&(d, _)| d).collect();
+        for &r in rows {
+            if have.insert(r) {
+                c.push((r, 0.0));
+            }
+        }
+    }
+
+    /// The `Periodic BC Explicit` Dirichlet values of the solver's
+    /// variable, from its current values (`SetPeriodicBoundariesPass1`).
+    fn explicit_periodic_values(&self) -> Result<Vec<(u32, f64)>, SolverError> {
+        let (Some(backend), Some(id)) = (self.sim.backends.assembly.as_ref(), self.sim.slots[self.slot].variable) else {
+            return Ok(Vec::new());
+        };
+        backend.explicit_periodic_values(&self.sim.slots[self.slot].params, &self.sim.vars.by_id(id).values)
+    }
+
+    /// Refuses `Periodic BC Explicit` on a path that takes the solver's own
+    /// Dirichlet values.
+    fn refuse_explicit_periodic(&self) -> Result<(), SolverError> {
+        if self.explicit_periodic_values()?.is_empty() {
+            Ok(())
+        } else {
+            Err(SolverError::Unsupported("Periodic BC Explicit with a solver's own Dirichlet values".into()))
+        }
+    }
+
     /// `DefaultDirichletBCs` + `EnforceDirichletConditions`.
     pub fn default_dirichlet(&mut self) -> Result<(), SolverError> {
         self.default_dirichlet_after(&[])
@@ -2511,6 +2686,32 @@ impl<'a> SolverCtx<'a> {
     /// `first` itself (`SetDirichletPoint` before `DefaultDirichletBCs`):
     /// the boundary conditions' own values win where both set a dof.
     pub fn default_dirichlet_after(&mut self, first: &[(u32, f64)]) -> Result<(), SolverError> {
+        // DefUtils.F90:6326 and 6662-6726: `release <var> {e}` takes the
+        // edge DOFs of a BC's faces out of every Dirichlet condition. Only
+        // for a solver that gathers them itself
+        // ([`default_dirichlet_released`](Self::default_dirichlet_released)).
+        if let Some(var) = self.variable_name() {
+            let key = format!("release {} {{e}}", var.to_ascii_lowercase());
+            let released = self.sim.model.boundary_conditions.iter().any(|bc| {
+                bc.0.keys().any(|k| k.starts_with(&key) && bc.logical(k) == Some(true))
+            });
+            if released {
+                return Err(SolverError::Unsupported(format!(
+                    "'{key}': releasing edge DOFs from Dirichlet conditions (DefaultDirichletBCs ReleaseDir)"
+                )));
+            }
+        }
+        self.default_dirichlet_released(first, &std::collections::HashSet::new())
+    }
+
+    /// [`default_dirichlet_after`](Self::default_dirichlet_after) with the
+    /// dofs `released` (`ReleaseDir`) taken out of every condition once all
+    /// are known (DefUtils.F90:7106-7121).
+    pub fn default_dirichlet_released(
+        &mut self,
+        first: &[(u32, f64)],
+        released: &std::collections::HashSet<u32>,
+    ) -> Result<(), SolverError> {
         self.default_finish_boundary_assembly()?;
         self.periodic_jump_weights()?;
         // DefUtils.F90:6289: the soft limiter, after what the solver set and
@@ -2531,8 +2732,12 @@ impl<'a> SolverCtx<'a> {
         let (values, rows) = self.dirichlet_values_with_rows()?;
         let mut fixed: BTreeMap<u32, f64> = first.iter().copied().collect();
         fixed.extend(limited);
+        // SetDirichletBoundaries: the periodic passes, with the explicit
+        // slave values, come before the boundary conditions' own.
+        fixed.extend(self.explicit_periodic_values()?);
         fixed.extend(values);
         self.passive_values(&mut fixed)?;
+        fixed.retain(|s, _| !released.contains(s));
         crate::constraint_modes::set_boundaries(self, &mut fixed)?;
         let fixed: Vec<(u32, f64)> = fixed.into_iter().collect();
         self.plane_rows()?;
@@ -2554,7 +2759,8 @@ impl<'a> SolverCtx<'a> {
             Some((v, r)) => (Some(v.as_mut_slice()), Some(r.as_mut_slice())),
             None => (None, None),
         };
-        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, &rows, &fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, &rows, &fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
             crate::eigen::dirichlet_mass(m, &fixed, &slot.params, slot.nof_eigen)?;
         }
@@ -2575,6 +2781,7 @@ impl<'a> SolverCtx<'a> {
         fixed: &[(u32, f64)],
         rows: &[crate::backend::DirectRow],
     ) -> Result<(), SolverError> {
+        self.refuse_explicit_periodic()?;
         self.periodic_jump_weights()?;
         let sim = &mut *self.sim;
         let backend = sim
@@ -2591,7 +2798,8 @@ impl<'a> SolverCtx<'a> {
             Some((v, r)) => (Some(v.as_mut_slice()), Some(r.as_mut_slice())),
             None => (None, None),
         };
-        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, rows, fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, bulk, rows, fixed, &dp)?;
         slot.asm.constrained = fixed.to_vec();
         Ok(())
     }
@@ -2609,6 +2817,7 @@ impl<'a> SolverCtx<'a> {
     }
 
     pub fn apply_dirichlet_values(&mut self, fixed: &[(u32, f64)]) -> Result<(), SolverError> {
+        self.refuse_explicit_periodic()?;
         self.periodic_jump_weights()?;
         let sim = &mut *self.sim;
         let backend = sim
@@ -2621,7 +2830,8 @@ impl<'a> SolverCtx<'a> {
             .system
             .as_mut()
             .ok_or_else(|| SolverError::fatal("DefaultDirichletBCs", "call default_initialize first"))?;
-        backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, fixed, &slot.params)?;
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        backend.try_apply_dirichlet(&mut sys.matrix, &mut sys.rhs, fixed, &dp)?;
         if let Some(m) = sys.mass.as_mut() {
             crate::eigen::dirichlet_mass(m, fixed, &slot.params, slot.nof_eigen)?;
         }
@@ -2736,6 +2946,21 @@ impl<'a> SolverCtx<'a> {
         }
         // SolveSystem's BlockMode (SolveCore.F90:3242): BlockSolveExt in
         // place of SolveLinearSystem.
+        // DefaultSolve's `Harmonic Mode` (DefUtils.F90:4535) comes before
+        // SolveSystem: the block solve of the harmonic system.
+        if crate::block_mode::active(self.params())
+            && self.params().logical("harmonic mode") == Some(true)
+            && self.params().logical("harmonic mode real") != Some(true)
+            && !crate::eigen::active(self)
+            && !crate::harmonic::active(self)
+        {
+            for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
+                if self.params().logical(k) == Some(true) {
+                    return Err(SolverError::Unsupported(format!("{k} with Linear System Block Mode")));
+                }
+            }
+            return crate::harmonic::harmonic_mode(self);
+        }
         if crate::block_mode::active(self.params()) {
             for k in ["apply source control", "apply nonlinear control", "monolithic slave", "nonlinear system acceleration"] {
                 if self.params().logical(k) == Some(true) {
@@ -2803,6 +3028,7 @@ impl<'a> SolverCtx<'a> {
     /// nullify-guess options, the solve with the linear solver the section
     /// selects, then the nonlinear `ComputeChange`. Returns the variable norm.
     pub(crate) fn solve_system(&mut self) -> Result<f64, SolverError> {
+        let vanka_blocks = self.vanka_blocks();
         let (mesh, log, comm, slot_ix) = (self.mesh, self.log, self.comm, self.slot);
         let sim = &mut *self.sim;
         let nonlin_iter = sim.vars.scalar("nonlin iter");
@@ -2858,23 +3084,28 @@ impl<'a> SolverCtx<'a> {
         // The preconditioner of a matrix's first solve is computed whatever
         // `Linear System Precondition Recompute` and friends say; a later
         // solve would reuse it, which the preconditioner factory refuses.
-        // IterSolve.F90:1108-1118: with `No Precondition Recompute`, or
-        // `Linear System Refactorize = False` and no `Linear System
-        // Precondition Recompute` above 1, the ILU (`A % ILUValues`) of the
-        // first solve is kept for every later one: the kept preconditioner
-        // of a real iterative solve with an ILU preconditioner.
+        // IterSolve.F90:1108-1118: with `Linear System Refactorize = False`
+        // and no `Linear System Precondition Recompute` above 1, the ILU
+        // (`A % ILUValues`) of the first solve is kept for every later one:
+        // the kept preconditioner of a real iterative solve with an ILU
+        // preconditioner. `No Precondition Recompute` uses the ILU an
+        // earlier solve left, and makes none itself.
         let first_solve;
         let p = &slot.params;
         // Serial only: a distributed solve keeps its preconditioner in its
         // own backend, which reads the reuse keywords from `p` itself.
         let keep_ilu = self.comm.size() == 1 && crate::linsys::keeps_ilu(p);
-        let p = if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
+        let no_ilu = keep_ilu && p.logical("no precondition recompute") == Some(true) && slot.kept_ilu.borrow().is_none();
+        let p = if no_ilu {
+            first_solve = crate::linsys::without_ilu(p);
+            &first_solve
+        } else if keep_ilu || (slot.linear_solves == 0 && crate::linsys::precond_reuse(p)) {
             first_solve = crate::linsys::without_precond_reuse(p);
             &first_solve
         } else {
             p
         };
-        let kept_ilu = if keep_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
+        let kept_ilu = if keep_ilu && !no_ilu { Some(std::mem::take(&mut slot.kept_ilu)) } else { None };
         slot.linear_solves += 1;
         for k in [
             "nonlinear system acceleration scaled",
@@ -3039,8 +3270,12 @@ impl<'a> SolverCtx<'a> {
             if local.is_some() {
                 return Err(SolverError::Unsupported("an AddMatrix (circuit rows) with linear constraints".into()));
             }
-            if sim.backends.collection.is_some() || comm.size() > 1 {
-                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) in a partitioned run".into()));
+            // In a partitioned run the circuit rows need their owners
+            // (`SetCircuitsParallelInfo`) and the parallel numbering of
+            // the collection matrix (`SetupExtraDOFs`).
+            let owners = add_rows.map_or(0, |a| a.row_owner.len());
+            if comm.size() > 1 && (sim.backends.collection.is_none() || add_nrows < n || owners != add_nrows - n) {
+                return Err(SolverError::Unsupported("an AddMatrix (circuit rows) in a partitioned run without its row owners".into()));
             }
         }
         let no_rows;
@@ -3050,11 +3285,13 @@ impl<'a> SolverCtx<'a> {
                     matrix: elmer_core::CsrMatrix { nrows: 0, ncols: n, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None },
                     rhs: Vec::new(),
                     inv_perm: Vec::new(),
+                    tvalues: None,
                 };
                 local.or((any_constraints == Some(true)).then_some(&no_rows))
             }
             (local, None) => local,
         };
+        let mut eliminated = None;
         let restricted = match local {
             None => match add_rows {
                 None => None,
@@ -3072,6 +3309,9 @@ impl<'a> SolverCtx<'a> {
                         return Err(SolverError::Unsupported("an AddMatrix smaller than its system".into()));
                     }
                     let (a, b) = crate::circuits::collection(&sys.matrix, &sys.rhs, add, &slot.asm.constrained, p, log);
+                    if let (Some(pc), true) = (&sim.backends.collection, comm.size() > 1) {
+                        pc.register_global(&sys.matrix, &a, &add.row_owner)?;
+                    }
                     let mut x = var.values.clone();
                     x.resize(a.nrows, 0.0);
                     if let Some((_, init)) = &mult {
@@ -3103,12 +3343,42 @@ impl<'a> SolverCtx<'a> {
                     ));
                 }
                 let (a, b) = if eliminate_constraints {
-                    if mult.is_some() {
-                        return Err(SolverError::Unsupported("Export Lagrange Multiplier with Eliminate Linear Constraints".into()));
+                    if mult.is_some() && res.is_some() {
+                        return Err(SolverError::Unsupported(
+                            "Export Lagrange Multiplier with Eliminate Linear Constraints in residual mode".into(),
+                        ));
                     }
-                    crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?
+                    let (a, b, e) = crate::constraints::eliminate(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, p, log)?;
+                    eliminated = mult.is_some().then_some(e);
+                    (a, b)
                 } else {
-                    crate::constraints::collection(&sys.matrix, res.as_deref().unwrap_or(&sys.rhs), c, &slot.asm.constrained, p, log)
+                    // The collection matrix of a dual projector's `TValues`
+                    // (SolveCore.F90:5829-5853) is not ported.
+                    if c.tvalues.is_some() {
+                        return Err(SolverError::Unsupported("biorthogonal projectors without Eliminate Linear Constraints".into()));
+                    }
+                    // SolveCore.F90:5773-5776: `iperm`, the last mesh index
+                    // of each Perm slot (0 for none); only a slot whose iperm
+                    // is a node (or 0) makes its Dirichlet row `lambda = 0`.
+                    let nodal: Option<Vec<bool>> = var.perm.as_deref().map(|perm| {
+                        let mut iperm = vec![0usize; n / var.dofs.max(1) + 1];
+                        for (i, &q) in perm.iter().enumerate() {
+                            if q != NO_DOF && (q as usize) < iperm.len() {
+                                iperm[q as usize] = i + 1;
+                            }
+                        }
+                        iperm.iter().map(|&i| i <= mesh.n_nodes()).collect()
+                    });
+                    crate::constraints::collection(
+                        &sys.matrix,
+                        res.as_deref().unwrap_or(&sys.rhs),
+                        c,
+                        &slot.asm.constrained,
+                        nodal.as_deref(),
+                        var.dofs.max(1),
+                        p,
+                        log,
+                    )
                 };
                 // In parallel each partition eliminates its own constraint
                 // rows (EliminateLinearRestriction communicates nothing) and
@@ -3119,7 +3389,7 @@ impl<'a> SolverCtx<'a> {
                 }
                 let mut x = var.values.clone();
                 x.resize(a.nrows, 0.0);
-                if let Some((_, init)) = &mult {
+                if let Some((_, init)) = mult.as_ref().filter(|_| !eliminate_constraints) {
                     x[n..n + init.len()].copy_from_slice(init);
                 }
                 Some((a, b, x))
@@ -3160,9 +3430,12 @@ impl<'a> SolverCtx<'a> {
         }
 
         // SolveCore.F90:1254-1261: the interleaved real system of a complex
-        // one is solved in complex arithmetic. EnforceDirichletConditions
-        // scaled the Dirichlet rows by the real diagonal, where Elmer takes
-        // the complex one's modulus; that changes their scaling, not x.
+        // one is solved in complex arithmetic, and `A % COMPLEX` is set from
+        // `Linear System Complex` (SolverSlot::note_solve_linear_system).
+        // EnforceDirichletConditions scaled the Dirichlet rows before that:
+        // by the real diagonal while the flag was still false (the first
+        // solve), by the complex diagonal's modulus once set
+        // (MatrixScaling.F90:118-215, SolverSlot::dirichlet_params).
         let nullify = p.logical("linear system nullify guess") == Some(true)
             || (p.logical("linear system nullify first guess") == Some(true) && nonlin_iter.is_some_and(|i| i.round() <= 1.0));
         let nt_sys = slot.nt.clone().filter(|_| p.logical("back rotate n-t solution").unwrap_or(true));
@@ -3198,6 +3471,7 @@ impl<'a> SolverCtx<'a> {
                 precond: None,
                 prec_values: None,
                 limits: None,
+                vanka: None,
             };
             // The collection matrix's `ExtraDOFs` for the `Edge Basis` ILU
             // and the Circuit preconditioner.
@@ -3245,7 +3519,7 @@ impl<'a> SolverCtx<'a> {
             // its first n entries) and the loads.
             sim.calculate_loads(slot_ix, n, true, mesh, log)?;
             if let Some(nt) = nt_sys.as_ref() {
-                back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+                back_rotate_with_loads(sim, slot_ix, id, nt, n, mesh.dim());
             }
             if !skip_constraints {
                 sim.compute_change(slot_ix, false, Some(nc), true, mesh, log, comm)?;
@@ -3267,6 +3541,14 @@ impl<'a> SolverCtx<'a> {
                     sim.backends.matc.as_deref(),
                     &sim.backends.udfs,
                 )?;
+                if let Some(e) = &eliminated {
+                    let x = &sim.vars.by_id(id).values;
+                    let new = sim.slots[slot_ix].system.as_ref().map(|s| e.multipliers(&s.matrix, &s.rhs, x));
+                    let new = new.ok_or_else(|| SolverError::fatal("SolveWithLinearRestriction", "no assembled system"))?;
+                    let mv = sim.vars.by_id_mut(mid);
+                    mv.values.iter_mut().for_each(|v| *v = 0.0);
+                    mv.values[..new.len()].copy_from_slice(&new);
+                }
                 let mv = sim.vars.by_id_mut(mid);
                 for (old, new) in mv.values.iter_mut().zip(&tail) {
                     *old = match relax {
@@ -3320,6 +3602,7 @@ impl<'a> SolverCtx<'a> {
                 precond: kept_ilu.as_ref(),
                 prec_values: prec_values.as_deref(),
                 limits: lim.as_ref().map(|(c, u)| (&c[..], *u)),
+                vanka: vanka_blocks.as_deref(),
             };
             if eliminate {
                 // SolveCore.F90:3188-3192: the procedure solves and computes
@@ -3346,13 +3629,16 @@ impl<'a> SolverCtx<'a> {
                     acc.post_solve(x);
                 }
                 var.values_changed = true;
+                // `A % COMPLEX` as SolveLinearSystem left it (SolveCore.F90:
+                // 1254-1261, also when NonlinearAcceleration skipped the solve).
+                sim.slots[slot_ix].note_solve_linear_system();
                 // SolveCore.F90:1727-1741: the loads (and boundary fluxes) of
                 // the n-t system, then :1744-1748 the solution and the loads
                 // back to Cartesian components (`Back Rotate N-T Solution`,
                 // default true); the change; :1763-1771 the residual.
                 sim.calculate_loads(slot_ix, n, true, mesh, log)?;
                 if let Some(nt) = nt_sys.as_ref() {
-                    back_rotate_with_loads(sim, id, nt, n, mesh.dim());
+                    back_rotate_with_loads(sim, slot_ix, id, nt, n, mesh.dim());
                 }
                 sim.compute_change(slot_ix, false, Some(n), true, mesh, log, comm)?;
                 sim.calculate_loads(slot_ix, n, false, mesh, log)?;
@@ -3513,11 +3799,12 @@ impl<'a> SolverCtx<'a> {
     pub fn back_rotate_nt(&mut self) {
         let slot = &self.sim.slots[self.slot];
         let (Some(nt), Some(id)) = (slot.nt.clone(), slot.variable) else { return };
+        let conforming = conforming_of(self.sim, self.slot);
         let dim = self.mesh.dim();
         let v = self.sim.vars.by_id_mut(id);
         if let Some(perm) = v.perm.clone() {
             let dofs = v.dofs;
-            nt.back_rotate(&mut v.values, &perm, dofs, dim);
+            nt.back_rotate(&mut v.values, &perm, dofs, dim, conforming.as_deref());
         }
     }
 
@@ -3590,6 +3877,8 @@ pub(crate) struct BlockEnv<'a> {
     /// The bound MPRGP takes (`Linear System Limiter`): the variable's
     /// lower limits, else its upper ones (`true`).
     pub limits: Option<(&'a [f64], bool)>,
+    /// The element blocks of `Linear System Preconditioning = Vanka`.
+    pub vanka: Option<&'a [Vec<u32>]>,
 }
 
 /// The kept preconditioner of [`BlockEnv::precond`].
@@ -3753,14 +4042,34 @@ pub fn solve_other_matrix(
     comm: &dyn Communicator,
 ) -> Result<bool, SolverError> {
     x.iter_mut().for_each(|v| *v = 0.0);
+    solve_given_matrix(linear, simulation, p, matrix, b, x, precond, log, comm)
+}
+
+/// [`solve_other_matrix`] from the `x` given, as `SolveLinearSystem( A, b,
+/// x, ... )` starts an iterative solver from `x`: for a solver that
+/// assembles and solves a one-dof system itself. A zero right-hand side
+/// leaves `x = 0` (SolveCore.F90:1186).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_given_matrix(
+    linear: &crate::LinearSolverRegistry,
+    simulation: &ParamMap,
+    p: &ParamMap,
+    matrix: &mut elmer_core::CsrMatrix<f64>,
+    b: &mut [f64],
+    x: &mut [f64],
+    precond: Option<&PrecondCache>,
+    log: &dyn Logger,
+    comm: &dyn Communicator,
+) -> Result<bool, SolverError> {
     let mut bb = [b.iter().fold(0.0, |s, b| s + b * b)];
     comm.sum_f64(&mut bb);
     let bnorm = bb[0].sqrt();
     if bnorm <= f64::MIN_POSITIVE && p.logical("skip zero rhs test") != Some(true) {
         log.info("SolveLinearSystem", "Solution trivially zero!", 5);
+        x.iter_mut().for_each(|v| *v = 0.0);
         return Ok(true);
     }
-    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None };
+    let env = BlockEnv { dofs: 1, ndeg: 1, simulation, schur: None, multigrid: None, p_degrees: None, alias: None, precond, prec_values: None, limits: None, vanka: None };
     solve_linear(linear, &env, p, matrix, b, x, bnorm, false, log, comm)
 }
 
@@ -3786,7 +4095,7 @@ pub(crate) fn solve_linear(
         let Some(solve) = linear.complex_parallel() else {
             return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
         };
-        return solve(p, matrix, block.prec_values, block.ndeg, b, x, nullify, log);
+        return solve(p, matrix, block.prec_values, block.ndeg, block.p_degrees, b, x, nullify, log);
     }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
@@ -3872,6 +4181,23 @@ pub(crate) fn solve_linear(
             let m = crate::pmg::complex_preconditioner(p, &ar, degrees, block.ndeg, direct)?;
             let op = product.of(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
+        } else if crate::vanka::wanted(p) {
+            // SolveCore.F90:1593: VankaCreate on the scaled matrix (its
+            // `PrecValues` when present), then IterSolver with VankaPrec.
+            if comm.size() > 1 {
+                return Err(SolverError::Unsupported("the Vanka preconditioner in parallel".into()));
+            }
+            let blocks = block
+                .vanka
+                .ok_or_else(|| SolverError::Unsupported("the Vanka preconditioner without the solver's elements".into()))?;
+            let tot = crate::vanka::real_values(matrix, prec_c.as_ref().unwrap_or(&ac));
+            let precond = crate::vanka::VankaComplex { ilu: crate::vanka::create(p, &tot, blocks)?, ndeg: block.ndeg };
+            if elmer_product {
+                crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec(&ac), &precond, &bc, &mut xc, log, comm)
+            } else {
+                crate::linsys::solve_complex_iterative_with(p, &ac, &precond, &bc, &mut xc, log, comm)
+            }
+            .map(|_| true)
         } else {
             crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm).map(|_| true)
         };
@@ -4108,7 +4434,7 @@ fn mprgp(
 /// Coordinates Eps` over as many coordinates as given
 /// (`TargetCoordinatesToTargetNodes`, `FindClosestNode`). `None` without
 /// either.
-pub(crate) fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
+pub fn target_nodes_of(mesh: &dyn MeshView, bc: &ParamMap) -> Option<Vec<u32>> {
     let n = mesh.n_nodes();
     if let Some(Value::Integer(ids)) = bc.get("target nodes") {
         return Some(ids.iter().filter(|&&i| i >= 1 && i as usize <= n).map(|&i| i as u32 - 1).collect());
@@ -4155,17 +4481,27 @@ impl elmer_expr::FieldLookup for PointLookup<'_> {
 
 /// SolveCore.F90:1744-1748: the solution's first `n` entries and the
 /// `<var> Loads` back from n-t to Cartesian components.
-fn back_rotate_with_loads(sim: &mut Simulation, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+fn back_rotate_with_loads(sim: &mut Simulation, slot: usize, id: crate::variable::VarId, nt: &crate::nt::NtSystem, n: usize, dim: usize) {
+    let conforming = conforming_of(sim, slot);
     let var = sim.vars.by_id_mut(id);
     let (dofs, perm) = (var.dofs, var.perm.clone());
     let Some(perm) = perm.as_deref() else { return };
-    nt.back_rotate(&mut var.values[..n], perm, dofs, dim);
+    nt.back_rotate(&mut var.values[..n], perm, dofs, dim, conforming.as_deref());
     let lname = format!("{} loads", var.name);
     if let Some(lv) = sim.vars.get_mut(&lname) {
         if let Some(lp) = lv.perm.clone() {
-            nt.back_rotate(&mut lv.values, &lp, dofs, dim);
+            nt.back_rotate(&mut lv.values, &lp, dofs, dim, conforming.as_deref());
         }
     }
+}
+
+/// `Mesh % PeriodicPerm` when the solver of `slot` has `Apply Conforming
+/// BCs` (BackRotateNTSystem's skip of the mapped nodes).
+fn conforming_of(sim: &Simulation, slot: usize) -> Option<Arc<crate::conforming::ConformingMap>> {
+    if sim.slots[slot].params.logical("apply conforming bcs") != Some(true) {
+        return None;
+    }
+    sim.backends.conforming.clone()
 }
 
 #[cfg(test)]
@@ -4197,7 +4533,7 @@ mod eliminate_tests {
         p.insert("Linear System Complex", Value::Logical(true));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None, prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 2, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None, prec_values: None, limits: None, vanka: None };
         let (mut b, mut x) = (vec![1.0, 0.0], vec![0.0; 2]);
         let r = solve_linear(&linear, &env, &p, &mut a, &mut b, &mut x, 1.0, false, &NullLogger, &TwoRanks);
         assert!(matches!(r, Err(SolverError::Unsupported(m)) if m.contains("complex linear system in parallel")));
@@ -4228,7 +4564,7 @@ mod eliminate_tests {
         p.insert("Linear System Direct Method", Value::Str("umfpack".into()));
         let linear = crate::linsys::elmer_registry();
         let sim = ParamMap::new();
-        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None , prec_values: None, limits: None };
+        let env = BlockEnv { dofs: 1, ndeg: 1, simulation: &sim, schur: None, multigrid: None, p_degrees: None, alias: None, precond: None , prec_values: None, limits: None, vanka: None };
         let mut x = vec![0.0; n];
         eliminate_dirichlet(&linear, &env, &p, &a, &b, &mut x, false, &NullLogger, &SerialComm).unwrap();
         assert_eq!((x[0], x[n - 1]), (0.5, -0.25));

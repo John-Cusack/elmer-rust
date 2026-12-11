@@ -34,8 +34,12 @@
 //! golden output while porting.
 //!
 //! Refused: `MG Lowest Linear Solver` other than direct, ILU or ILUT `MG
-//! Preconditioning` (the BiCGStab smoother's), `Linear System Solver =
-//! Multigrid` with p levels, and parallel runs.
+//! Preconditioning` (the BiCGStab smoother's) and `Linear System Solver =
+//! Multigrid` with p levels. A partitioned run builds its own cycle of a
+//! complex system from the pieces public here ([`settings`],
+//! [`coarse_level`], [`complex_jacobi_rounds`],
+//! [`internal_complex_sgs_rounds`]); the serial preconditioner below is not
+//! used there.
 
 use std::sync::Mutex;
 
@@ -142,7 +146,7 @@ const COMPLEX_SMOOTHERS: [&str; 3] = ["cjacobi", "icsgs", "cjacobi+isgs"];
 /// The `mglowest:` namespace over the section (`ListPushNamespace`): its
 /// keywords in place of the plain ones, with `Linear System Solver =
 /// direct`.
-pub(crate) fn lowest_params(p: &ParamMap) -> ParamMap {
+pub fn lowest_params(p: &ParamMap) -> ParamMap {
     let mut q = p.clone();
     for (k, v) in &p.0 {
         if let Some(rest) = k.strip_prefix("mglowest:") {
@@ -165,8 +169,54 @@ pub(crate) fn preconditioner(
     Ok(Box::new(build(p, a, degree, ndeg, direct)?))
 }
 
-/// [`PmgPrecond`] for the top matrix `a` of `A % ndeg = ndeg`.
-fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut direct: Box<dyn DirectSolver<f64> + Send>) -> Result<PmgPrecond, SolverError> {
+/// The `MG*` keywords `PMGSolve` (Multigrid.F90:1253-1290) and `MGSmooth`
+/// (Smoothers.F90:136-212) read for a p-multigrid preconditioner.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// `MG Levels` (1 when absent).
+    pub total: usize,
+    /// `MG P at Level`: the largest degree level `l` keeps, default `l`.
+    pub pat: Vec<u32>,
+    /// `MG Max Iterations`, `MG Convergence Tolerance`, `MG Level Max
+    /// Iterations`, `MG Level Convergence Tolerance`, `MG Pre/Post Smoothing
+    /// Iterations` and `MG Smoother`.
+    pub(crate) opts: MgOptions,
+    /// `MG Smoother Relaxation Factor`, indexed by `InvLevel`.
+    pub relax: Vec<f64>,
+    /// Whether the smoother is one of the complex ones.
+    pub complex: bool,
+}
+
+impl Settings {
+    /// `MG Smoother` (normalised).
+    pub fn smoother(&self) -> &str {
+        &self.opts.smoother
+    }
+
+    /// `MaxIter` and `Tolerance` of `PMGSolve` at the top level (`top`) or
+    /// below it (Multigrid.F90:1253-1274).
+    pub fn iterations(&self, top: bool) -> (usize, f64) {
+        if top {
+            (self.opts.max_iter, self.opts.tolerance)
+        } else {
+            (self.opts.level_max_iter, self.opts.level_tolerance)
+        }
+    }
+
+    /// `Rounds` and `Omega` of `MGSmooth` at `level` (Smoothers.F90:131-212):
+    /// the pre- or post-smoothing iterations and the relaxation factor at
+    /// `InvLevel = MAX(1, 1 + MultiGridTotal - Level)`.
+    pub fn rounds(&self, level: usize, pre: bool) -> (usize, f64) {
+        let inv_level = (1 + self.total).saturating_sub(level).max(1);
+        let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
+        let rounds = if pre { pick(&self.opts.pre) } else { pick(&self.opts.post) };
+        (rounds, self.relax[inv_level.min(self.relax.len()) - 1])
+    }
+}
+
+/// [`Settings`] of the section `p`, refusing what [`PmgPrecond`] does not
+/// port.
+pub fn settings(p: &ParamMap) -> Result<Settings, SolverError> {
     let total = p
         .integer("mg levels")
         .or_else(|| p.integer("multigrid levels"))
@@ -184,10 +234,6 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut dire
     if prec.starts_with("ilu") {
         return Err(SolverError::Unsupported(format!("p-multigrid with MG Preconditioning = {prec}")));
     }
-    let n = a.nrows;
-    if degree.len() != n {
-        return Err(SolverError::fatal(CALLER, format!("{} degrees for {n} rows", degree.len())));
-    }
     // `MG P at Level`, default 1, 2, ..., Level-1.
     let pat: Vec<u32> = match p.get("mg p at level") {
         Some(elmer_core::Value::Integer(v)) => v.iter().map(|&k| k.max(0) as u32).collect(),
@@ -196,38 +242,6 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut dire
     if pat.len() + 1 < total {
         return Err(SolverError::fatal(CALLER, format!("MG P at Level has {} entries for MG Levels = {total}", pat.len())));
     }
-    // Levels 1..total-1 from the top's rows; the top is the identity.
-    let mut eperm = Vec::with_capacity(total);
-    let mut mats = Vec::with_capacity(total);
-    for l in 1..total {
-        let mut ep = vec![NO_DOF; n];
-        let mut j = 0u32;
-        for (i, &d) in degree.iter().enumerate() {
-            if d <= pat[l - 1] {
-                ep[i] = j;
-                j += 1;
-            }
-        }
-        let mut m = CsrMatrix { nrows: j as usize, ncols: j as usize, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
-        for i in 0..n {
-            if ep[i] == NO_DOF {
-                continue;
-            }
-            for k in a.row_ptr[i]..a.row_ptr[i + 1] {
-                let c = ep[a.col_idx[k] as usize];
-                if c != NO_DOF {
-                    m.col_idx.push(c);
-                    m.values.push(a.values[k]);
-                }
-            }
-            m.row_ptr.push(m.values.len());
-        }
-        eperm.push(ep);
-        mats.push(m);
-    }
-    eperm.push((0..n as u32).collect());
-    mats.push(a.clone());
-    direct.factor(&mats[0])?;
     let ints = |k: &str| match p.get(k) {
         Some(elmer_core::Value::Integer(v)) => Some(v.iter().map(|&i| i.max(0) as usize).collect::<Vec<_>>()),
         _ => None,
@@ -255,10 +269,6 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut dire
         Some(elmer_core::Value::Real { data, rows: 1, cols: 1 }) => data.clone(),
         Some(_) => return Err(SolverError::Unsupported("an MG Smoother Relaxation Factor other than one constant".into())),
     };
-    let cmats = mats
-        .iter()
-        .map(|m| if complex { crate::linsys::to_complex(m).map(Some) } else { Ok(None) })
-        .collect::<Result<Vec<_>, _>>()?;
     let opts = MgOptions {
         max_iter: p
             .integer("mg max iterations")
@@ -276,12 +286,68 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut dire
         post: ints("mg post smoothing iterations").unwrap_or_else(|| vec![1]),
         smoother,
     };
+    Ok(Settings { total, pat, opts, relax, complex })
+}
+
+/// One level below the top (Multigrid.F90:1148-1216): `Matrix2 % Eperm`,
+/// the top row of each kept row in order (`degree <= pat`), and the
+/// submatrix of `a` on those rows and columns, its values copied
+/// (Multigrid.F90:1222-1240).
+pub fn coarse_level(a: &CsrMatrix<f64>, degree: &[u32], pat: u32) -> (Vec<u32>, CsrMatrix<f64>) {
+    let n = a.nrows;
+    let mut ep = vec![NO_DOF; n];
+    let mut j = 0u32;
+    for (i, &d) in degree.iter().enumerate() {
+        if d <= pat {
+            ep[i] = j;
+            j += 1;
+        }
+    }
+    let mut m = CsrMatrix { nrows: j as usize, ncols: j as usize, row_ptr: vec![0], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    for i in 0..n {
+        if ep[i] == NO_DOF {
+            continue;
+        }
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            let c = ep[a.col_idx[k] as usize];
+            if c != NO_DOF {
+                m.col_idx.push(c);
+                m.values.push(a.values[k]);
+            }
+        }
+        m.row_ptr.push(m.values.len());
+    }
+    (ep, m)
+}
+
+/// [`PmgPrecond`] for the top matrix `a` of `A % ndeg = ndeg`.
+fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut direct: Box<dyn DirectSolver<f64> + Send>) -> Result<PmgPrecond, SolverError> {
+    let s = settings(p)?;
+    let n = a.nrows;
+    if degree.len() != n {
+        return Err(SolverError::fatal(CALLER, format!("{} degrees for {n} rows", degree.len())));
+    }
+    // Levels 1..total-1 from the top's rows; the top is the identity.
+    let mut eperm = Vec::with_capacity(s.total);
+    let mut mats = Vec::with_capacity(s.total);
+    for l in 1..s.total {
+        let (ep, m) = coarse_level(a, degree, s.pat[l - 1]);
+        eperm.push(ep);
+        mats.push(m);
+    }
+    eperm.push((0..n as u32).collect());
+    mats.push(a.clone());
+    direct.factor(&mats[0])?;
+    let cmats = mats
+        .iter()
+        .map(|m| if s.complex { crate::linsys::to_complex(m).map(Some) } else { Ok(None) })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut h = Hierarchy::new(mats.into_iter().map(|m| (m, None)).collect(), None)?;
     h.ndeg = ndeg;
     // MultigridPrec passes the variable's dofs on to MGSmooth
     // (MGPrec.F90:75, Multigrid.F90:1854), the block of its BSGS.
     h.dofs = ndeg.max(1);
-    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts, cmats, relax })
+    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts: s.opts, cmats, relax: s.relax })
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -407,7 +473,7 @@ impl PmgPrecond {
 }
 
 /// The diagonal entries of a complex matrix (`Diag(2j-1)` of its real form).
-fn complex_diag(ac: &CsrMatrix<C>) -> Result<Vec<C>, SolverError> {
+pub fn complex_diag(ac: &CsrMatrix<C>) -> Result<Vec<C>, SolverError> {
     (0..ac.nrows)
         .map(|i| {
             (ac.row_ptr[i]..ac.row_ptr[i + 1])
@@ -419,64 +485,86 @@ fn complex_diag(ac: &CsrMatrix<C>) -> Result<Vec<C>, SolverError> {
 }
 
 /// The (re, im) pairs of an interleaved real vector.
-fn pairs(v: &[f64]) -> Vec<C> {
+pub fn pairs(v: &[f64]) -> Vec<C> {
     v.as_chunks::<2>().0.iter().map(|&[re, im]| C::new(re, im)).collect()
 }
 
-fn unpair(z: &[C], v: &mut [f64]) {
+/// An interleaved real vector from its (re, im) pairs.
+pub fn unpair(z: &[C], v: &mut [f64]) {
     for (k, c) in z.iter().enumerate() {
         v[2 * k] = c.re;
         v[2 * k + 1] = c.im;
     }
 }
 
-/// `ComplexJacobi(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:680): `r =
-/// (b - A x) / diag(A)` with the complex product of `MGCmv`
-/// (`CRS_ComplexMatrixVectorMultiply`) and gfortran's complex quotient
-/// (Smith's, [`HutiScalar::fdiv`]; num_complex's inherent `fdiv` is not it),
-/// then `x = x + w r`.
+/// `ComplexJacobi(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:680-719) on
+/// complex vectors: each round `r = A x` by `MGCmv` (`product`), then `r =
+/// (b - r) / Diag` with gfortran's complex quotient (Smith's,
+/// [`HutiScalar::fdiv`]; num_complex's inherent `fdiv` is not it) and
+/// `x = x + w r`. `diag` is the diagonal of the matrix `M` the rows run over
+/// (the owned-rows matrix in parallel).
+pub fn complex_jacobi_rounds(diag: &[C], product: &mut dyn FnMut(&[C], &mut [C]), x: &mut [C], b: &[C], r: &mut [C], w: f64, rounds: usize) {
+    for _ in 0..rounds {
+        product(x, r);
+        for j in 0..diag.len() {
+            r[j] = HutiScalar::fdiv(b[j] - r[j], diag[j]);
+            x[j] += C::new(w * r[j].re, w * r[j].im);
+        }
+    }
+}
+
+/// `InternalComplexSGS(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:915-988)
+/// on complex vectors: a forward then a backward relaxed Gauss-Seidel sweep
+/// over the complex rows of the local matrix `ac` (diagonal `diag`), each
+/// row's sum `SUM x(col) * a` in column order. A row with `skip` set (`A %
+/// ParallelInfo % GInterface` of its first real row in parallel) is left
+/// alone.
+#[allow(clippy::too_many_arguments)]
+pub fn internal_complex_sgs_rounds(ac: &CsrMatrix<C>, diag: &[C], skip: Option<&[bool]>, x: &mut [C], b: &[C], r: &mut [C], w: f64, rounds: usize) {
+    let n = ac.nrows;
+    let row = |l: usize, x: &mut [C], r: &mut [C]| {
+        if skip.is_some_and(|s| s[l]) {
+            return;
+        }
+        let mut s = C::new(0.0, 0.0);
+        for k in ac.row_ptr[l]..ac.row_ptr[l + 1] {
+            s += x[ac.col_idx[k] as usize] * ac.values[k];
+        }
+        r[l] = HutiScalar::fdiv(b[l] - s, diag[l]);
+        x[l] += C::new(w * r[l].re, w * r[l].im);
+    };
+    for _ in 0..rounds {
+        for l in 0..n {
+            row(l, x, r);
+        }
+        for l in (0..n).rev() {
+            row(l, x, r);
+        }
+    }
+}
+
+/// [`complex_jacobi_rounds`] of a serial run on interleaved real vectors,
+/// with the complex product of `MGCmv` (`CRS_ComplexMatrixVectorMultiply`).
 fn complex_jacobi(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
     let diag = complex_diag(ac)?;
     let mut xc = pairs(x);
     let bc = pairs(b);
     let mut rc = vec![C::new(0.0, 0.0); ac.nrows];
-    for _ in 0..rounds {
-        crate::matvec::crs_complex_matrix_vector_multiply(ac, &xc, &mut rc);
-        for j in 0..ac.nrows {
-            rc[j] = HutiScalar::fdiv(bc[j] - rc[j], diag[j]);
-            xc[j] += C::new(w * rc[j].re, w * rc[j].im);
-        }
-    }
+    let mut product = |u: &[C], v: &mut [C]| crate::matvec::crs_complex_matrix_vector_multiply(ac, u, v);
+    complex_jacobi_rounds(&diag, &mut product, &mut xc, &bc, &mut rc, w, rounds);
     unpair(&xc, x);
     unpair(&rc, r);
     Ok(())
 }
 
-/// `InternalComplexSGS(n, A, M, x, b, r, w, Rounds)` (Smoothers.F90:915) of
-/// a serial run: a forward then a backward relaxed Gauss-Seidel sweep over
-/// the complex rows, each row's sum `SUM x(col) * a` in column order.
+/// [`internal_complex_sgs_rounds`] of a serial run on interleaved real
+/// vectors.
 pub(crate) fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], r: &mut [f64], w: f64, rounds: usize) -> Result<(), SolverError> {
     let diag = complex_diag(ac)?;
     let mut xc = pairs(x);
     let bc = pairs(b);
     let mut rc = pairs(r);
-    let n = ac.nrows;
-    let row = |l: usize, xc: &mut Vec<C>, rc: &mut Vec<C>| {
-        let mut s = C::new(0.0, 0.0);
-        for k in ac.row_ptr[l]..ac.row_ptr[l + 1] {
-            s += xc[ac.col_idx[k] as usize] * ac.values[k];
-        }
-        rc[l] = HutiScalar::fdiv(bc[l] - s, diag[l]);
-        xc[l] += C::new(w * rc[l].re, w * rc[l].im);
-    };
-    for _ in 0..rounds {
-        for l in 0..n {
-            row(l, &mut xc, &mut rc);
-        }
-        for l in (0..n).rev() {
-            row(l, &mut xc, &mut rc);
-        }
-    }
+    internal_complex_sgs_rounds(ac, &diag, None, &mut xc, &bc, &mut rc, w, rounds);
     unpair(&xc, x);
     unpair(&rc, r);
     Ok(())
@@ -621,6 +709,29 @@ mod tests {
         for j in 0..a.nrows {
             let want = HutiScalar::fdiv(C::new(b[2 * j], b[2 * j + 1]), d[j]);
             assert_eq!((x[2 * j], x[2 * j + 1]), (0.5 * want.re, 0.5 * want.im));
+        }
+    }
+
+    /// InternalComplexSGS leaves the rows it skips (`GInterface`) as they
+    /// were, and relaxes the others against them.
+    #[test]
+    fn the_internal_sgs_skips_the_interface_rows() {
+        let (a, b) = complex_system();
+        let diag = complex_diag(&a).unwrap();
+        let skip = [true, false, false, false, true];
+        let bc = pairs(&b);
+        let mut x = vec![C::new(0.5, -0.25); a.nrows];
+        let mut r = vec![C::new(0.0, 0.0); a.nrows];
+        internal_complex_sgs_rounds(&a, &diag, Some(&skip), &mut x, &bc, &mut r, 1.0, 40);
+        assert_eq!((x[0], x[4]), (C::new(0.5, -0.25), C::new(0.5, -0.25)));
+        assert_eq!((r[0], r[4]), (C::new(0.0, 0.0), C::new(0.0, 0.0)));
+        // The interior rows solve their equations with rows 0 and 4 fixed.
+        for l in 1..4 {
+            let mut s = C::new(0.0, 0.0);
+            for k in a.row_ptr[l]..a.row_ptr[l + 1] {
+                s += a.values[k] * x[a.col_idx[k] as usize];
+            }
+            assert!((s - bc[l]).norm() < 1e-12, "row {l}");
         }
     }
 

@@ -244,13 +244,6 @@ impl BlockSystem {
         crs_matvec_checked(a, ndeg, u, v);
     }
 
-    /// [`matvec`](Self::matvec) with `a` in place of submatrix `(i, j)`:
-    /// a matrix of the same structure (a [`crate::LiveBlocks`] block).
-    pub(crate) fn matvec_with(&self, i: usize, j: usize, a: &CsrMatrix<f64>, u: &[f64], v: &mut [f64]) {
-        let ndeg = self.ndeg.get(i * self.nblocks + j).copied().unwrap_or(1);
-        crs_matvec_checked(a, ndeg, u, v);
-    }
-
     /// Size of the block-ordered vector (`TotSize`).
     pub fn size(&self) -> usize {
         *self.offsets.last().unwrap()

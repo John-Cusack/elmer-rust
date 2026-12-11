@@ -33,10 +33,33 @@ pub fn perm_options(params: &ParamMap) -> PermOptions {
     }
 }
 
+/// `A % COMPLEX` of the matrix the Dirichlet conditions go into, carried
+/// to the assembly backend in the parameters it reads (see
+/// [`with_matrix_complex`]). Not a SIF keyword.
+pub const MATRIX_COMPLEX: &str = "matrix % complex";
+
+/// `params` with [`MATRIX_COMPLEX`] set when `complex`: what
+/// [`dirichlet_mode`] reads to scale the Dirichlet rows of a complex
+/// matrix by the modulus of its complex diagonal.
+pub fn with_matrix_complex(params: &ParamMap, complex: bool) -> std::borrow::Cow<'_, ParamMap> {
+    if complex {
+        let mut p = params.clone();
+        p.insert(MATRIX_COMPLEX, elmer_core::Value::Logical(true));
+        std::borrow::Cow::Owned(p)
+    } else {
+        std::borrow::Cow::Borrowed(params)
+    }
+}
+
 /// The Dirichlet matrix options of a solver section: `Linear System
 /// Symmetric` (default false); `Linear System Dirichlet Scaling`, falling
 /// back to `Linear System Scaling` (default true); `Linear System Scaling
 /// Method` (default `diagonal`). Other scaling methods are refused.
+///
+/// The diagonal scaling is `ScaleLinearSystem(ApplyScaling=.FALSE.)`'s
+/// (MatrixScaling.F90:118-215), whose branch follows `A % COMPLEX`
+/// ([`MATRIX_COMPLEX`]): the real diagonal of the interleaved system while
+/// it is false, the complex diagonal's modulus once set.
 pub fn dirichlet_mode(params: &ParamMap) -> Result<DirichletMode, SolverError> {
     let scaled = params
         .logical("linear system dirichlet scaling")
@@ -50,6 +73,7 @@ pub fn dirichlet_mode(params: &ParamMap) -> Result<DirichletMode, SolverError> {
         DirichletScaling::None
     } else {
         match method.as_str() {
+            "diagonal" if params.logical(MATRIX_COMPLEX) == Some(true) => DirichletScaling::ComplexDiagonal,
             "diagonal" => DirichletScaling::Diagonal,
             "none" => DirichletScaling::None,
             m => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m}"))),

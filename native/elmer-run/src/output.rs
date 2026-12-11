@@ -566,13 +566,16 @@ impl Solver for VtuSolver {
         }
         // Without `Eigen Analysis`, Elmer adds `<name> EigenMode<i>` /
         // `ConstraintMode<i>` arrays to the one piece. Written here: the
-        // constraint modes of a frozen variable ([`frozen_mode_fields`]).
+        // constraint modes of a frozen variable ([`frozen_mode_fields`]) and
+        // the `Save Scanning Modes` modes ([`scanned_mode_fields`]).
         let frozen = frozen_variables(ctx.sim);
-        if !ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false) {
+        let ignore_modes = ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false);
+        let scanned = if ignore_modes { Vec::new() } else { scanned_variables(ctx.sim) };
+        if !ignore_modes {
             let mm = max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]);
             let has_modes = ctx.sim.vars.iter().any(|(id, v)| {
                 v.output
-                    && ((mm > 0 && !v.eigen_vectors.is_empty())
+                    && ((mm > 0 && !v.eigen_vectors.is_empty() && !scanned.contains(&id))
                         || (!v.constraint_modes.is_empty() && !frozen.contains(&id)))
             });
             if has_modes {
@@ -599,7 +602,8 @@ impl Solver for VtuSolver {
             }
         }
         prepare_discontinuous(ctx, &mut owned)?;
-        let mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        let mut mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        mode_fields.extend(scanned_mode_fields(ctx.sim, &scanned, &ctx.sim.model.solvers[self.out.index], &mut owned)?);
         let opts = &owned;
         let index = self.indexer.advance(opts);
         let naming = VtuNaming {
@@ -1031,6 +1035,105 @@ fn frozen_mode_fields(
     Ok(extra)
 }
 
+/// The solver variables holding `Save Scanning Modes` modes
+/// (MainUtils.F90:5880): their eigenvectors are the scanned solutions.
+fn scanned_variables(sim: &Simulation) -> Vec<VarId> {
+    sim.slots
+        .iter()
+        .filter(|s| s.params.logical("save scanning modes") == Some(true) && s.params.get("scanning loops").is_some())
+        .filter_map(|s| s.variable)
+        .filter(|&id| !sim.vars.by_id(id).eigen_vectors.is_empty())
+        .collect()
+}
+
+/// VtuOutputSolver.F90:1065-1069, 1170-1200 and 1283-1309 for a variable
+/// with `Save Scanning Modes` modes outside an `Eigen Analysis` output:
+/// `NoModes = MIN(MaxModes, SIZE(EigenVectors, 1))` fields
+/// `<field> EigenMode<i>` (`HarmonicMode<i>` when the solver has `Harmonic
+/// System Values`) take the field's place (`iField` from 1, so the field
+/// itself is not written), each the real part of mode `i`
+/// (`PickComplex(zval, 0)`), on the variable's numbering. A component
+/// field (`pressure 1`) has the strided column of its parent's modes
+/// (MainUtils.F90:5887-5894). Refused: `Active EigenModes`, `Number of
+/// EigenModes`, `Eigen Vector Component` other than `re`, and complements.
+fn scanned_mode_fields(
+    sim: &Simulation,
+    scanned: &[VarId],
+    params: &ParamMap,
+    opts: &mut VtuOptions,
+) -> Result<Vec<DgField>, SolverError> {
+    if scanned.is_empty() {
+        return Ok(Vec::new());
+    }
+    for k in ["active eigenmodes", "number of eigenmodes"] {
+        if params.get(k).is_some() {
+            return Err(SolverError::Unsupported(format!("VTU output: scanning modes with '{k}'")));
+        }
+    }
+    if params.string("eigen vector component").is_some_and(|c| !c.trim().eq_ignore_ascii_case("re")) {
+        return Err(SolverError::Unsupported("VTU output: scanning modes with an Eigen Vector Component other than re".into()));
+    }
+    if params.0.keys().any(|k| k.ends_with(" complement")) {
+        return Err(SolverError::Unsupported("VTU output: scanning modes with a field complement".into()));
+    }
+    let mm = max_modes(&sim.model, params);
+    if mm == 0 {
+        // `EigenVectors => NULL()`: the fields are written as they are.
+        return Ok(Vec::new());
+    }
+    let mut extra = Vec::new();
+    for list in [&mut opts.scalar_fields, &mut opts.vector_fields] {
+        let mut out = Vec::with_capacity(list.len());
+        for name in list.drain(..) {
+            let (id, comp) = match sim.vars.resolve(name.trim()) {
+                Some(VarHandle::Primary(id)) => (id, None),
+                Some(VarHandle::Component { parent, component }) => (parent, Some(component)),
+                None => {
+                    // A component vector (`<name> 1`, `<name> 2`, ...).
+                    if let Some(VarHandle::Component { parent, .. }) = sim.vars.resolve(&format!("{} 1", name.trim())) {
+                        if scanned.contains(&parent) {
+                            return Err(SolverError::Unsupported(format!(
+                                "VTU output: scanning modes of the component vector {name}"
+                            )));
+                        }
+                    }
+                    out.push(name);
+                    continue;
+                }
+            };
+            if !scanned.contains(&id) {
+                out.push(name);
+                continue;
+            }
+            let v = sim.vars.by_id(id);
+            if v.kind != FieldKind::Nodal {
+                return Err(SolverError::Unsupported(format!("VTU output: scanning modes of the {:?} field {name}", v.kind)));
+            }
+            let harmonic = sim
+                .slots
+                .iter()
+                .find(|s| s.variable == Some(id))
+                .is_some_and(|s| s.params.get("harmonic system values").is_some());
+            let label = if harmonic { "HarmonicMode" } else { "EigenMode" };
+            let perm: Vec<u32> = match v.perm.as_deref() {
+                Some(p) => p.to_vec(),
+                None => (0..(v.values.len() / v.dofs.max(1)) as u32).collect(),
+            };
+            for (i, mode) in v.eigen_vectors.iter().take(mm).enumerate() {
+                let mname = format!("{} {label}{}", name.trim(), i + 1);
+                out.push(mname.clone());
+                let (dofs, values) = match comp {
+                    Some(c) => (1, mode.iter().skip(c).step_by(v.dofs.max(1)).map(|z| z.re).collect()),
+                    None => (v.dofs, mode.iter().map(|z| z.re).collect()),
+                };
+                extra.push((mname, dofs, perm.clone(), values));
+            }
+        }
+        *list = out;
+    }
+    Ok(extra)
+}
+
 /// `inner`'s fields and nodal `extra` arrays.
 struct ExtraFields<'a> {
     inner: &'a dyn FieldSource,
@@ -1095,13 +1198,16 @@ fn ip_fields_as_dg(
     ctx: &SolverCtx<'_>,
     opts: &VtuOptions,
 ) -> Result<Vec<DgField>, SolverError> {
-    if opts.discontinuous_bodies {
-        if ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
-            return Err(SolverError::Unsupported(
-                "VTU output: integration-point fields with Discontinuous Bodies (CalculateBodyAverage)".into(),
-            ));
-        }
-        return Ok(Vec::new());
+    // With `Discontinuous Bodies` CalculateBodyAverage follows the swap
+    // (VtuOutputSolver.F90:979-980), but `TmpSolDg` keeps its DgAveraged from
+    // the first call on (MeshBasics.F90:7560). Appended data is written in a
+    // second pass (:2127), after another swap and no averaging, so the plain
+    // projection is what the file gets. ASCII data is written in the first
+    // pass, where the first field alone is averaged.
+    if opts.discontinuous_bodies && opts.ascii && ctx.sim.vars.iter().any(|(_, v)| v.output && v.kind == FieldKind::Ip) {
+        return Err(SolverError::Unsupported(
+            "VTU output: integration-point fields with Discontinuous Bodies and Ascii Output (CalculateBodyAverage)".into(),
+        ));
     }
     let Some(layout) = opts.dg_layout.as_ref() else { return Ok(Vec::new()) };
     let fe = ctx

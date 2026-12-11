@@ -19,6 +19,7 @@ use elmer_core::{
 };
 use elmer_solver::backend::Topology;
 use elmer_solver::{
+    PFace,
     DofsBackend, Model, Perm, Solver, SolverCtx, SolverDofs, SolverError, SolverRegistry,
 };
 
@@ -87,6 +88,10 @@ impl SolverDofs for PSetup {
         self.mesh.edges.len()
     }
 
+    fn edge_layout(&self) -> (usize, usize) {
+        (self.mesh.max_ndofs * self.mesh.n_nodes(), self.mesh.max_edge_dofs)
+    }
+
     fn element_faces(&self, e: ElemId) -> Option<Vec<(u32, Vec<u32>)>> {
         let el = self.mesh.elements.get(e.0 as usize)?;
         if el.faces.is_empty() {
@@ -97,6 +102,21 @@ impl SolverDofs for PSetup {
 
     fn n_faces(&self) -> usize {
         self.mesh.n_faces
+    }
+
+    fn face_layout(&self) -> (usize, usize) {
+        let lay = self.layout();
+        (lay.nodal_offset() + lay.edge_offset(), self.mesh.max_face_dofs)
+    }
+
+    fn face_bdofs(&self, f: usize) -> usize {
+        self.mesh.faces.get(f).map_or(0, |face| face.bdofs)
+    }
+
+    fn bubble_layout(&self) -> Option<(usize, usize)> {
+        let lay = self.layout();
+        self.global_bubbles
+            .then(|| (lay.nodal_offset() + lay.edge_offset() + lay.face_offset(), self.mesh.max_bdofs))
     }
 
     fn boundary_face(&self, e: ElemId) -> Option<(Vec<u32>, Vec<u32>)> {
@@ -111,6 +131,36 @@ impl SolverDofs for PSetup {
             have.sort_unstable();
             (have == want).then(|| (face.nodes.clone(), face.edges.clone()))
         })
+    }
+
+    fn p_face(&self, e: ElemId) -> Result<PFace, String> {
+        let m = &self.mesh;
+        let k = e.0 as usize;
+        let el = &m.elements[k];
+        let parent = el.parents[0].or(el.parents[1]).ok_or("a boundary element without a parent")? as usize;
+        let mut want = el.nodes.clone();
+        want.sort_unstable();
+        let (local, face) = m.elements[parent]
+            .faces
+            .iter()
+            .enumerate()
+            .find_map(|(j, &f)| {
+                let mut have = m.faces[f as usize].nodes.clone();
+                have.sort_unstable();
+                (have == want).then_some((j + 1, f as usize))
+            })
+            .ok_or("a boundary element without its mesh face")?;
+        let layout = self.layout();
+        let mut dofs = Vec::new();
+        layout.face_dofs(k, face, parent, local, &mut dofs);
+        let mut spec = layout.face_spec(k, &m.faces[face].nodes).map_err(|err| err.to_string())?;
+        spec.scalar_element_info = true;
+        let weight = self.gauss_rule(e).map_err(|err| err.to_string())?.points().iter().map(|q| q.weight).sum();
+        Ok(PFace { dofs, basis: Box::new(elmer_fe_hp::PElementBasis::new(spec)), weight })
+    }
+
+    fn max_edge_face_dofs(&self) -> (usize, usize) {
+        (self.mesh.max_edge_dofs, self.mesh.max_face_dofs)
     }
 
     fn ndeg_parts(&self) -> (usize, usize) {

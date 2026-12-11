@@ -467,9 +467,7 @@ impl Simulation {
         let energy_on = ["calculate energy inner product", "calculate energy norm"]
             .iter()
             .any(|k| slot.params.logical(k) == Some(true));
-        if energy_on && self.node_owned().is_some() {
-            return Err(SolverError::Unsupported("Calculate Energy Inner Product in a partitioned run".into()));
-        }
+        let parallel = self.node_owned().is_some();
         let Some(sys) = slot.system.as_ref() else { return Ok(()) };
         let x = &self.vars.by_id(id).values[..n];
         // `A % ndeg`: the dofs of the variable (CRS_CreateMatrix).
@@ -484,10 +482,27 @@ impl Simulation {
         } else {
             (&sys.matrix.values[..], &sys.rhs[..n])
         };
+        // In a partitioned run the product is the split matrix's on the
+        // owned rows (ParallelMatrixVector), zero on the others, which the
+        // sums below skip as the Fortran's owner test does; the sums are
+        // then reduced over the ranks (ParallelReduction).
+        let with_values = || {
+            let mut a = sys.matrix.clone();
+            a.values.copy_from_slice(values);
+            a
+        };
+        let owned_product = if energy_on && parallel {
+            let mv = self.backends.matvec.as_ref().filter(|_| sys.matrix.nrows == n).ok_or_else(|| {
+                SolverError::Unsupported("Calculate Energy Inner Product in a partitioned run without the split product".into())
+            })?;
+            Some(mv.owned_residual(&with_values(), x, &vec![0.0; n])?)
+        } else {
+            None
+        };
         // SolveCore.F90:431-475: `x . (A x)` of the matrix the loads take,
         // over complex pairs with `Linear System Complex`.
         let energy = energy_on.then(|| {
-            let ax = residual(&sys.matrix, ndeg, values, x, &vec![0.0; sys.matrix.nrows]);
+            let ax = owned_product.clone().unwrap_or_else(|| residual(&sys.matrix, ndeg, values, x, &vec![0.0; sys.matrix.nrows]));
             if slot.params.logical("linear system complex") == Some(true) {
                 let (mut re, mut im) = (0.0, 0.0);
                 for i in 0..n / 2 {
@@ -503,9 +518,30 @@ impl Simulation {
                 (re, None)
             }
         });
+        let energy = match (energy, &self.backends.matvec) {
+            (Some((re, im)), Some(mv)) if parallel => {
+                let re = mv.reduce_sum(re)?;
+                let im = match im {
+                    Some(v) => Some(mv.reduce_sum(v)?),
+                    None => None,
+                };
+                Some((re, im))
+            }
+            (e, _) => e,
+        };
         let var_name = self.vars.by_id(id).name.clone();
         let mut r = residual(&sys.matrix, ndeg, values, x, rhs);
         if let Some(y) = self.parallel_nodal_loads(ix, values, ndeg, x, rhs)? {
+            r = y;
+        } else if parallel && slot.solver_dofs().is_some() {
+            // A solver numbered by its dof layout (edge or p elements): the
+            // same, the copies summed by the matrix's own dofs.
+            let mv = self.backends.matvec.as_ref().filter(|_| sys.matrix.nrows == n).ok_or_else(|| {
+                SolverError::Unsupported("Calculate Loads of a non-nodal solver in a partitioned run without the split product".into())
+            })?;
+            let a = with_values();
+            let mut y = mv.owned_residual(&a, x, rhs)?;
+            mv.sum_shared(&a, &mut y)?;
             r = y;
         }
         if let Some((re, im)) = energy {

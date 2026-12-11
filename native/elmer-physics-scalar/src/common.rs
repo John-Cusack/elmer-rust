@@ -159,6 +159,7 @@ pub(crate) fn coefficient_at_nodes(
         Value::Dependent(d) if d.rows * d.cols > 1 => Err(SolverError::Unsupported(format!(
             "\"{key}\": a non-constant tensor"
         ))),
+        Value::Real { data, .. } if data.len() == 1 => Ok(Some(Coefficient::Constant { value: data[0], n })),
         _ => Ok(ctx.real_at_nodes(p, key, e)?.map(Coefficient::Scalar)),
     }
 }
