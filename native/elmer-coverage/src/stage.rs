@@ -53,7 +53,7 @@ pub enum Step {
     /// the factor programs' output (`ViewFactors.dat`,
     /// `RadiatorFactors.dat`). The native path computes the factors in
     /// process and writes no such file, so the comparison cannot be made:
-    /// the record lists it as not checked.
+    /// the record lists it as not checked and the test is at best unverified.
     CompareFactors(String, String),
     /// Any other tool the test runs first; the native path has no
     /// equivalent (`Mesh2D`, ...).
