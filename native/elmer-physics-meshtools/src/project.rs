@@ -446,9 +446,15 @@ fn project(
                     perm: None,
                 },
             };
-            let level = params
-                .real(&format!("isosurface value {no_var}"))
-                .unwrap_or(0.0);
+            // ListGetConstReal (StructuredProjectToPlane.F90:455).
+            let key = format!("isosurface value {no_var}");
+            let level = match params.get(&key) {
+                Some(elmer_core::Value::Dependent(d)) if !d.variables.is_empty() => {
+                    return Err(fatal(format!("Constant cannot depend on variables: {key}")));
+                }
+                Some(_) => ctx.creal(params, &key)?.unwrap_or(0.0),
+                None => 0.0,
+            };
             levelset = Some((inp, level));
         } else if oper.starts_with("layer") {
             layer = params

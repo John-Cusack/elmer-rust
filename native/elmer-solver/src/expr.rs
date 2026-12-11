@@ -337,6 +337,55 @@ pub fn resolve_creals<'p>(
     Ok(std::borrow::Cow::Owned(p))
 }
 
+/// The keywords the time control reads with `ListGetConstReal` (Simulation
+/// or solver section; ElmerSolver.F90:2595-3027, SolverBasics.F90:2652-2751,
+/// TimeIntegrate.F90:640-644) and `ReadPredCorrParams` with `ListGetCReal`.
+const TIME_CONST_REALS: &[&str] = &[
+    "adaptive time error",
+    "adaptive max timestep",
+    "adaptive min timestep",
+    "adaptive increase coefficient",
+    "adaptive decrease coefficient",
+    "adaptive error measure",
+    "predictor-corrector control tolerance",
+    "predictor-corrector control beta 1",
+    "predictor-corrector control beta 2",
+    "restart time",
+    "reference norm tolerance",
+    "reference solution tolerance",
+    "newmark beta",
+    "bossak alpha",
+    "generalized-alpha rinf",
+    "fsstep",
+    "fstheta",
+    "fsdtheta",
+    "fsalpha",
+    "fsbeta",
+];
+
+/// Puts the number in place of each [`TIME_CONST_REALS`] entry of `section`
+/// given as a MATC expression or a procedure without variables, for code
+/// that reads them with [`Params::real`]. One that depends on a variable is
+/// an error, as in `ListGetConstReal` (Lists.F90:4496); for the predictor-
+/// corrector keywords, which Elmer evaluates, a refusal. The entries of a
+/// namespace (`time 2: adaptive ...`) count too; MarchingODESolver evaluates
+/// its `Newmark Beta` itself.
+pub(crate) fn fix_time_constants(section: &mut ParamMap, matc: Option<&dyn MatcEngine>, udfs: &UdfRegistry) -> Result<(), SolverError> {
+    let marching = section.string("procedure").is_some_and(|s| s.to_ascii_lowercase().contains("marchingodesolver"));
+    for (k, v) in section.0.iter_mut() {
+        let name = k.rsplit(": ").next().unwrap_or(k);
+        if !TIME_CONST_REALS.contains(&name) || (marching && name == "newmark beta") {
+            continue;
+        }
+        let Value::Dependent(d) = &*v else { continue };
+        if !d.variables.is_empty() {
+            return Err(SolverError::Unsupported(format!("{k} that depends on {}", d.variables.join(", "))));
+        }
+        *v = Value::real(eval_const_with(v, matc, udfs)?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod component_tests {
     use super::*;

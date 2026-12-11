@@ -470,8 +470,23 @@ pub(crate) fn is_diffuse_gray(ctx: &SolverCtx<'_>, e: ElemId) -> bool {
         && ctx.mesh.element(e).etype.family() > 1
 }
 
+/// The view factors of one `Radiation Boundary` set, kept for the Gebhart
+/// factors (`VFStore`).
+struct Cavity {
+    surfaces: Vec<ElemId>,
+    /// `(surface, relative area * view factor)` of each surface.
+    rows: Vec<Vec<(usize, f64)>>,
+    rel_areas: Vec<f64>,
+}
+
 /// The diffuse gray radiation of the model, set up on the first solve.
 pub(crate) struct DiffuseGray {
+    /// The sets of the Gebhart factors; none with the radiosity model.
+    cavities: Vec<Cavity>,
+    /// The imported surfaces of a partitioned run, which get no factors.
+    foreign: Vec<ElemId>,
+    /// `TimesVisited`: the calls of the solver so far.
+    visited: i32,
     /// Boundary element -> Gebhart factors `(radiating element, factor)`.
     factors: HashMap<u32, Vec<(ElemId, f64)>>,
     /// Every radiating element, by element index: this partition's and, in
@@ -512,8 +527,27 @@ pub(crate) fn optical(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64, f64),
     Ok((0.0, 0.0, 1.0))
 }
 
-/// `TabulateEmissivity`'s reflectivity, `1 - absorptivity - transmissivity`.
-fn reflectivity_for_factors(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64), SolverError> {
+/// `TabulateEmissivity` (RadiationFactors.F90:1140-1230) for the Gebhart
+/// factors: the emissivity and the reflectivity, `1 - absorptivity -
+/// transmissivity`. The first factors (`topo`, computed while the matrix is
+/// made) take an emissivity that is no plain constant from `Initial
+/// Emissivity` in the same list, else the solver's `Constant Emissivity`, else
+/// 0.5, with the absorptivity equal to it.
+fn reflectivity_for_factors(ctx: &SolverCtx<'_>, e: ElemId, topo: bool) -> Result<(f64, f64), SolverError> {
+    if topo {
+        let list = emissivity_list(ctx, e, "TabulateEmissivity")?;
+        let constant = matches!(
+            list.get("Emissivity"),
+            Some(elmer_core::Value::Real { .. } | elmer_core::Value::Integer(_) | elmer_core::Value::Logical(_))
+        );
+        if !constant {
+            let emis = list
+                .real("Initial Emissivity")
+                .or_else(|| ctx.params().real("Constant Emissivity"))
+                .unwrap_or(0.5);
+            return Ok((emis, 1.0 - emis));
+        }
+    }
     let (emis, abso, trans) = tabulate_emissivity(ctx, e, &["Absorptivity"])?;
     Ok((emis, 1.0 - abso - trans))
 }
@@ -594,6 +628,58 @@ fn parent_info(
     ))
 }
 
+/// A solver keyword of the Gebhart factors, under the `Gebhart` or else the
+/// `Gebhardt` spelling, as RadiationFactors.F90 reads them.
+fn gebhart_key<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    get(key).or_else(|| get(&key.replace("Gebhart", "Gebhardt")))
+}
+
+/// Refuses the solver keywords of RadiationFactors.F90 that would change the
+/// factors or their use and are not ported. A logical one at `False` is the
+/// default.
+fn check_factor_keywords(p: &elmer_core::ParamMap, radiosity: bool) -> Result<(), SolverError> {
+    for key in [
+        "Update View Factors",
+        "Update Radiator Factors",
+        "Use ViewFactors As Gebhart Factors",
+        "Radiation Factors Solver Full",
+        "Gebhart Factors Solver Full",
+        "Viewfactor Rigid Mesh Mapping",
+        "Save Gebhart Factors",
+    ] {
+        if gebhart_key(key, |k| p.logical(k)) == Some(true) {
+            return Err(unsupported(&format!("solver keyword \"{key}\"")));
+        }
+    }
+    if radiosity {
+        return Ok(());
+    }
+    if gebhart_key("Implicit Gebhart Factor Fraction", |k| p.get(k).cloned()).is_some() {
+        return Err(unsupported("solver keyword \"Implicit Gebhart Factor Fraction\""));
+    }
+    if gebhart_key("Update Gebhart Factors", |k| p.logical(k)) == Some(true) {
+        if gebhart_key("Gebhart Factors Fixed After Nonlinear Iterations", |k| p.integer(k)).is_some() {
+            return Err(unsupported("solver keyword \"Gebhart Factors Fixed After Nonlinear Iterations\""));
+        }
+        if p.logical("Matrix Topology Fixed") == Some(true) {
+            return Err(unsupported("\"Matrix Topology Fixed\" with \"Update Gebhart Factors\""));
+        }
+    }
+    // RadiationFactors.F90:164-174: the first of these given decides.
+    let iterative = p
+        .logical("Radiation Factors Solver Iterative")
+        .or_else(|| gebhart_key("Gebhart Factors Solver Iterative", |k| p.logical(k)))
+        .unwrap_or_else(|| {
+            p.string("radiation: Linear System Solver").is_some_and(|s| s.eq_ignore_ascii_case("iterative"))
+        });
+    if iterative {
+        return Err(unsupported(
+            "an iterative solver for the Gebhart factors (\"Radiation Factors Solver Iterative\" or \"radiation: Linear System Solver\")",
+        ));
+    }
+    Ok(())
+}
+
 impl DiffuseGray {
     /// Computes the Gebhart factors of every diffuse gray boundary element.
     pub(crate) fn setup(
@@ -652,30 +738,7 @@ impl DiffuseGray {
                 )));
             }
         }
-        for key in [
-            "Update View Factors",
-            "Update Gebhart Factors",
-            "Update Gebhardt Factors",
-            "Compute View Factors",
-            "Use ViewFactors As Gebhart Factors",
-            "Implicit Gebhart Factor Fraction",
-            "Radiation Factors Solver Full",
-            "Gebhart Factors Solver Full",
-            "Viewfactor Rigid Mesh Mapping",
-            "Save Gebhart Factors",
-        ] {
-            if ctx.params().get(key).is_some() {
-                return Err(unsupported(&format!("solver keyword \"{key}\"")));
-            }
-        }
-        if !radiosity
-            && ctx
-                .params()
-                .string("radiation: Linear System Solver")
-                .is_some_and(|s| s.eq_ignore_ascii_case("iterative"))
-        {
-            return Err(unsupported("an iterative solver for the Gebhart factors"));
-        }
+        check_factor_keywords(ctx.params(), radiosity)?;
 
         // Radiation bodies (`Radiation Boundary`), each its own cavity.
         let body_of = |e: ElemId| -> usize {
@@ -698,7 +761,9 @@ impl DiffuseGray {
         // in place: RadiationFactors then neither computes nor rewrites.
         // A `Viewfactor Mapping Solver` keeps it from the rewrite too
         // (RadiationFactors.F90:269-275).
-        let prestep = std::env::var_os("ELMER_VIEWFACTORS_PRESTEP").is_some();
+        // `Compute View Factors = True` computes them in any case.
+        let prestep = std::env::var_os("ELMER_VIEWFACTORS_PRESTEP").is_some()
+            && ctx.params().logical("Compute View Factors") != Some(true);
         let mapped = mapping_solver(ctx)?;
         let update_geometry = !prestep
             && !mapped
@@ -756,12 +821,6 @@ impl DiffuseGray {
         let min_vf = ctx.params().real("Minimum View Factor").unwrap_or(1.0e-20);
         let single = ctx.params().logical("Viewfactor Binary Output") == Some(true)
             && ctx.params().logical("Viewfactor single precision") == Some(true);
-        let min_gebhart = ctx
-            .params()
-            .real("Minimum Gebhart Factor")
-            .or_else(|| ctx.params().real("Minimum Gebhardt Factor"))
-            .unwrap_or(1.0e-20);
-
         // ViewFactors' orientation of each surface from its parents. An
         // imported surface has none here: its own partition orients it, and
         // the ranks sum the orientations (each surface has one owner).
@@ -811,7 +870,7 @@ impl DiffuseGray {
         }
         let dir_of: HashMap<u32, f64> = radiating.iter().zip(&dirs).map(|(e, &d)| (e.0, d)).collect();
 
-        let mut factors: HashMap<u32, Vec<(ElemId, f64)>> = HashMap::new();
+        let mut cavities = Vec::new();
         for rb in 1..=max_body {
             let surfaces: Vec<ElemId> = radiating
                 .iter()
@@ -902,9 +961,58 @@ impl DiffuseGray {
                 radio = Some(crate::radiosity::Radiosity::new(ctx, surfaces, rows, rel_areas)?);
                 continue;
             }
+            cavities.push(Cavity { surfaces, rows, rel_areas });
+        }
+        radiating.sort_unstable_by_key(|e| e.0);
+        let mut out = Self {
+            cavities,
+            foreign,
+            visited: 0,
+            factors: HashMap::new(),
+            radiating,
+            topology_done: false,
+            radiosity: radio,
+        };
+        out.gebhart(ctx, true)?;
+        Ok(Some(out))
+    }
+
+    /// The call of `RadiationFactors` at the start of every solve
+    /// (HeatSolve.F90:425): `Update Gebhart Factors` computes the factors
+    /// again at the current emissivities, until `Gebhart Factors Fixed After
+    /// Iterations` calls or a steady change below `Gebhart Factors Fixed
+    /// Tolerance` (GetGebhartFactorsParameters, RadiationFactors.F90:361-411).
+    pub(crate) fn update(&mut self, ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+        self.visited += 1;
+        let p = ctx.params();
+        if self.radiosity.is_some() || gebhart_key("Update Gebhart Factors", |k| p.logical(k)) != Some(true) {
+            return Ok(());
+        }
+        if gebhart_key("Gebhart Factors Fixed After Iterations", |k| p.integer(k)).is_some_and(|n| n < self.visited) {
+            return Ok(());
+        }
+        if let Some(tol) = gebhart_key("Gebhart Factors Fixed Tolerance", |k| p.real(k)) {
+            if self.visited > 1 && ctx.convergence().is_some_and(|c| c.steady_change < tol) {
+                return Ok(());
+            }
+        }
+        self.gebhart(ctx, false)
+    }
+
+    /// `CalculateRadiation` for the Gebhart factors of every set; `topo` as
+    /// in [`reflectivity_for_factors`].
+    fn gebhart(&mut self, ctx: &SolverCtx<'_>, topo: bool) -> Result<(), SolverError> {
+        let min_gebhart = ctx
+            .params()
+            .real("Minimum Gebhart Factor")
+            .or_else(|| ctx.params().real("Minimum Gebhardt Factor"))
+            .unwrap_or(1.0e-20);
+
+        for Cavity { surfaces, rows, rel_areas } in &self.cavities {
+            let n = surfaces.len();
             let (mut emis, mut refl) = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for &e in &surfaces {
-                let (em, re) = reflectivity_for_factors(ctx, e)?;
+            for &e in surfaces {
+                let (em, re) = reflectivity_for_factors(ctx, e, topo)?;
                 emis.push(em);
                 refl.push(re);
             }
@@ -937,8 +1045,8 @@ impl DiffuseGray {
             };
             let g = gebhart_factors_with(
                 &GebhartInput {
-                    rows: &rows,
-                    rel_areas: &rel_areas,
+                    rows,
+                    rel_areas,
                     emissivity: &emis,
                     reflectivity: &refl,
                     min_factor: min_gebhart,
@@ -955,22 +1063,18 @@ impl DiffuseGray {
                 5,
             );
             for (t, row) in g.rows.into_iter().enumerate() {
-                if foreign.contains(&surfaces[t]) {
+                if self.foreign.contains(&surfaces[t]) {
                     continue;
                 }
-                factors.insert(
+                self.factors.insert(
                     surfaces[t].0,
                     row.into_iter().map(|(i, v)| (surfaces[i], v)).collect(),
                 );
             }
         }
-        radiating.sort_unstable_by_key(|e| e.0);
-        Ok(Some(Self {
-            factors,
-            radiating,
-            topology_done: false,
-            radiosity: radio,
-        }))
+        // New couplings may appear: UpdateMatrixTopologyWithFactors.
+        self.topology_done = false;
+        Ok(())
     }
 
     /// The radiosity model, when `Radiosity Model` (or `Spectral Model`) is on.

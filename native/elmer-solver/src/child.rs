@@ -169,6 +169,15 @@ impl SolverCtx<'_> {
         if self.is_passive(e)? {
             return Ok(());
         }
+        let halved;
+        let local = match self.element_share(e) {
+            None => return Ok(()),
+            Some(1.0) => local,
+            Some(share) => {
+                halved = crate::solver::shared_system(local, share);
+                &halved
+            }
+        };
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
         let dofs = self.child_mut(name, "DefaultUpdateEquations")?.dofs;

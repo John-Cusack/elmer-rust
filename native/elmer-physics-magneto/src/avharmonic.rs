@@ -256,7 +256,7 @@ fn skin_boundaries(ctx: &mut SolverCtx<'_>, omega: f64) -> Result<(), SolverErro
         let stiff: Vec<Complex64> = damp.iter().map(|&x| iw * x).collect();
         let force = vec![zero; nd];
         crate::mgdyn2d::interleave(&stiff, &force, nd, &mut local);
-        ctx.update_global_equations(&local, &slots)?;
+        ctx.update_equations_at(&local, &slots, b)?;
     }
     Ok(())
 }

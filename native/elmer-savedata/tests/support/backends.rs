@@ -15,6 +15,8 @@ use super::meshio::Mesh;
 pub struct SimMesh {
     pub mesh: Mesh,
     nodes: Vec<Vec<u32>>,
+    /// Per boundary element, the bulk elements holding all its nodes.
+    parents: Vec<[Option<ElemId>; 2]>,
 }
 
 impl SimMesh {
@@ -25,7 +27,17 @@ impl SimMesh {
             .chain(&mesh.boundary)
             .map(|e| e.nodes.iter().map(|&n| n as u32).collect())
             .collect();
-        Self { mesh, nodes }
+        let parents = mesh
+            .boundary
+            .iter()
+            .map(|b| {
+                let mut p = (0..mesh.bulk.len())
+                    .filter(|&t| b.nodes.iter().all(|n| mesh.bulk[t].nodes.contains(n)))
+                    .map(|t| ElemId(t as u32));
+                [p.next(), p.next()]
+            })
+            .collect();
+        Self { mesh, nodes, parents }
     }
 }
 
@@ -56,7 +68,7 @@ impl MeshView for SimMesh {
             etype: ElementType(el.etype.0),
             nodes: &self.nodes[i],
             tag: el.tag,
-            parents: [None, None],
+            parents: i.checked_sub(self.mesh.bulk.len()).map_or([None, None], |b| self.parents[b]),
         }
     }
 }

@@ -41,6 +41,9 @@ pub struct ChangeEnv<'a> {
     /// owned by their element's partition, not by a node); used in place of
     /// `node_owned` when present.
     pub row_owned: Option<&'a [bool]>,
+    /// The dofs held at a limit of `Apply Limiter`, which the steady-state
+    /// relaxation leaves alone.
+    pub limit_active: Option<Vec<bool>>,
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
 }
@@ -258,15 +261,24 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
     };
 
     if aitken {
-        let a = env
-            .matrix
-            .ok_or_else(|| SolverError::fatal(CALLER, "Aitken relaxation needs the system matrix"))?;
+        // `MIN(A % NumberOfRows, SIZE(dx))`: the matrix has a row per dof.
+        let rows = env.matrix.map_or(var.values.len(), |a| a.nrows);
+        // ParallelOwnedPerm: the sums run over the dofs this rank owns.
+        let owned = if env.comm.size() > 1 {
+            match (env.row_owned, env.node_owned) {
+                (Some(r), _) => Some(r.to_vec()),
+                (_, Some(o)) => Some(consistent_rows(&NormSpec { perm_start: None, ..NormSpec::from_params(p, var.dofs) }, var.perm.as_deref(), o, n)),
+                _ => return Err(SolverError::Unsupported("Aitken Relaxation in parallel without the dofs' owners".into())),
+            }
+        } else {
+            None
+        };
         let x0v = x0.clone().unwrap_or_else(|| var.values.clone());
         let mut dx = match var.delta_values.take() {
             Some(d) if d.len() == n => d,
             _ => vec![0.0; n],
         };
-        aitken_relaxation(p, iter_no, &mut relaxation, st.aitken_relax, a, &var.values, &x0v, &dx, var.dofs, env.log);
+        aitken_relaxation(p, iter_no, &mut relaxation, st.aitken_relax, rows, owned.as_deref(), &var.values, &x0v, &dx, var.dofs, env.log, env.comm);
         st.aitken_relax = relaxation;
         for i in 0..n {
             dx[i] = var.values[i] - x0v[i];
@@ -307,8 +319,14 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
         poffset = (1.0 - relaxation) * dpsum / nsum;
     }
 
+    // `LimitRelax` (SolverBasics.F90:3673, 3888-3900): a dof at its limit
+    // is not relaxed on the steady level.
+    let limit_mask = env.limit_active.as_deref().filter(|_| env.steady);
     let relax_now = |x: &mut [f64], x0: Option<&[f64]>| {
         for i in 0..n {
+            if limit_mask.is_some_and(|m| m.get(i) == Some(&true)) {
+                continue;
+            }
             let a = x0.map_or(x[i], |v| v[i]);
             x[i] = (1.0 - relaxation) * a + relaxation * x[i];
         }
@@ -444,7 +462,9 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
 
     if env.simulation.integer("number of slices").unwrap_or(0) > 1 {
         env.log.info(CALLER, "Communicating maximum norm in single mesh operation", 10);
-        change = reduce_max(env.comm, change);
+        // Over `ParEnv`: each rank of a `Single Mesh` job solves its own
+        // slice, and all stop at the same iteration.
+        change = reduce_max(env.comm.single_mesh_job().unwrap_or(env.comm), change);
     }
 
     if env.steady {
@@ -566,20 +586,23 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
     })
 }
 
-/// `CalculateAitkenRelaxation` (contained in ComputeChange), serial: the
-/// owned permutation is the identity.
+/// `CalculateAitkenRelaxation` (contained in ComputeChange) over the first
+/// `rows` dofs, in parallel those with `owned`, its sums reduced over the
+/// ranks (SolverBasics.F90:4313-4327).
 #[allow(clippy::too_many_arguments)]
 fn aitken_relaxation(
     p: &ParamMap,
     iter: i32,
     r: &mut f64,
     r0: f64,
-    a: &CsrMatrix<f64>,
+    rows: usize,
+    owned: Option<&[bool]>,
     x0: &[f64],
     x1: &[f64],
     dx: &[f64],
     dofs: usize,
     log: &dyn Logger,
+    comm: &dyn Communicator,
 ) {
     if iter <= 1 {
         return;
@@ -590,16 +613,21 @@ fn aitken_relaxation(
     } else {
         0
     };
-    let n = a.nrows.min(dx.len()).min(x0.len()).min(x1.len());
+    let n = rows.min(dx.len()).min(x0.len()).min(x1.len());
     let (mut aa, mut dd) = (0.0f64, 0.0f64);
     for i in 0..n {
         if k > 0 && (i % dofs) as i32 + 1 != k {
+            continue;
+        }
+        if owned.is_some_and(|o| !o.get(i).copied().unwrap_or(true)) {
             continue;
         }
         let ds = x0[i] - x1[i] - dx[i];
         aa += dx[i] * ds;
         dd += ds * ds;
     }
+    aa = reduce_sum(comm, aa);
+    dd = reduce_sum(comm, dd);
     if dd < f64::MIN_POSITIVE {
         log.info(
             "CalculateAitkenRelaxation",
@@ -670,6 +698,127 @@ fn reduce_max(comm: &dyn Communicator, v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elmer_core::{FieldKind, NullLogger, SerialComm, Value};
+
+    /// Two ranks holding the same numbers.
+    struct Twin;
+    impl Communicator for Twin {
+        fn rank(&self) -> usize {
+            0
+        }
+        fn size(&self) -> usize {
+            2
+        }
+        fn sum_f64(&self, buf: &mut [f64]) {
+            buf.iter_mut().for_each(|b| *b *= 2.0);
+        }
+        fn max_f64(&self, _: &mut [f64]) {}
+        fn barrier(&self) {}
+    }
+
+    fn steady<'a>(p: &'a ParamMap, simulation: &'a ParamMap, comm: &'a dyn Communicator) -> ChangeEnv<'a> {
+        ChangeEnv {
+            params: p,
+            simulation,
+            steady: true,
+            iter_no: 2,
+            nsize: None,
+            matrix: None,
+            rhs: None,
+            n_nodes: 3,
+            node_owned: None,
+            row_owned: None,
+            limit_active: None,
+            log: &NullLogger,
+            comm,
+        }
+    }
+
+    /// `LimitRelax`: the steady-state relaxation leaves a dof at its limit
+    /// where the limiter put it.
+    #[test]
+    fn steady_relaxation_skips_the_dofs_at_a_limit() {
+        let (mut p, sim) = (ParamMap::new(), ParamMap::new());
+        p.insert("Steady State Relaxation Factor", Value::real(0.5));
+        let run = |limit_active: Option<Vec<bool>>| {
+            let mut v = Variable::new("x", FieldKind::Nodal, 1, None, vec![2.0, 4.0, 6.0]);
+            v.steady_values = Some(vec![0.0; 3]);
+            let env = ChangeEnv { limit_active, ..steady(&p, &sim, &SerialComm) };
+            compute_change(&env, &mut v, &mut SolverState::default()).unwrap();
+            v.values
+        };
+        assert_eq!(run(None), vec![1.0, 2.0, 3.0]);
+        assert_eq!(run(Some(vec![false, true, false])), vec![1.0, 4.0, 3.0]);
+    }
+
+    /// The Aitken sums run over the owned dofs of every rank: a dof another
+    /// rank owns does not change the factor, and without the owners a
+    /// parallel run is refused.
+    #[test]
+    fn aitken_relaxation_sums_the_owned_dofs() {
+        let (mut p, sim) = (ParamMap::new(), ParamMap::new());
+        p.insert("Steady State Aitken Relaxation", Value::Logical(true));
+        let run = |x: [f64; 3], owned: Option<&[bool]>, comm: &dyn Communicator| {
+            let mut v = Variable::new("x", FieldKind::Nodal, 1, None, x.to_vec());
+            v.steady_values = Some(vec![1.0; 3]);
+            v.delta_values = Some(vec![1.0, 2.0, 3.0]);
+            let mut st = SolverState::default();
+            let env = ChangeEnv { iter_no: 2, node_owned: owned, ..steady(&p, &sim, comm) };
+            compute_change(&env, &mut v, &mut st).map(|_| st.aitken_relax)
+        };
+        let mut two = [1.5, 1.25, 0.0];
+        let owned = [true, true, false];
+        let a = run(two, Some(&owned), &Twin).unwrap();
+        two[2] = 7.0;
+        assert_eq!(run(two, Some(&owned), &Twin).unwrap(), a);
+        // dx = (1, 2), ds = x - x0 - dx = (-0.5, -1.75): -(dx.ds)/(ds.ds).
+        assert!((a - 4.0 / 3.3125).abs() < 1e-14, "{a}");
+        assert!(run(two, None, &Twin).is_err());
+    }
+
+    /// The ranks of a `Single Mesh` job with slices compare the largest
+    /// change (SolverBasics.F90:4088-4093), so they stop together.
+    #[test]
+    fn slices_share_the_largest_change() {
+        struct Job;
+        impl Communicator for Job {
+            fn rank(&self) -> usize {
+                0
+            }
+            fn size(&self) -> usize {
+                2
+            }
+            fn sum_f64(&self, _: &mut [f64]) {}
+            fn max_f64(&self, buf: &mut [f64]) {
+                buf.iter_mut().for_each(|b| *b = b.max(0.75));
+            }
+            fn barrier(&self) {}
+        }
+        struct Slice;
+        impl Communicator for Slice {
+            fn rank(&self) -> usize {
+                0
+            }
+            fn size(&self) -> usize {
+                1
+            }
+            fn sum_f64(&self, _: &mut [f64]) {}
+            fn max_f64(&self, _: &mut [f64]) {}
+            fn barrier(&self) {}
+            fn single_mesh_job(&self) -> Option<&dyn Communicator> {
+                Some(&Job)
+            }
+        }
+        let (p, mut sim) = (ParamMap::new(), ParamMap::new());
+        let run = |sim: &ParamMap| {
+            let mut v = Variable::new("x", FieldKind::Nodal, 1, None, vec![1.0; 3]);
+            v.conv.prev_norm = 1.0;
+            compute_change(&steady(&p, sim, &Slice), &mut v, &mut SolverState::default()).unwrap().change
+        };
+        assert_eq!(run(&sim), 0.0);
+        sim.insert("Number Of Slices", Value::Integer(vec![2]));
+        assert_eq!(run(&sim), 0.75);
+    }
 
     /// Rows follow the node whose `Perm` points at them; after the `Norm
     /// Permutation` compaction, entry `j` is the row `Perm` gave it.

@@ -21,6 +21,20 @@ pub(crate) fn real_time() -> f64 {
         .map_or(0.0, |d| d.as_secs() as f64 + f64::from(d.subsec_micros()) * 1.0e-6)
 }
 
+static START: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+
+/// Notes the start of the run (`cputime0`, `realtime0`, ElmerSolver.F90:171,
+/// 515): the first call, from [`crate::register`].
+pub(crate) fn mark_start() {
+    START.get_or_init(|| (cpu_time(), real_time()));
+}
+
+/// The CPU and the wall-clock seconds since [`mark_start`].
+pub(crate) fn since_start() -> (f64, f64) {
+    let (c, r) = *START.get_or_init(|| (cpu_time(), real_time()));
+    (cpu_time() - c, real_time() - r)
+}
+
 /// `CPUMemory()`: the peak resident set in kB (`ru_maxrss`).
 pub(crate) fn cpu_memory() -> f64 {
     std::fs::read_to_string("/proc/self/status")

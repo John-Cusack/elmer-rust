@@ -206,6 +206,10 @@ pub struct SolverSlot {
     /// the results are saved ([`Simulation::sync_prev_value_variables`]),
     /// and read back into it by a restart.
     pub prev_mirrors: Vec<VarId>,
+    /// `<name> Velocity` and `<name> Acceleration` of `Calculate Velocity`
+    /// and `Calculate Acceleration` for a second-order solver, with the
+    /// history column each points at in Elmer; copies like `prev_mirrors`.
+    pub derivative_mirrors: Vec<(VarId, usize)>,
     /// `Element % PropertyData` of the Adams-Bashforth / Adams-Moulton
     /// local schemes: per element, the residual and force of the last
     /// predictor.
@@ -352,6 +356,7 @@ impl SolverSlot {
             order: 1,
             done_time: 0,
             prev_mirrors: Vec::new(),
+            derivative_mirrors: Vec::new(),
             adams: Default::default(),
             times_visited: 0,
             linear_solves: 0,
@@ -601,6 +606,8 @@ pub struct Simulation {
     /// `Element % hK` and `Element % StabilizationMK` of each mesh (index 0
     /// the first, `m` solver mesh `m`), [`crate::stab`].
     pub(crate) stab: Vec<crate::stab::MeshStab>,
+    /// The start of the run (`RT0`), which `Real Time Max` counts from.
+    started: std::time::Instant,
     /// Set by a caller that runs [`crate::restart`] after [`Self::setup`]:
     /// the Dirichlet initialisation of `SetInitialConditions` then waits for
     /// the restart (InitCond, Restart, then the boundary values), so a
@@ -704,6 +711,10 @@ fn is_periodic(simulation: &ParamMap) -> bool {
 /// (ElmerSolver.F90:1100-1110, :1753-1758).
 const PERIODIC_GLOBALS: [(&str, f64); 4] = [("periodic time", 0.0), ("periodic cycle", 0.0), ("finish", -1.0), ("produce", -1.0)];
 
+/// The globals of a run with `Rotor Angle` in the Simulation section
+/// (ElmerSolver.F90:1761-1764).
+const ROTOR_GLOBALS: [&str; 2] = ["rotor angle", "rotor velo"];
+
 /// gfortran's real `MODULO(a, p)`: `fmod`, moved to the sign of `p`.
 fn modulo(a: f64, p: f64) -> f64 {
     let r = a % p;
@@ -756,6 +767,11 @@ impl Simulation {
                 vars.set_scalar(g, v);
             }
         }
+        if model.simulation.get("rotor angle").is_some() {
+            for g in ROTOR_GLOBALS {
+                vars.set_scalar(g, 0.0);
+            }
+        }
         // ElmerSolver.F90:1766: `scan` when any solver has `Scanning Loops`.
         if model.solvers.iter().any(|p| p.get("scanning loops").is_some()) {
             vars.set_scalar("scan", 0.0);
@@ -802,6 +818,7 @@ impl Simulation {
             zirka: Default::default(),
             saved_timesteps: 1,
             save_current_step: 0,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -1094,6 +1111,7 @@ impl Simulation {
         // stream IDR(s) draws its shadow spaces from.
         let seed = self.model.simulation.integer("random number seed").unwrap_or(314_159_265);
         elmer_itermethods::initialize_random_seed(seed);
+        self.fix_time_constants()?;
         // MeshLoad's MapInternalExternalBCs.
         let bc = |k: &str| self.model.boundary_conditions.iter().rposition(|b| b.logical(k) == Some(true));
         let (int_bc, ext_bc) = (bc("default internal bc"), bc("default external bc"));
@@ -1203,6 +1221,18 @@ impl Simulation {
                 .and_then(|_| if defer { Ok(()) } else { self.initialize_dirichlet(mr.get()) });
             self.enter_mesh(0);
             r?;
+        }
+        Ok(())
+    }
+
+    /// The constants of the time control given as MATC expressions or
+    /// procedures, evaluated ([`crate::expr::fix_time_constants`]).
+    fn fix_time_constants(&mut self) -> Result<(), SolverError> {
+        let b = &self.backends;
+        let m = &mut self.model;
+        let slots = self.slots.iter_mut().map(|s| &mut s.params);
+        for p in std::iter::once(&mut m.simulation).chain(&mut m.solvers).chain(slots) {
+            crate::expr::fix_time_constants(p, b.matc.as_deref(), &b.udfs)?;
         }
         Ok(())
     }
@@ -1325,11 +1355,11 @@ impl Simulation {
     /// Restart`, from the history columns they stand for.
     pub fn sync_prev_value_variables(&mut self) {
         for slot in &self.slots {
-            if slot.prev_mirrors.is_empty() || slot.mesh_ix != self.meshes.active {
+            if slot.mesh_ix != self.meshes.active {
                 continue;
             }
             let Some(id) = slot.variable else { continue };
-            for (k, &m) in slot.prev_mirrors.iter().enumerate() {
+            for (k, m) in slot.prev_mirrors.iter().copied().enumerate().chain(slot.derivative_mirrors.iter().map(|&(m, k)| (k, m))) {
                 let Some(col) = self.vars.by_id(id).prev_values.get(k).cloned() else { continue };
                 let dst = self.vars.by_id_mut(m);
                 if dst.values.len() == col.len() {
@@ -1557,6 +1587,74 @@ impl Simulation {
         self.add_exported_velocity(&p, name)
     }
 
+    /// `Calculate Velocity` and `Calculate Acceleration` of a transient
+    /// solver's own variable (CreateTimeDerivativeVariables, MainUtils.F90:
+    /// 2204-2283), after its `_init`, which may set the keywords and the
+    /// time order. Second order: the columns 1 and 2 of the history. First
+    /// order: a field [`Self::calculate_velocity`] fills, and an acceleration
+    /// that stays zero.
+    fn add_primary_derivatives(&mut self, ix: usize) -> Result<(), SolverError> {
+        let slot = &self.slots[ix];
+        let Some(id) = slot.variable.filter(|_| self.is_transient()) else { return Ok(()) };
+        let p = &slot.params;
+        if p.logical("eigen analysis") == Some(true) || p.logical("harmonic analysis") == Some(true) {
+            return Ok(());
+        }
+        let order = slot.time_order;
+        let wanted: Vec<(&str, usize)> = [("velocity", 0), ("acceleration", 1)]
+            .into_iter()
+            .filter(|(k, _)| p.logical(&format!("calculate {k}")) == Some(true))
+            .collect();
+        if !wanted.is_empty() && order == 0 {
+            return Err(SolverError::Unsupported(format!("Solver {}: Calculate {} with Time Derivative Order = 0", slot.id, wanted[0].0)));
+        }
+        for (what, col) in wanted {
+            let v = self.vars.by_id(id);
+            let name = format!("{} {what}", v.name);
+            if self.vars.id(&name).is_some() {
+                if order >= 2 {
+                    return Err(SolverError::Unsupported(format!("Calculate {what} with a variable '{name}' of another solver")));
+                }
+                continue;
+            }
+            let comps: Vec<String> = if v.dofs > 1 { (1..=v.dofs).map(|k| format!("{name} {k}")).collect() } else { Vec::new() };
+            let mut nv = Variable::new(&name, v.kind, v.dofs, v.perm.clone(), vec![0.0; v.values.len()]);
+            nv.secondary = order >= 2;
+            let new = self.vars.add_with_components(nv, &comps)?;
+            if order >= 2 {
+                self.slots[ix].derivative_mirrors.push((new, col));
+            }
+        }
+        Ok(())
+    }
+
+    /// `<name> Velocity = (Values - PrevValues(:,1)) / dt` at the end of a
+    /// visit of a first-order solver with `Calculate Velocity`, from the
+    /// second timestep on with `Calculate Velocity Skip First Timestep`
+    /// (SolverBasics.F90:3511-3544).
+    fn calculate_velocity(&mut self, ix: usize, log: &dyn Logger) {
+        let slot = &self.slots[ix];
+        let Some(id) = slot.variable.filter(|_| slot.params.logical("calculate velocity") == Some(true)) else { return };
+        if slot.params.logical("calculate velocity skip first timestep") == Some(true)
+            && self.vars.scalar("timestep").unwrap_or(0.0).round() <= 1.0
+        {
+            return;
+        }
+        let v = self.vars.by_id(id);
+        let Some(prev) = v.prev_values.first() else {
+            log.warn("UpdateDependentObjects", "Cannot calculate velocity without previous values!");
+            return;
+        };
+        if slot.time_order != 1 {
+            return;
+        }
+        let dt = self.vars.scalar("timestep size").unwrap_or(1.0);
+        let vals: Vec<f64> = v.values.iter().zip(prev).map(|(&x, &p)| (x - p) / dt).collect();
+        if let Some(dst) = self.vars.id(&format!("{} velocity", v.name)) {
+            self.vars.by_id_mut(dst).values = vals;
+        }
+    }
+
     /// The exported variables of slot `ix` (`Exported Variable n`, after
     /// `VariableNameParser`) that exist.
     fn exported_ids(&self, ix: usize) -> Vec<(String, VarId)> {
@@ -1600,7 +1698,7 @@ impl Simulation {
             self.slots[ix].instance = Some(inst);
             r?;
         }
-        Ok(())
+        self.add_primary_derivatives(ix)
     }
 
     /// The next `RUN` block of the `.sif` (ElmerSolver.F90:396-598): `block`
@@ -1653,12 +1751,19 @@ impl Simulation {
         merge_vec(&mut m.initial_conditions, &block.initial_conditions);
         merge_vec(&mut m.boundary_conditions, &block.boundary_conditions);
 
+        self.fix_time_constants()?;
+
         let mut added = Vec::new();
         for i in 0..self.model.solvers.len() {
             match self.slot_ix(i + 1) {
                 Some(ix) => {
                     let slot = &mut self.slots[ix];
                     if let Some(b) = block.solvers.get(i) {
+                        // AddSolvers (ElmerSolver.F90:1613-1618, 1667) frees
+                        // the solver's matrix and sets it up once more.
+                        if b.logical("initialize") == Some(true) {
+                            return Err(SolverError::Unsupported(format!("Solver {}: Initialize = True in a later RUN block", i + 1)));
+                        }
                         merge(&mut slot.params, b);
                     }
                     slot.exec_when = ExecWhen::from_params(&slot.params)?;
@@ -1683,6 +1788,11 @@ impl Simulation {
         if is_periodic(&self.model.simulation) {
             for (g, v) in PERIODIC_GLOBALS {
                 self.vars.set_scalar(g, v);
+            }
+        }
+        if self.model.simulation.get("rotor angle").is_some() {
+            for g in ROTOR_GLOBALS {
+                self.vars.set_scalar(g, 0.0);
             }
         }
         // ElmerSolver.F90:1766: `scan` when any solver has `Scanning Loops`.
@@ -2474,6 +2584,7 @@ impl Simulation {
             n_nodes: mesh.n_nodes(),
             node_owned: self.node_owned.as_deref(),
             row_owned: slot.owned_rows.as_deref(),
+            limit_active: if steady { slot.limiter.as_ref().and_then(|l| l.active_mask()) } else { None },
             log,
             comm,
         };
@@ -2662,6 +2773,14 @@ impl Simulation {
         saved
     }
 
+    /// The assembly backend keeps its own copy of the boundary conditions:
+    /// hands it those the namespaces have changed.
+    fn reload_assembly_bcs(&mut self) {
+        if let Some(a) = self.backends.assembly.as_mut() {
+            a.reload_boundary_conditions(&self.model.boundary_conditions);
+        }
+    }
+
     /// `ListPopNamespace`: puts back what [`push_namespace`](Self::push_namespace) replaced.
     pub fn pop_namespace(&mut self, saved: Vec<(usize, String, Option<Value>)>) {
         let mut lists = self.namespace_lists();
@@ -2795,7 +2914,8 @@ impl Simulation {
             if let Some(Value::Integer(list)) = self.slots[ix].params.get("update components").cloned() {
                 self.update_dependent_components(&list, mesh, log, comm)?;
             }
-            // ... and the exported velocities (SolverBasics.F90:3548-3554).
+            // ... and the velocities (SolverBasics.F90:3511-3554).
+            self.calculate_velocity(ix, log);
             self.derivate_exported_variables(ix);
             // MainUtils.F90:5879-5900, after SingleSolver and its updates.
             if let Some(n) = loops.filter(|_| self.slots[ix].params.logical("save scanning modes") == Some(true)) {
@@ -3124,7 +3244,7 @@ impl Simulation {
             }
             log.info(SE, &format!("Solver {} is Runge-Kutta Solver", i2s(i as i64 + 1)), 12);
             rk_order = s.order;
-            let v = self.vars.by_id_mut(id);
+            let v = self.mesh_var_mut((self.slots[i].mesh_ix, id));
             let prev = v
                 .prev_values
                 .first()
@@ -3156,7 +3276,7 @@ impl Simulation {
         for (i, ki) in k.iter_mut().enumerate() {
             let Some(id) = self.slots[i].variable else { continue };
             let Some([k1, k2, ..]) = ki.as_mut() else { continue };
-            let v = self.vars.by_id_mut(id);
+            let v = self.mesh_var_mut((self.slots[i].mesh_ix, id));
             let Some(prev) = v.prev_values.first() else { continue };
             if v.conv.norm < 1.0e-20 {
                 skipped = true;
@@ -3197,7 +3317,7 @@ impl Simulation {
             coupled(self, dt)?;
             for (i, ki) in k.iter_mut().enumerate() {
                 let (Some(id), Some([_, _, k3, _])) = (self.slots[i].variable, ki.as_mut()) else { continue };
-                let v = self.vars.by_id_mut(id);
+                let v = self.mesh_var_mut((self.slots[i].mesh_ix, id));
                 let prev = &v.prev_values[0];
                 for ((x, p), k3) in v.values.iter_mut().zip(prev).zip(k3.iter_mut()) {
                     *k3 = 2.0 * (*x - p);
@@ -3211,7 +3331,7 @@ impl Simulation {
             done = coupled(self, dt)?;
             for (i, ki) in k.iter_mut().enumerate() {
                 let (Some(id), Some([k1, k2, k3, k4])) = (self.slots[i].variable, ki.as_mut()) else { continue };
-                let v = self.vars.by_id_mut(id);
+                let v = self.mesh_var_mut((self.slots[i].mesh_ix, id));
                 let prev = &v.prev_values[0];
                 for (j, (x, p)) in v.values.iter_mut().zip(prev).enumerate() {
                     k4[j] = *x - p;
@@ -3222,14 +3342,15 @@ impl Simulation {
         }
 
         // `Solver % Variable % Norm = ComputeNorm(Solver, n, Values)`.
-        let n_nodes = mesh.n_nodes();
         for i in 0..ns {
             let Some(id) = self.slots[i].variable else { continue };
-            if self.vars.by_id(id).values.is_empty() {
+            let at = (self.slots[i].mesh_ix, id);
+            if self.mesh_var(at).values.is_empty() {
                 continue;
             }
-            let norm = crate::change::steady_norm(&self.slots[i].params, self.vars.by_id(id), n_nodes, comm, log);
-            self.vars.by_id_mut(id).conv.norm = norm;
+            let n_nodes = self.mesh_ref(at.0, mesh).get().n_nodes();
+            let norm = crate::change::steady_norm(&self.slots[i].params, self.mesh_var(at), n_nodes, comm, log);
+            self.mesh_var_mut(at).conv.norm = norm;
         }
         self.publish_live();
         Ok(!transient && done.iter().all(|&d| d))
@@ -3359,6 +3480,12 @@ impl Simulation {
                     log.info("SolveEquations", "Overriding convergence due to Adaptive Meshing Finished!", 4);
                     done[k] = true;
                 }
+                // ParallelAllReduceAnd(DoneThis(k)) (MainUtils.F90:3506).
+                if comm.size() > 1 {
+                    let mut open = [f64::from(u8::from(!done[k]))];
+                    comm.max_f64(&mut open);
+                    done[k] = open[0] == 0.0;
+                }
                 if done.iter().all(|&d| d) {
                     break;
                 }
@@ -3469,7 +3596,18 @@ impl Simulation {
         } else {
             (vec![simp.integer("steady state max iterations").unwrap_or(1).max(1)], vec![1.0], 1)
         };
-        let ratios = real_array("timestep ratios");
+        // `GeometricTimesteps` (ElmerSolver.F90:1049-1051, 978-1010): the
+        // ratio is that of the last to the first step of the interval; steps
+        // and sizes are redistributed to keep its length.
+        let (mut intervals, mut sizes) = (intervals, sizes);
+        let mut ratios = real_array("timestep ratios").filter(|_| timed);
+        if let Some(r) = ratios.as_mut() {
+            if r.len() < intervals.len() {
+                return Err(SolverError::fatal("MAIN", "Timestep Ratios shorter than Timestep Intervals"));
+            }
+            log.info("MAIN", "Creating geometric timestepping strategy", 6);
+            elmer_timeint::geometric_timesteps(&mut intervals, &mut sizes, r);
+        }
         let adaptive = transient && simp.logical("adaptive timestepping") == Some(true);
         let divergence_control = transient && !adaptive && simp.logical("convergence control") == Some(true);
         let coupled_min = simp.integer("steady state min iterations").unwrap_or(1);
@@ -3560,6 +3698,21 @@ impl Simulation {
         // ran out, the Fortran `Timestep` the last save gets is one past
         // the interval's last step.
         let mut broke = false;
+        // `Additive Namespaces` (SetNamespaceCheck): `time:` for an
+        // interval and `time <n>:` for a step (`scan`, `steady`) stand
+        // before the plain keywords of every section (ElmerSolver.F90:
+        // 2903-2929). The Fortran pops one interval's namespace at the end,
+        // so those of earlier intervals last until the run is over.
+        let additive = simp.logical("additive namespaces") == Some(true);
+        let mut simp = simp;
+        let step_ns = if scanning {
+            "scan"
+        } else if transient {
+            "time"
+        } else {
+            "steady"
+        };
+        let mut interval_ns = Vec::new();
         // `PrevMeshI` of `Mesh Name Index`.
         let mut prev_mesh_i = 0i64;
         'outer: for (interval, &nsteps) in intervals.iter().enumerate() {
@@ -3572,6 +3725,9 @@ impl Simulation {
                 };
                 self.creal(&simp, "time period", mesh)?.unwrap_or(f64::MAX)
             };
+            if additive {
+                interval_ns.push(self.push_namespace(&format!("{step_ns}:"), log));
+            }
             for timestep in 1..=nsteps {
                 let held = current.clone();
                 let mesh: &dyn MeshView = match &held {
@@ -3580,6 +3736,11 @@ impl Simulation {
                 };
                 cum += 1;
                 self.vars.set_scalar("timestep", cum as f64);
+                let step_overlay = additive.then(|| self.push_namespace(&format!("{step_ns} {cum}:"), log));
+                if step_overlay.iter().chain(interval_ns.last()).any(|o| !o.is_empty()) {
+                    self.reload_assembly_bcs();
+                    simp = self.model.simulation.clone();
+                }
                 // A `Timestep Size` function reading the fields the last
                 // solvers of the previous step left (LevelSetTimestep).
                 self.publish_live();
@@ -3587,7 +3748,7 @@ impl Simulation {
                 // A `Timestep Size` function's `res:` results (LevelSetTimestep).
                 self.apply_live_results();
                 if simp.logical("predictor-corrector control") == Some(true) {
-                    dt = self.predictor_corrector_control(dt, timestep as usize, log)?;
+                    dt = self.predictor_corrector_control(dt, timestep as usize, log, comm)?;
                 }
                 let mut t = self.vars.scalar("time").unwrap_or(0.0);
                 if cum == 1 && simp.logical("timestep start zero") == Some(true) {
@@ -3627,6 +3788,15 @@ impl Simulation {
                 if !transient {
                     let c = self.vars.scalar("coupled iter").unwrap_or(0.0);
                     self.vars.set_scalar("coupled iter", c + 1.0);
+                }
+                // ElmerSolver.F90:3077-3090: the angle at the new time and
+                // its change over the step.
+                if let Some(angle) = self.creal(&simp, "rotor angle", mesh)? {
+                    let prev = self.vars.scalar("rotor angle").unwrap_or(0.0);
+                    self.vars.set_scalar("rotor angle", angle);
+                    self.vars.set_scalar("rotor velo", (angle - prev) / dt);
+                    log.info("ExecSimulation", &format!("\"Rotor Angle\" set to value: {}", es(angle, 12, 3)), 6);
+                    log.info("ExecSimulation", &format!("\"Rotor Velo\" set to value: {}", es((angle - prev) / dt, 12, 3)), 6);
                 }
                 // ElmerSolver.F90:3097-3117: `Mesh Name Index`, rounded,
                 // moves the run to the mesh `Mesh Name <i>` when it turns
@@ -3740,6 +3910,24 @@ impl Simulation {
                     Some(m) => &**m,
                     None => first_mesh,
                 };
+                // ListPopNameSpace (ElmerSolver.F90:3464).
+                if let Some(o) = step_overlay.filter(|o| !o.is_empty()) {
+                    self.pop_namespace(o);
+                    self.reload_assembly_bcs();
+                    simp = self.model.simulation.clone();
+                }
+                if let Some(limit) = self.creal(&simp, "real time max", mesh)? {
+                    // ElmerSolver.F90:3467-3471. Each rank of the Fortran
+                    // reads its own clock; the slowest one decides here, so
+                    // that all ranks leave at the same step.
+                    let mut elapsed = [self.started.elapsed().as_secs_f64()];
+                    job.unwrap_or(comm).max_f64(&mut elapsed);
+                    if elapsed[0] > limit {
+                        log.info("MAIN", "Reached allowed maximum real time, exiting...", 3);
+                        broke = true;
+                        break 'outer;
+                    }
+                }
                 if self.creal(&simp, "exit condition", mesh)?.is_some_and(|c| c > 0.0) {
                     log.info("MAIN", "Found a positive exit condition, exiting...", 3);
                     broke = true;
@@ -3757,6 +3945,10 @@ impl Simulation {
             }
         }
 
+        if let Some(o) = interval_ns.pop().filter(|o| !o.is_empty()) {
+            self.pop_namespace(o);
+            self.reload_assembly_bcs();
+        }
         let held = current.clone();
         let mesh: &dyn MeshView = match &held {
             Some(m) => &**m,
@@ -3769,6 +3961,9 @@ impl Simulation {
         }
         if !last_saved {
             self.save_step(dt, transient, mesh, log, comm)?;
+        }
+        while let Some(o) = interval_ns.pop() {
+            self.pop_namespace(o);
         }
         if !self.defer_reference {
             crate::reference::compare_to_reference(self, mesh, log, comm)?;
@@ -3860,7 +4055,7 @@ impl Simulation {
     /// second with `dtOld`; from the third the local error estimate of the
     /// predictor-corrector solver's change sets the next size
     /// (`TimeStepController`, `TimeStepLimiter`) and `Adams Zeta`.
-    fn predictor_corrector_control(&mut self, dt: f64, real_timestep: usize, log: &dyn Logger) -> Result<f64, SolverError> {
+    fn predictor_corrector_control(&mut self, dt: f64, real_timestep: usize, log: &dyn Logger, comm: &dyn Communicator) -> Result<f64, SolverError> {
         let ix = self
             .slots
             .iter()
@@ -3882,9 +4077,13 @@ impl Simulation {
                 let simulation = self.model.simulation.clone();
                 let (mut order, epsilon, beta1, beta2) = read_pred_corr_params(&simulation, &mut self.slots[ix].params);
                 let id = self.slots[ix].variable.ok_or_else(|| SolverError::fatal("Predictor-Corrector Control", "no variable"))?;
-                let v = self.vars.by_id(id);
+                let v = self.mesh_vars(self.slots[ix].mesh_ix).expect("a slot's variable list").by_id(id);
                 let prev = v.prev_values.first().ok_or_else(|| SolverError::fatal("Predictor-Corrector Control", "no history"))?;
-                let time_error = v.values.iter().zip(prev).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+                // `ParallelReduction(timeErrorMax,2)` (MainUtils.F90:6006):
+                // every rank takes the same step size.
+                let mut time_error = [v.values.iter().zip(prev).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()))];
+                comm.max_f64(&mut time_error);
+                let time_error = time_error[0];
                 if real_timestep == 3 {
                     order = 1;
                 }
@@ -3965,7 +4164,8 @@ impl Simulation {
         let rough = simp.logical("adaptive rough timestep") == Some(true);
         let smart = simp.logical("adaptive smart timestep") == Some(true);
         let measure = |s: &Self| s.model.simulation.real("adaptive error measure");
-        let solvers: Vec<VarId> = self.slots.iter().filter_map(|s| s.variable).collect();
+        // Each solver's variable, in the list of its own mesh.
+        let solvers: Vec<(usize, VarId)> = self.slots.iter().filter_map(|s| Some((s.mesh_ix, s.variable?))).collect();
         let at = Phases { before: true, at: true, after: false };
         let after = Phases { before: false, at: false, after: true };
 
@@ -3986,8 +4186,8 @@ impl Simulation {
             let ddt = st.ddt;
             let saved: Vec<(Vec<f64>, f64, Vec<Vec<f64>>)> = solvers
                 .iter()
-                .map(|&id| {
-                    let v = self.vars.by_id(id);
+                .map(|&at| {
+                    let v = self.mesh_var(at);
                     (v.values.clone(), v.conv.norm, v.prev_values.clone())
                 })
                 .collect();
@@ -3997,8 +4197,8 @@ impl Simulation {
             self.solve_equations_in(ddt, true, cmin, cmax, rt, at, mesh, log, comm)?;
             let measure_full = measure(self);
             let mut full_norms = Vec::with_capacity(solvers.len());
-            for (&id, (vals, _, prev)) in solvers.iter().zip(&saved) {
-                let v = self.vars.by_id_mut(id);
+            for (&at, (vals, _, prev)) in solvers.iter().zip(&saved) {
+                let v = self.mesh_var_mut(at);
                 v.values.clone_from(vals);
                 full_norms.push(v.conv.norm);
                 v.prev_values.clone_from(prev);
@@ -4012,8 +4212,8 @@ impl Simulation {
                 (Some(a), Some(b)) => (a - b).abs(),
                 _ => {
                     let mut e = 0.0_f64;
-                    for (&id, &full) in solvers.iter().zip(&full_norms) {
-                        let n = self.vars.by_id(id).conv.norm;
+                    for (&at, &full) in solvers.iter().zip(&full_norms) {
+                        let n = self.mesh_var(at).conv.norm;
                         if full != n {
                             e = e.max((full - n).abs() / full);
                         }
@@ -4035,8 +4235,8 @@ impl Simulation {
                 let rt = Some(*real_timestep);
                 self.solve_equations_in(st.ddt / 2.0, true, cmin, cmax, rt, after, mesh, log, comm)?;
             } else {
-                for (&id, (vals, norm, prev)) in solvers.iter().zip(&saved) {
-                    let v = self.vars.by_id_mut(id);
+                for (&at, (vals, norm, prev)) in solvers.iter().zip(&saved) {
+                    let v = self.mesh_var_mut(at);
                     v.conv.norm = *norm;
                     v.values.clone_from(vals);
                     v.prev_values.clone_from(prev);
@@ -4059,6 +4259,15 @@ impl Simulation {
         self.vars.set_scalar("timestep size", dt);
         self.vars.set_scalar("time", s0 + dt);
         Ok(())
+    }
+
+    /// The variable `id` of mesh `m`'s list (a solver's `Solver % Variable`).
+    fn mesh_var(&self, (m, id): (usize, VarId)) -> &Variable {
+        self.mesh_vars(m).expect("a solver mesh's variable list").by_id(id)
+    }
+
+    fn mesh_var_mut(&mut self, (m, id): (usize, VarId)) -> &mut Variable {
+        self.mesh_vars_mut(m).expect("a solver mesh's variable list").by_id_mut(id)
     }
 
     /// One step of `Convergence Control` (ElmerSolver.F90:3333-3395):
@@ -4111,7 +4320,7 @@ impl Simulation {
             self.vars.set_scalar("timestep size", ddt);
             self.solve_equations_in(ddt, true, cmin, cmax, Some(*real_timestep), at, mesh, log, comm)?;
             let diverged = self.slots.iter().enumerate().find(|(_, s)| {
-                s.variable.is_some_and(|id| self.vars.by_id(id).conv.nonlin_converged > 1)
+                s.variable.is_some_and(|id| self.mesh_var((s.mesh_ix, id)).conv.nonlin_converged > 1)
             });
             match diverged {
                 None => {
@@ -4137,9 +4346,9 @@ impl Simulation {
                     st.ddt = (decrease * ddt).max(min_dt);
                     st.step_control = 1;
                     log.info("ExecSimulation", "Reverting to previous timestep as initial guess", 8);
-                    let ids: Vec<VarId> = self.slots.iter().filter_map(|s| s.variable).collect();
-                    for id in ids {
-                        let v = self.vars.by_id_mut(id);
+                    let ids: Vec<(usize, VarId)> = self.slots.iter().filter_map(|s| Some((s.mesh_ix, s.variable?))).collect();
+                    for at in ids {
+                        let v = self.mesh_var_mut(at);
                         if let Some(p) = v.prev_values.first() {
                             let p = p.clone();
                             v.values.copy_from_slice(&p);
@@ -4209,6 +4418,43 @@ pub(crate) fn read_pred_corr_params(simulation: &ParamMap, p: &mut ParamMap) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The predictor-corrector error is the largest over the ranks
+    /// (MainUtils.F90:6005-6006), so all take the same step.
+    #[test]
+    fn predictor_corrector_step_is_the_same_on_every_rank() {
+        struct Two;
+        impl Communicator for Two {
+            fn rank(&self) -> usize {
+                0
+            }
+            fn size(&self) -> usize {
+                2
+            }
+            fn sum_f64(&self, _: &mut [f64]) {}
+            /// The other rank's error is 0.5.
+            fn max_f64(&self, buf: &mut [f64]) {
+                buf.iter_mut().for_each(|b| *b = b.max(0.5));
+            }
+            fn barrier(&self) {}
+        }
+        let step = |error: f64, comm: &dyn Communicator| {
+            let mut sim = Simulation::new(Model::default());
+            let mut p = ParamMap::new();
+            p.insert("Exec Solver", Value::Str("predictor-corrector".into()));
+            p.insert("Predictor-Corrector Control Tolerance", Value::real(0.1));
+            let mut slot = SolverSlot::new(1, p).unwrap();
+            let mut v = Variable::new("x", FieldKind::Global, 1, None, vec![1.0 + error]);
+            v.prev_values = vec![vec![1.0]];
+            slot.variable = Some(sim.vars.add(v).unwrap());
+            sim.slots.push(slot);
+            sim.pred_corr = (1.0, 0.0, 1.0);
+            sim.predictor_corrector_control(9.0, 3, &elmer_core::NullLogger, comm).unwrap()
+        };
+        let want = step(0.5, &elmer_core::SerialComm);
+        assert_ne!(step(0.25, &elmer_core::SerialComm), want);
+        assert_eq!(step(0.25, &Two), want);
+    }
 
     /// `IsPeriodic` and the globals it adds; `MODULO` keeps the sign of the
     /// period.
@@ -4312,6 +4558,43 @@ mod tests {
         sim.vars.get_mut("u").unwrap().values[0] = 3.0;
         sim.initialize_timestep(0).unwrap();
         assert_eq!(prev(&sim), vec![vec![3.0], vec![2.0]]);
+    }
+
+    /// `Calculate Velocity` of the solver's own variable: `(x - x_prev) /
+    /// dt` for a first-order solver, not on the first timestep with `...
+    /// Skip First Timestep`; the history column for a second-order one.
+    #[test]
+    fn primary_velocity_follows_the_time_order() {
+        let build = |order: u8| {
+            let mut m = Model::default();
+            m.simulation.insert("Simulation Type", Value::Str("Transient".into()));
+            let mut sim = Simulation::new(m);
+            let mut p = ParamMap::new();
+            p.insert("Calculate Velocity", Value::Logical(true));
+            p.insert("Calculate Velocity Skip First Timestep", Value::Logical(true));
+            let mut slot = SolverSlot::new(1, p).unwrap();
+            slot.time_order = order;
+            let mut v = Variable::new("f", FieldKind::Nodal, 1, None, vec![3.0, 4.0]);
+            v.prev_values = vec![vec![1.0, 3.0]; 2];
+            slot.variable = Some(sim.vars.add(v).unwrap());
+            sim.slots.push(slot);
+            sim.vars.set_scalar("timestep size", 0.5);
+            sim.vars.set_scalar("timestep", 1.0);
+            sim.add_primary_derivatives(0).unwrap();
+            sim
+        };
+        let vel = |sim: &Simulation| sim.vars.get("f velocity").unwrap().values.clone();
+        let mut sim = build(1);
+        sim.calculate_velocity(0, &elmer_core::NullLogger);
+        assert_eq!(vel(&sim), vec![0.0, 0.0]);
+        sim.vars.set_scalar("timestep", 2.0);
+        sim.calculate_velocity(0, &elmer_core::NullLogger);
+        assert_eq!(vel(&sim), vec![4.0, 2.0]);
+        let mut sim = build(2);
+        sim.sync_prev_value_variables();
+        sim.vars.set_scalar("timestep", 2.0);
+        sim.calculate_velocity(0, &elmer_core::NullLogger);
+        assert_eq!(vel(&sim), vec![1.0, 3.0]);
     }
 
     /// `<name> Calculate Velocity` of an exported variable: two previous

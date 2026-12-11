@@ -382,7 +382,7 @@ impl Solver for AdvectionReaction {
                         }
                     }
                 }
-                ctx.update_global_equations(&local, &slots)?;
+                ctx.update_equations_at(&local, &slots, e)?;
             }
             ctx.default_finish_boundary_assembly()?;
             ctx.default_solve()?;

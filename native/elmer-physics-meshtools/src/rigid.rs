@@ -2,14 +2,14 @@
 //! by analytic rotation, scaling and translation read from the `Body Force`
 //! (`Mesh Rotate`, `Mesh Scale`, `Mesh Translate`, `Mesh Origin`, `Mesh
 //! Matrix`), optionally weighted by `Mesh Relax` or by a relaxation field
-//! solved from a Laplace equation on the solver's own variable.
+//! solved from a Laplace equation on the solver's own variable, with the
+//! `Mesh Velocity` of `Calculate Mesh Velocity`.
 //!
-//! Not ported, and refused: `Rotor Mode` (`SetMeshSkew`), `Calculate Mesh
-//! Velocity`, `Target Mesh Solver Index`, `mmg remesh` and `Mesh Youngs
-//! Modulus`.
+//! Not ported, and refused: `Rotor Mode` (`SetMeshSkew`), `Target Mesh
+//! Solver Index`, `mmg remesh` and `Mesh Youngs Modulus`.
 
-use elmer_core::{BasisEval, ElemId, LocalSystem, ParamMap, Params, Value};
-use elmer_solver::{Solver, SolverCtx, SolverError};
+use elmer_core::{BasisEval, ElemId, FieldKind, LocalSystem, ParamMap, Params, Value, NO_DOF};
+use elmer_solver::{Solver, SolverCtx, SolverError, Variable};
 
 use crate::util::{apply_coords, const_array, coords_of, has_prefix, node_real, slot_index};
 
@@ -71,9 +71,6 @@ impl RigidMeshMapper {
         }
         if p.logical("rotor mode") == Some(true) {
             return Err(unsupported("Rotor Mode"));
-        }
-        if p.logical("calculate mesh velocity") == Some(true) {
-            return Err(unsupported("Calculate Mesh Velocity"));
         }
         if p.logical("mmg remesh") == Some(true) {
             return Err(unsupported("mmg remesh"));
@@ -139,8 +136,11 @@ impl RigidMeshMapper {
             }
         }
         if ctx.params().logical("mesh relax normalize") == Some(true) {
-            let f = ctx.primary_mut().expect("relaxation variable");
-            let max = f.values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let f = ctx.primary().expect("relaxation variable");
+            // `MAXVAL( ABS( Values ) )`, then ParallelReduction( .., 2 ).
+            let mut max = [f.values.iter().fold(0.0f64, |m, v| m.max(v.abs()))];
+            ctx.comm.max_f64(&mut max);
+            let max = max[0];
             ctx.info(
                 CALLER,
                 &format!("Normalizing deformation by:{max:12.3E}"),
@@ -217,7 +217,7 @@ impl Solver for RigidMeshMapper {
     fn solve(
         &mut self,
         ctx: &mut SolverCtx<'_>,
-        _dt: f64,
+        dt: f64,
         _transient: bool,
     ) -> Result<(), SolverError> {
         ctx.info(CALLER, "---------------------------------------", 4);
@@ -396,6 +396,10 @@ impl Solver for RigidMeshMapper {
             }
         }
 
+        if params.logical("calculate mesh velocity") == Some(true) {
+            mesh_velocity(ctx, &current, &new, &done, dim, dt)?;
+        }
+
         if !self.visited {
             ctx.info(
                 CALLER,
@@ -411,6 +415,41 @@ impl Solver for RigidMeshMapper {
         self.visited = true;
         Ok(())
     }
+}
+
+/// `Calculate Mesh Velocity` (RigidMeshMapper.F90:200-226, 598-613): `(Xorig +
+/// dx - Xnew) / dt` at the mapped nodes into `Mesh Velocity`, created over
+/// all nodes with `dim` components when missing. The other nodes keep
+/// their values.
+fn mesh_velocity(
+    ctx: &mut SolverCtx<'_>,
+    current: &[[f64; 3]],
+    new: &[[f64; 3]],
+    done: &[bool],
+    dim: usize,
+    dt: f64,
+) -> Result<(), SolverError> {
+    const NAME: &str = "mesh velocity";
+    let n = current.len();
+    if ctx.sim.vars.get(NAME).is_none() {
+        ctx.info(CALLER, "Creating variable for mesh velocity", 4);
+        let perm: Vec<u32> = (0..n as u32).collect();
+        ctx.sim.vars.add(Variable::new("Mesh Velocity", FieldKind::Nodal, dim, Some(perm.into()), vec![0.0; n * dim]))?;
+    }
+    let v = ctx.sim.vars.get_mut(NAME).expect("added above");
+    if v.dofs != dim {
+        return Err(unsupported("Calculate Mesh Velocity into a Mesh Velocity with other dofs than the dimension"));
+    }
+    for i in (0..n).filter(|&i| done[i]) {
+        let k = v.perm.as_ref().map_or(i as u32, |p| p[i]);
+        if k != NO_DOF {
+            for d in 0..dim {
+                v.values[k as usize * dim + d] = (new[i][d] - current[i][d]) / dt;
+            }
+        }
+    }
+    v.values_changed = true;
+    Ok(())
 }
 
 struct Flags {
@@ -438,6 +477,7 @@ impl RigidMeshMapper {
     ) -> Result<(), SolverError> {
         map.got_matrix = false;
         if f.any_matrix {
+            const_array(vl, "mesh matrix")?;
             if let Some(Value::Real { rows, cols, data }) = vl.get("mesh matrix") {
                 map.got_matrix = true;
                 // TrfMatrix(i,j) = Parray(j,i); entries the array lacks keep their old value.
@@ -452,7 +492,7 @@ impl RigidMeshMapper {
             let mut got_rotate = false;
             let mut angles = [0.0f64; 3];
             if f.any_rotate {
-                if let Some(a) = const_array(vl, "mesh rotate") {
+                if let Some(a) = const_array(vl, "mesh rotate")? {
                     got_rotate = true;
                     for (i, v) in a.iter().take(3).enumerate() {
                         angles[i] = *v;
@@ -477,7 +517,7 @@ impl RigidMeshMapper {
             let mut got_scale = false;
             let mut scaling = [0.0f64; 3];
             if f.any_scale {
-                if let Some(a) = const_array(vl, "mesh scale") {
+                if let Some(a) = const_array(vl, "mesh scale")? {
                     got_scale = true;
                     for (i, v) in a.iter().take(3).enumerate() {
                         scaling[i] = *v;
@@ -496,7 +536,7 @@ impl RigidMeshMapper {
 
             map.got_translate = false;
             if f.any_translate {
-                if let Some(a) = const_array(vl, "mesh translate") {
+                if let Some(a) = const_array(vl, "mesh translate")? {
                     map.got_translate = true;
                     map.d_coord = [0.0; 3];
                     for (i, v) in a.iter().take(3).enumerate() {
@@ -572,7 +612,7 @@ impl RigidMeshMapper {
         // Mesh origin.
         map.origin = [0.0; 4];
         if map.got_matrix && f.any_origin {
-            if let Some(a) = const_array(vl, "mesh origin") {
+            if let Some(a) = const_array(vl, "mesh origin")? {
                 for (i, v) in a.iter().take(4).enumerate() {
                     map.origin[i] = *v;
                 }

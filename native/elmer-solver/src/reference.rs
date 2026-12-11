@@ -101,6 +101,9 @@ pub fn compare_to_reference(
         }
 
         if let (true, Some(var)) = (compare_solution, var) {
+            // `Solver % Mesh` (ElmerSolver.F90:1299).
+            let held = sim.mesh_ref(slot.mesh_ix, mesh);
+            let mesh = held.get();
             let tol = p.real("reference solution tolerance").unwrap_or(1.0e-5);
             let dofs = var.dofs;
             let (mut n, mut rn, mut nn, mut en) = (0usize, 0.0f64, 0.0f64, 0.0f64);

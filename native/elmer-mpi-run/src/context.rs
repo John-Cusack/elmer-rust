@@ -221,6 +221,13 @@ impl RankContext {
         m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map(|r| (r.gid.clone(), r.owner.clone(), r.dirichlet.clone()))
     }
 
+    /// Whether this rank owns each row of a registered matrix.
+    pub fn rows_owned(&self, a: &CsrMatrix<f64>) -> Option<Vec<bool>> {
+        let (me, m) = (self.ex.rank(), self.matrices.borrow());
+        let r = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx)?;
+        Some(r.owner.iter().map(|&o| o == me).collect())
+    }
+
     /// Records the Dirichlet rows of a registered matrix, every holder's
     /// copies included (`CommunicateDirichletBCs`).
     pub fn set_dirichlet_rows(&self, a: &CsrMatrix<f64>, rows: Vec<u32>) {
@@ -401,6 +408,7 @@ pub(crate) mod tests {
         ctx.set_dirichlet_rows(&matrix(), vec![0]);
         crate::backend::ParAssembly.register_other(&perm, 1, &matrix());
         assert_eq!(ctx.dirichlet_rows(&matrix()), vec![0]);
+        assert_eq!(crate::backend::ParAssembly.rows_owned(&matrix()), Some(vec![true]));
     }
 
     /// `NothingShared` (ParallelUtils.F90:250-252): the matrix's rows on

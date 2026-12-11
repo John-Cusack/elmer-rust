@@ -357,3 +357,24 @@ fn feti_schemes() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Boundary elements between two partitions of an `ElmerGrid -halo` mesh
+/// are on both ranks with both parents (`-partnobcoptim`):
+/// `DefaultUpdateEquations` adds half on each (DefUtils.F90:4815-4832), and
+/// `HeatSolver`'s default path halves once more (`BCAssemblyFraction`,
+/// HeatSolve.F90:2664). The norms are the pristine ElmerSolver's at np = 2.
+#[test]
+fn halo_boundary_elements_are_shared() {
+    for (sif, norm) in [("elec.sif", "0.80576613"), ("heat.sif", "0.70584563"), ("heatleg.sif", "0.86521332")] {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/halo");
+        let dir = std::env::temp_dir().join(format!("elmer-mpi-run-halo-{sif}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&src, &dir);
+        let Some(out) = mpirun(2, &dir, sif) else { return };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{sif}:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        let line = stdout.lines().find(|l| l.contains("ComputeChange: NS")).unwrap_or_default();
+        assert!(line.contains(norm), "{sif}: {line}, pristine {norm}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

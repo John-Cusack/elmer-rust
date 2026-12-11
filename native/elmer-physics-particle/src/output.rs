@@ -165,7 +165,7 @@ impl ParticleOutput {
             .filter(|&i| pt.status[i] <= max_status && pt.status[i] >= min_status)
             .collect();
         let mut n = saved.len();
-        if let Some(f) = p.real("particle save fraction") {
+        if let Some(f) = ctx.creal(p, "particle save fraction")? {
             n = (f * n as f64).round() as usize;
         } else if let Some(Value::Integer(v)) = p.get("particle save number") {
             if let Some(&k) = v.first() {

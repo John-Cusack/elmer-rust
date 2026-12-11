@@ -1007,6 +1007,11 @@ fn add_local_face_terms(ctx: &mut SolverCtx<'_>, axi: bool) -> Result<(), Solver
                 }
             }
         }
+        // In parallel a face between partitions is half on each.
+        let Some(share) = ctx.partition_share([Some(p1), Some(p2)]) else { continue };
+        if share != 1.0 {
+            stiff.iter_mut().for_each(|v| *v *= share);
+        }
         let ls = LocalSystem { n: m, stiff, mass: None, damp: None, force: vec![0.0; m] };
         let mut slots = ls1.clone();
         slots.extend_from_slice(&ls2);

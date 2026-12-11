@@ -270,7 +270,9 @@ impl Solver for MeshSolver {
         };
         let n_nodes = ctx.mesh.n_nodes();
         let perm: Vec<u32> = perm.unwrap_or_else(|| (0..n_nodes as u32).collect());
-        if perm.iter().all(|&j| j == NO_DOF) {
+        // A rank without nodes of the solver goes on: the assembly and the
+        // solve communicate.
+        if ctx.comm.size() == 1 && perm.iter().all(|&j| j == NO_DOF) {
             return Ok(());
         }
         if stdofs != dim {
@@ -402,6 +404,10 @@ mod tests {
         p.insert("target surface", elmer_core::Value::Str("surf".into()));
         assert!(check(&p).is_ok());
         p.insert("nodal penalty factor", elmer_core::Value::real(1.0));
+        assert!(check(&p).is_err());
+        p.insert("nodal penalty factor", elmer_core::Value::real(0.0));
+        assert!(check(&p).is_ok());
+        p.insert("nodal penalty factor", elmer_core::Value::Str("time dependent".into()));
         assert!(check(&p).is_err());
         let mut p = ParamMap::new();
         p.insert("target field", elmer_core::Value::Str("x".into()));

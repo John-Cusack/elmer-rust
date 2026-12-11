@@ -1220,9 +1220,9 @@ fn local_matrix_bc(
         } else {
             stiff.iter().map(|&s| damp * s + s).collect()
         };
-        ctx.update_global_prec(&to_real(&p, &vec![zero; nd], nd), &slots)?;
+        ctx.update_prec_at(&to_real(&p, &vec![zero; nd], nd), &slots, b)?;
     }
-    ctx.update_global_equations(&to_real(&stiff, &force, nd), &slots)?;
+    ctx.update_equations_at(&to_real(&stiff, &force, nd), &slots, b)?;
     Ok(())
 }
 
