@@ -32,6 +32,7 @@
 
 pub mod amsprec;
 pub mod avharmonic;
+pub(crate) mod avdirichlet;
 pub mod bsolver;
 pub mod calcfields;
 pub mod calcfields2d;

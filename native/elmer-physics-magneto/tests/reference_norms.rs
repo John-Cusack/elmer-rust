@@ -188,3 +188,96 @@ fn steady_edge_mass_boundary_terms() {
     assert!((pec - plain).abs() > 1e-3 * plain, "{pec} {plain}");
     assert!((pec - outflow).abs() < 1e-8 * pec, "{pec} {outflow}");
 }
+
+/// The edge slots of the boundary faces of `constraint`.
+fn face_edge_slots(case: &Case, edges: &elmer_physics_magneto::topology::Edges, n_nodal: usize, constraint: i32) -> Vec<usize> {
+    let faces = case.mesh.boundary.iter().filter(|b| b.constraint == constraint);
+    faces.flat_map(|b| edges.of_element(b.code, &b.nodes).unwrap()).map(|e| n_nodal + e as usize).collect()
+}
+
+/// `DefaultDirichletBCs` past the boundary elements' values, in the serial
+/// steady assembly: `<var> Single Node` (BoundaryConditionUtils.F90:836-940),
+/// the body force `<var>` (:702-800), `release <var> {e}` (DefUtils.F90:
+/// 6662-6726).
+#[test]
+fn steady_single_node_body_force_and_release() {
+    use elmer_core::{ParamMap, Value};
+    // The level of V from one node of the outlet instead of all of them.
+    let mut case = load("mgdyn_airgap", "airgap.sif");
+    let bc = case.bcs[2].as_mut().unwrap();
+    bc.0.remove("p");
+    bc.insert("P Single Node", Value::real(5.0));
+    let sol = solve_steady(&case, 1).unwrap();
+    let outlet: Vec<u32> = case.mesh.boundary.iter().filter(|b| b.constraint == 3).flat_map(|b| b.nodes.clone()).collect();
+    let v = |i: u32| sol.values[sol.node_slot[i as usize] as usize];
+    assert!((v(outlet[0]) - 5.0).abs() < 1e-5, "{}", v(outlet[0]));
+    assert!(outlet.iter().any(|&i| (v(i) - 5.0).abs() > 1e-3));
+
+    // A body force value at every node of its body, over the boundary's.
+    let mut case = load("mgdyn_airgap", "airgap.sif");
+    let mut bf = ParamMap::new();
+    bf.insert("P", Value::real(3.0));
+    case.body_forces = vec![Some(bf)];
+    case.bodies[2].as_mut().unwrap().insert("Body Force", Value::Integer(vec![1]));
+    let sol = solve_steady(&case, 1).unwrap();
+    for el in case.mesh.bulk.iter().filter(|e| e.body == 3) {
+        for &i in &el.nodes {
+            assert!((sol.values[sol.node_slot[i as usize] as usize] - 3.0).abs() < 1e-5);
+        }
+    }
+
+    // The released faces' edges are solved for.
+    let mut case = load("mgdyn_airgap", "airgap.sif");
+    let fixed = solve_steady(&case, 1).unwrap();
+    let slots = face_edge_slots(&case, &fixed.edges, fixed.n_nodal, 2);
+    case.bcs[1].as_mut().unwrap().insert("release P {e}", Value::Logical(true));
+    let free = solve_steady(&case, 1).unwrap();
+    let max = |v: &[f64]| slots.iter().fold(0.0f64, |m, &s| m.max(v[s].abs()));
+    assert!(max(&fixed.values) < 1e-4 * max(&free.values), "{} {}", max(&fixed.values), max(&free.values));
+}
+
+/// The same for a component of the harmonic variable, whose edges are only
+/// released where some condition has `release <variable> {e}`
+/// (`ReleaseAny`, DefUtils.F90:6326).
+#[test]
+fn harmonic_single_node_and_release() {
+    use elmer_core::Value;
+    let mut case = load("mgdyn_airgap_harmonic", "airgap.sif");
+    let outlet: Vec<u32> = case.mesh.boundary.iter().filter(|b| b.constraint == 3).flat_map(|b| b.nodes.clone()).collect();
+    let bc = case.bcs[2].as_mut().unwrap();
+    for (k, v) in [("p re", 2.0), ("p im", -1.0)] {
+        bc.0.remove(k);
+        bc.insert(&format!("{k} single node"), Value::real(v));
+    }
+    let sol = elmer_physics_magneto::solve_harmonic(&case, 1).unwrap();
+    let v = sol.values[sol.node_slot[outlet[0] as usize] as usize];
+    assert!((v.re - 2.0).abs() < 1e-5 && (v.im + 1.0).abs() < 1e-5, "{v}");
+
+    let slots = face_edge_slots(&case, &sol.edges, sol.n_nodal, 2);
+    let bc = case.bcs[1].as_mut().unwrap();
+    bc.insert("release P re {e}", Value::Logical(true));
+    bc.insert("release P im {e}", Value::Logical(true));
+    let held = elmer_physics_magneto::solve_harmonic(&case, 1).unwrap();
+    case.bcs[1].as_mut().unwrap().insert("release P {e}", Value::Logical(false));
+    let free = elmer_physics_magneto::solve_harmonic(&case, 1).unwrap();
+    let max = |v: &[num_complex::Complex64]| slots.iter().fold(0.0f64, |m, &s| m.max(v[s].norm()));
+    assert!(max(&held.values) < 1e-4 * max(&free.values), "{} {}", max(&held.values), max(&free.values));
+}
+
+/// Conditions neither own assembly has are refused by name.
+#[test]
+fn unported_dirichlet_keywords_are_refused() {
+    use elmer_core::Value;
+    for (key, harmonic) in [("P Load", false), ("P Constant", false), ("P {f}", false), ("P re Load", true), ("P Condition", true)] {
+        let name = if harmonic { "mgdyn_airgap_harmonic" } else { "mgdyn_airgap" };
+        let mut case = load(name, "airgap.sif");
+        let v = if key.ends_with("Constant") { Value::Logical(true) } else { Value::real(1.0) };
+        case.bcs[1].as_mut().unwrap().insert(key, v);
+        let e = if harmonic {
+            elmer_physics_magneto::solve_harmonic(&case, 1).map(|_| ()).unwrap_err()
+        } else {
+            solve_steady(&case, 1).map(|_| ()).unwrap_err()
+        };
+        assert!(e.to_string().contains(&elmer_core::normalize_key(key)), "{key}: {e}");
+    }
+}
