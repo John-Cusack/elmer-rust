@@ -1037,7 +1037,7 @@ mod tests {
             fn barrier(&self) {}
         }
         let v = [1.0, 2.0, 6.0];
-        let view = VarView { values: &v, perm: None, stride: 1, offset: 0, ncomp: 1, elemental: false, dg: false };
+        let view = VarView { values: &v, perm: None, stride: 1, offset: 0, ncomp: 1, elemental: false, dg: false, ip: false };
         let owned = [true, true, false];
         let stat = |oper: &str| vector_statistics(&view, oper, None, None, 3, Some(&owned), Some(&Other));
         assert_eq!(stat("sum"), 3.0);
