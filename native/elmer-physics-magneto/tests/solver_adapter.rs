@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use elmer_core::{NullLogger, ParamMap, SerialComm, Value};
+use elmer_core::{NullLogger, ParamMap, Params, SerialComm, Value};
 use elmer_solver::{Model, Simulation, SolverRegistry};
 
 static CWD: Mutex<()> = Mutex::new(());
@@ -93,31 +93,34 @@ fn steady_solver_through_the_simulation() {
     assert_eq!(passed, 1, "CompareToReferenceSolution for Solver 1");
 }
 
+/// See [`harmonic_solver_through_the_simulation`].
+fn one_word_components(m: &mut Model) {
+    let s = &mut m.solvers[0];
+    s.insert("Linear System Convergence Tolerance", Value::real(1e-10));
+    s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
+    for sec in m.boundary_conditions.iter_mut().chain(m.initial_conditions.iter_mut()) {
+        let renamed = sec
+            .0
+            .iter()
+            .map(|(k, v)| {
+                let k = match (k.strip_prefix("p re"), k.strip_prefix("p im")) {
+                    (Some(rest), _) => format!("pre{rest}"),
+                    (_, Some(rest)) => format!("pim{rest}"),
+                    _ => k.clone(),
+                };
+                (k, v.clone())
+            })
+            .collect();
+        sec.0 = renamed;
+    }
+}
+
 #[test]
 fn harmonic_solver_through_the_simulation() {
     // elmer-solver's variable spec parser takes one-word component names
     // only, so `P[P re:1 P im:1]` becomes `P[Pre:1 Pim:1]` with the
     // condition keywords renamed to match.
-    let (norm, n, _) = run("mgdyn_airgap_harmonic", "airgap.sif", |m| {
-        let s = &mut m.solvers[0];
-        s.insert("Linear System Convergence Tolerance", Value::real(1e-10));
-        s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
-        for sec in m.boundary_conditions.iter_mut().chain(m.initial_conditions.iter_mut()) {
-            let renamed = sec
-                .0
-                .iter()
-                .map(|(k, v)| {
-                    let k = match (k.strip_prefix("p re"), k.strip_prefix("p im")) {
-                        (Some(rest), _) => format!("pre{rest}"),
-                        (_, Some(rest)) => format!("pim{rest}"),
-                        _ => k.clone(),
-                    };
-                    (k, v.clone())
-                })
-                .collect();
-            sec.0 = renamed;
-        }
-    });
+    let (norm, n, _) = run("mgdyn_airgap_harmonic", "airgap.sif", one_word_components);
     assert_eq!(n, 2 * (265 + 1202));
     // The pristine run at the same tolerance (tests/data/README.md).
     let reference = 2.42424125e-03;
@@ -188,7 +191,7 @@ fn airgap_fields(m: &mut Model, calc: &[&str]) {
 /// `SUM(x . NF)` over the nodes: `SUM_k x_k(l) dN_k/dx_m = delta_lm` makes
 /// it `INT 2 H.B - 3 w = 2 coenergy - energy`, whatever the mesh.
 fn assert_virial(mesh: &elmer_mesh::Mesh, sim: &Simulation) {
-    use elmer_core::{MeshView, Params};
+    use elmer_core::MeshView;
     let nf = sim.vars.get("nodal force").unwrap();
     let mut virial = 0.0;
     for n in 0..mesh.n_nodes() as u32 {
@@ -245,4 +248,141 @@ fn a_precomputed_electric_potential_is_refused() {
         m.solvers[1].insert("Precomputed Electric Potential", Value::Str("phi".into()));
     });
     assert!(err.to_lowercase().contains("precomputed electric potential"), "{err}");
+}
+
+#[test]
+fn a_thin_sheet_reports_its_current_power() {
+    // CalcFields.F90:3073-3176, linear in the sheet's thickness.
+    let power = |thickness: f64| {
+        let (_, sim) = simulate("mgdyn_airgap_harmonic", "airgap.sif", 2, |m| {
+            one_word_components(m);
+            airgap_fields(m, &[]);
+            // Read by the potential solver too: only CalcFields' part here.
+            let bc = &mut m.boundary_conditions[2];
+            bc.insert("Thin Sheet Thickness", Value::real(thickness));
+            bc.insert("Thin Sheet Electric Conductivity", Value::real(0.0));
+            let bc = &mut m.boundary_conditions[3];
+            bc.insert("Thin Sheet Thickness", Value::real(thickness));
+            bc.insert("Thin Sheet Electric Conductivity", Value::real(1e3));
+        });
+        sim.model.simulation.real("res: thin sheet current power").unwrap()
+    };
+    let p = power(1e-9);
+    let q = power(2e-9);
+    assert!(p > 0.0, "{p}");
+    assert!((q / p - 2.0).abs() < 1e-3, "{p} {q}");
+}
+
+/// `InductionHeating3` with CalcFields and a skin layer on its boundary.
+fn layer_model(m: &mut Model) {
+    m.solvers[0].0.remove("variable");
+    m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+    m.boundary_conditions[0].0.clear();
+    m.boundary_conditions[0].insert("Target Boundaries", Value::Integer(vec![1]));
+    m.boundary_conditions[0].insert("Layer Electric Conductivity", Value::real(1e6));
+    elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+}
+
+#[test]
+fn a_2d_layer_heats_the_nodal_joule_field() {
+    // CalcFields.F90:2390, 2408-2413: the projected field's integral holds
+    // the bulk's power and the layer's.
+    use elmer_core::MeshView;
+    let (mesh, sim) = simulate("InductionHeating3", "crucible.sif", 2, layer_model);
+    let jh = sim.vars.get("joule heating").unwrap();
+    let mut total = 0.0;
+    for e in 0..mesh.n_bulk() {
+        let el = mesh.element(elmer_core::ElemId(e as u32));
+        let x: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
+        let f: Vec<f64> = el.nodes.iter().map(|&n| jh.values[jh.slot(n).unwrap()]).collect();
+        let rule = elmer_fe::quadrature::gauss_points(el.etype, None).unwrap();
+        for t in 0..rule.len() {
+            let def = elmer_fe::element_type(el.etype.0).unwrap();
+            let (mut status, mut be) = Default::default();
+            elmer_fe::info::element_info(def, &x, [rule.u[t], rule.v[t], rule.w[t]], 2, &mut status, &mut be).unwrap();
+            let at = |v: &dyn Fn(usize) -> f64| be.basis.iter().enumerate().map(|(k, b)| b * v(k)).sum::<f64>();
+            total += rule.s[t] * be.det_j * at(&|k| x[k][0]) * at(&|k| f[k]);
+        }
+    }
+    let res = |k: &str| sim.model.simulation.real(k).unwrap();
+    let (bulk, layer) = (res("res: eddy current power"), res("res: surface current power"));
+    assert!(layer > 1e-6 * bulk, "{layer} {bulk}");
+    assert!((total - bulk - layer).abs() < 1e-3 * layer, "{total} {bulk} {layer}");
+}
+
+#[test]
+fn a_2d_layer_with_a_component_is_refused() {
+    let run = try_simulate("InductionHeating3", "crucible.sif", 2, |m| {
+        layer_model(m);
+        m.boundary_conditions[0].insert("Component", Value::Integer(vec![1]));
+    });
+    let err = run.err().expect("not refused").to_string();
+    assert!(err.contains("Layer Electric Conductivity"), "{err}");
+}
+
+/// `InductionHeating3` with every material changed by `tweak`: CalcFields'
+/// nodal `Relative Permeability` (real and imaginary parts) and the energy.
+fn relative_permeability(tweak: impl Fn(&mut ParamMap)) -> (Vec<f64>, f64) {
+    let (_, sim) = simulate("InductionHeating3", "crucible.sif", 2, |m| {
+        m.solvers[0].0.remove("variable");
+        m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+        m.solvers[1].insert("Calculate Relative Permeability", Value::Logical(true));
+        m.materials.iter_mut().for_each(&tweak);
+        elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+    });
+    let energy = sim.model.simulation.real("res: electromagnetic field energy").unwrap();
+    (sim.vars.get("relative permeability").unwrap().values.to_vec(), energy)
+}
+
+#[test]
+fn a_permeability_table_is_taken_at_the_nodes() {
+    // GetReluctivity's GetReal (Utils.F90:212): a table that is constant
+    // gives the constant's fields.
+    let (mu, w) = relative_permeability(|mt| drop(mt.insert("Relative Permeability", Value::real(2.0))));
+    let table = Value::Dependent(elmer_core::Dependent {
+        variables: vec!["coordinate 1".into()],
+        kind: elmer_core::DependentKind::Table { x: vec![-1.0, 1.0], y: vec![2.0, 2.0], cubic: false, monotone: false },
+        rows: 1,
+        cols: 1,
+    });
+    let (mu_t, w_t) = relative_permeability(|mt| drop(mt.insert("Relative Permeability", table.clone())));
+    assert!(mu.chunks(2).all(|m| (m[0] - 2.0).abs() < 1e-6 && m[1].abs() < 1e-6));
+    assert!(mu_t.iter().zip(&mu).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert!((w_t - w).abs() < 1e-9 * w, "{w_t} {w}");
+}
+
+#[test]
+fn an_imaginary_reluctivity_alone_has_no_real_part() {
+    // GetReluctivityTensorC (Utils.F90:296): `Reluctivity im` found, the
+    // permeability is not read. 1/(i nu mu0) is imaginary.
+    let nu = 1.0 / (4.0e-7 * std::f64::consts::PI);
+    let (_, sim) = simulate("mgdyn_airgap_harmonic", "airgap.sif", 2, |m| {
+        one_word_components(m);
+        m.materials.iter_mut().for_each(|mt| drop(mt.insert("Reluctivity im", Value::real(nu))));
+        airgap_fields(m, &["Calculate Relative Permeability"]);
+    });
+    let mu = &sim.vars.get("relative permeability").unwrap().values;
+    assert!(mu.chunks(2).all(|m| m[0].abs() < 1e-5 && (m[1] + 1.0).abs() < 1e-5), "{:?}", &mu[..4]);
+}
+
+#[test]
+fn an_imaginary_magnetization_enters_the_field_strength() {
+    // CalcFields.F90:1895-1900: H_im = ... - AIMAG(MG_ip).
+    let field = |mag: Option<&str>| {
+        let (_, sim) = simulate("InductionHeating3", "crucible.sif", 2, |m| {
+            m.solvers[0].0.remove("variable");
+            m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+            m.solvers[1].insert("Calculate Magnetic Field Strength", Value::Logical(true));
+            if let Some(k) = mag {
+                m.materials.iter_mut().for_each(|mt| drop(mt.insert(k, Value::real(1e4))));
+            }
+            elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+        });
+        sim.vars.get("magnetic field strength").unwrap().values.to_vec()
+    };
+    let h = field(None);
+    let h3 = field(Some("Magnetization im 3"));
+    // Component 3 of the imaginary part is the sixth: the magnetization
+    // along z does not change the potential.
+    assert!(h3.iter().zip(&h).enumerate().all(|(i, (a, b))| (a - b + if i % 6 == 5 { 1e4 } else { 0.0 }).abs() < 1e-2));
 }
