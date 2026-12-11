@@ -265,8 +265,7 @@ impl Solver for VhNodal {
         let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
         let nbulk = ctx.mesh.n_bulk();
         let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
-        let first = *active.first().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
+        let omega = crate::vectorhelmholtz::angular_frequency(ctx, None)?
             .ok_or_else(|| SolverError::fatal(CALLER, "We should have Omega!"))?;
         let rob0 = omega * (eps0 / mu0inv).sqrt();
         let kappa = C::new(1.0, 0.0);
@@ -651,8 +650,7 @@ impl VhNodal {
         let eps0 = ctx.constants().real("permittivity of vacuum").unwrap_or(8.854187817e-12);
         let nbulk = ctx.mesh.n_bulk();
         let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
-        let first = *active.first().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, sp, first)?.ok_or_else(|| SolverError::fatal(CALLER, "We should have Omega!"))?;
+        let omega = crate::vectorhelmholtz::angular_frequency(ctx, None)?.ok_or_else(|| SolverError::fatal(CALLER, "We should have Omega!"))?;
         let rob0 = omega * (eps0 / mu0inv).sqrt();
 
         if self.proj.is_none() {

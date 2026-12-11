@@ -911,8 +911,7 @@ impl Solver for VectorHelmholtz {
         let (mu0inv, eps0) = vacuum(ctx);
         let nbulk = ctx.mesh.n_bulk();
         let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
-        let first = active.first().copied().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?
+        let omega = angular_frequency(ctx, None)?
             .ok_or_else(|| SolverError::fatal(CALLER, "Harmonic wave equation requires angular frequency!"))?;
         let o = Opts {
             basis: Basis::of(&sp),
@@ -1251,6 +1250,38 @@ fn parent_material(ctx: &SolverCtx<'_>, parent: ElemId) -> Result<(C, C), Solver
     })
 }
 
+/// `ListGetAngularFrequency` (Lists.F90:10543-10640) without an element:
+/// the given list (if any), the Simulation, the current solver, then the
+/// equation and the material of the first active element.
+pub(crate) fn angular_frequency(ctx: &SolverCtx<'_>, list: Option<&ParamMap>) -> Result<Option<f64>, SolverError> {
+    let first = ctx.active_elements().next();
+    let bp = first.and_then(|e| ctx.body_params(e));
+    let lists = [
+        list,
+        Some(ctx.simulation_params()),
+        Some(ctx.params()),
+        bp.as_ref().and_then(|b| b.equation),
+        bp.as_ref().and_then(|b| b.material),
+    ];
+    first_frequency(&lists, |p, k| ctx.creal(p, k))
+}
+
+/// `2 pi Frequency`, else `Angular Frequency`, of the first list with either.
+fn first_frequency(
+    lists: &[Option<&ParamMap>],
+    real: impl Fn(&ParamMap, &str) -> Result<Option<f64>, SolverError>,
+) -> Result<Option<f64>, SolverError> {
+    for p in lists.iter().copied().flatten() {
+        if let Some(f) = real(p, "frequency")? {
+            return Ok(Some(2.0 * std::f64::consts::PI * f));
+        }
+        if let Some(w) = real(p, "angular frequency")? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
 /// The edge DOFs of face `fnodes` (`fcode`): its edges at the parent's
 /// edge DOFs (`edofs` per edge), in the face's edge order.
 fn face_slots(ctx: &SolverCtx<'_>, parent: ElemId, fnodes: &[u32], fcode: u16, edofs: usize) -> Result<Vec<u32>, SolverError> {
@@ -1292,9 +1323,7 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
     let sp = ctx.params();
     let names: Vec<String> = masters.iter().map(|&m| m.to_string()).collect();
     ctx.info(FLUX, &format!("Performing reduction for BCs: {}", names.join(" ")), 10);
-    let nbulk = ctx.mesh.n_bulk();
-    let first = ctx.active_elements().find(|e| (e.0 as usize) < nbulk).ok_or_else(|| SolverError::fatal(FLUX, "no active elements"))?;
-    let omega = crate::calcfields2d::angular_frequency(ctx, sp, first)?.ok_or_else(|| SolverError::fatal(FLUX, "We need angular frequency!"))?;
+    let omega = angular_frequency(ctx, None)?.ok_or_else(|| SolverError::fatal(FLUX, "We need angular frequency!"))?;
     let var = ctx.primary().ok_or_else(|| SolverError::fatal(FLUX, "solver has no variable"))?;
     if var.dofs != 2 {
         return Err(SolverError::fatal(FLUX, "Invalid number of components for vector potential!"));
@@ -1456,8 +1485,7 @@ impl Solver for CalcFields {
         }
         let nbulk = ctx.mesh.n_bulk();
         let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nbulk).collect();
-        let first = active.first().copied().ok_or_else(|| SolverError::fatal(CALC_CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, &psp, first)?
+        let omega = angular_frequency(ctx, Some(&psp))?
             .ok_or_else(|| SolverError::fatal(CALC_CALLER, "Harmonic wave equation requires angular frequency!"))?;
         let (mu0inv, eps0) = vacuum(ctx);
         let var = |name: &str| ctx.sim.vars.id(name);
@@ -1733,5 +1761,24 @@ mod tests {
         let (b, l) = port_load(&EigenPort { beta: 3.0, eigenf: None }, &w);
         assert_eq!(b, C::new(0.0, 3.0));
         assert!(l.iter().all(|x| *x == C::new(0.0, 0.0)));
+    }
+
+    /// The Simulation's frequency goes before the equation's and the
+    /// material's, and `Frequency` before `Angular Frequency` of one list.
+    #[test]
+    fn the_first_list_with_a_frequency_gives_it() {
+        let list = |kv: &[(&str, f64)]| {
+            let mut p = ParamMap::new();
+            for (k, v) in kv {
+                p.insert(k, Value::real(*v));
+            }
+            p
+        };
+        let real = |p: &ParamMap, k: &str| Ok(p.real(k));
+        let (none, sim) = (list(&[]), list(&[("angular frequency", 5.0)]));
+        let eq = list(&[("angular frequency", 7.0), ("frequency", 1.0)]);
+        assert_eq!(first_frequency(&[None, Some(&sim), Some(&none), Some(&eq)], real).unwrap(), Some(5.0));
+        assert_eq!(first_frequency(&[None, Some(&none), Some(&eq)], real).unwrap(), Some(2.0 * std::f64::consts::PI));
+        assert_eq!(first_frequency(&[Some(&none)], real).unwrap(), None);
     }
 }
