@@ -168,6 +168,17 @@ fn nitsche_add_matrix(
     Ok(elmer_solver::circuits::AddMatrix { matrix: m, rhs: vec![0.0; n], row_owner: Vec::new() })
 }
 
+/// An AddMatrix of the size of the solver's system without entries.
+fn empty_add_matrix(ctx: &SolverCtx<'_>) -> Result<elmer_solver::circuits::AddMatrix, SolverError> {
+    let n = ctx.primary().ok_or_else(|| SolverError::fatal("GenerateAddMatrix", "no variable"))?.values.len();
+    Ok(no_add_rows(n))
+}
+
+fn no_add_rows(n: usize) -> elmer_solver::circuits::AddMatrix {
+    let matrix = CsrMatrix { nrows: n, ncols: n, row_ptr: vec![0; n + 1], col_idx: Vec::new(), values: Vec::new(), diag: None };
+    elmer_solver::circuits::AddMatrix { matrix, rhs: vec![0.0; n], row_owner: Vec::new() }
+}
+
 impl MortarSolver {
     /// The constraint rows of the solver's mortar projectors and the
     /// AddMatrix of its Nitsche projectors.
@@ -481,8 +492,20 @@ impl Solver for MortarSolver {
                 .iter()
                 .filter(|bc| bc.get("mortar bc").is_some())
                 .all(|bc| bc.logical("mortar bc static") == Some(true));
-        if !self.ready || self.jump.get() || regenerate {
-            let (c, add) = self.constraint_matrix(ctx)?;
+        // A partition without a part of the interface sets no jump; all of
+        // them rebuild together.
+        let mut jump = [f64::from(u8::from(self.jump.get()))];
+        ctx.comm.max_f64(&mut jump);
+        if !self.ready || jump[0] > 0.0 || regenerate {
+            let (c, mut add) = self.constraint_matrix(ctx)?;
+            let mut any = [f64::from(u8::from(add.is_some()))];
+            ctx.comm.max_f64(&mut any);
+            if any[0] > 0.0 && add.is_none() {
+                // HaveRestrictionMatrix (SolveCore.F90:3064-3087) reduces
+                // over the partitions: one without Nitsche rows solves the
+                // collection system with the others.
+                add = Some(empty_add_matrix(ctx)?);
+            }
             // RotationalInterfaceMeshes' ListAddConstReal / ListAddInteger
             // on the Simulation section (MortarUtils.F90:7546, 7620), which
             // CalculateLumped* read for the air gap torque.
@@ -555,6 +578,9 @@ mod tests {
         assert_eq!(m.col_idx, vec![0, 2, 0, 2, 3]);
         assert_eq!(m.values, vec![2.0, 0.5, -1.0, 1.0, 0.0]);
         assert_eq!(a.rhs, vec![0.0; 4]);
+        // A partition without Nitsche rows takes an empty one of its size.
+        let e = no_add_rows(4).matrix;
+        assert_eq!((e.nrows, e.row_ptr, e.values.len()), (4, vec![0; 5], 0));
         t.flip = Some(&flip);
         let a = nitsche_add_matrix(&[&bc], &projectors, &t).unwrap();
         assert_eq!(a.matrix.values, vec![2.0, -0.5, 1.0, 1.0, 0.0]);

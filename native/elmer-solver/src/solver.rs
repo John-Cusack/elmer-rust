@@ -3306,7 +3306,8 @@ impl<'a> SolverCtx<'a> {
         // rank once any has constraint rows; one without takes none.
         let local = slot.constraints.as_ref().or(slot.own_constraints.as_ref());
         // `StiffMatrix % AddMatrix` (the circuit rows), alone.
-        let add_rows = slot.add_matrix.as_ref().filter(|a| a.matrix.nrows > 0);
+        // A partition without dofs of the system registers it all the same.
+        let add_rows = slot.add_matrix.as_ref().filter(|a| a.matrix.nrows > 0 || comm.size() > 1 && n == 0);
         let add_nrows = add_rows.map_or(0, |a| a.matrix.nrows);
         if add_rows.is_some() {
             if local.is_some() {
