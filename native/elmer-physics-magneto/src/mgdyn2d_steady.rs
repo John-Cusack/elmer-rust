@@ -98,6 +98,8 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
         "constant mass matrix",
         "store basis functions",
         "solve adjoint equation",
+        // DefaultStart would cut the mesh, which this assembly does not see.
+        "cutfem",
     ] {
         if p.logical(k) == Some(true) {
             return Err(unsupported(format!("solver option '{k}'")));
@@ -553,14 +555,11 @@ impl Solver for MagnetoDynamics2DSteady {
         if transient && ctx.sim.slots[slot_index(ctx)].time_order != 1 {
             return Err(unsupported("a transient run of time order other than 1"));
         }
-        // DefaultStart, in a transient run (the steady-state path is kept
-        // as it was).
-        if transient {
-            ctx.info(CALLER, "------------------------------------------------", 4);
-            ctx.info(CALLER, "Solving equation for magnetic vector potential", 4);
-            ctx.info(CALLER, "------------------------------------------------", 4);
-            ctx.default_start()?;
-        }
+        ctx.info(CALLER, "------------------------------------------------", 4);
+        ctx.info(CALLER, "Solving equation for magnetic vector potential", 4);
+        ctx.info(CALLER, "------------------------------------------------", 4);
+        // MagnetoDynamics2D.F90:178.
+        ctx.default_start()?;
         if ctx.primary().map(|v| v.dofs) != Some(1) {
             return Err(SolverError::fatal(CALLER, "the solver variable must have one component"));
         }
@@ -892,10 +891,8 @@ impl Solver for MagnetoDynamics2DSteady {
                 }
             }
         }
-        if transient {
-            ctx.default_finish()?;
-        }
-        Ok(())
+        // MagnetoDynamics2D.F90:379.
+        ctx.default_finish()
     }
 }
 
@@ -949,6 +946,37 @@ mod tests {
         close(res("res: area / bodyforce 1"), 1.0, 1e-12);
         close(res("res: potential / bodyforce 1"), want, 1e-10);
         assert!(sim.model.simulation.get("res: area / bodyforce 2").is_none());
+    }
+
+    /// A steady run calls DefaultStart and DefaultFinish: the `Pre
+    /// Solvers` and `Post Solvers` run, here two that never run themselves.
+    #[test]
+    fn steady_start_and_finish_run_the_bound_solvers() {
+        let mut m = model(PROCEDURE, &[("Variable", Value::Str("Potential".into()))]);
+        m.body_forces[0].insert("Current Density", Value::real(1.0e6));
+        for (i, (key, var)) in [("Pre Solvers", "Before"), ("Post Solvers", "After")].into_iter().enumerate() {
+            let mut s = m.solvers[0].clone();
+            s.0.remove("pre solvers");
+            s.insert("Variable", Value::Str(var.into()));
+            s.insert("Exec Solver", Value::Str("Never".into()));
+            m.solvers.push(s);
+            m.solvers[0].insert(key, int(i as i32 + 2));
+        }
+        m.equations[0].insert("Active Solvers", Value::Integer(vec![1, 2, 3]));
+        for var in ["Potential", "Before", "After"] {
+            m.boundary_conditions[0].insert(var, Value::real(0.0));
+        }
+        let (_, sim) = run(m).unwrap();
+        let of = |v: &str| sim.vars.get(v).unwrap().values.to_vec();
+        assert!(of("potential").iter().any(|&x| x != 0.0));
+        assert_eq!(of("before"), of("potential"));
+        assert_eq!(of("after"), of("potential"));
+    }
+
+    #[test]
+    fn cutfem_is_refused() {
+        let m = model(PROCEDURE, &[("Variable", Value::Str("Potential".into())), ("CutFEM", Value::Logical(true))]);
+        assert!(run(m).err().unwrap().to_string().contains("cutfem"));
     }
 
     /// The second-order rate is exact for a quadratic in time.
