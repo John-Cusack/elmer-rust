@@ -1001,6 +1001,20 @@ fn released_edges(
     Ok(out)
 }
 
+/// Whether `DefaultDirichletBCs` skips the `{e}` values of `bc` on boundary
+/// element `b`: `Cond = SUM(GetReal(BC, GetVarName(Solver % Variable)//'
+/// Condition'))/n`, `IF(Cond>0) CYCLE` (DefUtils.F90:6759-6760). The name is
+/// the whole variable's, also for a component's values.
+pub(crate) fn edge_bc_skipped(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId) -> Result<bool, SolverError> {
+    let Some(var) = ctx.variable_name() else { return Ok(false) };
+    let cond = ctx.real_at_nodes(bc, &format!("{} condition", var.to_ascii_lowercase()), b)?;
+    Ok(cond.is_some_and(|c| skips(&c)))
+}
+
+fn skips(cond: &[f64]) -> bool {
+    cond.iter().sum::<f64>() > 0.0
+}
+
 /// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
 /// slots and values of the boundary face's edges and square-face DOFs.
 pub(crate) fn edge_dirichlet(
@@ -1026,7 +1040,7 @@ pub(crate) fn edge_dirichlet(
     });
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
-        if !has_prefix(bc, &prefix) {
+        if !has_prefix(bc, &prefix) || edge_bc_skipped(ctx, bc, b)? {
             continue;
         }
         // Nonzero values: VectorElementEdgeDOFs, first-order basis only.
@@ -1374,6 +1388,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     if sp.logical("second kind basis") == Some(true) {
         return Err(unsupported("the second-kind basis"));
     }
+    elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
     let degree = degree(&sp);
     check(ctx, &sp)?;
     if !ctx.sim.model.components.is_empty() {
@@ -1699,5 +1714,13 @@ mod tests {
             }
         }
         assert!(creating_face(605, 0).is_none());
+    }
+
+    /// DefUtils.F90:6759-6760: only a positive mean skips the BC.
+    #[test]
+    fn a_positive_condition_skips_the_edge_values() {
+        assert!(skips(&[1.0, -0.5, 0.0]));
+        assert!(!skips(&[-1.0, 0.5, 0.0]));
+        assert!(!skips(&[0.0; 3]));
     }
 }

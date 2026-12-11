@@ -298,6 +298,7 @@ fn potential(ctx: &SolverCtx<'_>, caller: &str, kind: Kind) -> Result<Potential,
     if kind != Kind::Harmonic && dofs != 1 {
         return Err(SolverError::fatal(caller, "A real-valued potential expected"));
     }
+    elmer_solver::edge_style::check_edge_style(&slot.params, false, caller)?;
     let (piola, second, degree) = style(&slot.params);
     if second || degree == 2 {
         return Err(unsupported(caller, "a potential of the second-order or second-kind basis"));

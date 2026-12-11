@@ -269,6 +269,7 @@ impl WhitneyAv {
         if self.harmonic && crate::avharmonic::applies(ctx) {
             return crate::avharmonic::solve(ctx);
         }
+        elmer_solver::edge_style::check_edge_style(ctx.params(), false, "WhitneyAVSolver")?;
         if !self.harmonic && crate::piola::is_piola(ctx.params()) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }

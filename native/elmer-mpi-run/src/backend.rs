@@ -60,14 +60,29 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     }
     // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
     // Equilibration` before the scaling method.
-    opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
+    opts.row_equilibration = scaling_of(p) && row_equilibration_of(p);
     // The row sums of the assembled matrix instead of the partitions' own
     // parts (MatrixScaling.F90:542-551).
     if opts.row_equilibration && p.logical("row equilibration use m-v") == Some(true) {
         return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
     }
-    opts.scaling = opts.row_equilibration || (scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal"));
+    let diagonal = match p.string("linear system scaling method").map(normalize_key).as_deref() {
+        None | Some("diagonal") => true,
+        Some(m) if scaling_of(p) && !opts.row_equilibration && m != "none" => {
+            return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel")));
+        }
+        _ => false,
+    };
+    opts.scaling = opts.row_equilibration || (scaling_of(p) && diagonal);
     Ok(opts)
+}
+
+/// Whether `ScaleLinearSystem` picks the row equilibration
+/// (MatrixScaling.F90:84-98): `Linear System Row Equilibration`, else the
+/// scaling method `row equilibration` or `rowsum`.
+pub(crate) fn row_equilibration_of(p: &ParamMap) -> bool {
+    p.logical("linear system row equilibration") == Some(true)
+        || matches!(p.string("linear system scaling method").map(normalize_key).as_deref(), Some("row equilibration" | "rowsum"))
 }
 
 pub(crate) fn dist_err(e: DistError) -> SolverError {
@@ -204,22 +219,26 @@ impl AssemblyBackend for ParAssembly {
             return Ok(());
         }
 
-        let scaled = params.logical("linear system dirichlet scaling").unwrap_or_else(|| scaling_of(params));
-        let method = params.string("linear system scaling method").map(normalize_key).unwrap_or_else(|| "diagonal".into());
-        let diag_scaled = scaled
-            && match method.as_str() {
-                "diagonal" => true,
-                "none" => false,
-                m => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel"))),
-            };
         // ScaleLinearSystem(ApplyScaling=.FALSE.) before any row changes.
         // Its complex branch once `A % COMPLEX` is set (MatrixScaling.F90:
         // 138-182; elmer_solver::assembly::MATRIX_COMPLEX).
+        let scaled = params.logical("linear system dirichlet scaling").unwrap_or_else(|| scaling_of(params));
         let complex = params.logical(elmer_solver::assembly::MATRIX_COMPLEX) == Some(true);
-        let s = match (diag_scaled, complex) {
-            (false, _) => None,
-            (true, false) => Some(summed_diagonal_scaling(ex, &layout, a)),
-            (true, true) => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
+        let row_sum = scaled && row_equilibration_of(params);
+        let s = if !scaled {
+            None
+        } else if row_sum {
+            if params.logical("row equilibration use m-v") == Some(true) {
+                return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
+            }
+            Some(if complex { summed_complex_row_scaling(ex, &layout, a)? } else { summed_row_scaling(ex, &layout, a) })
+        } else {
+            match params.string("linear system scaling method").map(normalize_key).as_deref() {
+                None | Some("diagonal") if complex => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
+                None | Some("diagonal") => Some(summed_diagonal_scaling(ex, &layout, a)),
+                Some("none") => None,
+                Some(m) => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel"))),
+            }
         };
 
         let mode = elmer_assembly::DirichletMode {
@@ -228,14 +247,16 @@ impl AssemblyBackend for ParAssembly {
         };
         elmer_assembly::apply_dirichlet(a, rhs, &all, mode)?;
         if let Some(d) = s {
-            // The rows are now e_k with rhs v_k; scale them by 1/d_k^2.
+            // The rows are now e_k with rhs v_k; scale them by 1/d_k^2, or by
+            // 1/d_k, the absolute row sum, with row equilibration
+            // (BoundaryConditionUtils.F90:3364-3376).
             for &(row, _) in &all {
                 let k = row as usize;
                 let mut dk = d[k];
                 if dk.abs() <= f64::MIN_POSITIVE {
                     dk = 1.0;
                 }
-                let s = 1.0 / (dk * dk);
+                let s = if row_sum { 1.0 / d[k] } else { 1.0 / (dk * dk) };
                 for v in &mut a.values[a.row_ptr[k]..a.row_ptr[k + 1]] {
                     *v *= s;
                 }
@@ -271,6 +292,42 @@ pub(crate) fn summed_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: 
         layout.sum_shared(ex, &mut d);
     }
     d.iter().map(|&di| if di.abs() > tiny { 1.0 / di.abs().sqrt() } else { 1.0 }).collect()
+}
+
+/// `RowEquilibration(ApplyScaling=.FALSE.)` of a rank's piece
+/// (MatrixScaling.F90:552-601): the inverse of each row's absolute sum over
+/// the local values, summed over the ranks holding the row
+/// (`ParallelSUMVector`); 1 for a sum not above `TINY`. Collective.
+pub(crate) fn summed_row_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Vec<f64> {
+    let mut d: Vec<f64> =
+        (0..a.nrows).map(|i| a.values[a.row_ptr[i]..a.row_ptr[i + 1]].iter().fold(0.0, |s, v| s + v.abs())).collect();
+    layout.sum_shared(ex, &mut d);
+    d.iter().map(|&di| if di > f64::MIN_POSITIVE { 1.0 / di } else { 1.0 }).collect()
+}
+
+/// [`summed_row_scaling`] of a matrix with `A % COMPLEX` set
+/// (MatrixScaling.F90:527-539, 584-592): the moduli of the odd row's pairs,
+/// for both rows of a pair. Collective; every rank refuses when one does.
+pub(crate) fn summed_complex_row_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Result<Vec<f64>, SolverError> {
+    let n = a.nrows;
+    let pairs = n.is_multiple_of(2) && (0..n).step_by(2).all(|i| (a.row_ptr[i + 1] - a.row_ptr[i]).is_multiple_of(2));
+    let mut bad = [if pairs { 0.0 } else { 1.0 }];
+    ex.max_f64(&mut bad);
+    if bad[0] != 0.0 {
+        return Err(SolverError::Unsupported("complex row equilibration of a matrix whose rows are not made of pairs".into()));
+    }
+    let mut d = vec![0.0; n];
+    for i in (0..n).step_by(2) {
+        let sum = a.values[a.row_ptr[i]..a.row_ptr[i + 1]].as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
+        d[i] = sum;
+        d[i + 1] = sum;
+    }
+    layout.sum_shared(ex, &mut d);
+    for i in (0..n).step_by(2) {
+        d[i] = if d[i] > f64::MIN_POSITIVE { 1.0 / d[i] } else { 1.0 };
+        d[i + 1] = d[i];
+    }
+    Ok(d)
 }
 
 /// The complex branch of `ScaleLinearSystem`'s diagonal factors
@@ -788,6 +845,43 @@ mod tests {
         p.insert("Linear System Max Iterations", Value::Integer(vec![200]));
         p.insert("Linear System Residual Output", Value::Integer(vec![0]));
         p
+    }
+
+    /// Row equilibration's Dirichlet diagonal of a shared row is the sum of
+    /// both ranks' absolute row sums (MatrixScaling.F90:552-601); the complex
+    /// one sums the moduli of the pairs.
+    #[test]
+    fn row_scaling_sums_shared_rows() {
+        let got = elmer_dist::ThreadComm::run(2, |c| {
+            let r = c.rank();
+            // Two complex unknowns each, the last of rank 0 the first of rank 1.
+            let first = if r == 0 { 0 } else { 2 };
+            let owner = if r == 0 { vec![0; 4] } else { vec![0, 0, 1, 1] };
+            let layout = DofLayout::new(c, (first..first + 4u64).collect(), owner).unwrap();
+            let f = (r + 1) as f64;
+            let t: Vec<_> = (0..4usize).flat_map(|i| (0..4u32).map(move |j| (i, j, if j % 2 == 0 { 3.0 * f } else { -4.0 * f }))).collect();
+            let a = elmer_sparse::from_triplets(4, 4, t);
+            (summed_row_scaling(c, &layout, &a), summed_complex_row_scaling(c, &layout, &a).unwrap())
+        });
+        assert_eq!(got[0].0, [1.0 / 14.0, 1.0 / 14.0, 1.0 / 42.0, 1.0 / 42.0]);
+        assert_eq!(got[1].0, [1.0 / 42.0, 1.0 / 42.0, 1.0 / 28.0, 1.0 / 28.0]);
+        assert_eq!(got[0].1, [0.1, 0.1, 1.0 / 30.0, 1.0 / 30.0]);
+        assert_eq!(got[1].1, [1.0 / 30.0, 1.0 / 30.0, 0.05, 0.05]);
+    }
+
+    /// `rowsum` selects the row equilibration of the solve too, and a method
+    /// the parallel solve lacks is refused instead of solving unscaled.
+    #[test]
+    fn scaling_methods_of_a_parallel_solve() {
+        let mut p = params("bicgstab");
+        prepare_slot(&mut p);
+        assert!(!dist_options(&p).unwrap().row_equilibration);
+        p.insert("Linear System Scaling Method", Value::Str("rowsum".into()));
+        assert!(dist_options(&p).unwrap().row_equilibration);
+        p.insert("Linear System Scaling Method", Value::Str("constant".into()));
+        assert!(dist_options(&p).is_err());
+        p.insert("Linear System Scaling Method", Value::Str("none".into()));
+        assert!(!dist_options(&p).unwrap().scaling);
     }
 
     /// With no dof shared, each rank runs the serial IterSolver on its own

@@ -51,6 +51,7 @@ pub mod cutfem;
 mod limiter;
 pub use control::lu_solve;
 pub mod coupled;
+pub mod edge_style;
 pub mod error;
 mod exported;
 pub mod follow_p;

@@ -166,6 +166,7 @@ fn consts(ctx: &SolverCtx<'_>) -> Result<(f64, f64), SolverError> {
 struct EmWave;
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<u8, SolverError> {
+    elmer_solver::edge_style::check_edge_style(sp, false, CALLER)?;
     let (piola, second, k) = style(sp);
     if ctx.mesh.dim() == 2 && !piola {
         return Err(SolverError::fatal(CALLER, "A 2D model needs Use Piola Transform = True"));
@@ -218,7 +219,7 @@ fn edge_dirichlet(ctx: &SolverCtx<'_>, var: &str) -> Result<Vec<(u32, f64)>, Sol
     let mut ev = BasisEval::default();
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
-        if !has_prefix(bc, &prefix) {
+        if !has_prefix(bc, &prefix) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
             continue;
         }
         let el = ctx.mesh.element(b);
