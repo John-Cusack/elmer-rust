@@ -330,7 +330,8 @@ impl InnerSolver for ElmerInner<'_> {
 
 /// IterSolve.F90:1640-1660: a solve that hit its iteration limit is a
 /// numerical error unless `Linear System Abort Not Converged = False`, and
-/// fatal only under `Global Abort Not Converged` (default true).
+/// fatal only under `Global Abort Not Converged` (default true). A solve
+/// over the divergence limit heeds the second keyword alone.
 pub(crate) fn check_converged(p: &dyn Params, status: &SolveStatus, global_abort: bool) -> Result<(), BlockError> {
     if *status == SolveStatus::MaxIterations
         && p.logical("linear system abort not converged").unwrap_or(true)
@@ -339,6 +340,12 @@ pub(crate) fn check_converged(p: &dyn Params, status: &SolveStatus, global_abort
         return Err(BlockError::Numerical {
             caller: "IterSolve".into(),
             msg: "Too many iterations were needed.".into(),
+        });
+    }
+    if *status == SolveStatus::Diverged && global_abort {
+        return Err(BlockError::Numerical {
+            caller: "IterSolve".into(),
+            msg: "System diverged over maximum tolerance.".into(),
         });
     }
     Ok(())

@@ -495,7 +495,8 @@ pub type PrecondFactory =
 /// degree of each row (`PMGSolve`'s `Degree`, when the section asks for that
 /// preconditioner), the rhs and the solution (local dofs, interleaved) and
 /// whether to start from zero. It scales, solves and back-scales as
-/// `SolveLinearSystem` does.
+/// `SolveLinearSystem` does; what a status other than converged means is
+/// the caller's ([`crate::lin_status::lin_converged`]).
 pub type ComplexParallelSolve = fn(
     &ParamMap,
     &mut CsrMatrix<f64>,
@@ -506,7 +507,7 @@ pub type ComplexParallelSolve = fn(
     &mut [f64],
     bool,
     &dyn elmer_core::Logger,
-) -> Result<bool, SolverError>;
+) -> Result<elmer_core::SolveStatus, SolverError>;
 
 /// Linear-system dispatch by keyword. Keys are normalised method names:
 /// `Linear System Iterative Method` (`bicgstab`, `cg`, `gmres`, ...),
