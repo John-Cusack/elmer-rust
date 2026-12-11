@@ -465,6 +465,10 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             record.detail = detail;
         }
     }
+    if let Some(detail) = skipped_comparisons(&record.verdict, &recipe.steps) {
+        record.verdict = Verdict::Unverified;
+        record.detail = detail;
+    }
     libs.sort();
     libs.dedup();
     record.libs = libs;
@@ -480,9 +484,32 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     record
 }
 
+/// Why a run that passed everything else is only unverified: its recipe
+/// compares view factor files the native path does not write, so some of the
+/// test's own assertions were not made. `None` leaves the verdict as it is.
+fn skipped_comparisons(verdict: &Verdict, steps: &[Step]) -> Option<String> {
+    let n = steps.iter().filter(|s| matches!(s, Step::CompareFactors(..))).count();
+    (*verdict == Verdict::Match && n > 0)
+        .then(|| format!("{n} compare_files steps of the test were not performed (the factors are computed in process)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reference norms alone pass when a view factor method silently
+    /// falls back to another; the test's own comparisons are what tells.
+    #[test]
+    fn a_skipped_factor_comparison_is_never_a_match() {
+        let cmp = Step::CompareFactors("vf_a.dat".into(), "vf_b.dat".into());
+        let steps = [Step::Solve(None), cmp.clone(), cmp];
+        let detail = skipped_comparisons(&Verdict::Match, &steps).unwrap();
+        assert!(detail.starts_with("2 compare_files steps"), "{detail}");
+        assert_eq!(skipped_comparisons(&Verdict::Match, &steps[..1]), None);
+        for worse in [Verdict::Unverified, Verdict::Mismatch, Verdict::NoOracle, Verdict::Refused, Verdict::Error] {
+            assert_eq!(skipped_comparisons(&worse, &steps), None);
+        }
+    }
 
     /// The reasons of the `refused:` lines, whatever else stderr holds.
     #[test]
