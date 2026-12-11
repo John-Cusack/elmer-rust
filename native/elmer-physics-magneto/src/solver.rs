@@ -126,11 +126,11 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
 }
 
 pub fn steady_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: false, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: false, kept: None, lumped: Default::default() }))
 }
 
 pub fn harmonic_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    Ok(Box::new(WhitneyAv { harmonic: true, kept: None }))
+    Ok(Box::new(WhitneyAv { harmonic: true, kept: None, lumped: Default::default() }))
 }
 
 impl From<MagnetoError> for SolverError {
@@ -184,6 +184,7 @@ pub struct WhitneyAv {
     harmonic: bool,
     /// The system kept by `Constant System`.
     kept: Option<crate::piola::ConstantSystem>,
+    lumped: crate::lumped3d::SteadyLumped,
 }
 
 impl Case {
@@ -253,11 +254,17 @@ impl Solver for WhitneyAv {
         Ok(())
     }
 
-    /// `DefaultStart`, the nonlinear loop, `DefaultFinish`
-    /// (WhitneyAVSolver.F90:685, 725; WhitneyAVHarmonicSolver.F90:387, 403).
-    fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+    /// `DefaultStart`, the nonlinear loop, `CalculateLumpedParameters` /
+    /// `CalculateLumped`, `DefaultFinish` (WhitneyAVSolver.F90:685, 713, 725;
+    /// WhitneyAVHarmonicSolver.F90:387, 401, 403).
+    fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         ctx.default_start()?;
         self.iterate(ctx, transient)?;
+        if self.harmonic {
+            crate::lumped3d::harmonic(ctx)?;
+        } else {
+            crate::lumped3d::steady(ctx, &mut self.lumped, dt)?;
+        }
         ctx.default_finish()
     }
 }
@@ -443,6 +450,7 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
             complex_matrix: ctx.sim.slots[ix].matrix_complex,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        check_converged(ctx, &s.stats.status)?;
         // SolveLinearSystem (SolveCore.F90:1254-1261) with `Linear System
         // Complex` True, which `_Init` adds (WhitneyAVHarmonicSolver.F90:77;
         // False is refused): set unless `Linear System Skip Complex`.
@@ -526,6 +534,12 @@ fn flux_density_loads(ctx: &SolverCtx<'_>) -> Result<Option<crate::fluxbc::FluxL
     if ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited > 0) {
         return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' at a later visit of the solver")));
     }
+    // So does the second DoSolve of the nonlinear iteration, which a linear
+    // material reaches too (WhitneyAVSolver.F90:687-707): its tree edges are
+    // left free, where one solve is all this path does.
+    if ctx.params().integer("nonlinear system max iterations").unwrap_or(1) > 1 {
+        return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' with Nonlinear System Max Iterations > 1")));
+    }
     let nb = ctx.mesh.n_bulk() as u32;
     let mut map = crate::fluxbc::FluxLoads::new();
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
@@ -602,7 +616,7 @@ fn output_off(case: &Case, id: usize) -> bool {
 /// perm; then `Norm Permutation` (steady) and, with `nodal.1`, `Variable
 /// Output = False` ([`output_off`]). `nodal.0` is the nodal DOF count.
 #[allow(clippy::too_many_arguments)]
-fn store_solution(
+pub(crate) fn store_solution(
     ctx: &mut SolverCtx<'_>,
     harmonic: bool,
     order: Option<&[u32]>,
@@ -962,6 +976,29 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
         }
     }
     Ok(())
+}
+
+/// The end of `IterSolver` (IterSolve.F90:1650-1662): a diverged solve is a
+/// NumericalError, one that ran out of iterations too unless `Linear System
+/// Abort Not Converged = False`; a halted one goes on with a warning.
+fn check_converged(ctx: &SolverCtx<'_>, status: &elmer_core::SolveStatus) -> Result<(), SolverError> {
+    use elmer_core::SolveStatus;
+    let msg = match status {
+        SolveStatus::Converged => return Ok(()),
+        SolveStatus::Breakdown(_) => {
+            ctx.warn("IterSolve", "Iteration halted due to problem in algorithm, trying to continue");
+            return Ok(());
+        }
+        SolveStatus::Diverged => "System diverged over maximum tolerance.",
+        SolveStatus::MaxIterations => {
+            if ctx.params().logical("linear system abort not converged") == Some(false) {
+                ctx.info("IterSolve", "Linear iteration did not converge to tolerance", 6);
+                return Ok(());
+            }
+            "Too many iterations were needed."
+        }
+    };
+    elmer_solver::change::numerical_error(&ctx.sim.model.simulation, "IterSolve", msg, None, ctx.log)
 }
 
 #[cfg(test)]

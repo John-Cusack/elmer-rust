@@ -843,7 +843,8 @@ impl PElementBasis {
     /// PElementBase's analytic reference second derivatives
     /// ([`Self::scalar_2d_dd`], [`crate::scalar_tetra`]) through
     /// `ElementMetric` and `GlobalSecondDerivatives` (ElemInfo.F90:10663) as
-    /// the Fortran does; the other elements take the numerical
+    /// the Fortran does, and so does the pyramid
+    /// ([`crate::scalar_pyramid`]); the other elements take the numerical
     /// [`Self::reference_second_derivatives`] of the H1Basis functions to
     /// the global coordinates the same way, with the element's geometry from
     /// all the coordinates given (as `eval`).
@@ -858,6 +859,17 @@ impl PElementBasis {
         let nb = h1_p_basis_spec(&self.spec, uvw, &mut val, &mut grad)?;
         if self.spec.scalar_element_info && etype.0 == 504 {
             return self.scalar_tetra(nodal_xyz, uvw, nb, true)?.ddbasis.ok_or_else(|| "no second derivatives".to_string());
+        }
+        // The pyramid: PElementBase's analytic reference second derivatives
+        // (`EvalSecondDerivativesRef`, `EvalPElementBasis`) through
+        // `ElementMetric` and `GlobalSecondDerivatives`; the reference
+        // gradients are the H1Basis ones, equal to `dPyramid*PBasis` up to
+        // rounding.
+        if self.spec.scalar_element_info && etype.0 == 605 {
+            let ddl = crate::scalar_pyramid::reference_dd(&self.spec, uvw, nb)?;
+            let ng = nodal_xyz.len().clamp(nn, nb);
+            let (_, metric, _) = crate::scalar::element_metric_full(3, 3, &nodal_xyz[..ng], &grad[..nb])?;
+            return Ok(crate::scalar::global_second_derivatives(3, 3, &nodal_xyz[..ng], &grad[..nb], &ddl, &metric, nb));
         }
         if self.spec.scalar_element_info && (matches!(etype.0, 202 | 303) || (etype.0 == 404 && self.spec.serendipity)) {
             let nn = self.scalar_2d_reference(etype.0, uvw, &mut val, &mut grad, nb);

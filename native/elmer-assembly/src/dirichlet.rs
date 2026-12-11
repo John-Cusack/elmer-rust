@@ -353,7 +353,7 @@ fn complex_row_sum_scaling(a: &CsrMatrix<f64>) -> Result<Vec<f64>, LinalgError> 
     let mut d = vec![1.0; n];
     for i in (0..n).step_by(2) {
         let row = &a.values[a.row_ptr[i]..a.row_ptr[i + 1]];
-        if i + 1 >= n || row.len() % 2 != 0 {
+        if i + 1 >= n || !row.len().is_multiple_of(2) {
             return Err(LinalgError::Unsupported(format!("complex row equilibration: row {i} is not made of pairs")));
         }
         let sum = row.as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
@@ -405,6 +405,26 @@ mod tests {
             vec![1.0, 0.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 4.0]
         );
         assert_eq!(b, vec![5.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn complex_row_equilibration_sums_the_moduli_for_both_rows_of_a_pair() {
+        // [3+4i, 0.6-0.8i] on the first complex row, interleaved.
+        let values = vec![3.0, -4.0, 0.6, 0.8, 4.0, 3.0, -0.8, 0.6, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let mut a = CsrMatrix {
+            nrows: 4,
+            ncols: 4,
+            row_ptr: vec![0, 4, 8, 12, 16],
+            col_idx: vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
+            values,
+            diag: None,
+        };
+        let mut b = vec![0.0; 4];
+        let mode = DirichletMode { symmetric: false, scaling: DirichletScaling::ComplexRowSum };
+        apply_dirichlet(&mut a, &mut b, &[(0, 2.0), (1, -1.0)], mode).unwrap();
+        let s = 1.0 / (1.0 / 6.0);
+        assert_eq!(a.values[..8], [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0]);
+        assert_eq!(b, vec![2.0 * s, -s, 0.0, 0.0]);
     }
 
     #[test]

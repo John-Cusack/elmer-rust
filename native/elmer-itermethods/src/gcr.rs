@@ -2,6 +2,7 @@
 //! Right preconditioned; the real variant also supports `Linear System Min
 //! Iterations` and the pseudo-complex (real storage of a complex system) mode.
 
+use crate::output;
 use crate::config::{IterMethodsConfig, PseudoComplex};
 use crate::ops::{axmy, axpy, check_dims, diverged, dot, nrm2, residual};
 use crate::scalar::IterScalar;
@@ -14,6 +15,7 @@ use elmer_core::{
 pub struct Gcr<T: IterScalar> {
     cfg: IterMethodsConfig,
     stop: Option<StopFn<T>>,
+    mask: Option<Vec<bool>>,
     history: History,
     messages: Vec<String>,
 }
@@ -23,6 +25,7 @@ impl<T: IterScalar> Gcr<T> {
         Gcr {
             cfg: cfg.clone(),
             stop: None,
+            mask: None,
             history: History::default(),
             messages: Vec::new(),
         }
@@ -31,6 +34,13 @@ impl<T: IterScalar> Gcr<T> {
     /// Uses `f(x, b, r)` instead of `||r|| / ||b||` (HUTI's user stop criterion).
     pub fn with_stop_criterion(mut self, f: StopFn<T>) -> Self {
         self.stop = Some(f);
+        self
+    }
+
+    /// `MaskedDotProd` and `MaskedNorm` (IterSolve.F90:236-366): the entries
+    /// set in `mask` take no part in the products and norms.
+    pub fn with_mask(mut self, mask: Vec<bool>) -> Self {
+        self.mask = Some(mask);
         self
     }
 
@@ -113,6 +123,7 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
         check_dims("GCR", a, b, x)?;
         let cfg = &self.cfg;
         let cplx = T::IS_COMPLEX;
+        let output_every = output::interval(cfg.output_interval, comm);
         // The complex Fortran routine has no pseudo-complex or min-iteration logic.
         let pseudo = if cplx {
             PseudoComplex::Off
@@ -137,6 +148,21 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
         let tol = cfg.tolerance;
         let max_tol = cfg.divergence_limit;
 
+        if self.mask.as_ref().is_some_and(|m| m.len() != n || cplx || pseudo != PseudoComplex::Off) {
+            return Err(LinalgError::Unsupported("GCR with a mask of another length or on a complex system".into()));
+        }
+        let kept = self.mask.as_deref();
+        let dot = |comm: &dyn Communicator, x: &[T], y: &[T]| match kept {
+            None => dot(comm, x, y),
+            Some(m) => {
+                let pick = |v: &[T]| -> Vec<T> { v.iter().zip(m).filter(|(_, &s)| !s).map(|(&x, _)| x).collect() };
+                dot(comm, &pick(x), &pick(y))
+            }
+        };
+        let nrm2 = |comm: &dyn Communicator, x: &[T]| match kept {
+            None => nrm2(comm, x),
+            Some(m) => nrm2(comm, &x.iter().zip(m).filter(|(_, &s)| !s).map(|(&x, _)| x).collect::<Vec<T>>()),
+        };
         let mut r = vec![T::zero(); n];
         let mut t1 = vec![T::zero(); n];
         let mut t2 = vec![T::zero(); n];
@@ -197,8 +223,10 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
 
             // Update the solution and save the search data.
             let beta = dot(comm, &t2, &r);
+            let mut beta_im = 0.0;
             if pseudo != PseudoComplex::Off {
                 let bim = pseudo_dot(pseudo, &t2, &r);
+                beta_im = bim;
                 add_rot(pseudo, bim, &t1, x);
                 add_rot(pseudo, -bim, &t2, &mut r);
             }
@@ -215,6 +243,31 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
                 None => rnorm / bnorm,
             };
             self.history.push(res);
+            // IterativeMethods.F90:1415-1430 (complex :2615-2627).
+            if output::due(k, output_every) {
+                let line = if self.stop.is_some() {
+                    format!("   gcr:{}{}{}", output::format_i(k, 6), output::format_e(rnorm / bnorm, 12, 4), output::format_e(res, 12, 4))
+                } else if cplx {
+                    format!(
+                        "   gcrz:{}{}{}{}i",
+                        output::format_i(k, 8),
+                        output::format_es(res, 12, 4),
+                        output::format_es(beta.re(), 12, 4),
+                        output::format_es(beta.im(), 12, 4)
+                    )
+                } else if pseudo != PseudoComplex::Off {
+                    format!(
+                        "   gcr:{}{}{}{}i",
+                        output::format_i(k, 6),
+                        output::format_e(res, 12, 4),
+                        output::format_e(beta.re(), 12, 4),
+                        output::format_e(beta_im, 12, 4)
+                    )
+                } else {
+                    format!("   gcr:{}{}{}", output::format_i(k, 6), output::format_e(res, 12, 4), output::format_e(beta.re(), 12, 4))
+                };
+                output::emit(&line);
+            }
 
             conv = res < tol && k >= min_iter;
             if conv {

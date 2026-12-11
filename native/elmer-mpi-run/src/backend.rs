@@ -400,7 +400,7 @@ fn unused_precond(_: &ParamMap, _: &CsrMatrix<f64>) -> Result<Box<dyn Preconditi
     Ok(Box::new(elmer_core::IdentityPrecond))
 }
 
-fn dist_iterative(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
+fn dist_iterative(p: &ParamMap, a: &CsrMatrix<f64>, _ndeg: usize) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError> {
     Ok(Box::new(DistIterative::new(p, a)?))
 }
 

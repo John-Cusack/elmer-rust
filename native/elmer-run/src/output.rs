@@ -31,11 +31,21 @@ pub struct VtuOutput {
     /// `Eigen Analysis` / `Constraint Modes Analysis` of the section: one
     /// piece per eigen or constraint mode ([`VtuSolver::write_mode_files`]).
     mode_files: bool,
+    /// `EigenVectorMode` (VtuOutputSolver.F90:525-542) of the mode files:
+    /// 0 `re`, 1 `im`, 2 `abs`, 3 `complex` (the real part under the field
+    /// name, then the imaginary part under `<name> Im`).
+    eigen_mode: u8,
     /// Without `Scalar Field n` / `Vector Field n`: `(Enforce Vectors,
     /// dim)`, and the field list is made again at every write from the
     /// variables that exist then, as VtuOutputSolver does (a solver may add
     /// one during the run, `Extruded Coordinate` say).
     auto_fields: Option<(bool, usize)>,
+    /// The last part of the mesh's name (`Mesh % Name` after its last `/`),
+    /// which prefixes the files when other meshes are written too.
+    mesh_name: String,
+    /// Whether the directory is an `Output Directory` rather than the
+    /// mesh's own.
+    given_dir: bool,
 }
 
 /// A ResultOutputSolver section that writes STL only.
@@ -125,13 +135,35 @@ pub fn prepare_vtu_output(
         if mode_files || ignore_modes {
             opts.unsupported.retain(|u| u != "eigen analysis" && u != "constraint modes analysis");
         }
-        if mode_files {
-            if reference.is_some() {
-                opts.unsupported.push("eigen or constraint mode files with Reference Values".into());
+        if mode_files && reference.is_some() {
+            opts.unsupported.push("eigen or constraint mode files with Reference Values".into());
+        }
+        // VtuOutputSolver.F90:525-542: `Eigen Vector Component` when there
+        // are modes (`MaxModes > 0`).
+        let mut eigen_mode = 0;
+        if !ignore_modes && max_modes(model, params) > 0 {
+            if let Some(c) = params.string("eigen vector component") {
+                eigen_mode = match c.trim() {
+                    "re" => 0,
+                    "im" => 1,
+                    "abs" => 2,
+                    "complex" => 3,
+                    other => {
+                        return Err(SolverError::Fatal {
+                            caller: "VtuOutputSolver".into(),
+                            msg: format!("Invalid value for >Eigen System Mode< :{other}"),
+                        })
+                    }
+                };
             }
-            if params.string("eigen vector component").is_some_and(|c| !c.eq_ignore_ascii_case("re")) {
-                opts.unsupported.push("Eigen Vector Component other than re".into());
-            }
+        }
+        // The complement of a mode field keeps its ordinary values in a
+        // mode file ([`ModeVariables`]); with another component it would be
+        // `PickComplex` of the complement's eigenvectors (:1280-1309).
+        if eigen_mode != 0
+            && opts.scalar_complements.iter().chain(&opts.vector_complements).any(Option::is_some)
+        {
+            opts.unsupported.push("Scalar/Vector Field Complement with Eigen Vector Component other than re".into());
         }
         // VtuOutputSolver.F90:652: the `.pvd` collections, serially and
         // without the pseudonorm or Lagrange points.
@@ -159,10 +191,10 @@ pub fn prepare_vtu_output(
             opts = opts.with_geometry(geometry(model));
         }
         opts.mask_hits = mask_hits(model, &opts.mask_names);
-        let dir = match params
-            .string("output directory")
-            .or_else(|| model.simulation.string("output directory"))
-        {
+        let given = params.string("output directory").or_else(|| model.simulation.string("output directory"));
+        let given_dir = given.is_some();
+        let mesh_name = mesh_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = match given {
             Some(d) => case_dir.join(d),
             // An output on a solver mesh writes into that mesh's directory.
             None => match params.string("mesh") {
@@ -170,7 +202,7 @@ pub fn prepare_vtu_output(
                 None => mesh_dir.to_path_buf(),
             },
         };
-        outputs.push(VtuOutput { index, opts, dir, reference, mode_files, auto_fields: None });
+        outputs.push(VtuOutput { index, opts, dir, reference, mode_files, eigen_mode, auto_fields: None, mesh_name, given_dir });
     }
     Ok(outputs)
 }
@@ -439,11 +471,11 @@ fn prepare_discontinuous(ctx: &mut SolverCtx<'_>, opts: &mut VtuOptions) -> Resu
     Ok(())
 }
 
-/// `MaxModes` of VtuOutputSolver (F90:506-528): the section's `Eigen System
-/// Values`, else the largest `Eigen System Values` / `Harmonic System
+/// `MaxModes` of VtuOutputSolver (F90:506-528): the section's `Number of
+/// EigenModes`, else its `Eigen System Values`, else the largest `Eigen System Values` / `Harmonic System
 /// Values` (or `Scanning Loops` with `Save Scanning Modes`) of any solver.
 fn max_modes(model: &Model, p: &ParamMap) -> usize {
-    if let Some(n) = p.integer("eigen system values") {
+    if let Some(n) = p.integer("number of eigenmodes").or_else(|| p.integer("eigen system values")) {
         return n.max(0) as usize;
     }
     let mut m = 0;
@@ -496,42 +528,57 @@ impl VtuSolver {
         std::fs::create_dir_all(&self.out.dir)?;
         let store = &ctx.sim.vars;
         let mut warnings = Vec::new();
+        // `PickComplex(zval, EigenVectorMode+DoIm)` (:696-709); `ABS` is
+        // the complex modulus.
+        let pick = |re: f64, im: f64, mode: u8| match mode {
+            0 | 3 => re,
+            2 => re.hypot(im),
+            _ => im,
+        };
+        let eigen_mode = self.out.eigen_mode;
         for file_index in 1..=mm + mm2 {
             let mut over: std::collections::HashMap<VarId, Vec<f64>> = std::collections::HashMap::new();
+            let mut over_im: std::collections::HashMap<VarId, Vec<f64>> = std::collections::HashMap::new();
             let mut keep = |names: &[String]| -> Vec<String> {
-                names
-                    .iter()
-                    .filter(|name| {
-                        let Some(id) = field_variable(store, name) else { return false };
-                        if over.contains_key(&id) {
-                            return true;
-                        }
+                let mut kept = Vec::new();
+                for name in names {
+                    let Some(id) = field_variable(store, name) else { continue };
+                    if let std::collections::hash_map::Entry::Vacant(slot) = over.entry(id) {
                         let v = store.by_id(id);
                         let (modes, ind, what): (Vec<Vec<f64>>, usize, &str) = if file_index <= mm {
                             if v.eigen_vectors.is_empty() {
-                                return false;
+                                continue;
                             }
-                            (v.eigen_vectors.iter().map(|m| m.iter().map(|z| z.re).collect()).collect(), file_index, "eigenmodes")
+                            let modes = v.eigen_vectors.iter().map(|m| m.iter().map(|z| pick(z.re, z.im, eigen_mode)).collect());
+                            (modes.collect(), file_index, "eigenmodes")
                         } else {
                             if v.constraint_modes.is_empty() {
-                                return false;
+                                continue;
                             }
                             (v.constraint_modes.clone(), file_index - mm, "constraint modes")
                         };
                         if ind > modes.len() {
                             warnings.push(format!("Too few {what} ({ind},{}) in {name}", modes.len()));
-                            return false;
+                            continue;
                         }
-                        over.insert(id, modes[ind - 1].clone());
-                        true
-                    })
-                    .cloned()
-                    .collect()
+                        slot.insert(modes[ind - 1].clone());
+                        if file_index <= mm && eigen_mode == 3 {
+                            over_im.insert(id, v.eigen_vectors[ind - 1].iter().map(|z| pick(z.re, z.im, 4)).collect());
+                        }
+                    }
+                    kept.push(name.clone());
+                    // :1376-1384: `complex` writes the field again with
+                    // `DoIm = 1`, as `<name> Im`, right after the real part.
+                    if over_im.contains_key(&id) {
+                        kept.push(format!("{name} Im"));
+                    }
+                }
+                kept
             };
             let mut fopts = opts.clone();
             fopts.scalar_fields = keep(&opts.scalar_fields);
             fopts.vector_fields = keep(&opts.vector_fields);
-            let variables = ModeVariables::new(store, &over);
+            let variables = ModeVariables::new(store, &over, &over_im);
             // VtuOutputSolver.F90:633-646: in parallel rank 0's .pvtu, then
             // each rank's piece.
             let part = if self.parts > 1 {
@@ -559,28 +606,189 @@ impl VtuSolver {
     }
 }
 
+impl VtuSolver {
+    /// What this output cannot write as ResultOutputSolver would when the
+    /// mesh list holds an isosurface mesh besides the main mesh (each mesh
+    /// is written by its own `VtuOutputSolver` call, ResultOutputSolver.F90:
+    /// 190-333): the mesh selection keywords, a solver mesh, the options
+    /// ported for one mesh only, and a field list of the section's own.
+    fn multi_mesh_refusal(&self, ctx: &SolverCtx<'_>) -> Option<String> {
+        let params = &ctx.sim.model.solvers[self.out.index];
+        for k in [
+            "save all meshes",
+            "save this mesh only",
+            "save solver mesh index",
+            "minimum mesh dimension",
+            "maximum mesh dimension",
+            "mesh name",
+            "output mesh level",
+            "mesh",
+        ] {
+            if params.get(k).is_some() {
+                return Some(format!("'{k}'"));
+            }
+        }
+        if ctx.sim.model.header.string("results directory").is_some_and(|d| !d.trim().is_empty()) {
+            return Some("a Results Directory".into());
+        }
+        let o = &self.out.opts;
+        if self.out.auto_fields.is_none() {
+            return Some("Scalar Field / Vector Field lists of the section".into());
+        }
+        if self.out.mode_files || self.out.reference.is_some() {
+            return Some("eigen or constraint mode files, or Reference Values".into());
+        }
+        if o.time_collection || o.part_collection || o.lagrange_degree > 0 || o.discontinuous_galerkin || o.discontinuous_bodies {
+            return Some("time or part collections, Lagrange points or discontinuous output".into());
+        }
+        if o.mask_names.iter().any(Option::is_some) {
+            return Some("a Mask Name".into());
+        }
+        None
+    }
+
+    /// `VtuOutputSolver` for each isosurface mesh after the main one
+    /// (ResultOutputSolver.F90:190-333): `<mesh>_<Output File Name>` in the
+    /// mesh's own directory (`SolverOutputDirectory(UseMeshDir)`, the
+    /// mesh's name in the working directory) unless an `Output Directory`
+    /// is given, the same file index, the fields `CreateListForSaving`
+    /// makes of the mesh's variables (its interpolants; none on an empty
+    /// mesh, whose dummies hold one value), no halo. In parallel partition 0
+    /// writes the `.pvtu` of the partitions that have nodes (`WritePvtuFile`
+    /// with `ActivePartition`), and a partition without nodes no piece.
+    #[allow(clippy::too_many_arguments)]
+    fn write_extra_meshes(
+        &mut self,
+        ctx: &SolverCtx<'_>,
+        opts: &VtuOptions,
+        base: &str,
+        index: i32,
+        naming: &VtuNaming,
+        time: f64,
+        step: usize,
+    ) -> Result<(), SolverError> {
+        for m in &ctx.sim.extra_meshes {
+            let Some(g) = &m.geometry else { continue };
+            let name = m.name.as_deref().unwrap_or_default();
+            let short = name.rsplit('/').next().unwrap_or(name);
+            let mut o = opts.clone();
+            o.output_file_name = format!("{short}_{base}");
+            o.partition_halo = None;
+            o.scalar_fields = if m.n_nodes > 0 { m.fields.iter().map(|f| f.0.clone()).collect() } else { Vec::new() };
+            o.scalar_complements = vec![None; o.scalar_fields.len()];
+            o.vector_fields = Vec::new();
+            o.vector_complements = Vec::new();
+            let dir = if self.out.given_dir { self.out.dir.clone() } else { PathBuf::from(name) };
+            std::fs::create_dir_all(&dir)?;
+            let view = ExtraView(g);
+            let fields = ExtraMeshFields { fields: &m.fields, n_nodes: m.n_nodes, time, step };
+            let part = if self.parts > 1 {
+                let mut active = vec![0.0; self.parts];
+                active[self.part] = if m.n_nodes > 0 { 1.0 } else { 0.0 };
+                ctx.comm.sum_f64(&mut active);
+                if self.part == 0 {
+                    let pvtu = dir.join(naming.file_name(&o.output_file_name, ".pvtu", index, None, false));
+                    let pieces: Vec<String> = (1..=self.parts)
+                        .filter(|&p| active[p - 1] > 0.0)
+                        .map(|p| naming.file_name(&o.output_file_name, ".vtu", index, Some(p), true))
+                        .collect();
+                    elmer_vtu::write_pvtu(&pvtu, &fields, &o, &pieces)?;
+                    self.written.lock().unwrap().push(pvtu);
+                }
+                Some(self.part + 1)
+            } else {
+                None
+            };
+            if let Some(bytes) = elmer_vtu::render_vtu(&view, &fields, &o, None)? {
+                let path = dir.join(naming.file_name(&o.output_file_name, ".vtu", index, part, false));
+                std::fs::write(&path, &bytes)?;
+                self.written.lock().unwrap().push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An isosurface mesh as the writer sees it: bulk elements only, their
+/// `BodyId` as the tag.
+struct ExtraView<'a>(&'a elmer_solver::cutfem::ExtraGeometry);
+
+impl MeshView for ExtraView<'_> {
+    fn dim(&self) -> usize {
+        self.0.dim
+    }
+    fn n_nodes(&self) -> usize {
+        self.0.coords.len()
+    }
+    fn coord(&self, node: u32) -> [f64; 3] {
+        self.0.coords[node as usize]
+    }
+    fn n_bulk(&self) -> usize {
+        self.0.elements.len()
+    }
+    fn n_boundary(&self) -> usize {
+        0
+    }
+    fn element(&self, e: ElemId) -> ElementRef<'_> {
+        let i = e.0 as usize;
+        ElementRef {
+            etype: elmer_core::ElementType(self.0.etype),
+            nodes: &self.0.elements[i],
+            tag: self.0.body[i],
+            parents: [None, None],
+        }
+    }
+}
+
+/// The nodal scalars of an isosurface mesh (its interpolants).
+struct ExtraMeshFields<'a> {
+    fields: &'a [(String, Vec<f64>, String)],
+    n_nodes: usize,
+    time: f64,
+    step: usize,
+}
+
+impl FieldSource for ExtraMeshFields<'_> {
+    fn fields(&self) -> Vec<FieldRef<'_>> {
+        if self.n_nodes == 0 {
+            return Vec::new();
+        }
+        self.fields.iter().map(|(name, values, _)| FieldRef { name, kind: FieldKind::Nodal, dofs: 1, perm: None, values }).collect()
+    }
+    fn time(&self) -> f64 {
+        self.time
+    }
+    fn step(&self) -> usize {
+        self.step
+    }
+}
+
 impl Solver for VtuSolver {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // The other meshes in the list (`Model % Meshes`) with nodes and
+        // elements of their own: the isosurface meshes.
+        let multi = ctx.sim.extra_meshes.iter().any(|m| m.geometry.is_some());
+        if multi {
+            if let Some(why) = self.multi_mesh_refusal(ctx) {
+                return Err(SolverError::Unsupported(format!("VTU output of the main mesh and another (an isosurface mesh): {why}")));
+            }
+        }
         if self.out.mode_files {
             return self.write_mode_files(ctx);
         }
         // Without `Eigen Analysis`, Elmer adds `<name> EigenMode<i>` /
         // `ConstraintMode<i>` arrays to the one piece. Written here: the
         // constraint modes of a frozen variable ([`frozen_mode_fields`]) and
-        // the `Save Scanning Modes` modes ([`scanned_mode_fields`]).
+        // the eigenmodes ([`eigen_mode_fields`]).
         let frozen = frozen_variables(ctx.sim);
         let ignore_modes = ctx.sim.model.solvers[self.out.index].logical("ignore eigenmodes").unwrap_or(false);
-        let scanned = if ignore_modes { Vec::new() } else { scanned_variables(ctx.sim) };
+        let mm = if ignore_modes { 0 } else { max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]) };
         if !ignore_modes {
-            let mm = max_modes(&ctx.sim.model, &ctx.sim.model.solvers[self.out.index]);
-            let has_modes = ctx.sim.vars.iter().any(|(id, v)| {
-                v.output
-                    && ((mm > 0 && !v.eigen_vectors.is_empty() && !scanned.contains(&id))
-                        || (!v.constraint_modes.is_empty() && !frozen.contains(&id)))
-            });
+            let has_modes =
+                ctx.sim.vars.iter().any(|(id, v)| v.output && !v.constraint_modes.is_empty() && !frozen.contains(&id));
             if has_modes {
                 return Err(SolverError::Unsupported(
-                    "VTU output: eigen or constraint modes as extra fields of one piece (no Eigen Analysis in the output section)".into(),
+                    "VTU output: constraint modes as extra fields of one piece (no Eigen Analysis in the output section)".into(),
                 ));
             }
         }
@@ -602,8 +810,15 @@ impl Solver for VtuSolver {
             }
         }
         prepare_discontinuous(ctx, &mut owned)?;
-        let mut mode_fields = frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
-        mode_fields.extend(scanned_mode_fields(ctx.sim, &scanned, &ctx.sim.model.solvers[self.out.index], &mut owned)?);
+        let mut mode_fields =
+            eigen_mode_fields(ctx.sim, mm, self.out.eigen_mode, &ctx.sim.model.solvers[self.out.index], &mut owned)?;
+        mode_fields.extend(frozen_mode_fields(ctx.sim, &frozen, &ctx.sim.model.solvers[self.out.index], &mut owned)?);
+        // VtuOutputSolver.F90:409-417: with more than one mesh to write
+        // (`Number of Output Meshes`) each file name starts with its mesh's.
+        let base = owned.output_file_name.clone();
+        if multi {
+            owned.output_file_name = format!("{}_{base}", self.out.mesh_name);
+        }
         let opts = &owned;
         let index = self.indexer.advance(opts);
         let naming = VtuNaming {
@@ -651,6 +866,10 @@ impl Solver for VtuSolver {
         let Some(reference) = self.out.reference else {
             elmer_vtu::write_vtu(&path, mapped, variables, opts)?;
             self.written.lock().unwrap().push(path);
+            if multi {
+                let (time, step) = (variables.time(), variables.step());
+                self.write_extra_meshes(ctx, opts, &base, index, &naming, time, step)?;
+            }
             return Ok(());
         };
         // `AscBinInitNorm` at each visit, then the sums of what this visit
@@ -900,23 +1119,52 @@ struct ModeVariables<'a> {
     store: &'a VariableStore,
     over: &'a std::collections::HashMap<VarId, Vec<f64>>,
     components: Vec<(String, VarId, Vec<f64>)>,
+    /// The `<name> Im` arrays of `Eigen Vector Component = complex`: the
+    /// variable's own, then those of its components, the component `F k`
+    /// as `F Im k` so that the field `F Im` finds it as `WriteVtuFile`
+    /// finds `F` through `F 1`.
+    im: Vec<(String, VarId, usize, Vec<f64>)>,
 }
 
 impl<'a> ModeVariables<'a> {
-    fn new(store: &'a VariableStore, over: &'a std::collections::HashMap<VarId, Vec<f64>>) -> Self {
+    fn new(
+        store: &'a VariableStore,
+        over: &'a std::collections::HashMap<VarId, Vec<f64>>,
+        over_im: &std::collections::HashMap<VarId, Vec<f64>>,
+    ) -> Self {
+        let split = |vals: &[f64], dofs: usize, component: usize| -> Vec<f64> {
+            vals.iter().skip(component).step_by(dofs).copied().collect()
+        };
         let components = store
             .names_in_order()
             .into_iter()
             .filter_map(|(name, h)| match h {
                 VarHandle::Component { parent, component } => {
                     let vals = over.get(&parent)?;
-                    let dofs = store.by_id(parent).dofs;
-                    Some((name, parent, vals.iter().skip(component).step_by(dofs).copied().collect()))
+                    Some((name, parent, split(vals, store.by_id(parent).dofs, component)))
                 }
                 VarHandle::Primary(_) => None,
             })
             .collect();
-        ModeVariables { store, over, components }
+        let mut im = Vec::new();
+        for (name, h) in store.names_in_order() {
+            match h {
+                VarHandle::Primary(id) => {
+                    if let Some(vals) = over_im.get(&id) {
+                        im.push((format!("{name} Im"), id, store.by_id(id).dofs, vals.clone()));
+                    }
+                }
+                VarHandle::Component { parent, component } => {
+                    let Some(vals) = over_im.get(&parent) else { continue };
+                    let im_name = match name.rsplit_once(' ') {
+                        Some((base, k)) if matches!(k, "1" | "2" | "3") => format!("{base} Im {k}"),
+                        _ => format!("{name} Im"),
+                    };
+                    im.push((im_name, parent, 1, split(vals, store.by_id(parent).dofs, component)));
+                }
+            }
+        }
+        ModeVariables { store, over, components, im }
     }
 }
 
@@ -933,6 +1181,13 @@ impl FieldSource for ModeVariables<'_> {
                 name,
                 kind: v.kind,
                 dofs: 1,
+                perm: v.perm.as_deref(),
+                values,
+            }));
+            out.extend(self.im.iter().filter(|(_, p, _, _)| *p == id).map(|(name, _, dofs, values)| FieldRef {
+                name,
+                kind: v.kind,
+                dofs: *dofs,
                 perm: v.perm.as_deref(),
                 values,
             }));
@@ -1035,98 +1290,119 @@ fn frozen_mode_fields(
     Ok(extra)
 }
 
-/// The solver variables holding `Save Scanning Modes` modes
-/// (MainUtils.F90:5880): their eigenvectors are the scanned solutions.
-fn scanned_variables(sim: &Simulation) -> Vec<VarId> {
-    sim.slots
-        .iter()
-        .filter(|s| s.params.logical("save scanning modes") == Some(true) && s.params.get("scanning loops").is_some())
-        .filter_map(|s| s.variable)
-        .filter(|&id| !sim.vars.by_id(id).eigen_vectors.is_empty())
-        .collect()
-}
-
-/// VtuOutputSolver.F90:1065-1069, 1170-1200 and 1283-1309 for a variable
-/// with `Save Scanning Modes` modes outside an `Eigen Analysis` output:
-/// `NoModes = MIN(MaxModes, SIZE(EigenVectors, 1))` fields
-/// `<field> EigenMode<i>` (`HarmonicMode<i>` when the solver has `Harmonic
-/// System Values`) take the field's place (`iField` from 1, so the field
-/// itself is not written), each the real part of mode `i`
-/// (`PickComplex(zval, 0)`), on the variable's numbering. A component
-/// field (`pressure 1`) has the strided column of its parent's modes
-/// (MainUtils.F90:5887-5894). Refused: `Active EigenModes`, `Number of
-/// EigenModes`, `Eigen Vector Component` other than `re`, and complements.
-fn scanned_mode_fields(
+/// The eigenmodes of a one-piece write (VtuOutputSolver.F90:1063-1068,
+/// :1172-1199, :1287-1309): a listed field whose variable (or `name 1`
+/// component) has eigenvectors is written as its first `min(MaxModes,
+/// modes)` modes, `<name> EigenMode<i>` (`HarmonicMode<i>` for a solver
+/// with `Harmonic System Values`), in place of its values (`iField0 = 1`),
+/// each `PickComplex(zval, EigenVectorMode)`. The modes of a component
+/// field are its strided slices of the parent's modes.
+fn eigen_mode_fields(
     sim: &Simulation,
-    scanned: &[VarId],
+    mm: usize,
+    eigen_mode: u8,
     params: &ParamMap,
     opts: &mut VtuOptions,
 ) -> Result<Vec<DgField>, SolverError> {
-    if scanned.is_empty() {
-        return Ok(Vec::new());
-    }
-    for k in ["active eigenmodes", "number of eigenmodes"] {
-        if params.get(k).is_some() {
-            return Err(SolverError::Unsupported(format!("VTU output: scanning modes with '{k}'")));
-        }
-    }
-    if params.string("eigen vector component").is_some_and(|c| !c.trim().eq_ignore_ascii_case("re")) {
-        return Err(SolverError::Unsupported("VTU output: scanning modes with an Eigen Vector Component other than re".into()));
-    }
-    if params.0.keys().any(|k| k.ends_with(" complement")) {
-        return Err(SolverError::Unsupported("VTU output: scanning modes with a field complement".into()));
-    }
-    let mm = max_modes(&sim.model, params);
     if mm == 0 {
-        // `EigenVectors => NULL()`: the fields are written as they are.
         return Ok(Vec::new());
+    }
+    let store = &sim.vars;
+    let has_modes = |id: VarId| !store.by_id(id).eigen_vectors.is_empty();
+    let parent_of = |h: VarHandle| match h {
+        VarHandle::Primary(id) | VarHandle::Component { parent: id, .. } => id,
+    };
+    let any = opts
+        .scalar_fields
+        .iter()
+        .chain(&opts.vector_fields)
+        .any(|n| field_variable(store, n).is_some_and(has_modes));
+    if !any {
+        return Ok(Vec::new());
+    }
+    if params.get("active eigenmodes").is_some() {
+        return Err(SolverError::Unsupported("VTU output: Active EigenModes in one piece".into()));
+    }
+    if eigen_mode == 3 {
+        return Err(SolverError::Unsupported("VTU output: Eigen Vector Component = complex in one piece".into()));
+    }
+    if opts.scalar_complements.iter().chain(&opts.vector_complements).any(Option::is_some) {
+        return Err(SolverError::Unsupported("VTU output: Scalar/Vector Field Complement with eigenmodes in one piece".into()));
     }
     let mut extra = Vec::new();
     for list in [&mut opts.scalar_fields, &mut opts.vector_fields] {
         let mut out = Vec::with_capacity(list.len());
         for name in list.drain(..) {
-            let (id, comp) = match sim.vars.resolve(name.trim()) {
-                Some(VarHandle::Primary(id)) => (id, None),
-                Some(VarHandle::Component { parent, component }) => (parent, Some(component)),
-                None => {
-                    // A component vector (`<name> 1`, `<name> 2`, ...).
-                    if let Some(VarHandle::Component { parent, .. }) = sim.vars.resolve(&format!("{} 1", name.trim())) {
-                        if scanned.contains(&parent) {
-                            return Err(SolverError::Unsupported(format!(
-                                "VTU output: scanning modes of the component vector {name}"
-                            )));
-                        }
-                    }
-                    out.push(name);
-                    continue;
-                }
+            // `name` itself, else its components `name 1..3`.
+            let (handles, packed): (Vec<VarHandle>, bool) = match store.resolve(&name) {
+                Some(h) => (vec![h], true),
+                None => (
+                    (1..=3).map_while(|k| store.resolve(&format!("{} {k}", name.trim()))).collect(),
+                    false,
+                ),
             };
-            if !scanned.contains(&id) {
+            let Some(&first) = handles.first() else {
+                out.push(name);
+                continue;
+            };
+            let id = parent_of(first);
+            if !has_modes(id) {
                 out.push(name);
                 continue;
             }
-            let v = sim.vars.by_id(id);
+            let v = store.by_id(id);
             if v.kind != FieldKind::Nodal {
-                return Err(SolverError::Unsupported(format!("VTU output: scanning modes of the {:?} field {name}", v.kind)));
+                return Err(SolverError::Unsupported(format!("VTU output: eigenmodes of the non-nodal field {name}")));
             }
             let harmonic = sim
                 .slots
                 .iter()
-                .find(|s| s.variable == Some(id))
-                .is_some_and(|s| s.params.get("harmonic system values").is_some());
-            let label = if harmonic { "HarmonicMode" } else { "EigenMode" };
+                .any(|s| s.variable == Some(id) && s.params.get("harmonic system values").is_some());
+            let what = if harmonic { "HarmonicMode" } else { "EigenMode" };
             let perm: Vec<u32> = match v.perm.as_deref() {
                 Some(p) => p.to_vec(),
                 None => (0..(v.values.len() / v.dofs.max(1)) as u32).collect(),
             };
-            for (i, mode) in v.eigen_vectors.iter().take(mm).enumerate() {
-                let mname = format!("{} {label}{}", name.trim(), i + 1);
+            let slice = |mode: &[f64], h: VarHandle| -> (usize, Vec<f64>) {
+                match h {
+                    VarHandle::Primary(_) => (v.dofs, mode.to_vec()),
+                    VarHandle::Component { component, .. } => {
+                        (1, mode.iter().skip(component).step_by(v.dofs.max(1)).copied().collect())
+                    }
+                }
+            };
+            // `PickComplex(zval, EigenVectorMode)`; `ABS` is the modulus.
+            let modes: Vec<Vec<f64>> = v
+                .eigen_vectors
+                .iter()
+                .take(mm)
+                .map(|m| {
+                    m.iter()
+                        .map(|z| match eigen_mode {
+                            0 => z.re,
+                            2 => z.norm(),
+                            _ => z.im,
+                        })
+                        .collect()
+                })
+                .collect();
+            for (i, mode) in modes.iter().enumerate() {
+                let mname = format!("{} {what}{}", name.trim(), i + 1);
                 out.push(mname.clone());
-                let (dofs, values) = match comp {
-                    Some(c) => (1, mode.iter().skip(c).step_by(v.dofs.max(1)).map(|z| z.re).collect()),
-                    None => (v.dofs, mode.iter().map(|z| z.re).collect()),
-                };
-                extra.push((mname, dofs, perm.clone(), values));
+                if packed {
+                    let (dofs, vals) = slice(mode, first);
+                    extra.push((mname, dofs, perm.clone(), vals));
+                } else {
+                    for (k, &h) in handles.iter().enumerate() {
+                        if parent_of(h) != id {
+                            return Err(SolverError::Unsupported(format!(
+                                "VTU output: eigenmodes of the component field {name} over several variables"
+                            )));
+                        }
+                        let (dofs, vals) = slice(mode, h);
+                        extra.push((format!("{mname} {}", k + 1), dofs, perm.clone(), vals));
+                    }
+                }
             }
         }
         *list = out;
@@ -1321,13 +1597,33 @@ mod tests {
         assert_eq!(field_variable(&store, "potential"), Some(pot));
         assert_eq!(field_variable(&store, "pot"), Some(pot));
         let over = std::collections::HashMap::from([(pot, vec![5.0, 50.0, 6.0, 60.0])]);
-        let variables = ModeVariables::new(&store, &over);
+        let variables = ModeVariables::new(&store, &over, &std::collections::HashMap::new());
         let fields = variables.fields();
         let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
         assert_eq!(names, ["pot", "temperature", "potential"]);
         assert_eq!(fields[0].values, [5.0, 50.0, 6.0, 60.0]);
         assert_eq!(fields[1].values, [5.0, 6.0]);
         assert_eq!(fields[2].values, [50.0, 60.0]);
+    }
+
+    /// `Eigen Vector Component = complex`: after the real part, the
+    /// imaginary one as `<name> Im`, a component `F k` as `F Im k` so that
+    /// `F Im` finds it through `F Im 1`.
+    #[test]
+    fn complex_mode_files_add_the_imaginary_parts() {
+        let mut store = VariableStore::new();
+        let e = store
+            .add_with_components(nodal("e", 2, vec![1.0, 10.0, 2.0, 20.0]), &["e 1".into(), "e 2".into()])
+            .unwrap();
+        let over = std::collections::HashMap::from([(e, vec![5.0, 50.0, 6.0, 60.0])]);
+        let over_im = std::collections::HashMap::from([(e, vec![-5.0, -50.0, -6.0, -60.0])]);
+        let variables = ModeVariables::new(&store, &over, &over_im);
+        let fields = variables.fields();
+        let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
+        assert_eq!(names, ["e", "e 1", "e 2", "e Im", "e Im 1", "e Im 2"]);
+        assert_eq!(fields[3].values, [-5.0, -50.0, -6.0, -60.0]);
+        assert_eq!(fields[3].dofs, 2);
+        assert_eq!(fields[5].values, [-50.0, -60.0]);
     }
 
     /// Buffers of 2: reals flush [1, 2] then [4] (`rsum` is the last flush,

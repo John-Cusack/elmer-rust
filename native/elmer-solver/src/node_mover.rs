@@ -20,6 +20,21 @@ pub fn install_node_mover(m: Option<NodeMover>) -> Option<NodeMover> {
     MOVER.with(|c| std::mem::replace(&mut *c.borrow_mut(), m))
 }
 
+thread_local! {
+    static ACTIVE_MESH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The mesh the running solver is on (0 the run's first mesh, `m` solver
+/// mesh `m`): a runner's node movers move that mesh's nodes, as
+/// `DisplaceMesh( Solver % Mesh, ... )` does.
+pub fn active_mesh() -> usize {
+    ACTIVE_MESH.with(std::cell::Cell::get)
+}
+
+pub(crate) fn set_active_mesh(m: usize) {
+    ACTIVE_MESH.with(|c| c.set(m));
+}
+
 pub(crate) fn mover() -> Option<NodeMover> {
     MOVER.with(|c| c.borrow().clone())
 }

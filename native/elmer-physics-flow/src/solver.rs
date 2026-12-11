@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use elmer_core::{ElemId, ElementBasis, LocalSystem, MeshView, ParamMap, Params, Quadrature, Value, NO_DOF};
 use elmer_solver::sim::parse_variable_spec;
+use elmer_solver::stab::StabOrigin;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{element_center, flow_boundary_local, FlowBoundaryInput};
@@ -14,7 +15,10 @@ use crate::walls::{navier_stokes_wall_law, WallLawInput};
 use crate::bulk::{flow_bulk_local, Discretization, FlowBulkInput, KeViscosity, PowerLaw, PressureDependent, PseudoCompressible, SstViscosity};
 use crate::error::FlowError;
 use crate::bulk::StabParams;
-use crate::cylindric::{cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBulkInput};
+use crate::cylindric::{
+    cylindric_boundary_local, cylindric_bulk_local, ns_condensate, ns_condensate_transient, CylindricBoundaryInput,
+    CylindricBulkInput,
+};
 
 const CALLER: &str = "FlowSolver";
 
@@ -47,6 +51,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("MagneticSolve", "MagneticSolver", crate::magnetic::factory);
     registry.register("ShallowWaterNS", "ShallowWaterNSSolver", crate::shallow_water::factory);
     registry.register("ReynoldsSolver", "ReynoldsPostprocess", crate::reynolds::post_factory);
+    registry.register("RichardsSolver", "RichardsSolver", crate::richards::solver_factory);
+    registry.register("RichardsSolver", "RichardsPostprocess", crate::richards::post_factory);
     registry.register("VelocityPrecond", "VelocityPrecond", crate::parstokes::velocity_precond_factory);
     registry.register("PressurePrecond", "PressurePrecond", crate::parstokes::pressure_precond_factory);
 }
@@ -201,8 +207,8 @@ fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
-/// `Compressibility Model = Artificial Compressible` (FlowSolve.F90:723):
-/// incompressible with `PseudoCompressible`.
+/// `Compressibility Model = Artificial Compressible` (FlowSolve.F90:
+/// 722-725): incompressible with `PseudoCompressible`.
 fn pseudo_compressible(mat: Option<&ParamMap>) -> bool {
     mat.and_then(|m| m.string("compressibility model"))
         .is_some_and(|c| elmer_core::normalize_key(c) == "artificial compressible")
@@ -380,28 +386,41 @@ fn check_bc(bc: &ParamMap, _var_name: &str) -> Result<(), SolverError> {
     Ok(())
 }
 
-/// `Mesh % Stabilize` (MeshStabParams, MeshBasics.F90:2338): only when some
-/// solver asks for stabilization by keyword does Elmer fill
-/// `Element % StabilizationMK`; otherwise mK stays zero and FlowSolve's
-/// default "stabilized" method assembles with Tau = Delta = 0.
-fn mesh_stabilize(ctx: &SolverCtx<'_>) -> bool {
-    ctx.sim.model.solvers.iter().any(|p| {
-        let method = p.string("stabilization method").map(elmer_core::normalize_key);
-        flag(Some(p), "stabilize")
-            || matches!(method.as_deref(), Some("vms") | Some("stabilized"))
-            || flag(Some(p), "pressure stabilization")
-    })
+/// The coordinate system FlowSolve assembles in: `None` for cartesian,
+/// `Some(swirl)` for NavierStokesCylindricalCompose, `true` in `Cylindric
+/// Symmetric` (a swirl velocity as the third component), `false` in `Axi
+/// Symmetric`.
+fn cylindric(ctx: &SolverCtx<'_>) -> Result<Option<bool>, SolverError> {
+    match ctx.simulation_params().string("coordinate system") {
+        None => Ok(None),
+        Some(s) if elmer_core::normalize_key(s).starts_with("cartesian") => Ok(None),
+        Some(s) if elmer_core::normalize_key(s) == "cylindric symmetric" => Ok(Some(true)),
+        Some(s) if elmer_core::normalize_key(s) == "axi symmetric" => Ok(Some(false)),
+        Some(s) => Err(unsupported(format!("Coordinate System = {s}"))),
+    }
 }
 
-/// The coordinate system FlowSolve assembles in: `false` for cartesian,
-/// `true` for `Cylindric Symmetric` (NavierStokesCylindricalCompose, a
-/// swirl velocity as the third component).
-fn cylindric(ctx: &SolverCtx<'_>) -> Result<bool, SolverError> {
-    match ctx.simulation_params().string("coordinate system") {
-        None => Ok(false),
-        Some(s) if elmer_core::normalize_key(s).starts_with("cartesian") => Ok(false),
-        Some(s) if elmer_core::normalize_key(s) == "cylindric symmetric" => Ok(true),
-        Some(s) => Err(unsupported(format!("Coordinate System = {s}"))),
+/// `(Element % hK, Element % StabilizationMK)` of element `e`, as the
+/// framework keeps them ([`elmer_solver::stab`]): `StabParam` with `Mesh %
+/// Stabilize`, else `ElementDiameter` and a zero `StabilizationMK`, at the
+/// coordinates and with the `UseLongEdge` of their last computation; zero
+/// both under `Skip Mesh Stabilization` (`AllocateElement`).
+fn element_stab(ctx: &SolverCtx<'_>, e: ElemId) -> Result<(f64, f64), SolverError> {
+    let el = ctx.mesh.element(e);
+    let StabOrigin::Computed { coords, long_edge, stabilize } = ctx.element_stab_source(e)? else {
+        return Ok((0.0, 0.0));
+    };
+    // A copy made by MeshExtrude keeps the input element's values.
+    let (etype, xyz, cdim) = match ctx.copied_stab(e) {
+        Some(s) => (s.etype, s.xyz.clone(), s.cdim),
+        None => (el.etype, el.nodes.iter().map(|&k| coords[k as usize]).collect::<Vec<_>>(), ctx.mesh.dim()),
+    };
+    if stabilize {
+        let (mk, hk) =
+            elmer_fe::stab_param(etype, &xyz, cdim, long_edge).map_err(|m| SolverError::fatal("StabParam", m.to_string()))?;
+        Ok((hk, mk))
+    } else {
+        Ok((elmer_fe::element_diameter(etype, &xyz, long_edge), 0.0))
     }
 }
 
@@ -413,6 +432,32 @@ fn component_names(ctx: &SolverCtx<'_>) -> Result<Vec<String>, SolverError> {
         .string("variable")
         .ok_or_else(|| SolverError::fatal(CALLER, "solver has no 'Variable'"))?;
     Ok(parse_variable_spec(spec, ctx.params().integer("variable dofs"))?.components)
+}
+
+/// The bubble part of this Elmer's `FlowSolver_init` (FlowSolve.F90:61-108),
+/// for the solver section `p` before its variables and dofs are set up
+/// (`SetGlobalBubblesFlag` reads `Bubbles in Global System`). Whether the
+/// run condenses a velocity bubble follows `Bubbles`, `Stabilize`,
+/// `Stabilization Method` and `Element`; a `b:` element's bubbles are
+/// condensed locally, and a transient condensed bubble takes two nonlinear
+/// iterations (`Nonlinear System Min/Max Iterations` 2). All ListAddNew: an
+/// explicit setting wins.
+pub fn solver_defaults(p: &mut ParamMap, transient: bool) {
+    let stabilize = flag(Some(p), "stabilize");
+    let bubbles = match p.string("stabilization method").map(elmer_core::normalize_key) {
+        None => flag(Some(p), "bubbles") || (!stabilize && p.get("element").is_some()),
+        Some(m) => flag(Some(p), "bubbles") || matches!(m.as_str(), "bubbles" | "pbubbles"),
+    };
+    if p.string("element").is_some_and(|e| e.contains("b:")) && p.get("bubbles in global system").is_none() {
+        p.insert("bubbles in global system", Value::Logical(false));
+    }
+    if transient && bubbles && !stabilize {
+        for k in ["nonlinear system min iterations", "nonlinear system max iterations"] {
+            if p.get(k).is_none() {
+                p.insert(k, Value::Integer(vec![2]));
+            }
+        }
+    }
 }
 
 fn slot_params_mut<'b>(ctx: &'b mut SolverCtx<'_>) -> &'b mut ParamMap {
@@ -614,17 +659,17 @@ impl Solver for FlowSolver {
     /// Refuses up front every option of the sections this solver reads that
     /// the kernels would otherwise ignore.
     fn init(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
-        let cyl = cylindric(ctx)?;
+        let coords = cylindric(ctx)?;
         check_solver_params(ctx.params())?;
         let dim = ctx.mesh.dim();
         let dofs = ctx.primary().map(|f| f.dofs);
-        if dofs != Some(dim + 1 + usize::from(cyl)) {
+        if dofs != Some(dim + 1 + usize::from(coords == Some(true))) {
             return Err(unsupported(format!(
                 "a flow variable with {dofs:?} dofs in {dim}D (expected velocity components and pressure)"
             )));
         }
-        if ctx.variable("mesh velocity").is_some() && (cyl || ctx.solver_dofs().is_some()) {
-            return Err(unsupported("Mesh Velocity in Cylindric Symmetric coordinates or on p elements"));
+        if ctx.variable("mesh velocity").is_some() && ctx.solver_dofs().is_some() {
+            return Err(unsupported("Mesh Velocity on p elements"));
         }
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let mut bodies = Vec::new();
@@ -638,9 +683,6 @@ impl Solver for FlowSolver {
                     return Err(SolverError::fatal(CALLER, format!("body {} has no material", b.body_id)));
                 }
                 check_body(b.equation, b.material, b.body_force)?;
-                if cyl && pseudo_compressible(b.material) {
-                    return Err(unsupported("Compressibility Model = artificial compressible in Cylindric Symmetric coordinates"));
-                }
             }
         }
         let var_name = ctx.variable_name().unwrap_or_default().to_string();
@@ -657,11 +699,17 @@ impl Solver for FlowSolver {
         }
         // FlowSolver_init.
         slot_params_mut(ctx).insert("time derivative order", Value::Integer(vec![1]));
+        // The bubble defaults, applied before the dofs by the driver
+        // (elmer-run's case setup); again here, as ListAddNew, for others.
+        let transient = ctx.sim.is_transient();
+        solver_defaults(slot_params_mut(ctx), transient);
         Ok(())
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
-        let cyl = cylindric(ctx)?;
+        let coords = cylindric(ctx)?;
+        let cyl = coords.is_some();
+        let swirl = coords == Some(true);
         check_solver_params(ctx.params())?;
         let p = ctx.params().clone();
         let (convect_model, transient) = match p.string("flow model").map(elmer_core::normalize_key).as_deref() {
@@ -672,7 +720,7 @@ impl Solver for FlowSolver {
         let dim = ctx.mesh.dim();
         let comps = component_names(ctx)?;
         let nsdofs = comps.len();
-        if nsdofs != dim + 1 + usize::from(cyl) {
+        if nsdofs != dim + 1 + usize::from(swirl) {
             return Err(unsupported(format!("{nsdofs} flow dofs in {dim}D")));
         }
         // The velocity components: `dim`, and the swirl in cylindric symmetry.
@@ -681,17 +729,17 @@ impl Solver for FlowSolver {
             return Err(unsupported("Stabilization Method = pbubbles in cartesian coordinates"));
         }
         if cyl {
-            if !matches!(stabilization_method(&p).as_str(), "pbubbles" | "stabilized") {
-                return Err(unsupported(format!(
-                    "Cylindric Symmetric FlowSolve with Stabilization Method = {} (only pbubbles and stabilized are ported)",
-                    stabilization_method(&p)
-                )));
-            }
-            if transient {
-                return Err(unsupported("transient Cylindric Symmetric FlowSolve (NSCondensateTransientH)"));
+            match (stabilization_method(&p).as_str(), swirl) {
+                ("pbubbles", true) | ("stabilized", _) => {}
+                (m, _) => {
+                    return Err(unsupported(format!(
+                        "{} FlowSolve with Stabilization Method = {m}",
+                        if swirl { "Cylindric Symmetric" } else { "Axi Symmetric" }
+                    )))
+                }
             }
             if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get("implicit friction coefficient").is_some()) {
-                return Err(unsupported("Implicit Friction Coefficient in Cylindric Symmetric coordinates"));
+                return Err(unsupported("Implicit Friction Coefficient in Cylindric Symmetric or Axi Symmetric coordinates"));
             }
         }
 
@@ -702,8 +750,6 @@ impl Solver for FlowSolver {
         };
         let h_scale = p.real("h scale").unwrap_or(1.0);
         let stabilize_flag = stabilization_method(&p);
-        let long_edge = flag(Some(ctx.simulation_params()), "stabilization use longest element edge");
-        let stabilize_mesh = mesh_stabilize(ctx);
         let nonlinear_tol = p.real("nonlinear system convergence tolerance").unwrap_or(0.0);
         let newton_tol = p.real("nonlinear system newton after tolerance").unwrap_or(0.0);
         let newton_ubound = p.real("nonlinear system newton max tolerance");
@@ -745,23 +791,24 @@ impl Solver for FlowSolver {
         }
 
         // The pressure of artificial compressibility (FlowSolve.F90:420-445,
-        // 620-643): PseudoPressure, the flow solution as the call starts (or
-        // as each iteration does, `Pseudo Pressure Update`), and the scale
-        // `Artificial Compressibility Scaling` / dt.
+        // 620-643): PseudoPressure, the flow solution's pressure as the call
+        // starts (each iteration with `Pseudo Pressure Update`), and the
+        // compressibility scale, `Artificial Compressibility Scaling` / dt.
         let pseudo_exists = ctx.sim.model.materials.iter().any(|m| pseudo_compressible(Some(m)));
         let mut pseudo_pressure: Vec<f64> = Vec::new();
         let (mut pseudo_scale, mut pseudo_update) = (1.0, false);
         if pseudo_exists {
-            pseudo_pressure = ctx.primary().expect("checked in init").values.to_vec();
-            let np = (pseudo_pressure.len() / nsdofs).max(1);
-            let mean = pseudo_pressure.iter().skip(nsdofs - 1).step_by(nsdofs).sum::<f64>() / np as f64;
-            ctx.info("FlowSolve", &format!("PseudoPressure mean: {mean:.4e}"), 5);
+            let values = ctx.primary().expect("checked in init").values;
+            let np = values.len() / nsdofs;
+            pseudo_pressure = values.to_vec();
+            let mean = (0..np).map(|k| values[nsdofs * k + nsdofs - 1]).sum::<f64>() / np as f64;
+            ctx.info("FlowSolve", &format!("{:<24}{}", "PseudoPressure mean: ", elmer_solver::fortran_fmt::e(mean, 15, 4)), 5);
             let sim = ctx.simulation_params().clone();
             pseudo_scale = ctx.creal(&sim, "artificial compressibility scaling")?.unwrap_or(1.0);
             if transient {
                 pseudo_scale /= dt;
             }
-            pseudo_update = flag(Some(&sim), "pseudo pressure update");
+            pseudo_update = sim.logical("pseudo pressure update") == Some(true);
         }
 
         let grav = gravity(ctx);
@@ -799,7 +846,7 @@ impl Solver for FlowSolver {
             // NavierStokesCompose: a positive `Newtonian Viscosity Condition`
             // turns a non-newtonian viscosity model off for this assembly.
             let newtonian = ctx.creal(&p, "newtonian viscosity condition")?.is_some_and(|c| c > 0.0);
-            if pseudo_update && iter > 1 {
+            if pseudo_exists && pseudo_update && iter > 1 {
                 pseudo_pressure = ctx.primary().expect("checked in init").values.to_vec();
             }
             ctx.info("FlowSolve", "-------------------------------------", 4);
@@ -826,7 +873,7 @@ impl Solver for FlowSolver {
                 // its n vertex functions, on its own rule; the other dofs get
                 // no bulk contribution.
                 let pe = match ctx.solver_dofs() {
-                    Some(d) if !cyl => Some(p_parts(d, e, el.etype, el.nodes, &stabilize_flag)?),
+                    Some(d) if !cyl => Some(p_parts(d, e, el.etype, el.nodes, &stabilize_flag, true)?),
                     _ => None,
                 };
                 let values = ctx.primary().expect("checked in init").values;
@@ -866,7 +913,7 @@ impl Solver for FlowSolver {
                 let mut density = nodal(ctx, mat, "density", e, n)?;
                 if thermal {
                     if cyl {
-                        return Err(unsupported("Compressibility Model = thermal in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Compressibility Model = thermal in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if transient {
                         return Err(unsupported("transient Compressibility Model = thermal (PrevDensity)"));
@@ -876,12 +923,18 @@ impl Solver for FlowSolver {
                 let viscosity = nodal(ctx, mat, "viscosity", e, n)?;
                 let porous = porous_resistivity(ctx, mat, e, n, vdim)?;
                 if porous.is_some() && cyl {
-                    return Err(unsupported("porous media in Cylindric Symmetric coordinates"));
+                    return Err(unsupported("porous media in Cylindric Symmetric or Axi Symmetric coordinates"));
                 }
                 // NavierStokesCompose takes bubbles on a linear element of a
                 // compressible model whatever the method (and FlowSolve.F90:1128
                 // condenses them).
-                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal || pressure_dependent);
+                // A p element's bubbles (nb = GetElementNOFBDOFs()) take the
+                // PBubbles basis instead.
+                let p_nb = pe.as_ref().map_or(0, |p| p.nb);
+                let bubbles = !cyl && (stabilize_flag == "bubbles" || thermal || pressure_dependent) && p_nb == 0;
+                if p_nb > 0 && (thermal || pressure_dependent) {
+                    return Err(unsupported("a compressible model on p elements with bubbles"));
+                }
                 // FlowSolve.F90:1140 turns a P2/P1 solve into bubbles from the
                 // first linear element on (StabilizeFlag stays 'bubbles').
                 let p2p1 = matches!(stabilize_flag.as_str(), "p2/p1" | "p2p1");
@@ -918,7 +971,7 @@ impl Solver for FlowSolver {
                 let power_law = nonnewtonian && !turbulent && !spalart && !sst;
                 let ke = if turbulent {
                     if cyl {
-                        return Err(unsupported("Viscosity Model = ke in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Viscosity Model = ke in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if pe.is_some() {
                         return Err(unsupported("Viscosity Model = ke on p elements"));
@@ -930,7 +983,7 @@ impl Solver for FlowSolver {
                 // TurbulentViscosityVec's `Turbulent Viscosity` at the nodes.
                 let sa_tv = if spalart {
                     if cyl {
-                        return Err(unsupported("Viscosity Model = spalart-allmaras in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Viscosity Model = spalart-allmaras in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if pe.is_some() {
                         return Err(unsupported("Viscosity Model = spalart-allmaras on p elements"));
@@ -942,7 +995,7 @@ impl Solver for FlowSolver {
                 // TurbulentViscosityVec's K, omega and wall distance at the nodes.
                 let sst_fields = if sst {
                     if cyl {
-                        return Err(unsupported("Viscosity Model = sst k-omega in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Viscosity Model = sst k-omega in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if pe.is_some() {
                         return Err(unsupported("Viscosity Model = sst k-omega on p elements"));
@@ -954,7 +1007,7 @@ impl Solver for FlowSolver {
                 };
                 let (exponent, critical, nominal) = if power_law {
                     if cyl {
-                        return Err(unsupported("Viscosity Model = power law in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Viscosity Model = power law in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if pe.is_some() {
                         return Err(unsupported("Viscosity Model = power law on p elements"));
@@ -1017,7 +1070,7 @@ impl Solver for FlowSolver {
                 };
                 if cyl {
                     if self.potential.is_some() {
-                        return Err(unsupported("Potential Force in Cylindric Symmetric coordinates"));
+                        return Err(unsupported("Potential Force in Cylindric Symmetric or Axi Symmetric coordinates"));
                     }
                     if angular_velocity(bf)?.is_some() {
                         return Err(SolverError::fatal(
@@ -1028,16 +1081,37 @@ impl Solver for FlowSolver {
                     let lorentz = lorentz_data
                         .as_ref()
                         .map(|(f, a, m)| crate::lorentz::LorentzNodal { field: f, applied: a, permeability: m });
+                    // PseudoCompressible (FlowSolve.F90:831-841): the
+                    // material's `Artificial Pressure`, else PseudoPressure,
+                    // and `Artificial Compressibility` times the scale.
+                    let pseudo_nodal = if pseudo_compressible(mat) {
+                        let pressure = match mat.map(|m| ctx.real_at_nodes(m, "artificial pressure", e)).transpose()?.flatten() {
+                            Some(pr) => pr,
+                            None => (0..n).map(|k| pseudo_pressure[dofs[k * nsdofs + vdim] as usize]).collect(),
+                        };
+                        let comp: Vec<f64> = nodal(ctx, mat, "artificial compressibility", e, n)?
+                            .iter()
+                            .map(|c| pseudo_scale * c)
+                            .collect();
+                        Some((pressure, comp))
+                    } else {
+                        None
+                    };
+                    let pseudo = pseudo_nodal
+                        .as_ref()
+                        .map(|(pr, c)| PseudoCompressible { pressure: pr, compressibility: c });
                     // NavierStokesCylindricalCompose with `Stabilize`: the
-                    // nodal basis on the element's default rule, `hK` and
-                    // `StabilizationMK` of the element (no `H scale`).
+                    // nodal basis on the element's default rule
+                    // (GaussPointsAdapt(Element)), `Element % hK` and
+                    // `StabilizationMK` (no `H scale`).
                     if stabilize_flag == "stabilized" {
                         if ctx.solver_dofs().is_some() {
-                            return Err(unsupported("stabilized Cylindric Symmetric FlowSolve on p elements"));
+                            return Err(unsupported("stabilized cylindrical FlowSolve on p elements"));
                         }
-                        let (mk, hk) = elmer_fe::stab_param(el.etype, &xyz, dim, long_edge)
-                            .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
-                        let stab = StabParams { hk, mk: if stabilize_mesh { mk } else { 0.0 } };
+                        // Element % hK and StabilizationMK, unscaled
+                        // (NavierStokesCylindrical.F90:233-234).
+                        let (hk, mk) = element_stab(ctx, e)?;
+                        let stab = StabParams { hk, mk };
                         let rule = quad.gauss_points(el.etype, None);
                         let inp = CylindricBulkInput {
                             etype: el.etype,
@@ -1045,6 +1119,8 @@ impl Solver for FlowSolver {
                             density: &density,
                             viscosity: &viscosity,
                             velocity: &velocity,
+                            mesh_velocity: mesh_velocity.as_deref(),
+                            swirl,
                             load: &load,
                             convect,
                             newton: self.newton,
@@ -1052,10 +1128,21 @@ impl Solver for FlowSolver {
                             bubbles: 0,
                             stab: Some(stab),
                             lorentz,
+                            want_mass: transient,
+                            pseudo,
                         };
                         cylindric_bulk_local(basis, &rule, &inp, &mut self.local)?;
+                        // FlowSolve.F90:1213-1219: no bubbles, so
+                        // Default1stOrderTime.
+                        if transient {
+                            ctx.default_first_order_time(&mut self.local, e, dt)?;
+                        }
                         ctx.default_update(&self.local, e)?;
                         continue;
+                    }
+                    if transient {
+                        // FlowSolve.F90:1166-1210: NSCondensateTransientH.
+                        return Err(unsupported("transient Cylindric Symmetric pbubbles (NSCondensateTransientH)"));
                     }
                     let d = ctx
                         .solver_dofs()
@@ -1075,6 +1162,8 @@ impl Solver for FlowSolver {
                         density: &density,
                         viscosity: &viscosity,
                         velocity: &velocity,
+                        mesh_velocity: mesh_velocity.as_deref(),
+                        swirl,
                         load: &load,
                         convect,
                         newton: self.newton,
@@ -1082,6 +1171,8 @@ impl Solver for FlowSolver {
                         bubbles: nb,
                         stab: None,
                         lorentz: None,
+                        want_mass: false,
+                        pseudo,
                     };
                     cylindric_bulk_local(&*pbasis, &rule, &inp, &mut self.local)?;
                     ns_condensate(n, nb, vdim, &mut self.local)?;
@@ -1089,17 +1180,10 @@ impl Solver for FlowSolver {
                     continue;
                 }
 
-                // MeshStabParams: StabParam with Mesh % Stabilize, else only
-                // ElementDiameter (mK stays zero).
-                // The stored ones: computed where the nodes were when last
-                // recomputed (Simulation::displace_stab).
-                let stab_xyz = ctx.sim.stab_coords(e).unwrap_or(&xyz[..]);
-                let (mk, hk) = elmer_fe::stab_param(el.etype, stab_xyz, dim, long_edge)
-                    .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
-                let stab = StabParams {
-                    hk: hk * h_scale,
-                    mk: if stabilize_mesh { mk } else { 0.0 },
-                };
+                // Element % hK * hScale and Element % StabilizationMK
+                // (NavierStokes.F90:323-324).
+                let (hk, mk) = element_stab(ctx, e)?;
+                let stab = StabParams { hk: hk * h_scale, mk };
                 // FlowSolve.F90:831-841: `Artificial Pressure` of the
                 // material or PseudoPressure, and the scaled compressibility.
                 let pseudo_nodal = if pseudo_compressible(mat) {
@@ -1130,6 +1214,7 @@ impl Solver for FlowSolver {
                     np: None,
                     omega: angular_velocity(bf)?,
                     bubbles,
+                    p_bubbles: p_nb,
                     porous: porous.as_deref(),
                     potential: self.potential.as_ref().map(|(f, k)| (f.as_slice(), k.as_slice())),
                     thermal,
@@ -1191,6 +1276,40 @@ impl Solver for FlowSolver {
                         ns_condensate(n, n, vdim, &mut self.local)?;
                     }
                     None => flow_bulk_local(basis, quad, &inp, &mut self.local)?,
+                    Some(p) if p.nb > 0 => {
+                        flow_bulk_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
+                        if transient {
+                            // FlowSolve.F90:1166-1211: the bubble's previous
+                            // value is not in the solution vector, so
+                            // NSCondensateTransientH forms the implicit Euler
+                            // terms of the whole element (in place of
+                            // Default1stOrderTime) from the element's own
+                            // bubble history, then condenses.
+                            let var = ctx
+                                .sim
+                                .vars
+                                .get(&var_name)
+                                .ok_or_else(|| SolverError::fatal(CALLER, "the flow variable is missing"))?;
+                            let Some(prev) = var.prev_values.first() else {
+                                return Err(SolverError::fatal(CALLER, "transient run without a previous timestep"));
+                            };
+                            let xprev: Vec<f64> = dofs.iter().map(|&d| prev[d as usize]).collect();
+                            let x: Vec<f64> = dofs.iter().map(|&d| var.values[d as usize]).collect();
+                            let h = self.bubble_history.as_mut().expect("set up for a transient run");
+                            let t = e.0 as usize;
+                            let bprev = match h.prev.get(t) {
+                                Some(b) if !b.is_empty() => b.clone(),
+                                _ => vec![0.0; p.nb * vdim],
+                            };
+                            let mut bcur = vec![0.0; p.nb * vdim];
+                            ns_condensate_transient(n, p.nb, vdim, dt, &mut self.local, &xprev, &x, &bprev, &mut bcur)?;
+                            h.cur[t] = bcur;
+                            ctx.default_update(&self.local, e)?;
+                            continue;
+                        }
+                        // FlowSolve.F90:1221-1223: NSCondensate.
+                        ns_condensate(n, p.nb, vdim, &mut self.local)?;
+                    }
                     Some(p) => {
                         flow_bulk_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
                         widen(&mut self.local, p.nd * nsdofs);
@@ -1248,10 +1367,33 @@ impl Solver for FlowSolver {
                 {
                     continue;
                 }
-                if cyl {
+                if cyl && (wall_law || ctx.solver_dofs().is_some()) {
                     return Err(unsupported(
-                        "boundary forces, slip or Wall Law in Cylindric Symmetric coordinates (NavierStokesCylindricalBoundary)",
+                        "Wall Law or p elements at boundaries in Cylindric Symmetric or Axi Symmetric coordinates",
                     ));
+                }
+                if cyl {
+                    // NavierStokesCylindricalBoundary; Mass Flux is not
+                    // assembled there.
+                    let parent_center =
+                        normal_parent(ctx, e).map(|pe| element_center(&node_xyz(ctx.mesh, ctx.mesh.element(pe).nodes)));
+                    let xyz = node_xyz(ctx.mesh, el.nodes);
+                    let inp = CylindricBoundaryInput {
+                        etype: el.etype,
+                        xyz: &xyz,
+                        swirl,
+                        traction: &traction,
+                        ext_pressure: &ext,
+                        alpha: &alpha,
+                        beta: &beta,
+                        slip: &slip,
+                        normal_tangential: normal_tangential(bc_nt, &var_name),
+                        parent_center,
+                    };
+                    let rule = quad.gauss_points(el.etype, None);
+                    cylindric_boundary_local(basis, &rule, &inp, &mut self.local)?;
+                    ctx.default_update(&self.local, e)?;
+                    continue;
                 }
                 if wall_law && ctx.solver_dofs().is_some() {
                     return Err(unsupported("Wall Law on p elements"));
@@ -1276,7 +1418,7 @@ impl Solver for FlowSolver {
                     Some(d) => {
                         // NavierStokesBoundary: GaussPoints(Element) and the n
                         // vertex functions of the p boundary element.
-                        let p = p_parts(d, e, el.etype, el.nodes, &stabilize_flag)?;
+                        let p = p_parts(d, e, el.etype, el.nodes, &stabilize_flag, false)?;
                         flow_boundary_local(&*p.basis, &FixedRule(p.rule.clone()), &inp, &mut self.local)?;
                         widen(&mut self.local, p.nd * nsdofs);
                     }
@@ -1347,9 +1489,6 @@ impl Solver for FlowSolver {
                     self.compute_free = true;
                 }
                 if self.compute_free && p.logical("internal move boundary").unwrap_or(true) {
-                    if cyl {
-                        return Err(unsupported("free surface in Cylindric Symmetric coordinates"));
-                    }
                     let relax = ctx.creal(&p, "free surface relaxation factor")?.unwrap_or(1.0);
                     crate::free_surface::move_boundary(ctx, relax, basis, quad)?;
                 }
@@ -1543,28 +1682,37 @@ fn normal_tangential(bc: &ParamMap, var_name: &str) -> bool {
     }
 }
 
-/// A p element's basis, rule and dof count.
+/// A p element's basis, rule, dof count and locally condensed bubbles.
 struct PParts {
     basis: Box<dyn ElementBasis + Send + Sync>,
     rule: Vec<elmer_core::QuadPoint>,
     nd: usize,
+    /// `nb = GetElementNOFBDOFs()` (FlowSolve.F90:766) under `Stabilization
+    /// Method = Bubbles`, 0 when stabilized.
+    nb: usize,
 }
 
 /// The p dofs of element `e` as FlowSolve's `Stabilization Method =
-/// Stabilized` uses them: only the quadrilateral and brick families (and
-/// their boundary lines and quadrilaterals), whose p vertex functions are
-/// the nodal ones on the same reference element, with the nodes in mesh
-/// order.
+/// Stabilized` or `Bubbles` uses them: only the quadrilateral and brick
+/// families (and their boundary lines and quadrilaterals), whose p vertex
+/// functions are the nodal ones on the same reference element, with the
+/// nodes in mesh order. With bubbles, NavierStokesCompose takes `n +
+/// Element % BDOFs` functions, the vertex ones and the bubbles, so the
+/// element has no edge or face dofs, and its bubbles are condensed locally.
+/// `bulk` is false for a boundary element, which has no bubbles.
 fn p_parts(
     d: &dyn elmer_solver::SolverDofs,
     e: ElemId,
     etype: elmer_core::ElementType,
     nodes: &[u32],
     method: &str,
+    bulk: bool,
 ) -> Result<PParts, SolverError> {
-    if method != "stabilized" {
-        return Err(unsupported(format!("p elements with Stabilization Method = {method}")));
-    }
+    let bubbles = match method {
+        "stabilized" => false,
+        "bubbles" => bulk,
+        _ => return Err(unsupported(format!("p elements with Stabilization Method = {method}"))),
+    };
     if ![2, 4, 8].contains(&etype.family()) {
         return Err(unsupported(format!("p elements of type {} (only line, quadrilateral, brick)", etype.0)));
     }
@@ -1573,10 +1721,22 @@ fn p_parts(
     }
     let mut slots = Vec::new();
     d.element_slots(e, &mut slots);
+    let nb = if bubbles { d.local_bubbles(e) } else { 0 };
+    if bubbles {
+        // nb == 0 on a p element: NavierStokesCompose would take the legacy
+        // 2n bubble basis that FlowSolve then does not condense.
+        if nb == 0 {
+            return Err(unsupported("p elements with Stabilization Method = bubbles and no locally condensed bubble"));
+        }
+        if slots.len() != nodes.len() {
+            return Err(unsupported("p element bubbles on elements with edge or face dofs"));
+        }
+    }
     Ok(PParts {
         basis: d.element_basis(e).map_err(|m| SolverError::fatal("ElementInfo", m))?,
         rule: d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?,
         nd: slots.len(),
+        nb,
     })
 }
 

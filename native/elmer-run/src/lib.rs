@@ -43,9 +43,12 @@ pub mod matc;
 pub mod mesh_db;
 pub mod mortar;
 mod motion;
+mod nodal_size;
 mod compressibility_scale;
 mod elec_force;
 mod fluidic_force;
+mod artery_outlet;
+mod free_surface_reduced;
 mod flow_amr;
 mod gmsh_reader;
 mod openfoam;
@@ -55,6 +58,7 @@ mod scanned_field;
 mod distribute_source;
 pub mod follow;
 mod energy_release;
+mod battery;
 pub use motion::{MotionGuard, MovableMesh};
 pub mod result_file;
 pub mod run_control;
@@ -65,6 +69,7 @@ pub mod unported;
 
 pub use case::{conforming_map, fixture_case, lumped_matrix_inits, run_case, run_case_with, Case, Outcome, RunEnv};
 /// The test-local plugin ports, for runners built on this crate.
+pub use elmer_physics_datatofield;
 pub use elmer_fixtures;
 /// `PartitionMeshSerial`, for a run that partitions its mesh itself.
 pub use elmer_physics_meshtools::partition as mesh_partition;

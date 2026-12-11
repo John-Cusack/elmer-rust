@@ -130,7 +130,7 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
 /// `GetAngularFrequency(UElement=Element)` (`ListGetAngularFrequency`,
 /// Lists.F90:10543): `Frequency` (times 2 pi) or `Angular Frequency` of
 /// the body's equation, its material, the simulation, the solver.
-fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError> {
+pub(crate) fn angular_frequency(ctx: &SolverCtx<'_>, e: ElemId) -> Result<f64, SolverError> {
     let bp = ctx.body_params(e);
     let lists = [
         bp.as_ref().and_then(|b| b.equation),

@@ -42,6 +42,8 @@ impl Frontend for O2Frontend {
 /// a refusal reason when that step already declines the case.
 pub fn read_model(sif: &Path) -> Result<(Model, Option<String>), String> {
     let path = sif.to_str().ok_or("non-UTF-8 case path")?;
+    // The model's `$rpar(i)` need the first `Run Control` parameters.
+    elmer_run::sif::set_control_parameters(path)?;
     let mut parsed = elmer_sif::parse_file(path).map_err(|e| e.to_string())?;
     elmer_sif::complete(&mut parsed.sif, path)?;
     let merged = parsed.sif.merged();

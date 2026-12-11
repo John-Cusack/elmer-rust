@@ -70,6 +70,13 @@ impl MpiComm {
         Self { inner: Mutex::new(Handle(comm)), rank, size }
     }
 
+    /// `MPI_Abort(comm, code)`: ends every rank of the job, the ones blocked
+    /// in a collective included. For an error on some ranks only, where an
+    /// orderly `MPI_Finalize` would wait for ranks that never arrive.
+    pub fn abort(&self, code: i32) -> ! {
+        self.with(|c| c.abort(code))
+    }
+
     fn with<R>(&self, f: impl FnOnce(&SimpleCommunicator) -> R) -> R {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f(&guard.0)

@@ -39,5 +39,5 @@ pub mod transport;
 pub use backend::{linear_registry, prepare_slot, ParAssembly};
 pub use context::RankContext;
 pub use mesh::ParMesh;
-pub use run::{run_partitioned, MpiEngine, ParOutcome};
+pub use run::{ending, run_partitioned, Ending, MpiEngine, ParOutcome};
 pub use transport::WorldExchange;

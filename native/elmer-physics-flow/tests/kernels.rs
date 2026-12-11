@@ -46,6 +46,7 @@ fn input<'a>(
         spalart_allmaras: None,
         sst: None,
         bubbles: false,
+        p_bubbles: 0,
         porous: None,
         potential: None,
         lorentz: None,

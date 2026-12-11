@@ -15,7 +15,7 @@
 //!
 //! Ported: Cartesian and normal-tangential slip, stick and tie contact, also
 //! in residual mode, on a flat or plane projector of nodal dofs; the initial
-//! contact types (`[Nonlinear System | Transient System] Initial Tie|Stick|Slip
+//! contact types (`Nonlinear System | Transient System Initial Tie|Stick|Slip
 //! Contact`), `Contact Active|Passive Condition`, the contact velocity
 //! (`Apply Contact Velocity`, by default in a transient run), the slide
 //! friction of a slip contact (`Dynamic Friction Coefficient`,
@@ -35,7 +35,7 @@ use elmer_solver::{SolverCtx, SolverError, Variable};
 
 use crate::constraint::{generate_constraint_matrix, ConstraintTarget};
 use crate::interface::{create_interface_meshes, map_interface_coordinate};
-use crate::projector::{generate_mortar_projectors, Projector, ProjectorEnv};
+use crate::projector::{generate_mortar_projectors, projector_section, Projector, ProjectorEnv};
 
 const CALLER: &str = "DetermineContact";
 
@@ -333,6 +333,11 @@ fn contact_type(bc: &dyn Params, ctx: &SolverCtx<'_>) -> Result<ContactType, Sol
 /// Transient System] Initial Tie|Stick|Slip Contact` replace the contact
 /// type, tie before stick before slip. Returns the type and `SkipFriction`
 /// (true when replaced).
+///
+/// The third round of the loop, meant for the plain `Initial Tie|Stick|Slip
+/// Contact`, asks for `TRIM('')//' Initial Tie Contact'`: ListFind
+/// (Lists.F90:2284) keeps the leading blank, so no keyword of a sif matches
+/// and the plain forms never act ([`warn_plain_initial`]).
 fn initial_contact(
     bc: &dyn Params,
     ctype: ContactType,
@@ -344,7 +349,6 @@ fn initial_contact(
     for (prefix, skip) in [
         ("nonlinear system ", nonlin_iter > easy_iters),
         ("transient system ", timestep > 1),
-        ("", nonlin_iter > 1 || timestep > 1),
     ] {
         if skip {
             continue;
@@ -364,6 +368,16 @@ fn initial_contact(
     }
 }
 
+/// The plain `Initial Tie|Stick|Slip Contact` has no effect in Elmer (see
+/// [`initial_contact`]), nor here.
+fn warn_plain_initial(bc: &dyn Params, ctx: &SolverCtx<'_>) {
+    for k in ["Initial Tie Contact", "Initial Stick Contact", "Initial Slip Contact"] {
+        if flag(bc, &k.to_ascii_lowercase()) {
+            ctx.warn(CALLER, &format!("> {k} < has no effect: use its Nonlinear System or Transient System form"));
+        }
+    }
+}
+
 impl MortarContact {
     /// `GenerateProjectors( Model, Solver, Nonlinear )` on `view`, with the
     /// interface data FlatInterfaceMeshes and PlaneInterfaceMeshes detect
@@ -371,14 +385,16 @@ impl MortarContact {
     /// the boundary condition as they do.
     fn generate(&self, ctx: &SolverCtx<'_>, view: &DisplacedMesh<'_>, nonlinear: bool) -> Result<Generated, SolverError> {
         let model = &ctx.sim.model;
-        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+        let resolved = model.boundary_conditions.iter().map(|b| projector_section(ctx, b)).collect::<Result<Vec<_>, _>>()?;
+        let (simulation, solver) = (projector_section(ctx, &model.simulation)?, projector_section(ctx, ctx.params())?);
+        let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
         let bc_of = |tag: i32| model.bc_of_tag(tag);
         let env = ProjectorEnv {
             mesh: view,
             bcs: &bcs,
             bc_of: &bc_of,
-            simulation: &model.simulation,
-            solver: Some(ctx.params()),
+            simulation: &*simulation,
+            solver: Some(&*solver),
             coord_dim: self.coord_dim,
             log: ctx.log,
             discont_perm: None,
@@ -472,6 +488,8 @@ impl elmer_solver::ContactBackend for MortarContact {
         let moved = displaced(&base, &values, 1.0, &perm, dofs);
         ctx.info("DefaultInitialize", "Displacing mesh for nonlinear projectors", 8);
         m(&moved);
+        // DisplaceMesh(.., 1, ..) recomputes Element % hK.
+        ctx.stab_after_displace(Some(&perm));
         let id = ctx.solver_id();
         self.state.lock().expect("contact state").entry(id).or_default().moved = Some((moved, values, perm, dofs));
         Ok(())
@@ -992,6 +1010,9 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
         };
         let ctype = contact_type(bc, ctx)?;
         ctx.info(CALLER, &format!("Using \"{}\" for displacement", ctype.name()), 10);
+        if nonlin_iter <= 1 && timestep <= 1 {
+            warn_plain_initial(bc, ctx);
+        }
         let (ctype, skip_friction) = initial_contact(bc, ctype, nonlin_iter, timestep, easy_iters);
         if skip_friction {
             ctx.info(CALLER, &format!("Reverting to \"{}\" for the start", ctype.name()), 10);
@@ -1539,18 +1560,21 @@ mod tests {
         assert_eq!(initial_contact(&p, ContactType::Stick, 1, 2, 1), (ContactType::Stick, false));
     }
 
-    /// The plain keyword holds for the first nonlinear iteration of the
-    /// first timestep, the `Nonlinear System` one for `EasyIters`
-    /// iterations of every timestep; tie wins over stick and slip.
+    /// The plain keyword never acts (ContactUtils.F90:397 asks for it with a
+    /// leading blank), the `Nonlinear System` one for `EasyIters` iterations
+    /// of every timestep; tie wins over stick and slip.
     #[test]
     fn initial_contact_prefixes_and_precedence() {
-        let p = bc(&["initial slip contact"]);
-        assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Slip, true));
-        assert_eq!(initial_contact(&p, ContactType::Slip, 2, 1, 1), (ContactType::Slip, false));
+        let p = bc(&["initial tie contact"]);
+        assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Slip, false));
         let p = bc(&["nonlinear system initial stick contact"]);
         assert_eq!(initial_contact(&p, ContactType::Friction, 2, 5, 2), (ContactType::Stick, true));
         assert_eq!(initial_contact(&p, ContactType::Friction, 3, 5, 2), (ContactType::Friction, false));
-        let p = bc(&["initial slip contact", "initial tie contact", "initial stick contact"]);
+        let p = bc(&[
+            "nonlinear system initial slip contact",
+            "nonlinear system initial tie contact",
+            "nonlinear system initial stick contact",
+        ]);
         assert_eq!(initial_contact(&p, ContactType::Slip, 1, 1, 1), (ContactType::Tie, true));
     }
 

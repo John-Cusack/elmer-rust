@@ -32,6 +32,7 @@ pub fn install_fe(provider: FeProvider) -> bool {
 pub fn register(registry: &mut SolverRegistry) {
     registry.register(PROCEDURE.0, PROCEDURE.1, factory);
     crate::divergence::register(registry);
+    crate::vorticity::register(registry);
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`FluxSolver`]. Fails
@@ -228,6 +229,54 @@ fn coefficient(
     })
 }
 
+/// The section edits of `FluxSolver_Init` (FluxSolver.F90:633-686) for a
+/// `Discontinuous Galerkin` solver, made before Elmer creates the solver's
+/// variables: `Variable = -nooutput <Equation>_temp` unless given and the
+/// requested fields as `Exported Variable`s, so they live on the solver's DG
+/// permutation (`InheritVarType`). [`FluxSolver::init`] then finds them. A
+/// continuous solver is left alone (its init creates them). `dim` is the
+/// coordinate system dimension. Without a field request, or an `Equation`,
+/// nothing is added and [`FluxSolver::init`] refuses the DG solver.
+pub fn dg_init_section(p: &mut ParamMap, dim: usize) {
+    if p.logical("discontinuous galerkin") != Some(true) || !(2..=3).contains(&dim) {
+        return;
+    }
+    let req = Requests::read(p);
+    if !req.any() {
+        return;
+    }
+    let target = target_of(p);
+    let var = target.name.trim().to_string();
+    if p.get("variable").is_none() {
+        let Some(eq) = p.string("equation").map(|s| s.trim().to_string()) else { return };
+        p.insert("Variable", Value::Str(format!("-nooutput {eq}_temp")));
+    }
+    let add = |p: &mut ParamMap, s: String| {
+        let k = (1..).find(|k| p.get(&format!("exported variable {k}")).is_none()).expect("a free index");
+        p.insert(&format!("Exported Variable {k}"), Value::Str(s));
+    };
+    if req.flux {
+        let n = format!("{var} Flux");
+        add(p, format!("{n}[{n}:{dim}]"));
+        if p.logical("calculate flux abs") == Some(true) {
+            add(p, format!("{var} Flux_abs"));
+        }
+    }
+    if req.flux_mag {
+        add(p, format!("{var} Flux_mag"));
+    }
+    if req.grad {
+        let n = format!("{var} Grad");
+        add(p, format!("{n}[{n}:{dim}]"));
+        if p.logical("calculate grad abs") == Some(true) {
+            add(p, format!("{var} Grad_abs"));
+        }
+    }
+    if req.grad_mag {
+        add(p, format!("{var} Grad_mag"));
+    }
+}
+
 impl Solver for FluxSolver {
     /// `FluxSolver_Init` (FluxSolver.F90:580): requests defaults, creates the
     /// hidden `-nooutput <Equation>_temp` solver variable when `Variable` is
@@ -245,28 +294,36 @@ impl Solver for FluxSolver {
         }
         axisymmetric(ctx)?;
         // FluxSolver_init makes its fields `Exported Variable`s, so `<field>
-        // Calculate Velocity` (or `Calculate Acceleration`) keeps
-        // their time derivatives (CreateTimeDerivativeVariables); the fields
-        // here are plain variables without them.
-        if let Some(k) = ctx.params().0.keys().find(|k| {
-            ["calculate velocity", "calculate acceleration"]
-                .iter()
-                .any(|s| k.ends_with(&format!(" {s}")) && !k.starts_with("nonlinear "))
-        }) {
+        // Calculate Acceleration` would keep their second time derivative
+        // (CreateTimeDerivativeVariables); not ported. `<field> Calculate
+        // Velocity` is, below.
+        if let Some(k) = ctx.params().0.keys().find(|k| k.ends_with(" calculate acceleration")) {
             if ctx.params().logical(k) == Some(true) {
                 return Err(FluxError::Unsupported {
                     what: format!("{k} = True"),
-                    reason: "time derivatives of the flux fields are not ported",
+                    reason: "second time derivatives of the flux fields are not ported",
                 }
                 .into());
             }
         }
         if ctx.params().logical("discontinuous galerkin") == Some(true) {
-            return Err(FluxError::Unsupported {
-                what: "Discontinuous Galerkin = True".into(),
-                reason: "elemental DG solver variables and face terms are not ported",
+            // BulkAssembly's face terms (AddLocalFaceTerms, FluxSolver.F90:
+            // 435-440, 451-574).
+            if ctx.params().logical("average within materials") == Some(true) {
+                return Err(FluxError::Unsupported {
+                    what: "Discontinuous Galerkin with Average Within Materials".into(),
+                    reason: "the face terms (AddLocalFaceTerms) are not ported",
+                }
+                .into());
             }
-            .into());
+            let dg = ctx.primary().is_some_and(|v| v.kind == FieldKind::Dg);
+            if !dg {
+                return Err(FluxError::Unsupported {
+                    what: "Discontinuous Galerkin = True".into(),
+                    reason: "the solver variable is not on DG indexes (dg_init_section was not applied)",
+                }
+                .into());
+            }
         }
 
         let mut req = Requests::read(ctx.params());
@@ -352,7 +409,8 @@ impl Solver for FluxSolver {
         };
 
         let export = |ctx: &mut SolverCtx<'_>, name: String, dofs: usize| {
-            export_variable(ctx, &name, dofs, perm.clone(), n_slots)
+            export_variable(ctx, &name, dofs, perm.clone(), n_slots)?;
+            exported_time_derivatives(ctx, &name, dofs)
         };
         if req.flux {
             export(ctx, format!("{var} flux"), dim)?;
@@ -653,6 +711,27 @@ fn export_variable(
         ctx.sim.vars.add(v)?;
     }
     Ok(())
+}
+
+/// FluxSolver_Init (FluxSolver.F90:640-689) lists each field as an
+/// `Exported Variable`, so `<field> Transient` / `<field> Calculate
+/// Velocity` give it two previous values and a `<field> Velocity`
+/// (AddEquationBasics, MainUtils.F90:2124-2145), advanced by
+/// InitializeTimestep and derived by DerivateExportedVariables. The field
+/// is listed here only when it asks for that, the other exported-variable
+/// paths having nothing to do for it.
+fn exported_time_derivatives(ctx: &mut SolverCtx<'_>, name: &str, dofs: usize) -> Result<(), SolverError> {
+    let p = ctx.params();
+    if ["transient", "calculate velocity"].iter().all(|k| p.get(&format!("{name} {k}")).is_none()) {
+        return Ok(());
+    }
+    let spec = if dofs > 1 { format!("{name}[{name}:{dofs}]") } else { name.to_string() };
+    let id = ctx.solver_id();
+    let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("the running solver has a slot");
+    let params = &mut slot_mut(ctx).params;
+    let k = (1..).find(|k| params.get(&format!("exported variable {k}")).is_none()).expect("a free index");
+    params.insert(&format!("Exported Variable {k}"), Value::Str(spec));
+    ctx.sim.add_exported_time_derivatives(ix, name)
 }
 
 fn store_vector(ctx: &mut SolverCtx<'_>, name: &str, dim: usize, comps: &[Vec<f64>]) {

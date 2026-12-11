@@ -271,6 +271,8 @@ impl Solver for VhNodal {
         let kappa = C::new(1.0, 0.0);
         let mu = C::new(mu0inv, 0.0);
 
+        // VectorHelmholtzNodal.F90:282.
+        ctx.default_start()?;
         let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
         let mut norms = vec![0.0f64; dim];
         let mut slots = Vec::new();
@@ -396,6 +398,7 @@ impl Solver for VhNodal {
             copy_component(&ei_vals, ei_perm.as_deref(), 2, 0, &mut ef.values, ef_perm.as_deref(), 2 * dim, 2 * compi)?;
             ef.values_changed = true;
         }
+        ctx.default_finish()?;
         let mut s = 0.0;
         for x in &norms {
             s += x * x;

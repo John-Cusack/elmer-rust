@@ -7,7 +7,7 @@
 //! `Set Average Solution`, and parallel residual measures. The convergence
 //! monitor file is not written.
 
-use elmer_core::{Communicator, CsrMatrix, LinearOperator, Logger, ParamMap, Params, NO_DOF};
+use elmer_core::{Communicator, CsrMatrix, Logger, ParamMap, Params, NO_DOF};
 
 use crate::error::SolverError;
 use crate::fortran_fmt::{g, i2s};
@@ -440,7 +440,9 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
                 .ok_or_else(|| SolverError::fatal(CALLER, "residual measure needs the system rhs"))?;
             let x0v: Vec<f64> = (0..var.values.len()).map(|i| x0_or_x(i, &var.values)).collect();
             let mut r = vec![0.0; a.nrows.max(n)];
-            a.apply(&x0v, &mut r[..a.nrows]);
+            // MatrixVectorMultiply (SolverBasics.F90:3944) of the solver's
+            // matrix, whose `ndeg` is the dofs of its variable.
+            crate::matvec::crs_matrix_vector_multiply(a, var.dofs, &x0v, &mut r[..a.nrows]);
             for i in 0..n {
                 r[i] -= b[i];
             }
@@ -462,7 +464,8 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
                 .rhs
                 .ok_or_else(|| SolverError::fatal(CALLER, "residual measure needs the system rhs"))?;
             let mut r = vec![0.0; a.nrows.max(n)];
-            a.apply(&var.values, &mut r[..a.nrows]);
+            // MatrixVectorMultiply (SolverBasics.F90:3995), as above.
+            crate::matvec::crs_matrix_vector_multiply(a, var.dofs, &var.values, &mut r[..a.nrows]);
             for i in 0..n {
                 r[i] -= b[i];
             }

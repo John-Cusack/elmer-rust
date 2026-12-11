@@ -156,10 +156,24 @@ fn own_constraints_with_integral_bcs_are_refused() {
 /// exported multiplier, against the pristine run at output level 10.
 #[test]
 fn flux_integral_on_a_robin_boundary() {
+    flux_integral(false);
+}
+
+/// `Apply Mortar BCs` without a mortar boundary makes no projector
+/// (ProjectorUtils.F90:83): the same lines and multiplier.
+#[test]
+fn flux_integral_with_the_mortar_flag_alone() {
+    flux_integral(true);
+}
+
+fn flux_integral(mortar_flag: bool) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/intbc/flux");
     let mesh = support::mesh::FileMesh::read(&dir, 2);
     let mut model = sif_model(&dir.join("case.sif"));
     model.solvers.truncate(1);
+    if mortar_flag {
+        model.solvers[0].insert("Apply Mortar BCs", elmer_core::Value::Logical(true));
+    }
     let mut reg = SolverRegistry::new();
     reg.register("HeatSolve", "HeatSolver", support::poisson::heat_nl);
     let log = Level10(Capture::default());

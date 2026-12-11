@@ -111,7 +111,7 @@ pub(crate) fn solve(
         let ar = crate::linsys::to_interleaved(&ac);
         let mut prec = SlavePrec::new(sim, master, Some(&ac), &ar, scaling.as_ref(), mesh, log, comm)?;
         let mut solver = crate::linsys::complex_method(p, log)?;
-        let op = crate::matvec::ElmerComplexMatvec(&ac);
+        let op = crate::matvec::ElmerComplexMatvec::new(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
             Ok(s) => Ok(s.status),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
@@ -160,6 +160,16 @@ fn solve_real(
         let crate::backend::LinearSolverChoice::Iterative { mut solver, .. } = sim.backends.linear.select_for(&q, a, log)? else {
             return Err(SolverError::fatal("SlavePrec", "the linear solver is not iterative"));
         };
+        if p.logical("linear system skip mask") == Some(true) {
+            // `MaskedDotProd` and `MaskedNorm` (IterSolve.F90:1447-1451).
+            let mask = sim.slots[master].skip_mask.clone().filter(|m| m.len() == a.nrows);
+            let mask = mask.ok_or_else(|| SolverError::Unsupported("'Linear System Skip Mask' of a solver without a mask".into()))?;
+            if p.string("linear system iterative method").map(elmer_core::normalize_key).as_deref() != Some("gcr") {
+                return Err(SolverError::Unsupported("'Linear System Skip Mask' with an iterative method other than GCR".into()));
+            }
+            let cfg = elmer_itermethods::IterMethodsConfig::from_params(p).map_err(SolverError::Linalg)?;
+            solver = Box::new(elmer_itermethods::Gcr::<f64>::new(&cfg).with_mask(mask));
+        }
         let dofs = sim.slots[master].variable.map_or(1, |v| sim.vars.by_id(v).dofs);
         let mut prec = SlavePrec::new(sim, master, None, a, scaling.as_ref(), mesh, log, comm)?;
         let op = crate::matvec::ElmerMatvec::new(a, dofs);
@@ -326,13 +336,15 @@ impl<'a> SlavePrec<'a> {
         Ok(SlavePrec { sim, master, ac, ar, scaling, additive, res, upd, mesh, log, comm, err: None })
     }
 
-    /// `TailoredSmooth(dx, res, Level)` without a mask.
+    /// `TailoredSmooth(dx, res, Level)`, with the slot's mask for `Linear
+    /// System Skip Mask`.
     fn smooth(&self, dx: &mut [f64], res: &[f64], level: usize) -> Result<(), SolverError> {
         let s = Smooth::from_params(&self.sim.slots[self.master].params, level, self.ac.is_some())?;
         match self.ac {
             Some(ac) => s.apply(ac, dx, res, self.log),
             None => {
-                s.apply_real(self.ar, dx, res, self.log);
+                let mask = self.sim.slots[self.master].skip_mask.as_deref().filter(|_| s.masked);
+                s.apply_real(self.ar, dx, res, mask, self.log);
                 Ok(())
             }
         }
@@ -352,7 +364,10 @@ impl<'a> SlavePrec<'a> {
                 // The residual left by the corrections so far: v - Amat z.
                 let zz = z.as_deref().ok_or_else(|| SolverError::fatal("SlavePrec", "no cumulative correction"))?;
                 r.iter_mut().for_each(|x| *x = 0.0);
-                elmer_sparse::spmv(self.ar, zz, &mut r);
+                // MatrixVectorMultiply (VankaCreate.F90:1404) of the
+                // solver's real matrix, `ndeg` the variable's dofs.
+                let dofs = self.sim.slots[self.master].variable.map_or(1, |v| self.sim.vars.by_id(v).dofs);
+                crate::matvec::crs_matrix_vector_multiply(self.ar, dofs, zz, &mut r);
                 res.copy_from_slice(v);
                 for (a, b) in res.iter_mut().zip(&r) {
                     *a -= b;
@@ -439,6 +454,8 @@ pub(crate) struct Smooth {
     rounds: i32,
     /// `MG Smoother Relaxation Factor(MIN(InvLevel, SIZE), 1)`, 1 by default.
     omega: f64,
+    /// `Linear System Skip Mask`.
+    masked: bool,
 }
 
 impl Smooth {
@@ -474,26 +491,31 @@ impl Smooth {
             }
         }
         // TailoredSmooth's mask (`Amat % SkipMask`).
-        if p.logical("linear system skip mask") == Some(true) {
-            return Err(SolverError::Unsupported("'Linear System Skip Mask' in the auxiliary space preconditioner".into()));
+        let masked = p.logical("linear system skip mask") == Some(true);
+        if masked && complex {
+            return Err(SolverError::Unsupported("'Linear System Skip Mask' in the auxiliary space preconditioner of a complex system".into()));
         }
-        Ok(Smooth { smoother, rounds, omega })
+        Ok(Smooth { smoother, rounds, omega, masked })
     }
 
     /// `MGSmooth` with 'wjacobi', `SmoothedJacobi` (Smoothers.F90:597) with
-    /// `InvDiag` (:113-117): `rounds` sweeps `x = x + w (b - A x) InvDiag`.
-    pub(crate) fn apply_real(&self, a: &CsrMatrix<f64>, x: &mut [f64], b: &[f64], log: &dyn elmer_core::Logger) {
+    /// `InvDiag` (:113-117), zero on the rows of `mask` (:263-278): `rounds`
+    /// sweeps `x = x + w (b - A x) InvDiag`.
+    pub(crate) fn apply_real(&self, a: &CsrMatrix<f64>, x: &mut [f64], b: &[f64], mask: Option<&[bool]>, log: &dyn elmer_core::Logger) {
         if self.rounds <= 0 {
             log.info("MGSmooth", "Zero smoothing rounds given, doing nothing.", 4);
             return;
         }
         log.info("MGSmooth", &format!("Applying post-smoother: {}", self.smoother), 10);
-        let inv_diag: Vec<f64> = (0..a.nrows)
+        let mut inv_diag: Vec<f64> = (0..a.nrows)
             .map(|i| {
                 let d = (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i).map_or(0.0, |k| a.values[k]);
                 if d != 0.0 { 1.0 / d } else { 0.0 }
             })
             .collect();
+        for (d, _) in inv_diag.iter_mut().zip(mask.unwrap_or(&[])).filter(|(_, &s)| s) {
+            *d = 0.0;
+        }
         let mut r = vec![0.0; x.len()];
         for _ in 0..self.rounds {
             elmer_sparse::spmv(a, x, &mut r);
@@ -600,7 +622,7 @@ mod tests {
         for i in [0, 1, 1, 0] {
             sweep(&mut x, i);
         }
-        let s = Smooth { smoother: "csgs".into(), rounds: 1, omega: 1.0 };
+        let s = Smooth { smoother: "csgs".into(), rounds: 1, omega: 1.0, masked: false };
         let mut xr = vec![0.0; 4];
         let br: Vec<f64> = b.iter().flat_map(|c| [c.re, c.im]).collect();
         s.apply(&ac, &mut xr, &br, &elmer_core::NullLogger).unwrap();
@@ -629,12 +651,12 @@ mod tests {
             diag: Some(vec![0, 3]),
         };
         let mut x = vec![0.0, 0.0];
-        s.apply_real(&a, &mut x, &[2.0, 8.0], &elmer_core::NullLogger);
+        s.apply_real(&a, &mut x, &[2.0, 8.0], None, &elmer_core::NullLogger);
         // Sweep 1: (0.5, 1); sweep 2: r = (0, 3.5).
         assert_eq!(x, vec![0.5, 1.0 + 0.5 * 3.5 * 0.25]);
         a.values[3] = 0.0;
         let mut x = vec![0.0, 3.0];
-        s.apply_real(&a, &mut x, &[2.0, 8.0], &elmer_core::NullLogger);
+        s.apply_real(&a, &mut x, &[2.0, 8.0], None, &elmer_core::NullLogger);
         assert_eq!(x[1], 3.0);
         a.values = vec![4.0, 0.0, 0.0, 16.0];
         let opts = elmer_sparse::ScaleOptions { method: elmer_sparse::ScalingMethod::Diagonal, apply: true, rhs_scaling: false };
