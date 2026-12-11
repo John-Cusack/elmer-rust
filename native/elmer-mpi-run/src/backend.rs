@@ -413,9 +413,7 @@ impl DistIterative {
         } else {
             None
         };
-        // IterSolve.F90:1108: `No Precondition Recompute` (and friends) keep
-        // the matrix's preconditioner from its earlier solve.
-        let reuse = elmer_solver::linsys::precond_reuse(p);
+        let reuse = IluReuse::of(p, &opts.precond);
         let collection = p.logical(elmer_solver::linsys::COLLECTION_KEY) == Some(true);
         Ok(DistIterative { opts, itermethod, a: a.clone(), reuse, collection, diag: None })
     }
@@ -449,14 +447,47 @@ fn refuse_backward_error(p: &ParamMap) -> Result<(), SolverError> {
     Ok(())
 }
 
+/// Which solves of a matrix apply the ILU an earlier one left
+/// (IterSolve.F90:1108-1118).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IluReuse {
+    /// `No Precondition Recompute` or `Linear System Refactorize = False`.
+    Always,
+    /// All but every `n`-th (`Linear System Precondition Recompute`, 1 when
+    /// not given; `MOD(A % SolveCount, n) == 0` factorizes).
+    Between(usize),
+}
+
+impl IluReuse {
+    /// Only an ILU is kept: the diagonal preconditioner reads the current
+    /// matrix at every application (`CRS_DiagPrecondition`).
+    fn of(p: &ParamMap, precond: &DistPrecond) -> Self {
+        if matches!(precond, DistPrecond::None | DistPrecond::Diagonal) {
+            return IluReuse::Between(1);
+        }
+        if p.logical("no precondition recompute") == Some(true) || p.logical("linear system refactorize") == Some(false) {
+            return IluReuse::Always;
+        }
+        IluReuse::Between(p.integer("linear system precondition recompute").map_or(1, |n| n.max(1) as usize))
+    }
+
+    /// For the solve after `solves` earlier ones of the matrix.
+    fn applies(self, solves: usize) -> bool {
+        match self {
+            IluReuse::Always => true,
+            IluReuse::Between(n) => !solves.is_multiple_of(n),
+        }
+    }
+}
+
 /// One distributed solve of the matrix it was built from: HUTI through
 /// `elmer_dist::dist_solve_kept`, or an IterativeMethods.F90 method.
 struct DistIterative {
     opts: DistSolveOptions,
     itermethod: Option<IterMethodsConfig>,
     a: CsrMatrix<f64>,
-    /// Solve with the preconditioner kept from the matrix's earlier solve.
-    reuse: bool,
+    /// When a solve applies the ILU kept from an earlier one.
+    reuse: IluReuse,
     /// The matrix is a collection matrix, which has no `ndeg`.
     collection: bool,
     /// The diagonal and rhs scaling the HUTI solve applied, for
@@ -485,11 +516,18 @@ impl IterativeSolver<f64> for DistIterative {
         let layout = ctx.layout_of(&self.a).map_err(to_linalg)?;
         let mut opts = self.opts.clone();
         opts.ndeg = self.ndeg(&ctx);
+        let reuse = self.reuse.applies(ctx.solve_count(&self.a));
+        // A zero rhs never gets to IterSolver (SolveCore.F90:1514-1520).
+        let mut bb = [b.iter().map(|v| v * v).sum::<f64>()];
+        ctx.ex.sum_f64(&mut bb);
+        if bb[0].sqrt() > f64::MIN_POSITIVE {
+            ctx.count_solve(&self.a);
+        }
         // SolveCore.F90:1644-1647: with nothing shared, IterSolver runs on
         // each rank's own system.
         if ctx.nothing_shared(&self.a) {
             let mut kept = ctx.take_kept(&self.a);
-            let r = unshared_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, self.itermethod.as_ref(), &mut kept, self.reuse);
+            let r = unshared_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, self.itermethod.as_ref(), &mut kept, reuse);
             ctx.put_kept(&self.a, kept);
             let (stats, diag) = r?;
             self.diag = diag;
@@ -498,7 +536,7 @@ impl IterativeSolver<f64> for DistIterative {
         let stats = match &self.itermethod {
             None => {
                 let mut kept = ctx.take_kept(&self.a);
-                let r = dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, self.reuse);
+                let r = dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, reuse);
                 ctx.put_kept(&self.a, kept);
                 let (stats, diag) = r.map_err(to_linalg)?;
                 self.diag = diag;
@@ -506,7 +544,7 @@ impl IterativeSolver<f64> for DistIterative {
             }
             Some(cfg) => {
                 let mut kept = ctx.take_kept(&self.a);
-                let r = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg, &mut kept, self.reuse);
+                let r = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg, &mut kept, reuse);
                 ctx.put_kept(&self.a, kept);
                 let (stats, diag) = r?;
                 self.diag = diag;
@@ -954,6 +992,23 @@ mod tests {
             solve(&a2, &mut kept, false);
             assert_ne!(applied(&kept), first_ilu);
         });
+    }
+
+    /// `Linear System Precondition Recompute = 3` factorizes at solves 0, 3,
+    /// 6, ... instead of keeping the first ILU for ever.
+    #[test]
+    fn kept_ilu_is_recomputed_every_nth_solve() {
+        let factorized = |p: &ParamMap, pc: DistPrecond| {
+            let r = IluReuse::of(p, &pc);
+            (0..7).filter(|&k| !r.applies(k)).collect::<Vec<_>>()
+        };
+        let mut p = ParamMap::new();
+        assert_eq!(factorized(&p, DistPrecond::Ilu(0)), [0, 1, 2, 3, 4, 5, 6]);
+        p.insert("Linear System Precondition Recompute", Value::Integer(vec![3]));
+        assert_eq!(factorized(&p, DistPrecond::Ilu(0)), [0, 3, 6]);
+        assert_eq!(factorized(&p, DistPrecond::Diagonal), [0, 1, 2, 3, 4, 5, 6]);
+        p.insert("Linear System Refactorize", Value::Logical(false));
+        assert!(factorized(&p, DistPrecond::Ilut(0.0)).is_empty());
     }
 
     #[test]
