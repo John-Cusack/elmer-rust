@@ -364,3 +364,25 @@ fn an_imaginary_reluctivity_alone_has_no_real_part() {
     let mu = &sim.vars.get("relative permeability").unwrap().values;
     assert!(mu.chunks(2).all(|m| m[0].abs() < 1e-5 && (m[1] + 1.0).abs() < 1e-5), "{:?}", &mu[..4]);
 }
+
+#[test]
+fn an_imaginary_magnetization_enters_the_field_strength() {
+    // CalcFields.F90:1895-1900: H_im = ... - AIMAG(MG_ip).
+    let field = |mag: Option<&str>| {
+        let (_, sim) = simulate("InductionHeating3", "crucible.sif", 2, |m| {
+            m.solvers[0].0.remove("variable");
+            m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+            m.solvers[1].insert("Calculate Magnetic Field Strength", Value::Logical(true));
+            if let Some(k) = mag {
+                m.materials.iter_mut().for_each(|mt| drop(mt.insert(k, Value::real(1e4))));
+            }
+            elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+        });
+        sim.vars.get("magnetic field strength").unwrap().values.to_vec()
+    };
+    let h = field(None);
+    let h3 = field(Some("Magnetization im 3"));
+    // Component 3 of the imaginary part is the sixth: the magnetization
+    // along z does not change the potential.
+    assert!(h3.iter().zip(&h).enumerate().all(|(i, (a, b))| (a - b + if i % 6 == 5 { 1e4 } else { 0.0 }).abs() < 1e-2));
+}

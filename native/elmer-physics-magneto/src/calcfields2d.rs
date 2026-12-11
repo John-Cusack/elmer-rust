@@ -883,20 +883,23 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             }
             _ => None,
         };
-        // GetComplexVector('Magnetization'): the body force's, else the
-        // material's; the real part enters H.
-        let mut magnetization: Option<[Vec<f64>; 3]> = None;
+        // GetComplexVector('Magnetization') (DefUtils.F90:1749): the body
+        // force's, else the material's; real and imaginary parts.
+        let mut magnetization: Option<[[Vec<f64>; 3]; 2]> = None;
         if mfs.any() {
             for src in [&body_force, &material].into_iter().flatten() {
                 let found = (1..=3).any(|c| {
                     src.get(&format!("magnetization {c}")).is_some() || src.get(&format!("magnetization im {c}")).is_some()
                 });
                 if found {
-                    magnetization = Some([
-                        scalar_at_nodes(ctx, src, "magnetization 1", e, n)?,
-                        scalar_at_nodes(ctx, src, "magnetization 2", e, n)?,
-                        scalar_at_nodes(ctx, src, "magnetization 3", e, n)?,
-                    ]);
+                    let part = |im: &str| -> Result<[Vec<f64>; 3], SolverError> {
+                        Ok([
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 1"), e, n)?,
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 2"), e, n)?,
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 3"), e, n)?,
+                        ])
+                    };
+                    magnetization = Some([part("")?, part(" im")?]);
                     break;
                 }
             }
@@ -1167,7 +1170,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
                 if mfs.any() {
                     // MATMUL(REAL(Nu), B) - MATMUL(AIMAG(Nu), B_im) - REAL(MG_ip),
-                    // and the imaginary part, with MG_im = 0.
+                    // and the imaginary part, less AIMAG(MG_ip).
                     let nmv = |re: bool, x: &[f64; 3], c: usize| {
                         let mut v = 0.0;
                         for (l, xl) in x[..fdim].iter().enumerate() {
@@ -1176,22 +1179,22 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         v
                     };
                     // MG_ip = SUM(Magnetization(l, 1:n) * Basis(1:n)).
-                    let mg: [f64; 3] = match &magnetization {
-                        Some(m) => std::array::from_fn(|l| dot(&m[l], basis)),
-                        None => [0.0; 3],
+                    let mg: [[f64; 3]; 2] = match &magnetization {
+                        Some(m) => std::array::from_fn(|c| std::array::from_fn(|l| dot(&m[c][l], basis))),
+                        None => [[0.0; 3]; 2],
                     };
                     for c in 0..fdim {
                         let h = if real {
-                            nmv(true, &b[0], c) - mg[c]
+                            nmv(true, &b[0], c) - mg[0][c]
                         } else {
-                            nmv(true, &b[0], c) - nmv(false, &b[1], c) - mg[c]
+                            nmv(true, &b[0], c) - nmv(false, &b[1], c) - mg[0][c]
                         };
                         force[k + c][p] += s * h * basis[p];
                     }
                     k += fdim;
                     if !real {
                         for c in 0..fdim {
-                            let h = nmv(false, &b[0], c) + nmv(true, &b[1], c) - 0.0;
+                            let h = nmv(false, &b[0], c) + nmv(true, &b[1], c) - mg[1][c];
                             force[k + c][p] += s * h * basis[p];
                         }
                         k += fdim;
