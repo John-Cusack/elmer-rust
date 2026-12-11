@@ -1163,8 +1163,8 @@ impl Simulation {
     /// (`CreateDGPerm`), optionally masked. A field without a type flag
     /// follows the primary variable's permutation, with a mask only on the
     /// nodes of the masked elements (`CreateMaskedPerm`). Masks of `-nodal`
-    /// fields, initial conditions of DG fields and time derivatives are
-    /// refused.
+    /// fields and initial conditions of DG fields are refused. Time
+    /// derivatives: `exported_time`.
     fn add_exported_variables(&mut self, slot: &SolverSlot, mesh: &dyn MeshView, apply_ics: bool) -> Result<(), SolverError> {
         for l in 1.. {
             let key = format!("exported variable {l}");
@@ -1196,7 +1196,7 @@ impl Simulation {
                 let mut v = Variable::new(&spec.name, FieldKind::Nodal, spec.dofs, Some(perm.into()), values);
                 v.output = spec.output;
                 self.vars.add_with_components(v, &spec.components)?;
-                self.add_exported_velocity(slot, &spec.name)?;
+                self.add_exported_velocity(&slot.params, &spec.name)?;
                 continue;
             }
             if mask.is_some() && !matches!(spec.kind, FieldKind::Elemental | FieldKind::Ip | FieldKind::Dg) {
@@ -1262,77 +1262,9 @@ impl Simulation {
                 }
                 k => return Err(SolverError::Unsupported(format!("{k:?} exported variable {}", spec.name))),
             }
-            self.add_exported_velocity(slot, &spec.name)?;
+            self.add_exported_velocity(&slot.params, &spec.name)?;
         }
         Ok(())
-    }
-
-    /// `<name> Transient` (else `<name> Calculate Velocity`, `<name>
-    /// Calculate Acceleration`) of an exported variable (MainUtils.F90:2124):
-    /// two previous values, and with `<name> Calculate Velocity`
-    /// (CreateTimeDerivativeVariables) a `<name> Velocity` of the same
-    /// kind, size and permutation. The previous values only change at a new
-    /// time step, so a steady run keeps them zero; transient runs and the
-    /// acceleration are refused.
-    fn add_exported_velocity(&mut self, slot: &SolverSlot, name: &str) -> Result<(), SolverError> {
-        let key = |k: &str| format!("{name} {k}");
-        let p = &slot.params;
-        let transient_var = match p.logical(&key("transient")) {
-            Some(t) => t,
-            None => match p.logical(&key("calculate velocity")) {
-                Some(t) => t,
-                None => p.logical(&key("calculate acceleration")).unwrap_or(false),
-            },
-        };
-        if !transient_var {
-            return Ok(());
-        }
-        if p.logical(&key("calculate acceleration")) == Some(true) {
-            return Err(SolverError::Unsupported(format!("{name} Calculate Acceleration")));
-        }
-        if self.model.simulation.string("simulation type").is_some_and(|t| normalize_key(t) == "transient") {
-            return Err(SolverError::Unsupported(format!("time derivatives of the exported variable {name} in a transient run")));
-        }
-        if p.logical(&key("calculate velocity")) != Some(true) {
-            return Ok(());
-        }
-        let Some(id) = self.vars.id(name) else { return Ok(()) };
-        let v = self.vars.by_id(id);
-        let vel = format!("{name} velocity");
-        if self.vars.id(&vel).is_some() {
-            return Ok(());
-        }
-        let comps: Vec<String> = if v.dofs > 1 { (1..=v.dofs).map(|k| format!("{vel} {k}")).collect() } else { Vec::new() };
-        let nv = Variable::new(&vel, v.kind, v.dofs, v.perm.clone(), vec![0.0; v.values.len()]);
-        self.vars.add_with_components(nv, &comps)?;
-        Ok(())
-    }
-
-    /// `DerivateExportedVariables` (SolverBasics.F90:6909) at the end of a
-    /// steady visit: `<name> Velocity = (Values - PrevValues(:,1)) / dt`
-    /// for the exported variables that keep previous values (zero in a
-    /// steady run) and ask for their velocity.
-    fn derivate_exported_variables(&mut self, ix: usize) {
-        let dt = self.vars.scalar("timestep size").unwrap_or(1.0);
-        let p = self.slots[ix].params.clone();
-        for l in 1.. {
-            let Some(text) = p.string(&format!("exported variable {l}")) else { break };
-            let Ok(spec) = parse_variable_spec(text, p.integer(&format!("exported variable {l} dofs"))) else { continue };
-            let name = spec.name;
-            let transient_var = match p.logical(&format!("{name} transient")) {
-                Some(t) => t,
-                None => p.logical(&format!("{name} calculate velocity")).unwrap_or(false),
-            };
-            if !transient_var || p.logical(&format!("{name} calculate velocity")) != Some(true) {
-                continue;
-            }
-            let (Some(src), Some(dst)) = (self.vars.id(&name), self.vars.id(&format!("{name} velocity"))) else { continue };
-            let vals: Vec<f64> = self.vars.by_id(src).values.iter().map(|&x| (x - 0.0) / dt).collect();
-            let d = self.vars.by_id_mut(dst);
-            if d.values.len() == vals.len() {
-                d.values.copy_from_slice(&vals);
-            }
-        }
     }
 
     /// `<Proc>_init` of slot `ix`, if it has a procedure.
@@ -1988,7 +1920,14 @@ impl Simulation {
     /// `PrevValues(:,Order..2)` down by one, then `PrevValues(:,1) = Values`,
     /// with `Order = min(DoneTime, Solver % Order)`. `true` when the
     /// history was committed, `false` at the routine's early returns.
+    /// The exported variables with a history follow (:2817-2844).
     pub fn initialize_timestep(&mut self, ix: usize) -> Result<bool, SolverError> {
+        let committed = self.commit_history(ix)?;
+        self.advance_exported_history(ix);
+        Ok(committed)
+    }
+
+    fn commit_history(&mut self, ix: usize) -> Result<bool, SolverError> {
         let slot = &mut self.slots[ix];
         slot.done_time += 1;
         let Some(id) = slot.variable else { return Ok(false) };
@@ -2148,10 +2087,6 @@ impl Simulation {
         if let Some(dx) = &report.derivative {
             let eps = params.real("derivative eps");
             self.store_derivative(id, steady, eps, dx, log);
-        }
-        // UpdateDependentObjects(Solver, .TRUE.): the exported velocities.
-        if steady {
-            self.derivate_exported_variables(ix);
         }
         // UpdateDependentObjects(Solver, .FALSE.) (SolverBasics.F90:4242).
         if !steady && self.slots[ix].params.logical("nonlinear update exported variables") == Some(true) {
@@ -2460,6 +2395,8 @@ impl Simulation {
             if let Some(Value::Integer(list)) = self.slots[ix].params.get("update components").cloned() {
                 self.update_dependent_components(&list, mesh, log, comm)?;
             }
+            // ... and the exported velocities (SolverBasics.F90:3552).
+            self.derivate_exported_variables(ix);
             self.slots[ix].times_visited += 1;
         }
         Ok(())

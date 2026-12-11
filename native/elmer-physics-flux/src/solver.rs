@@ -244,23 +244,6 @@ impl Solver for FluxSolver {
             ));
         }
         axisymmetric(ctx)?;
-        // FluxSolver_init makes its fields `Exported Variable`s, so `<field>
-        // Calculate Velocity` (or `Calculate Acceleration`) keeps
-        // their time derivatives (CreateTimeDerivativeVariables); the fields
-        // here are plain variables without them.
-        if let Some(k) = ctx.params().0.keys().find(|k| {
-            ["calculate velocity", "calculate acceleration"]
-                .iter()
-                .any(|s| k.ends_with(&format!(" {s}")) && !k.starts_with("nonlinear "))
-        }) {
-            if ctx.params().logical(k) == Some(true) {
-                return Err(FluxError::Unsupported {
-                    what: format!("{k} = True"),
-                    reason: "time derivatives of the flux fields are not ported",
-                }
-                .into());
-            }
-        }
         if ctx.params().logical("discontinuous galerkin") == Some(true) {
             return Err(FluxError::Unsupported {
                 what: "Discontinuous Galerkin = True".into(),
@@ -621,7 +604,9 @@ fn solver_perm(ctx: &mut SolverCtx<'_>) -> Result<Perm, SolverError> {
     }
 }
 
-/// `Exported Variable = Name[Name:dofs]` on the solver's permutation. An
+/// `Exported Variable n = Name[Name:dofs]` on the solver's permutation,
+/// with the keyword in the solver section and the time derivatives the
+/// section asks for (`<Name> Calculate Velocity`, MainUtils.F90:2124). An
 /// existing variable of that name is reused.
 fn export_variable(
     ctx: &mut SolverCtx<'_>,
@@ -630,6 +615,13 @@ fn export_variable(
     perm: Option<Arc<[u32]>>,
     n_slots: usize,
 ) -> Result<(), SolverError> {
+    let p = &mut slot_mut(ctx).params;
+    let key = (1..)
+        .map(|k| format!("Exported Variable {k}"))
+        .find(|k| p.get(k).is_none())
+        .expect("a free index");
+    let spec = if dofs > 1 { format!("{name}[{name}:{dofs}]") } else { name.to_string() };
+    p.insert(&key, Value::Str(spec));
     if let Some(v) = ctx.sim.vars.get(name) {
         if v.dofs != dofs || v.values.len() != n_slots * dofs {
             return Err(SolverError::fatal(
@@ -652,7 +644,8 @@ fn export_variable(
     } else {
         ctx.sim.vars.add(v)?;
     }
-    Ok(())
+    let params = ctx.params().clone();
+    ctx.sim.add_exported_velocity(&params, name)
 }
 
 fn store_vector(ctx: &mut SolverCtx<'_>, name: &str, dim: usize, comps: &[Vec<f64>]) {
