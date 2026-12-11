@@ -1,7 +1,7 @@
 //! The `GradientVersion` branches of `EdgeElementInfo` (ElemInfo.F90:4200,
 //! `Gradient Basis Functions = True`) for the second-order basis of the
-//! first kind: the triangle (:4762-4908), the quadrilateral (:5020-5168) and
-//! the prism (:6833-7078). Each edge gets a Whitney-type function and a
+//! first kind: the triangle (:4762-4908), the quadrilateral (:5020-5168),
+//! the tetrahedron (:5330-5690) and the prism (:6833-7078). Each edge gets a Whitney-type function and a
 //! gradient, so that the lowest-order space is a subspace spanned by the
 //! first function of every edge. Operation order follows the Fortran.
 //!
@@ -9,8 +9,8 @@
 //! H1Basis's Horner forms.
 
 use super::{
-    d_line_nodal_p_basis, d_triangle_nodal_p_basis, get_edge_map, line_nodal_p_basis, square_face_dofs_ordering,
-    triangle_face_dofs_ordering_2nd, triangle_nodal_p_basis, Mat,
+    d_line_nodal_p_basis, d_tetra_nodal_p_basis, d_triangle_nodal_p_basis, get_edge_map, line_nodal_p_basis,
+    square_face_dofs_ordering, tetra_nodal_p_basis, triangle_face_dofs_ordering_2nd, triangle_nodal_p_basis, Mat,
 };
 use crate::scalar::{d_phi, phi};
 
@@ -196,6 +196,54 @@ pub(super) fn quad(u: f64, v: f64, gindexes: &[i64], eb: &mut Mat, cb: &mut Mat)
     }
 }
 
+/// `curl (f grad L)` from `grad f` and `grad L`, as the Fortran forms it:
+/// `grad_vec(r,c) = grad f(c) * grad L(r)`, then the differences.
+fn curl_of(df: &[f64; 3], gl: &[f64; 3]) -> [f64; 3] {
+    let g = |r: usize, c: usize| df[c] * gl[r];
+    [g(2, 1) - g(1, 2), g(0, 2) - g(2, 0), g(1, 0) - g(0, 1)]
+}
+
+/// The tetrahedron, `SecondOrder .AND. GradVersion` (`UseWForms` is false):
+/// two functions per edge and two per face (20 in all).
+pub(super) fn tetra(u: f64, v: f64, w: f64, gindexes: &[i64], eb: &mut Mat, cb: &mut Mat) {
+    const FACES: [[usize; 3]; 4] = [[2, 1, 3], [1, 2, 4], [2, 3, 4], [3, 1, 4]];
+    let (edofs, fdofs) = (2, 2);
+    let l: [f64; 4] = std::array::from_fn(|k| tetra_nodal_p_basis(k + 1, u, v, w));
+    let d: [[f64; 3]; 4] = std::array::from_fn(|k| d_tetra_nodal_p_basis(k + 1, u, v, w));
+    for (k, &[i, j]) in get_edge_map(5).iter().enumerate() {
+        let (i, j) = (i - 1, j - 1);
+        let wb: [[f64; 3]; 2] = [std::array::from_fn(|c| l[j] * d[i][c]), std::array::from_fn(|c| l[i] * d[j][c])];
+        let wc = [curl_of(&d[j], &d[i]), curl_of(&d[i], &d[j])];
+        let (i1, i2) = if gindexes[j] < gindexes[i] { (1, 0) } else { (0, 1) };
+        for q in 0..edofs {
+            let (sfun, tfun) = if q == 0 { (-1.0, 1.0) } else { (1.0, 1.0) };
+            let r = edofs * k + q;
+            for c in 0..3 {
+                eb[r][c] = sfun * wb[i1][c] + tfun * wb[i2][c];
+                cb[r][c] = sfun * wc[i1][c] + tfun * wc[i2][c];
+            }
+        }
+    }
+    for (k, f) in FACES.iter().enumerate() {
+        let [a, b, c0] = f.map(|n| n - 1);
+        // `L_p L_q grad L_g` and its curl.
+        let part = |p: usize, q: usize, g: usize| -> ([f64; 3], [f64; 3]) {
+            let df: [f64; 3] = std::array::from_fn(|c| d[p][c] * l[q] + l[p] * d[q][c]);
+            (std::array::from_fn(|c| l[p] * l[q] * d[g][c]), curl_of(&df, &d[g]))
+        };
+        let w3 = [part(b, c0, a), part(a, c0, b), part(a, b, c0)];
+        let (i1, i2, i3) = triangle_face_dofs_ordering_2nd(&[gindexes[a], gindexes[b], gindexes[c0]]);
+        for q in 0..fdofs {
+            let (sfun, tfun, hfun) = if q == 0 { (1.0, 1.0, -2.0) } else { (1.0, -1.0, 0.0) };
+            let r = 6 * edofs + fdofs * k + q;
+            for c in 0..3 {
+                eb[r][c] = sfun * w3[i1 - 1].0[c] + tfun * w3[i2 - 1].0[c] + hfun * w3[i3 - 1].0[c];
+                cb[r][c] = sfun * w3[i1 - 1].1[c] + tfun * w3[i2 - 1].1[c] + hfun * w3[i3 - 1].1[c];
+            }
+        }
+    }
+}
+
 /// The prism, `SecondOrder .AND. GradVersion` (`GRADIENT_VERSION_PRISM`):
 /// two functions per edge, two per triangular face, four per quadrilateral
 /// face and two interior functions (36 in all).
@@ -372,7 +420,25 @@ mod tests {
         let x = [0.13, 0.31, -0.27];
         check(8, |p, eb, cb| tri(p[0], p[1], &[7, 2, 5], eb, cb), x);
         check(12, |p, eb, cb| quad(p[0], p[1], &[7, 2, 9, 5], eb, cb), x);
+        check(20, |p, eb, cb| tetra(p[0], p[1], p[2], &[7, 2, 9, 5], eb, cb), [0.1, 0.5, 0.4]);
         check(36, |p, eb, cb| prism(p[0], p[1], p[2], &[7, 2, 5, 11, 3, 8], eb, cb), x);
+    }
+
+    /// The second function of a tetrahedron's edge is a gradient, and
+    /// renumbering an edge's ends turns only its Whitney function.
+    #[test]
+    fn tetra_edge_gradients_and_signs() {
+        let at = |g: &[i64]| {
+            let (mut eb, mut cb) = ([[0.0; 3]; 64], [[0.0; 3]; 64]);
+            tetra(0.1, 0.5, 0.4, g, &mut eb, &mut cb);
+            (eb, cb)
+        };
+        let ((a, curl), (b, _)) = (at(&[1, 2, 3, 4]), at(&[2, 1, 3, 4]));
+        assert!((0..6).all(|k| curl[2 * k + 1].iter().all(|c| c.abs() < 1e-15)));
+        assert_eq!(a[0].map(|x| -x), b[0]);
+        assert_eq!(a[1..12], b[1..12]);
+        assert!(a[..20].iter().all(|r| r.iter().any(|v| *v != 0.0)));
+        assert!(a[20..].iter().all(|r| r.iter().all(|v| *v == 0.0)));
     }
 
     #[test]

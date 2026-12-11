@@ -575,7 +575,7 @@ pub(crate) fn internal_complex_sgs(ac: &CsrMatrix<C>, x: &mut [f64], b: &[f64], 
 pub(crate) struct PmgComplex(PmgPrecond);
 
 /// The p-multigrid preconditioner of a complex system whose scaled
-/// interleaved real form is `a` (`GlobalMatrix`).
+/// interleaved real form is `a` (`GlobalMatrix`), with its `A % ndeg`.
 pub(crate) fn complex_preconditioner(
     p: &ParamMap,
     a: &CsrMatrix<f64>,

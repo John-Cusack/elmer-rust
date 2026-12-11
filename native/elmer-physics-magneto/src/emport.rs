@@ -34,10 +34,10 @@
 //!
 //! Ported: first-order Piola triangles and quadrilaterals (with their two
 //! bubbles), in 2D without port indices, in 3D without the potential, the
-//! impedance BCs or a parallel run; `Calculate Nodal Field` (on triangles
-//! in 3D); in 2D without the potential also the second-order basis
-//! (`Quadratic Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles
-//! with its two DOFs per boundary edge. Refused otherwise.
+//! impedance BCs or a parallel run; `Calculate Nodal Field`; in 2D
+//! without the potential also the second-order basis (`Quadratic
+//! Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles with its two
+//! DOFs per boundary edge. Refused otherwise.
 
 // Index loops mirror the Fortran's.
 #![allow(clippy::needless_range_loop)]
@@ -1127,15 +1127,12 @@ impl EmPort {
         let dofs = acc.gforce.len();
         for &e in elems {
             let el = ctx.mesh.element(e);
-            if ctx.mesh.dim() == 3 && el.etype.0 != 303 {
-                // NormalVector of a quadrilateral face is taken at its centre.
-                return Err(unsupported(format!("Calculate Nodal Field on element type {} in 3D", el.etype.0)));
-            }
+            let code = el.etype.0;
             let nodes = el.nodes.to_vec();
             let nn = nodes.len();
             let np = ndofs * nn;
             let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-            let mut normal = tri_normal(&xyz);
+            let mut normal = crate::vhnodal::normal(&xyz, code)?;
             let mut mi = 0;
             for c in 1..3 {
                 if normal[c].abs() > normal[mi].abs() {
@@ -1254,20 +1251,6 @@ impl EmPort {
         }
         Ok(())
     }
-}
-
-/// `NormalVector` of a linear triangle (no direction check).
-fn tri_normal(x: &[[f64; 3]]) -> [f64; 3] {
-    let du = [-1.0, 1.0, 0.0];
-    let dv = [-1.0, 0.0, 1.0];
-    let dot = |d: &[f64; 3], a: usize| (0..3).fold(0.0, |s, i| s + d[i] * x[i][a]);
-    let (xu, yu, zu) = (dot(&du, 0), dot(&du, 1), dot(&du, 2));
-    let (xv, yv, zv) = (dot(&dv, 0), dot(&dv, 1), dot(&dv, 2));
-    let auu = xu * xu + yu * yu + zu * zu;
-    let auv = xu * xv + yu * yv + zu * zv;
-    let avv = xv * xv + yv * yv + zv * zv;
-    let det = 1.0 / (auu * avv - auv * auv).sqrt();
-    [(yu * zv - yv * zu) * det, (xv * zu - xu * zv) * det, (xu * yv - xv * yu) * det]
 }
 
 #[cfg(test)]

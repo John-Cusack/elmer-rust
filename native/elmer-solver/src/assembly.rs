@@ -53,8 +53,9 @@ pub fn with_matrix_complex(params: &ParamMap, complex: bool) -> std::borrow::Cow
 
 /// The Dirichlet matrix options of a solver section: `Linear System
 /// Symmetric` (default false); `Linear System Dirichlet Scaling`, falling
-/// back to `Linear System Scaling` (default true); `Linear System Scaling
-/// Method` (default `diagonal`). Other scaling methods are refused.
+/// back to `Linear System Scaling` (default true); `Linear System Row
+/// Equilibration`, else `Linear System Scaling Method` (default `diagonal`,
+/// MatrixScaling.F90:84-90). Method `constant` is refused.
 ///
 /// The diagonal scaling is `ScaleLinearSystem(ApplyScaling=.FALSE.)`'s
 /// (MatrixScaling.F90:118-215), whose branch follows `A % COMPLEX`
@@ -69,11 +70,15 @@ pub fn dirichlet_mode(params: &ParamMap) -> Result<DirichletMode, SolverError> {
         .string("linear system scaling method")
         .map(normalize_key)
         .unwrap_or_else(|| "diagonal".into());
+    let method = if params.logical("linear system row equilibration") == Some(true) { "rowsum".into() } else { method };
+    let complex = params.logical(MATRIX_COMPLEX) == Some(true);
     let scaling = if !scaled {
         DirichletScaling::None
     } else {
         match method.as_str() {
-            "diagonal" if params.logical(MATRIX_COMPLEX) == Some(true) => DirichletScaling::ComplexDiagonal,
+            "row equilibration" | "rowsum" if complex => DirichletScaling::ComplexRowSum,
+            "row equilibration" | "rowsum" => DirichletScaling::RowSum,
+            "diagonal" if complex => DirichletScaling::ComplexDiagonal,
             "diagonal" => DirichletScaling::Diagonal,
             "none" => DirichletScaling::None,
             m => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m}"))),
