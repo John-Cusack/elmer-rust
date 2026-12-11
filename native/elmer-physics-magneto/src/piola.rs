@@ -1076,6 +1076,7 @@ pub(crate) fn edge_dirichlet(
     };
     let prefix = format!("{var} {{e}}");
     let whole = ctx.variable_name().unwrap_or(var);
+    let cond = format!("{} condition", elmer_core::normalize_key(whole.split('[').next().unwrap_or(whole)));
     let nb = ctx.mesh.n_bulk();
     let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
     let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
@@ -1086,8 +1087,15 @@ pub(crate) fn edge_dirichlet(
     });
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
-        if !has_prefix(bc, &prefix) || edge_bc_skipped(ctx, bc, b)? {
+        if !has_prefix(bc, &prefix) {
             continue;
+        }
+        // `SUM(GetReal(BC, GetVarName(Solver % Variable)//' Condition'))/n > 0`
+        // skips the element (DefUtils.F90:6759-6760).
+        if let Some(c) = ctx.real_at_nodes(bc, &cond, b)? {
+            if skips(&c) {
+                continue;
+            }
         }
         // Nonzero values: VectorElementEdgeDOFs, first-order basis only.
         let mut nonzero = false;
