@@ -794,7 +794,7 @@ fn prism_edge_dirichlet(ctx: &SolverCtx<'_>, var: &str, basis: Basis, active: &s
         let prefix = format!("{var} {comp} {{e}}");
         for &b in &boundary {
             let Some(bc) = ctx.bc_params(b) else { continue };
-            if !has_prefix(bc, &prefix) {
+            if !has_prefix(bc, &prefix) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                 continue;
             }
             for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&prefix)) {
@@ -925,8 +925,6 @@ impl Solver for VectorHelmholtz {
             mass_proportional,
             curl_curl_prec,
         };
-        let var = ctx.variable_name().unwrap_or("e").to_ascii_lowercase();
-        crate::piola::refuse_edge_condition(&ctx.sim.model.boundary_conditions, &var)?;
         // VectorHelmholtz.F90:372.
         ctx.default_start()?;
         ctx.default_initialize()?;

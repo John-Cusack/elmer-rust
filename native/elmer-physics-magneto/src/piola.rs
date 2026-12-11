@@ -843,20 +843,6 @@ fn triangle6_p_basis(u: f64, v: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
     (b, d)
 }
 
-/// The `{e}` and `{f}` values of a boundary condition whose `<Variable>
-/// Condition` is positive are left out (DefUtils.F90:6759): refused, for
-/// the wave solvers' variable `var` (its name without components).
-pub(crate) fn refuse_edge_condition(bcs: &[ParamMap], var: &str) -> Result<(), SolverError> {
-    let key = format!("{var} condition");
-    for bc in bcs {
-        let edge = |k: &String| k.starts_with(var) && (k.contains(" {e}") || k.contains(" {f}"));
-        if bc.get(&key).is_some() && bc.0.keys().any(edge) {
-            return Err(SolverError::Unsupported(format!("boundary condition '{key}' of edge or face values")));
-        }
-    }
-    Ok(())
-}
-
 /// The nodes of the mesh face on the corners `corners` of a boundary
 /// element, in the order `FindMeshFaces3D` (MeshBasics.F90:4135) stores
 /// them: its face map on the first bulk element holding the face.
@@ -1015,6 +1001,20 @@ fn released_edges(
     Ok(out)
 }
 
+/// Whether `DefaultDirichletBCs` skips the `{e}` values of `bc` on boundary
+/// element `b`: `Cond = SUM(GetReal(BC, GetVarName(Solver % Variable)//'
+/// Condition'))/n`, `IF(Cond>0) CYCLE` (DefUtils.F90:6759-6760). The name is
+/// the whole variable's, also for a component's values.
+pub(crate) fn edge_bc_skipped(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId) -> Result<bool, SolverError> {
+    let Some(var) = ctx.variable_name() else { return Ok(false) };
+    let cond = ctx.real_at_nodes(bc, &format!("{} condition", var.to_ascii_lowercase()), b)?;
+    Ok(cond.is_some_and(|c| skips(&c)))
+}
+
+fn skips(cond: &[f64]) -> bool {
+    cond.iter().sum::<f64>() > 0.0
+}
+
 /// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
 /// slots and values of the boundary face's edges and square-face DOFs.
 pub(crate) fn edge_dirichlet(
@@ -1040,7 +1040,7 @@ pub(crate) fn edge_dirichlet(
     });
     for &b in &boundary {
         let Some(bc) = ctx.bc_params(b) else { continue };
-        if !has_prefix(bc, &prefix) {
+        if !has_prefix(bc, &prefix) || edge_bc_skipped(ctx, bc, b)? {
             continue;
         }
         // Nonzero values: VectorElementEdgeDOFs, first-order basis only.
@@ -1388,6 +1388,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     if sp.logical("second kind basis") == Some(true) {
         return Err(unsupported("the second-kind basis"));
     }
+    elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
     let degree = degree(&sp);
     check(ctx, &sp)?;
     if !ctx.sim.model.components.is_empty() {
@@ -1718,14 +1719,11 @@ mod tests {
         assert!(creating_face(605, 0).is_none());
     }
 
-    /// `E Condition` is refused beside edge values only.
+    /// DefUtils.F90:6759-6760: only a positive mean skips the BC.
     #[test]
-    fn a_condition_of_edge_values_is_refused() {
-        let mut bc = ParamMap::new();
-        bc.insert("E Condition", Value::real(1.0));
-        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_ok());
-        bc.insert("E re {e}", Value::real(0.0));
-        assert!(refuse_edge_condition(std::slice::from_ref(&bc), "e").is_err());
-        assert!(refuse_edge_condition(&[bc], "eport").is_ok());
+    fn a_positive_condition_skips_the_edge_values() {
+        assert!(skips(&[1.0, -0.5, 0.0]));
+        assert!(!skips(&[-1.0, 0.5, 0.0]));
+        assert!(!skips(&[0.0; 3]));
     }
 }

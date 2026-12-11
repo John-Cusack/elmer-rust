@@ -679,6 +679,7 @@ impl Solver for EmPort {
         // The first-order Piola basis, and the second-order one (`Quadratic
         // Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles without
         // the potential.
+        elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
         let quadratic = sp.logical("quadratic approximation") == Some(true);
         if sp.logical("second kind basis") == Some(true) || (!quadratic && sp.logical("use piola transform") != Some(true)) {
             return Err(unsupported("other than the first- or second-order Piola basis of the first kind"));
@@ -711,7 +712,6 @@ impl Solver for EmPort {
             }
         }
         let info = |ctx: &SolverCtx<'_>, m: &str, l: u8| ctx.info(CALLER, m, l);
-        crate::piola::refuse_edge_condition(&ctx.sim.model.boundary_conditions, "eport")?;
         // EMPort.F90:299.
         ctx.default_start()?;
         info(ctx, "", 6);
@@ -967,7 +967,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {
@@ -1057,7 +1057,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {
