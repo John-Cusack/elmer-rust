@@ -475,7 +475,7 @@ fn edge_bc(p: [[f64; 3]; 2], center: [f64; 3], o: EdgeOpt<'_>) -> LocalSystem {
         traction: o.traction.unwrap_or(&tr),
         normal_traction: o.normal_traction.unwrap_or(&nt),
         spring: o.spring.unwrap_or(Spring::None),
-        parent_center: center,
+        side: elmer_physics_elastic::NormalSide::Away(center),
         np: None,
         stride: 0,
         pseudo_traction: false,
