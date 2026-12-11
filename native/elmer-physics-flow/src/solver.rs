@@ -113,6 +113,10 @@ pub struct FlowSolver {
     /// The per-element bubble history of a transient run with condensed
     /// bubbles (`BubbleValues` / `BubblePrevValues` of the flow variable).
     bubble_history: Option<BubbleHistory>,
+    /// `Constant-Viscosity Start`: the `Newtonian Viscosity Condition` of 1
+    /// the first call adds (FlowSolve.F90:352-356), removed after the first
+    /// solve (:1466-1468). `None` before the first call.
+    constant_start: Option<bool>,
 }
 
 /// `BubbleHistoryUpdate` (MatrixAssembly.F90:1117-1137): by bulk element,
@@ -139,6 +143,7 @@ impl Default for FlowSolver {
             potential: None,
             magnetic: false,
             bubble_history: None,
+            constant_start: None,
         }
     }
 }
@@ -844,10 +849,18 @@ impl Solver for FlowSolver {
             return Err(SolverError::fatal(CALLER, "solve before init"));
         };
 
+        let constant_start = flag(Some(&p), "constant-viscosity start");
+        if self.constant_start.is_none() {
+            self.constant_start = Some(constant_start);
+        }
         for iter in 1..=nonlinear_iter {
             // NavierStokesCompose: a positive `Newtonian Viscosity Condition`
-            // turns a non-newtonian viscosity model off for this assembly.
-            let newtonian = ctx.creal(&p, "newtonian viscosity condition")?.is_some_and(|c| c > 0.0);
+            // turns a non-newtonian viscosity model off for this assembly;
+            // `Constant-Viscosity Start` replaces the keyword by its own.
+            let newtonian = match constant_start {
+                true => self.constant_start == Some(true),
+                false => ctx.creal(&p, "newtonian viscosity condition")?.is_some_and(|c| c > 0.0),
+            };
             if pseudo_exists && pseudo_update && iter > 1 {
                 pseudo_pressure = ctx.primary().expect("checked in init").values.to_vec();
             }
@@ -964,8 +977,9 @@ impl Solver for FlowSolver {
                 let nodal_pressure: Vec<f64> = (0..n).map(|k| values[dofs[k * nsdofs + vdim] as usize]).collect();
                 let drhodp = if pressure_dependent { nodal(ctx, mat, "drho/dp", e, n)? } else { Vec::new() };
                 // ViscNonnewtonian: a `Viscosity Model`, unless the `Newtonian
-                // Viscosity Condition` holds.
-                let nonnewtonian = mat.is_some_and(|m| m.get("viscosity model").is_some()) && !newtonian;
+                // Viscosity Condition` holds, which only NavierStokesCompose
+                // reads (NavierStokes.F90:269-272).
+                let nonnewtonian = mat.is_some_and(|m| m.get("viscosity model").is_some()) && (cyl || !newtonian);
                 let model = mat.and_then(|m| m.string("viscosity model")).map(elmer_core::normalize_key);
                 let turbulent = nonnewtonian && matches!(model.as_deref(), Some("ke") | Some("k-epsilon"));
                 let spalart = nonnewtonian && model.as_deref() == Some("spalart-allmaras");
@@ -1466,6 +1480,7 @@ impl Solver for FlowSolver {
             let (fixed, rows) = ctx.dirichlet_values_with_rows()?;
             ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
             let norm = ctx.default_solve()?;
+            self.constant_start = Some(false);
 
             let change = nonlin_change(ctx);
             ctx.info("FlowSolve", &format!(" Result Norm     : {norm:>25.17E}"), 4);

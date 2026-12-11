@@ -1727,7 +1727,7 @@ impl<'a> SolverCtx<'a> {
 
     /// `DefaultUpdatePrec` at the slots given, as
     /// [`update_global_equations`](Self::update_global_equations) adds the
-    /// system's (a boundary face's terms at its parent's dofs).
+    /// system's (a boundary face's terms at its parent's dofs),
     /// with element `e`'s share in a run with halo elements.
     pub fn update_prec_at(&mut self, local: &LocalSystem, slots: &[u32], e: ElemId) -> Result<(), SolverError> {
         let Some(share) = self.element_share(e) else { return Ok(()) };

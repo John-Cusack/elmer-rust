@@ -108,3 +108,34 @@ fn boundary_terms_follow_the_timestepping_method() {
         }
     }
 }
+
+/// `Constant-Viscosity Start` (FlowSolve.F90:352-356, 1466-1468): the first
+/// iteration of the run takes the constant `Viscosity`, the later ones the
+/// `Viscosity Model`, as a `Newtonian Viscosity Condition` positive in the
+/// first iteration only.
+#[test]
+fn constant_viscosity_start_covers_the_first_iteration() {
+    let mut power = water();
+    power.insert("Viscosity Model", st("power law"));
+    power.insert("Viscosity Exponent", real(0.6));
+    power.insert("Critical Shear Rate", real(1e-3));
+    let mesh = TestMesh::read(&data("stokes_channel"), 2);
+    let solve = |iterations: i32, extra: Option<(&str, Value)>, material: ParamMap| {
+        let mut v = vec![
+            ("Flow Model", st("Stokes")),
+            ("Stabilize", logical(true)),
+            ("Nonlinear System Max Iterations", ints(&[iterations])),
+        ];
+        v.extend(extra);
+        let walls = sec(&[("Target Boundaries", ints(&[1, 3])), ("Velocity 1", real(0.0)), ("Velocity 2", real(0.0))]);
+        let inflow = sec(&[("Target Boundaries", ints(&[4])), ("External Pressure", real(-1.0)), ("Velocity 2", real(0.0))]);
+        let sim = run(model(steady(), flow_solver(2, &v), material, None, vec![walls, inflow]), &mesh).unwrap();
+        nodal(&sim, mesh.coords.len())
+    };
+    let start = || Some(("Constant-Viscosity Start", logical(true)));
+    let newtonian = || Some(("Newtonian Viscosity Condition", real(1.0)));
+    assert_eq!(solve(1, start(), power.clone()), solve(1, None, water()));
+    let second = solve(2, start(), power.clone());
+    assert_ne!(second, solve(2, newtonian(), power.clone()));
+    assert_ne!(second, solve(2, None, power));
+}
