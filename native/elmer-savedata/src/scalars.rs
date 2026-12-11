@@ -23,7 +23,7 @@ use crate::integrals::{
     vector_statistics, BulkRequest, Fe,
 };
 use crate::plan::{parse_operator, MaskKind, OperKind, PseudoNorm, ScalarPlan};
-use crate::view::{component_name, resolve, resolve_bulk, resolve_values, Resolved, VarView};
+use crate::view::{component_name, resolve, resolve_boundary, resolve_bulk, resolve_values, Resolved, VarView};
 
 const CALLER: &str = "SaveScalars";
 
@@ -640,7 +640,7 @@ impl SaveScalars {
                         // ComponentVar (SaveScalars.F90:472): `<name> 1` is the
                         // variable, `<name> 2` and `<name> 3` its Var2 and Var3.
                         let mut others = Vec::new();
-                        let view = match resolve(&ctx.sim.vars, &variable)? {
+                        let view = match resolve_boundary(&ctx.sim.vars, &variable)? {
                             Some(Resolved::Field(v)) => Some(v),
                             Some(Resolved::Components { first, count }) if op.oper == "convective flux" => {
                                 for k in 2..=count {

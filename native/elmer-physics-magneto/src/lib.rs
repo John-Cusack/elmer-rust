@@ -49,6 +49,7 @@ pub mod harmonic;
 pub mod harmonic_signals;
 pub(crate) mod jfix;
 pub mod helmholtz_bem;
+pub mod helmproj;
 pub mod poisson_bem;
 pub mod layout;
 pub mod local;

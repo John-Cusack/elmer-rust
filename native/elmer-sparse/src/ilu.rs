@@ -662,20 +662,26 @@ impl<T: ElmerScalar> Preconditioner<T> for Ilu<T> {
 /// first `n - extra` rows (an index only on the others), then the row's
 /// entries in an extra row or column, as the list matrix accumulates them.
 /// ILU(n) of a system with `Edge Basis = True` is taken of this matrix.
-pub fn null_edges_matrix(a: &CsrMatrix<f64>, extra: usize) -> CsrMatrix<f64> {
+///
+/// The complex form (IterSolve.F90:1141-1190) is the same on the interleaved
+/// rows: each 2x2 block holds one complex entry, the identity's imaginary
+/// part 0.
+pub fn null_edges_matrix<T: Scalar>(a: &CsrMatrix<T>, extra: usize) -> CsrMatrix<T> {
     let n = a.nrows;
     let k = n.saturating_sub(extra);
-    let mut rows: Vec<std::collections::BTreeMap<u32, f64>> = vec![Default::default(); n];
+    let mut rows: Vec<std::collections::BTreeMap<u32, T>> = vec![Default::default(); n];
     for i in (0..n).rev() {
         if i >= k {
-            rows[i].entry(i as u32).or_insert(0.0);
+            rows[i].entry(i as u32).or_insert(T::zero());
         } else {
-            *rows[i].entry(i as u32).or_insert(0.0) += 1.0;
+            let d = rows[i].entry(i as u32).or_insert(T::zero());
+            *d = *d + T::one();
         }
         for j in (a.row_ptr[i]..a.row_ptr[i + 1]).rev() {
             let c = a.col_idx[j] as usize;
             if i >= k || c >= k {
-                *rows[i].entry(c as u32).or_insert(0.0) += a.values[j];
+                let v = rows[i].entry(c as u32).or_insert(T::zero());
+                *v = *v + a.values[j];
             }
         }
     }

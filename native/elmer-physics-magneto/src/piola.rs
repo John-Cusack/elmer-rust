@@ -322,9 +322,10 @@ pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussR
 /// lowest-order basis (DefUtils.F90): the integral over the edge of `L +
 /// V . e`, `L` the scalar `Name` and `V` the components `Name 1..3` at the
 /// edge's nodes, `e` the unit tangent from node `a` to node `b` (the
-/// parent's edge map), negated when `b`'s global id is the smaller.
-pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32) -> Result<f64, SolverError> {
-    let nodes = [a, b];
+/// parent's edge map), negated when `b`'s global id is the smaller. The
+/// Gauss points run along `nodes`, the mesh edge's own `NodeIndexes`, which
+/// may list `b` first ([`edge_nodes`]).
+pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a: u32, b: u32, nodes: [u32; 2]) -> Result<f64, SolverError> {
     let zero = || vec![0.0; 2];
     let load = ctx.real_at_node_list(list, name, &nodes)?.unwrap_or_else(zero);
     let mut vload = [zero(), zero(), zero()];
@@ -333,8 +334,9 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
             *v = x;
         }
     }
-    let xyz = [ctx.mesh.coord(a), ctx.mesh.coord(b)];
-    let mut e = [xyz[1][0] - xyz[0][0], xyz[1][1] - xyz[0][1], xyz[1][2] - xyz[0][2]];
+    let xyz = nodes.map(|n| ctx.mesh.coord(n));
+    let (pa, pb) = (ctx.mesh.coord(a), ctx.mesh.coord(b));
+    let mut e = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
     let len = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
     for x in e.iter_mut() {
         *x /= len;
@@ -356,6 +358,15 @@ pub(crate) fn edge_dof_value(ctx: &SolverCtx<'_>, list: &ParamMap, name: &str, a
         integral = -integral;
     }
     Ok(integral)
+}
+
+/// `Mesh % Edges(k) % NodeIndexes` of the edge between `a` and `b` of
+/// element `parent`: the order of the element that created the edge.
+pub(crate) fn edge_nodes(ctx: &SolverCtx<'_>, parent: ElemId, a: u32, b: u32) -> [u32; 2] {
+    ctx.solver_dofs()
+        .and_then(|d| d.element_edges(parent))
+        .and_then(|es| es.into_iter().map(|(_, n)| n).find(|&n| n == [a, b] || n == [b, a]))
+        .unwrap_or([a, b])
 }
 
 /// `InitCond` for `<var> {e}` (ElmerSolver.F90:2332-2347): each active bulk
@@ -395,7 +406,7 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
             if slot == NO_DOF {
                 continue;
             }
-            set.push((slot, edge_dof_value(ctx, &ic, &key, nodes[i], nodes[j])?));
+            set.push((slot, edge_dof_value(ctx, &ic, &key, nodes[i], nodes[j], edge_nodes(ctx, e, nodes[i], nodes[j]))?));
         }
     }
     let id = ctx.solver_id();
@@ -910,9 +921,12 @@ fn face_dof_values(ctx: &SolverCtx<'_>, bc: &ParamMap, name: &str, b: ElemId) ->
             v.copy_from_slice(&x[..4]);
         }
     }
+    let n_bulk = ctx.mesh.n_bulk();
+    let parent = el.parents.iter().flatten().copied().find(|p| (p.0 as usize) < n_bulk);
     let mut edge = [0.0; 4];
     for (k, v) in edge.iter_mut().enumerate() {
-        *v = edge_dof_value(ctx, bc, name, face[k], face[(k + 1) % 4])?;
+        let (a, b) = (face[k], face[(k + 1) % 4]);
+        *v = edge_dof_value(ctx, bc, name, a, b, parent.map_or([a, b], |p| edge_nodes(ctx, p, a, b)))?;
     }
     let xyz = face.map(|n| ctx.mesh.coord(n));
     let gindex = face.map(|n| ctx.node_gid(n) as i64);
@@ -1068,7 +1082,8 @@ pub(crate) fn edge_dirichlet(
         for (l, &[i, j]) in emap.iter().enumerate() {
             if bnodes.contains(&pnodes[i]) && bnodes.contains(&pnodes[j]) {
                 if nonzero {
-                    let v = edge_dof_value(ctx, bc, &prefix, pnodes[i], pnodes[j])?;
+                    let (a, b) = (pnodes[i], pnodes[j]);
+                    let v = edge_dof_value(ctx, bc, &prefix, a, b, edge_nodes(ctx, parent, a, b))?;
                     fixed.push((slots[np + l], v));
                 } else {
                     fixed.extend(slots[np + edofs * l..np + edofs * (l + 1)].iter().map(|&s| (s, 0.0)));
@@ -1430,7 +1445,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     } else {
         None
     };
-    let (max_iter, min_iter) = if nonlinear {
+    // The loop runs for `Nonlinear Post Solvers` too, which change the
+    // solution between the iterations (the Helmholtz projection of
+    // mgdyn_faraday_wheel).
+    let (max_iter, min_iter) = if nonlinear || sp.get("nonlinear post solvers").is_some() {
         (
             sp.integer("nonlinear system max iterations").unwrap_or(1),
             sp.integer("nonlinear system min iterations").unwrap_or(1),
@@ -1461,9 +1479,15 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     let newton_tol = ctx.creal(&sp, "nonlinear system newton after tolerance")?.unwrap_or(0.0);
     // `newton_eps = 1.0e-3`, a default-kind literal.
     let newton_eps = ctx.creal(&sp, "newton epsilon")?.unwrap_or(1.0e-3_f32 as f64);
+    // `Edge Basis`: `Linear System Refactorize = False` after the first
+    // iteration (WhitneyAVSolver.F90:702). With linear materials every
+    // iteration assembles the same matrix, so that the kept preconditioner
+    // is the one computed afresh (checked below).
+    let mut keeps_prec = false;
     if max_iter > 1 && sp.get("linear system refactorize").is_none() && sp.logical("edge basis") == Some(true) {
         let pre = sp.string("linear system preconditioning").map(elmer_core::normalize_key);
-        if pre.as_deref() != Some("none") {
+        keeps_prec = pre.as_deref() != Some("none");
+        if keeps_prec && nonlinear {
             return Err(unsupported("'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"));
         }
     }
@@ -1472,6 +1496,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     if aux.is_some() && constant {
         return Err(unsupported("Constant System with the AMS matrices of the 'Prec Solvers'"));
     }
+    let mut first_matrix: Option<Vec<f64>> = None;
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
             Some(b) => b,
@@ -1590,6 +1615,18 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         let released = released_edges(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
         ctx.default_dirichlet_released(&fixed, &released)?;
         constrain_unused(ctx)?;
+        if keeps_prec {
+            let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix.values;
+            match &first_matrix {
+                None => first_matrix = Some(a.clone()),
+                Some(f) if f == a => {}
+                Some(_) => {
+                    return Err(unsupported(
+                        "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
+                    ))
+                }
+            }
+        }
         ctx.default_solve()?;
         if ctx.default_converged() && i >= min_iter {
             break;
