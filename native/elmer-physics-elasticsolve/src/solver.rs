@@ -13,7 +13,7 @@ use elmer_physics_elastic::post::{self, stress_strain_local, StressPostInput};
 pub use elmer_physics_elastic::FeServices;
 use elmer_physics_elastic::{diagonal_c, CoordSystem, ElasticLaw, IpProps, Spring};
 use elmer_solver::sim::VarSpec;
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
 use crate::boundary::{elastic_boundary_local, elastic_boundary_local_p, node_uvw, BoundaryInput, FsiInput, ParentInput};
 use crate::bulk::{elastic_bulk_local, elastic_bulk_local_p, BulkInput};
@@ -1428,7 +1428,13 @@ impl Solver for ElasticSolver {
         // `PrevSOL = Displacement` (ElasticSolve.F90:1084): the displacement
         // the call starts from moves the flow nodes of an `FSI BC`.
         let prev_sol: Vec<f64> = ctx.primary().map(|f| f.values.to_vec()).unwrap_or_default();
-        for iter in 1..=max_iter {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < max_iter {
+            if !rejected {
+                iter += 1;
+            }
             // `VeStress % PrevValues = VeStress % Values` at the first
             // nonlinear and coupled iterate (ElasticSolve.F90:3984).
             if any_maxwell && iter == 1 && ctx.sim.vars.scalar("coupled iter").unwrap_or(1.0) == 1.0 {
@@ -2073,6 +2079,13 @@ impl Solver for ElasticSolver {
                 continue;
             }
             ctx.default_dirichlet_after(&first)?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged if iter >= min_iter => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if let Some(l) = lump.as_mut() {
                 let fe = self.fe();

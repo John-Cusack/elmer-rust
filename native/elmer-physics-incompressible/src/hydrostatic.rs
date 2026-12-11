@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use elmer_core::{BasisEval, ElemId, ElementBasis, ElementType, FieldKind, LocalSystem, ParamMap, Params, QuadPoint, Value, NO_DOF};
 use elmer_fe::libmvec::pow_vec_loop;
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::bulk::{udotf, udotv};
 use crate::solver::{add_new, flag, has_prefix, newton_active, node_xyz, reorder, slot_params_mut};
@@ -587,7 +587,6 @@ fn check_params(p: &ParamMap) -> Result<(), SolverError> {
     for (key, what) in [
         ("save viscosity", "Save Viscosity"),
         ("save slip", "Save Slip"),
-        ("nonlinear system linesearch", "nonlinear line search"),
         ("constant-viscosity start", "Constant-Viscosity Start"),
     ] {
         if flag(p, key) {
@@ -1128,7 +1127,13 @@ impl Solver for HydrostaticNsSolver {
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let mut dofs = Vec::new();
 
-        for iter in 1..=max_iter {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < max_iter {
+            if !rejected {
+                iter += 1;
+            }
             ctx.info(CALLER, "--------------------------------------------------------", 4);
             ctx.info(CALLER, &format!("Nonlinear iteration: {iter}"), 4);
             ctx.info(CALLER, "--------------------------------------------------------", 4);
@@ -1221,6 +1226,13 @@ impl Solver for HydrostaticNsSolver {
 
             let (fixed, rows) = ctx.dirichlet_values_with_rows()?;
             ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if ctx.convergence().is_some_and(|c| c.nonlin_converged == 1) {
                 break;
