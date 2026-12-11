@@ -206,11 +206,7 @@ impl AssemblyBackend for ParAssembly {
 
         let scaled = params.logical("linear system dirichlet scaling").unwrap_or_else(|| scaling_of(params));
         let method = params.string("linear system scaling method").map(normalize_key).unwrap_or_else(|| "diagonal".into());
-        // `Linear System Row Equilibration` comes before the method
-        // (MatrixScaling.F90:84-90).
-        let row_sums = scaled && params.logical("linear system row equilibration") == Some(true);
         let diag_scaled = scaled
-            && !row_sums
             && match method.as_str() {
                 "diagonal" => true,
                 "none" => false,
@@ -225,7 +221,6 @@ impl AssemblyBackend for ParAssembly {
             (true, false) => Some(summed_diagonal_scaling(ex, &layout, a)),
             (true, true) => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
         };
-        let sums = if row_sums { Some(summed_row_sums(ex, &layout, a, complex)?) } else { None };
 
         let mode = elmer_assembly::DirichletMode {
             symmetric: params.logical("linear system symmetric").unwrap_or(false),
@@ -247,48 +242,8 @@ impl AssemblyBackend for ParAssembly {
                 rhs[k] *= s;
             }
         }
-        if let Some(d) = sums {
-            // ScalingMethod 2 (BoundaryConditionUtils.F90:3373): the rows
-            // times `1/DiagScaling`, the summed row sum.
-            for &(row, _) in &all {
-                let k = row as usize;
-                for v in &mut a.values[a.row_ptr[k]..a.row_ptr[k + 1]] {
-                    *v *= d[k];
-                }
-                rhs[k] *= d[k];
-            }
-        }
         Ok(())
     }
-}
-
-/// `1/DiagScaling` of `RowEquilibration` (MatrixScaling.F90:488-601): each
-/// row's absolute sum (of a complex matrix the moduli of the odd row's
-/// pairs, for both rows), summed over the ranks holding the dof
-/// (`ParallelSumVector`), 1 for a sum not above `TINY`. Collective.
-fn summed_row_sums(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>, complex: bool) -> Result<Vec<f64>, SolverError> {
-    let row = |i: usize| &a.values[a.row_ptr[i]..a.row_ptr[i + 1]];
-    let mut d = vec![0.0; a.nrows];
-    if complex {
-        if !a.nrows.is_multiple_of(2) || (0..a.nrows).step_by(2).any(|i| !row(i).len().is_multiple_of(2)) {
-            return Err(SolverError::Unsupported("complex row equilibration of rows not made of pairs".into()));
-        }
-        for i in (0..a.nrows).step_by(2) {
-            d[i] = row(i).as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
-            d[i + 1] = d[i];
-        }
-    } else {
-        for (i, di) in d.iter_mut().enumerate() {
-            *di = row(i).iter().fold(0.0, |s, v| s + v.abs());
-        }
-    }
-    layout.sum_shared(ex, &mut d);
-    for v in &mut d {
-        if *v <= f64::MIN_POSITIVE {
-            *v = 1.0;
-        }
-    }
-    Ok(d)
 }
 
 /// `ScaleLinearSystem` diagonal factors `1/sqrt|a_ii|` from the diagonal
@@ -801,27 +756,6 @@ mod tests {
         assert_eq!(DistIterative::new(&p, &a).expect("base").ndeg(&ctx), 3);
         p.insert(elmer_solver::linsys::COLLECTION_KEY, Value::Logical(true));
         assert_eq!(DistIterative::new(&p, &a).expect("collection").ndeg(&ctx), 0);
-    }
-
-    /// `1/DiagScaling` of `RowEquilibration` on two ranks sharing dofs 2
-    /// and 3: the row sums add up, per pair of rows for a complex matrix.
-    #[test]
-    fn row_sums_add_over_the_ranks() {
-        let out = elmer_dist::ThreadComm::run(2, |c| {
-            let r = c.rank();
-            let gid = if r == 0 { vec![0, 1, 2, 3] } else { vec![2, 3, 4, 5] };
-            let owner = if r == 0 { vec![0; 4] } else { vec![0, 0, 1, 1] };
-            let layout = DofLayout::new(c, gid, owner).unwrap();
-            let w = 1.0 + r as f64;
-            let t = vec![(0, 0, 3.0 * w), (0, 1, -4.0 * w), (1, 0, 4.0 * w), (1, 1, 3.0 * w), (2, 2, 3.0 * w), (2, 3, 4.0 * w), (3, 2, -w), (3, 3, w)];
-            let a = elmer_sparse::from_triplets(4, 4, t);
-            (summed_row_sums(c, &layout, &a, false).unwrap(), summed_row_sums(c, &layout, &a, true).unwrap())
-        });
-        // Dofs 2 and 3 are rows 2, 3 of rank 0 and rows 0, 1 of rank 1.
-        assert_eq!(out[0].0, vec![7.0, 7.0, 7.0 + 14.0, 2.0 + 14.0]);
-        assert_eq!(out[1].0, vec![21.0, 16.0, 14.0, 4.0]);
-        assert_eq!(out[0].1, vec![5.0, 5.0, 15.0, 15.0]);
-        assert_eq!(out[1].1, vec![15.0, 15.0, 10.0, 10.0]);
     }
 
     /// Rank `r`'s own system: a banded matrix of `n = 12 + 7 r` rows whose
