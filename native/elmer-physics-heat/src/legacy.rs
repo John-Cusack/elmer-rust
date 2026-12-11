@@ -20,7 +20,7 @@
 //! integral heat control are refused.
 
 use elmer_core::{ElemId, Params, Value, NO_DOF};
-use elmer_solver::{SolverCtx, SolverError};
+use elmer_solver::{LineSearch, SolverCtx, SolverError};
 
 use crate::material::{HeatBcAtNodes, HeatBoundaryConfig, HeatBulkConfig, Stabilization};
 use crate::preflight::stabilized;
@@ -223,7 +223,13 @@ impl HeatSolver {
         let mut heater_local = false;
         let mut gap_done = false;
 
-        for iter in 1..=maxiter {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < maxiter {
+            if !rejected {
+                iter += 1;
+            }
             ctx.info(CALLER, &format!("TEMPERATURE ITERATION {iter}"), 4);
             ctx.default_initialize()?;
             if !gap_done {
@@ -397,6 +403,13 @@ impl HeatSolver {
                     relax_saved.as_ref(),
                 )?;
             } else {
+                let search = ctx.default_linesearch()?;
+                rejected = search == LineSearch::Rejected;
+                match search {
+                    LineSearch::Rejected => continue,
+                    LineSearch::Converged => break,
+                    _ => {}
+                }
                 ctx.default_solve()?;
             }
 

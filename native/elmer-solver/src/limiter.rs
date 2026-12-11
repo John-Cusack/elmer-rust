@@ -120,18 +120,11 @@ impl SolverCtx<'_> {
         // of the system as it is now, into `<var> Contact Load`, which has
         // the variable's dofs (and their components `<load> k`).
         let load_id = self.contact_load_variable(id)?;
-        let temp = {
-            let sys = self.sim.slots[self.slot].system.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "no system"))?;
-            let x = &self.sim.vars.by_id(id).values;
-            let mut t = vec![0.0; sys.matrix.nrows];
-            // `MatrixVectorMultiply` of a matrix CreateMatrix made with
-            // `Ndeg = DOFs`: the blocked product for a vector variable.
-            crate::matvec::crs_matrix_vector_multiply(&sys.matrix, dofs, x, &mut t);
-            for (ti, bi) in t.iter_mut().zip(&sys.rhs) {
-                *ti -= bi;
-            }
-            t
-        };
+        // In a partitioned run every copy of a shared dof gets its owner's
+        // load, summed over the partitions (SolveCore.F90:419-427, 480-489).
+        let temp = self
+            .system_loads(&self.sim.vars.by_id(id).values)?
+            .ok_or_else(|| SolverError::fatal(CALLER, "no system"))?;
         {
             let var_perm: Option<Arc<[u32]>> = self.sim.vars.by_id(id).perm.clone();
             let lv = self.sim.vars.by_id_mut(load_id);

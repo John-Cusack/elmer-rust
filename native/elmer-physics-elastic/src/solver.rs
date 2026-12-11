@@ -10,9 +10,9 @@ use elmer_core::{
     ElemId, ElementBasis, ElementType, FieldKind, FieldRef, LocalSystem, MeshView, ParamMap, Params, Quadrature, Value,
 };
 use elmer_solver::sim::VarSpec;
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
-use crate::boundary::{stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
+use crate::boundary::{NormalSide, stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
 use crate::bulk::{stress_bulk_local_p, stress_bulk_local, CoordSystem, IpProps, StressBulkInput};
 use crate::material::{diagonal_c, ElasticLaw, Tensor3};
 use crate::post::{self, stress_strain_local, StressPostInput};
@@ -157,7 +157,6 @@ fn reorder(values: Vec<f64>, mesh_nodes: &[u32], nodes: &[u32]) -> Vec<f64> {
 fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     for (key, what) in [
         ("large deflection", "large deflection"),
-        ("update reference displacement", "staged construction"),
         ("legacy assembly", "legacy assembly"),
         ("calculate loads", "load postprocessing"),
     ] {
@@ -340,6 +339,26 @@ fn parent_center(basis: &dyn ElementBasis, mesh: &dyn MeshView, parent: ElemId) 
         .eval(pe.etype, &xyz, uvw, &mut be)
         .map_err(|e| SolverError::fatal(CALLER, e))?;
     Ok(std::array::from_fn(|a| (0..xyz.len()).map(|k| be.basis[k] * xyz[k][a]).sum()))
+}
+
+/// The side `NormalVector( Element, Nodes, u, v, .TRUE. )` turns the normal to
+/// (`CheckNormalDirection`, ElementGeometry.F90:455-565): between two bodies the
+/// normal points into the one of the lower number, or into the condition's
+/// `Normal Target Body`, whichever of them the solver has.
+pub fn normal_side(ctx: &SolverCtx<'_>, basis: &dyn ElementBasis, e: ElemId, bc: &ParamMap) -> Result<NormalSide, SolverError> {
+    let parents = ctx.mesh.element(e).parents;
+    let body = |p: Option<ElemId>| p.map(|p| ctx.sim.model.body_of_tag(ctx.mesh.element(p).tag).unwrap_or(0));
+    let (l, r) = (body(parents[0]), body(parents[1]));
+    let out_body = bc.integer("normal target body").unwrap_or(0).max(0) as usize;
+    let mut passive = [false; 2];
+    if l.is_some() && l == r {
+        for (v, p) in passive.iter_mut().zip(parents) {
+            *v = p.map_or(Ok(false), |p| ctx.is_passive(p))?;
+        }
+    }
+    let Some((k, into)) = NormalSide::parent(l, r, out_body, passive) else { return Ok(NormalSide::AsIs) };
+    let c = parent_center(basis, ctx.mesh, parents[k].expect("chosen among the parents"))?;
+    Ok(if into { NormalSide::Into(c) } else { NormalSide::Away(c) })
 }
 
 /// The 6x6 `C` of one node from a `Youngs Modulus` block, as `InputTensor`
@@ -538,7 +557,7 @@ impl StressSolver {
             || ip.load.is_some())
         .then_some(ip);
         // StressSolve.F90:1347-1368: `Stress Load` as an array or by
-        // component, `Strain Load` as an array.
+        // component, and `Strain Load` likewise.
         let (mut stress_load, mut strain_load) = (None, None);
         if let Some(bf) = bp.body_force {
             let voigt = |a: props::NodeArray| -> Vec<[f64; 6]> {
@@ -569,8 +588,19 @@ impl StressSolver {
                     stress_load = Some(out);
                 }
             }
+            // GetVoigtLoad (ElasticSolve.F90:2943-2967): both spellings here too.
             if let Some(a) = props::node_array(ctx, bf, "strain load", e)? {
                 strain_load = Some(voigt(a));
+            } else if present_prefix(bf, "strain load") {
+                let mut out = vec![[0.0; 6]; n];
+                for i in 0..6 {
+                    if let Some(v) = props::scalar_nodes(ctx, bf, &format!("strain load {}", i + 1), e)? {
+                        for (o, x) in out.iter_mut().zip(v) {
+                            o[i] = x;
+                        }
+                    }
+                }
+                strain_load = Some(out);
             }
         }
         // "Gravitational Prestress Advection" with "GPA Coeff" (0 when absent).
@@ -1064,7 +1094,19 @@ impl Solver for StressSolver {
         } else {
             (max_iter, ctx.params().integer("nonlinear system min iterations").unwrap_or(0).max(0) as usize)
         };
-        for iter in 1..=iters {
+        // Staged construction, the body force's `Update Reference Displacement`
+        // (ElasticSolve.F90:1302-1327).
+        let mut staged = crate::staged::setup(ctx, false)?;
+        if staged.is_some() && ctx.solver_dofs().is_some() {
+            return Err(unsupported("\"Update Reference Displacement\" on p elements"));
+        }
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < iters {
+            if !rejected {
+                iter += 1;
+            }
             // `ve_stress % PrevValues = ve_stress % Values` at the first
             // nonlinear and coupled iterate (Stress.F90:320).
             if any_maxwell && iter == 1 && ctx.sim.vars.scalar("coupled iter").unwrap_or(1.0) == 1.0 {
@@ -1237,6 +1279,10 @@ impl Solver for StressSolver {
                     let v = ctx.sim.vars.get_mut("ve_stress").expect("checked above");
                     v.values[nve * lo..nve * hi].copy_from_slice(&new_lag.borrow());
                 }
+                // ElasticSolve.F90:2383: before the Rayleigh and time terms.
+                if let Some((present, active)) = staged.as_mut() {
+                    crate::staged::add_reference_displacement(ctx, e, present, active, &mut local)?;
+                }
                 if transient {
                     let nn = local.n * local.n;
                     let mut mass = local.mass.take().unwrap_or_else(|| vec![0.0; nn]);
@@ -1369,11 +1415,11 @@ impl Solver for StressSolver {
                     continue;
                 }
 
-                let parent = el.parents[0]
-                    .or(el.parents[1])
-                    .ok_or_else(|| SolverError::fatal(CALLER, format!("boundary element {} has no parent", e.0)))?;
+                if el.parents == [None, None] {
+                    return Err(SolverError::fatal(CALLER, format!("boundary element {} has no parent", e.0)));
+                }
                 let fe = self.fe();
-                let center = parent_center(&*fe.basis, ctx.mesh, parent)?;
+                let side = normal_side(ctx, &*fe.basis, e, &bc)?;
                 let nodes: &[u32] = p_nodes.as_deref().unwrap_or(el.nodes);
                 let xyz: Vec<[f64; 3]> = nodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
                 let nt = beta.unwrap_or_else(|| vec![0.0; n]);
@@ -1392,7 +1438,7 @@ impl Solver for StressSolver {
                     traction: &traction,
                     normal_traction: &nt,
                     spring,
-                    parent_center: center,
+                    side,
                     np: None,
                     stride: ctx.primary().map_or(0, |f| f.dofs),
                     // ElasticSolve.F90:1560, :2536-2537.
@@ -1432,6 +1478,13 @@ impl Solver for StressSolver {
                 _ => Vec::new(),
             };
             ctx.default_dirichlet_after(&first)?;
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged => break,
+                _ => {}
+            }
             ctx.default_solve()?;
             if let Some(l) = lump.as_mut() {
                 let fe = self.fe();
@@ -1443,6 +1496,9 @@ impl Solver for StressSolver {
             }
         }
 
+        if let Some((_, active)) = &staged {
+            crate::staged::update_reference(ctx, active)?;
+        }
         if flags.any() {
             if ctx.nof_eigen() > 0 && ctx.params().logical("eigen analysis") == Some(true) {
                 self.postprocess_eigenmodes(ctx, flags, cdim, axi, &temp_ref)?;

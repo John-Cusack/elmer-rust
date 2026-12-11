@@ -78,7 +78,7 @@ pub use projector::{
     constant_projector_section, projector_section, BcNodeValues, EdgeEnv, FaceEdgeBasis,
     generate_mortar_projectors, generate_periodic_projectors, nodal_projector,
     nodal_projector_discont, periodic_projector, save_request, GeneratedProjectors, Projector,
-    ProjectorEnv, SaveRequest,
+    ProjectorEnv, Repeat, SaveRequest,
 };
 pub use restriction::{collection_system, CollectionSystem, Restriction};
 pub use save::{save_constraint_matrix, save_projector};

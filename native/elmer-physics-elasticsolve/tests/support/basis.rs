@@ -198,6 +198,15 @@ fn pt(u: f64, v: f64, w: f64, weight: f64) -> QuadPoint {
 }
 
 impl Quadrature for Gauss {
+    /// Elmer's `GaussPoints0` of the linear triangle is one point.
+    fn gauss_points_rel(&self, etype: ElementType, rel: i32) -> Option<Vec<QuadPoint>> {
+        match (etype.0, rel) {
+            (_, 0) => Some(self.gauss_points(etype, None)),
+            (303, -1) => Some(self.gauss_points(etype, Some(1))),
+            _ => None,
+        }
+    }
+
     fn gauss_points(&self, etype: ElementType, np: Option<usize>) -> Vec<QuadPoint> {
         let g = 1.0 / 3f64.sqrt();
         match (etype.0, np) {

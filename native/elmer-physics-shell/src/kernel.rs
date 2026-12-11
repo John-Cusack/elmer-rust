@@ -48,6 +48,9 @@ pub(crate) struct KernelOpts {
     /// Parameter`: the rotations become Cartesian components and the
     /// in-plane rotation a drilling DOF.
     pub drilling: Option<f64>,
+    /// `Rotate DOFs`: the rotations are Cartesian components of theta, as
+    /// with drilling DOFs, but the model stays the default one.
+    pub rotate: bool,
 }
 
 /// Nodal material and load data of the element.
@@ -73,6 +76,48 @@ pub(crate) struct KernelOutput {
     pub rhs_force: Vec<f64>,
     /// `Mass` and `Damp` of `MassAssembly`, rotated as `Stiff` is.
     pub mass: Option<(Vec<f64>, Vec<f64>)>,
+}
+
+/// The data of `MassAssembly` at one integration point.
+pub(crate) struct MassPoint<'a> {
+    pub basis: &'a [f64],
+    pub h: f64,
+    pub rho: f64,
+    pub damp: f64,
+    pub a11: f64,
+    pub a22: f64,
+    pub sqrt_det_a: f64,
+    pub det_j: f64,
+    pub sq: f64,
+}
+
+impl MassPoint<'_> {
+    /// The mass matrix without bubbles and the mass-proportional damping
+    /// (ShellSolver.F90:4576-4601 and, without drilling DOFs, :7578-7602).
+    pub fn add(&self, mass: &mut [f64], damp: &mut [f64], drilling: bool) {
+        let (basis, h, nd) = (self.basis, self.h, self.basis.len());
+        let dofs = M * nd;
+        for k in 0..3 {
+            let w = match k {
+                0 => 1.0 / self.a11 * h * self.rho * self.sqrt_det_a * self.det_j * self.sq,
+                1 => 1.0 / self.a22 * h * self.rho * self.sqrt_det_a * self.det_j * self.sq,
+                _ => h * self.rho * self.sqrt_det_a * self.det_j * self.sq,
+            };
+            for i in 0..nd {
+                for j in 0..nd {
+                    let (r, c) = (i * M + k, j * M + k);
+                    mass[r * dofs + c] += basis[i] * basis[j] * w;
+                    damp[r * dofs + c] += self.damp * basis[i] * basis[j] * w;
+                    // ShellSolver.F90:4595.
+                    if k > 1 && drilling {
+                        continue;
+                    }
+                    let (r, c) = (i * M + 3 + k, j * M + 3 + k);
+                    mass[r * dofs + c] += h * h / 12.0 * basis[i] * basis[j] * w;
+                }
+            }
+        }
+    }
 }
 
 type Mat = Vec<Vec<f64>>;
@@ -557,7 +602,7 @@ pub(crate) fn shell_local_matrix(
                 q[(i0 + r) * dofs + i0 + c] = block[r][c];
             }
         }
-        if o.drilling.is_some() {
+        if o.rotate || o.drilling.is_some() {
             // ShellSolver.F90:3725-3743: the Cartesian components of theta,
             // `-Du[d] = d x theta + <theta,d>d`, with `RotMat * v = d x v`.
             let d = s.a3;
@@ -1249,28 +1294,18 @@ pub(crate) fn shell_local_matrix(
 
         // ShellSolver.F90:4576-4601: the mass matrix without bubbles.
         if let (Some((rho, damping)), Some((mm, dd))) = (inp.mass, mass.as_mut()) {
-            let rho0 = interp(rho, basis);
-            let damp_coef = interp(damping, basis);
-            for k in 0..3 {
-                let w = match k {
-                    0 => 1.0 / a11 * h * rho0 * s.sqrt_det_a * det_j * sq,
-                    1 => 1.0 / a22 * h * rho0 * s.sqrt_det_a * det_j * sq,
-                    _ => h * rho0 * s.sqrt_det_a * det_j * sq,
-                };
-                for i in 0..nd {
-                    for j in 0..nd {
-                        let (r, c) = (i * M + k, j * M + k);
-                        mm[r * dofs + c] += basis[i] * basis[j] * w;
-                        dd[r * dofs + c] += damp_coef * basis[i] * basis[j] * w;
-                        // ShellSolver.F90:4595.
-                        if k > 1 && o.drilling.is_some() {
-                            continue;
-                        }
-                        let (r, c) = (i * M + 3 + k, j * M + 3 + k);
-                        mm[r * dofs + c] += h * h / 12.0 * basis[i] * basis[j] * w;
-                    }
-                }
-            }
+            let data = MassPoint {
+                basis,
+                h,
+                rho: interp(rho, basis),
+                damp: interp(damping, basis),
+                a11,
+                a22,
+                sqrt_det_a: s.sqrt_det_a,
+                det_j,
+                sq,
+            };
+            data.add(mm, dd, o.drilling.is_some());
         }
 
         // The normal pressure.
@@ -1403,6 +1438,7 @@ mod tests {
             stretch_alpha: 0.0,
             benchmark: false,
             drilling: None,
+            rotate: false,
         };
         let four = |v: f64| [v; 4];
         let (t, nu_, e, p, r, d) = (four(h), four(0.3), four(1.0e9), four(0.0), four(rho), four(0.0));
@@ -1434,6 +1470,23 @@ mod tests {
         assert!((sum(3) - 3.0 * total * h * h / 12.0).abs() < 1e-12 * total);
         assert!(damp.iter().all(|&x| x == 0.0));
         assert!(shell_local_matrix(&frame, &input(None), &opts).unwrap().mass.is_none());
+
+        // Rotate DOFs (ShellSolver.F90:3725-3743): on a plate with d = e3,
+        // -Du[d] = e3 x theta + theta_3 e3 = (-theta_2, theta_1, theta_3).
+        let plain = shell_local_matrix(&frame, &input(None), &opts).unwrap().stiff;
+        let turned = shell_local_matrix(&frame, &input(None), &KernelOpts { rotate: true, ..opts }).unwrap().stiff;
+        let map = |i: usize| match i % M {
+            3 => (i + 1, 1.0),
+            4 => (i - 1, -1.0),
+            _ => (i, 1.0),
+        };
+        for i in 0..DOFS {
+            for j in 0..DOFS {
+                let ((p, sp), (q, sq)) = (map(i), map(j));
+                let want = sp * sq * plain[p * DOFS + q];
+                assert!((turned[i * DOFS + j] - want).abs() <= 1e-9 * want.abs().max(1.0), "{i} {j}");
+            }
+        }
 
         // Drilling DOFs (ShellSolver.F90:4040-4048, 4595, 5682-5684): the
         // sixth dof of a flat plate is the rotation about its normal; it
@@ -1489,6 +1542,7 @@ mod tests {
             stretch_alpha: 0.0,
             benchmark: false,
             drilling: None,
+            rotate: false,
         };
         let three = |v: f64| [v; 3];
         let (t, nu_, e, p, r, d) = (three(h), three(0.3), three(1.0e9), three(0.0), three(rho), three(0.0));

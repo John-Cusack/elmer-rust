@@ -260,6 +260,10 @@ impl Solver for WhitneyAv {
     /// `CalculateLumped`, `DefaultFinish` (WhitneyAVSolver.F90:685, 713, 725;
     /// WhitneyAVHarmonicSolver.F90:387, 401, 403).
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
+        // WhitneyAVSolver.F90:1291 (the harmonic solver has no line search).
+        if !self.harmonic && elmer_solver::linesearch_requested(ctx.params()) {
+            return Err(SolverError::Unsupported("WhitneyAVSolver: Nonlinear System Linesearch".into()));
+        }
         ctx.default_start()?;
         self.iterate(ctx, transient)?;
         if self.harmonic {

@@ -45,7 +45,7 @@ pub struct ConstraintTarget<'a> {
     /// Solution[Velocity:2 Pressure:1]`); `"<name> i"` where absent.
     pub components: &'a [String],
     pub dofs: usize,
-    /// `CoordinateSystemDimension()`: a field of `dim` (or, under `Apply
+    /// `Mesh % MeshDim` (ProjectorUtils.F90:590): a field of `dim` (or, under `Apply
     /// Contact BCs`, `dim + 1`) components is a vector field.
     pub dim: usize,
     /// Parent node -> matrix row (`Solver % Variable % Perm`), [`NO_DOF`]
@@ -68,7 +68,7 @@ fn flag(p: &dyn Params, k: &str) -> bool {
 /// [`crate::generate_mortar_projectors`] returns them). Ported: a scalar
 /// field, a real vector field (`AddVectorConstraint`: one row per projector
 /// row and active component, the contact's `MortarBC % Active` mask, `Mortar
-/// BC <var> <i>` per component, not additive and without `MortarBC % Diag`), `Minimum Projector Value`, nodal (`[D - P]`) and Galerkin
+/// BC <var> <i>` per component, not additive), `Minimum Projector Value`, nodal (`[D - P]`) and Galerkin
 /// projectors, `Mortar BC <var> = False` to skip a boundary, and `Mortar
 /// BCs Additive`: one row per constrained node across all projectors, the
 /// contributions of every projector summed (`CRS_PackMatrix`), with
@@ -117,7 +117,7 @@ pub fn generate_constraint_matrix(
             t.dofs
         )));
     }
-    let cdofs = if t.dofs == 1 || t.dofs == t.dim {
+    let cdofs = if complex || t.dofs == 1 || t.dofs == t.dim {
         t.dofs
     } else if t.dofs == t.dim + 1 {
         if contact {
@@ -246,11 +246,6 @@ pub fn generate_constraint_matrix(
             continue;
         }
         if t.dofs > 1 {
-            if p.diag.is_some() {
-                return Err(MortarError::Unsupported(
-                    "MortarBC Diag on a vector field".into(),
-                ));
-            }
             add_vector(p, &comp_active, cdofs, complex, eps, rowoffset, t, &mut rows, &mut rhs, &mut inv_perm)?;
             rowoffset += t.n_rows;
             prev_priority = priority;
@@ -442,7 +437,7 @@ pub fn generate_constraint_matrix(
 }
 
 /// `AddVectorConstraint` (ProjectorUtils.F90:1469-1753) of one projector,
-/// not summed and without `MortarBC % Diag`: for each projector row `i` and
+/// not summed: for each projector row `i` and
 /// active component `j` (and active `MortarBC % Active(cdofs*i + j)`), a row
 /// on the matrix dofs `dofs * Perm(col) + j`. `wsum` counts only the nodal
 /// projector's own entries or, with `MortarBC % Perm`, the slave ones.
@@ -555,6 +550,10 @@ fn add_vector(
                 if create_self {
                     rows[row].push(((dofs * kk as usize + j2) as u32, 0.0));
                 }
+            }
+            // The lumped `MortarBC % Diag` (ProjectorUtils.F90:1686-1700).
+            if let Some(d) = &p.diag {
+                rows[row].push(((t.n_rows + row) as u32, -wsum * d[cdofs * i + j]));
             }
             if let Some(r) = &p.rhs {
                 rhs[row] = wsum * r[cdofs * i + j];
@@ -710,5 +709,37 @@ mod tests {
         assert_eq!(c.inv_perm, vec![0, 1]);
         assert_eq!(c.cols, vec![0, 2, 1, 3, 1, 3, 0, 2]);
         assert_eq!(c.values, vec![1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0]);
+    }
+
+    /// A complex scalar (two dofs) on a 3D mesh has both components
+    /// constrained (ProjectorUtils.F90:628-630), and a vector row gets the
+    /// lumped `-wsum * Diag` of its component on its own multiplier.
+    #[test]
+    fn complex_field_on_a_3d_mesh_with_lumped_diag() {
+        let p = Projector {
+            rows: vec![0, 2],
+            cols: vec![0, 1],
+            values: vec![0.5, -0.5],
+            inv_perm: vec![0],
+            projector_bc: 1,
+            galerkin: true,
+            slave_scale: 1.0,
+            master_scale: 1.0,
+            mortar_perm: true,
+            rhs: None,
+            diag: Some(vec![2.0, 4.0]),
+            active: None,
+            child: None,
+            nitsche: false,
+        };
+        let mut solver = ParamMap::new();
+        solver.insert("Linear System Complex", Value::Logical(true));
+        let bc = ParamMap::new();
+        let bcs: Vec<&dyn Params> = vec![&bc];
+        let perm: Vec<u32> = vec![0, 1];
+        let t = ConstraintTarget { solver: &solver, name: "a", components: &[], dofs: 2, dim: 3, perm: &perm, flip: None, n_rows: 4 };
+        let c = generate_constraint_matrix(&bcs, &[Some(p)], &t, &NullLogger).unwrap().unwrap();
+        assert_eq!(c.cols, vec![0, 2, 1, 3, 4, 1, 3, 0, 2, 5]);
+        assert_eq!(c.values, vec![0.5, -0.5, 0.0, 0.0, -1.0, 0.5, -0.5, 0.0, 0.0, -2.0]);
     }
 }

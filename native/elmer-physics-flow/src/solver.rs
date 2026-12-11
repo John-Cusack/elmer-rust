@@ -193,13 +193,9 @@ fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     if p.get("solver coordinate system").is_some() {
         return Err(unsupported("Solver Coordinate System"));
     }
-    for (key, what) in [
-        ("out of plane flow", "out of plane flow"),
-        ("nonlinear system linesearch", "nonlinear line search"),
-    ] {
-        if flag(Some(p), key) {
-            return Err(unsupported(what));
-        }
+    // FlowSolve.F90 has no line search: the keyword does nothing here.
+    if flag(Some(p), "out of plane flow") {
+        return Err(unsupported("out of plane flow"));
     }
     if p.get("implicit friction direction vector").is_some() {
         return Err(unsupported("implicit friction"));

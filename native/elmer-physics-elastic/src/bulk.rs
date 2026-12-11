@@ -290,7 +290,9 @@ fn bulk_impl(
     }
     // Dimension of the state of stress: three for axisymmetry (r, z, hoop).
     let dim = if axi { 3 } else { cdim };
-    let plane_stress = inp.plane_stress && !axi && cdim == 2;
+    // The Lame1 of an isotropic law takes "Plane Stress" in 3D and under axial
+    // symmetry too (ElasticSolve.F90:3835, 4128); the rest asks for `dim == 2`.
+    let plane_stress = inp.plane_stress;
     let ndof = nd * cdim;
 
     *out = LocalSystem::zeros(ndof);
