@@ -51,6 +51,17 @@ pub struct LimiterState {
 }
 
 impl LimiterState {
+    /// The dofs at their lower or upper limit; `None` before any limit.
+    pub(crate) fn active_mask(&self) -> Option<Vec<bool>> {
+        let [lower, upper] = &self.active;
+        match (lower.is_empty(), upper.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(lower.clone()),
+            (true, false) => Some(upper.clone()),
+            (false, false) => Some(lower.iter().zip(upper).map(|(a, b)| *a || *b).collect()),
+        }
+    }
+
     /// The bound MPRGP takes (`itermethod_mprgp`): the lower limits if
     /// there are any, else the upper ones (`true` for upper).
     pub(crate) fn mprgp_bound(&self) -> Option<(Vec<f64>, bool)> {
