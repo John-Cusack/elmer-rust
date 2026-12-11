@@ -1313,6 +1313,10 @@ impl Solver for HeatSolver {
         if self.diffuse.is_none() {
             self.diffuse = Some(DiffuseGray::setup(ctx, &bnd, axisym)?);
         }
+        // `IF(.NOT.Radiosity) CALL RadiationFactors( Solver, .FALSE.,.FALSE.)`.
+        if let Some(Some(dg)) = self.diffuse.as_mut() {
+            dg.update(ctx)?;
+        }
         if self.radiators.is_none() {
             self.radiators = Some(Radiators::setup(ctx, &bnd)?);
         }
@@ -1454,6 +1458,9 @@ impl Solver for HeatSolver {
 
                 ctx.default_finish_bulk_assembly()?;
 
+                if let Some(Some(r)) = self.radiators.as_mut() {
+                    r.update_powers(ctx)?;
+                }
                 for &e in &bnd {
                     ctx.element_dofs(e, &mut dofs);
                     if dofs.contains(&NO_DOF) {
