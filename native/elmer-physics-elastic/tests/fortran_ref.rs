@@ -174,7 +174,7 @@ fn run(c: &Case) {
             traction: &tr,
             normal_traction: &nt,
             spring,
-            parent_center: elem_center(&pxyz),
+            side: elmer_physics_elastic::NormalSide::Away(elem_center(&pxyz)),
             np: None,
             stride: 0,
             pseudo_traction: false,

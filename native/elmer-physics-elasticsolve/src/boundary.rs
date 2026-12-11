@@ -11,22 +11,28 @@
 use elmer_core::{BasisEval, ElementBasis, ElementType, LocalSystem, Quadrature};
 use elmer_physics_elastic::{CoordSystem, Spring};
 
+pub use elmer_physics_elastic::NormalSide;
+
 use crate::error::ElasticError;
 use crate::tensor::{self as t3, identity, T3, ZERO};
 
 /// The parent element the boundary element's displacement gradient is read from
 /// (`GetElementNodes( ParentNodes, ParentElement )`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ParentInput<'a> {
     pub etype: ElementType,
     pub xyz: &'a [[f64; 3]],
-    /// Parent displacement at its nodes, `cdim` components used.
+    /// `LocalDisplacement(:, 1:pntot)`: the parent's displacement at its nodes,
+    /// or at all its dofs with `basis`; `cdim` components used.
     pub disp: &'a [[f64; 3]],
+    /// The basis of a parent with p or bubble dofs (`ElementInfo( Parent, ... )`
+    /// with `pntot` functions); `None` for the nodal one.
+    pub basis: Option<&'a dyn ElementBasis>,
     /// Local coordinates of each boundary node in the parent, in the boundary
     /// element's node order (`Parent % TYPE % NodeU/V/W` of the matching node).
     pub node_uvw: &'a [[f64; 3]],
-    /// Centre of the parent: the normal points away from it
-    /// (`CheckNormalDirectionParent`).
+    /// Centre of the parent: the fluid normal of an `FSI BC` points away from
+    /// it (`CheckNormalDirectionParent`).
     pub center: [f64; 3],
 }
 
@@ -93,7 +99,7 @@ fn flow_stress(
     Ok(st)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BoundaryInput<'a> {
     /// Boundary element type (202, 303, 404, ...).
     pub etype: ElementType,
@@ -110,6 +116,8 @@ pub struct BoundaryInput<'a> {
     pub normal_traction: &'a [f64],
     pub spring: Spring<'a>,
     pub parent: ParentInput<'a>,
+    /// The orientation of the boundary normal.
+    pub side: NormalSide,
     /// Gauss points per element; `None` is the Elmer default rule.
     pub np: Option<usize>,
     /// `DOFs` per basis function in the local system: `cdim`, or `cdim + 1`
@@ -144,11 +152,11 @@ pub fn elastic_boundary_local(
 /// [`elastic_boundary_local`] over the `ntot >= n` basis functions of a p
 /// boundary element on the given rule (`LocalBoundaryMatrix` with `ntot`):
 /// the loads are interpolated with the nodal functions and act on every
-/// basis function. The parent's deformation (`Large Deflection`) is not
-/// available on p elements; it is needed only for a normal traction or a
-/// traction that is not a `Pseudo-Traction` (the deformed normal and its
-/// metric), so the other loads are assembled as Fortran's (`beta = 0` adds
-/// exact zeros).
+/// basis function. The parent's deformation (`Large Deflection`) comes from
+/// all the parent's dofs ([`ParentInput::basis`]); on p elements it is taken
+/// only for a normal traction or a traction that is not a `Pseudo-Traction`
+/// (the deformed normal and its metric), the other loads being the same
+/// without it (`beta = 0` adds exact zeros).
 pub fn elastic_boundary_local_p(
     basis: &dyn ElementBasis,
     points: &[elmer_core::QuadPoint],
@@ -159,10 +167,8 @@ pub fn elastic_boundary_local_p(
     let n = inp.etype.n_nodes();
     let deformed_normal = !inp.pseudo_traction || inp.normal_traction.iter().any(|&b| b != 0.0);
     let use_parent = inp.large_deflection && (ntot == n || deformed_normal);
-    if ntot > n && inp.large_deflection && deformed_normal {
-        return Err(ElasticError::Unsupported(
-            "Large Deflection normal or non-pseudo traction loads on p elements".into(),
-        ));
+    if ntot > n && use_parent && inp.parent.basis.is_none() {
+        return Err(ElasticError::Input("a p boundary element needs its parent's basis".into()));
     }
     let cdim = inp.cdim;
     let axi = inp.coord == CoordSystem::AxiSymmetric;
@@ -188,8 +194,14 @@ pub fn elastic_boundary_local_p(
     basis.eval(inp.etype, inp.xyz, centre_uvw, &mut be).map_err(ElasticError::Basis)?;
     let centre: [f64; 3] = std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
     let n_centre = boundary_normal(inp, centre_uvw)?;
-    let flip = (0..3).map(|a| (inp.parent.center[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
-    let sign = if flip { -1.0 } else { 1.0 };
+    let towards = |c: &[f64; 3]| (0..3).map(|a| (c[a] - centre[a]) * n_centre[a]).sum::<f64>() > 0.0;
+    let sign = match &inp.side {
+        NormalSide::Away(c) if towards(c) => -1.0,
+        NormalSide::Into(c) if !towards(c) => -1.0,
+        _ => 1.0,
+    };
+    // `SUM( RefNormal * FluidNormal ) > 0` (ElasticSolve.F90:5518).
+    let fluid_sign = if (sign < 0.0) == towards(&inp.parent.center) { 1.0 } else { -1.0 };
 
     if let Some(f) = &inp.fsi {
         if ntot != n {
@@ -220,8 +232,13 @@ pub fn elastic_boundary_local_p(
         let cof: T3 = if use_parent {
             let puvw: [f64; 3] =
                 std::array::from_fn(|a| (0..n).map(|k| bas[k] * inp.parent.node_uvw[k][a]).sum());
-            basis.eval(inp.parent.etype, inp.parent.xyz, puvw, &mut pbe).map_err(ElasticError::Basis)?;
-            let np = inp.parent.xyz.len();
+            let pbasis = inp.parent.basis.unwrap_or(basis);
+            pbasis.eval(inp.parent.etype, inp.parent.xyz, puvw, &mut pbe).map_err(ElasticError::Basis)?;
+            // `pntot`: every dof of the parent (ElasticSolve.F90:5438, 2556).
+            let np = inp.parent.disp.len();
+            if pbe.basis.len() < np {
+                return Err(ElasticError::Input(format!("the parent's basis has {} functions, not {np}", pbe.basis.len())));
+            }
             let mut grad = ZERO;
             for a in 0..cdim {
                 for b in 0..cdim {
@@ -247,12 +264,16 @@ pub fn elastic_boundary_local_p(
         let mut pressure_force: [f64; 3] = std::array::from_fn(|a| beta * normal[a]);
         if let Some(f) = &inp.fsi {
             // `FluidNormal = NormalVector( ..., Parent=Parent )` points out of
-            // the structural parent, as `ref_normal` does here, so the sign
-            // test `SUM( RefNormal * FluidNormal ) > 0` takes the plus branch:
-            // `Force = Force + MATMUL( FlowStress, Normal )`.
+            // the structural parent: `Force = Force +- MATMUL( FlowStress,
+            // Normal )` by the side `RefNormal` is on.
             let st = flow_stress(basis, f, bas, cdim, &mut fbe)?;
             for (a, pf) in pressure_force.iter_mut().enumerate() {
-                *pf += (0..3).map(|b| st[a][b] * normal[b]).sum::<f64>();
+                let v = (0..3).map(|b| st[a][b] * normal[b]).sum::<f64>();
+                if fluid_sign > 0.0 {
+                    *pf += v;
+                } else {
+                    *pf -= v;
+                }
             }
         }
         let traction: [f64; 3] =

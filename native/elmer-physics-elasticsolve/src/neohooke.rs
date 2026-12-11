@@ -99,7 +99,7 @@ pub fn neo_hookean_local(
             let (e, nu) = (inp.young[k], inp.poisson[k]);
             let l1 = if mixed {
                 0.0
-            } else if inp.plane_stress && !axi {
+            } else if inp.plane_stress {
                 e * nu / (1.0 - nu * nu)
             } else {
                 e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))

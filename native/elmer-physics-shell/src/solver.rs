@@ -106,8 +106,16 @@ fn vector_at_nodes(
     e: ElemId,
 ) -> Result<Option<Vec<Vec<f64>>>, SolverError> {
     let n = ctx.mesh.element(e).nodes.len();
-    if p.get(name).is_some() {
-        return Err(unsupported(&format!("{name} as an array keyword")));
+    if p.logical(&format!("{name} property rotate")) == Some(true) {
+        return Err(unsupported(&format!("{name} Property Rotate")));
+    }
+    match p.get(name) {
+        None => {}
+        // LIST_TYPE_CONSTANT_TENSOR (Lists.F90:9415): one column for all nodes.
+        Some(Value::Real { rows, cols: 1, data }) if *rows == k => {
+            return Ok(Some(data.iter().map(|&v| vec![v; n]).collect()));
+        }
+        Some(_) => return Err(unsupported(&format!("{name} as an array keyword that is not a constant of {k} components"))),
     }
     let mut out = vec![vec![0.0; n]; k];
     let mut found = false;
@@ -125,7 +133,10 @@ fn vector_at_nodes(
 /// `RHSForce`, `None` when the boundary has none of them. With p elements
 /// (`pversion`) the edge's p basis and rule come from the solver's dof
 /// layout and the local system covers its `nd` dofs; `local_sol` is
-/// `LocalSol(k, j)` at `j * M + k`.
+/// `LocalSol(k, j)` at `j * M + k`. With `mass_assembly` the `Mass` of the
+/// boundary condition gives the third value, `Mass` for `DefaultUpdateMass`
+/// (ShellSolver.F90:4756-4760, :4895-4919).
+#[allow(clippy::type_complexity)]
 fn boundary_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
@@ -133,14 +144,16 @@ fn boundary_matrix(
     local_sol: &[f64],
     pversion: bool,
     live: Option<&LiveData<'_>>,
-) -> Result<Option<(LocalSystem, Vec<f64>)>, SolverError> {
+    mass_assembly: bool,
+) -> Result<Option<(LocalSystem, Vec<f64>, Option<Vec<f64>>)>, SolverError> {
     let Some(bc) = ctx.bc_params(e) else {
         return Ok(None);
     };
     let force = vector_at_nodes(ctx, bc, "resultant force", 3, e)?;
     let couple = vector_at_nodes(ctx, bc, "resultant couple", 3, e)?;
     let springs = vector_at_nodes(ctx, bc, "spring", 6, e)?;
-    if force.is_none() && couple.is_none() && springs.is_none() {
+    let masses = if mass_assembly { vector_at_nodes(ctx, bc, "mass", 6, e)? } else { None };
+    if force.is_none() && couple.is_none() && springs.is_none() && masses.is_none() {
         return Ok(None);
     }
     let el = ctx.mesh.element(e);
@@ -208,12 +221,14 @@ fn boundary_matrix(
     let force = force.map(reorder).transpose()?;
     let couple = couple.map(reorder).transpose()?;
     let springs = springs.map(reorder).transpose()?;
+    let masses = masses.map(reorder).transpose()?;
     let dofs = M * nd;
     let xyz: Vec<V3> = order.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let zero = vec![vec![0.0; n]; 3];
     let fz = force.unwrap_or_else(|| zero.clone());
     let cz = couple.unwrap_or(zero);
     let mut stiff = vec![0.0f64; dofs * dofs];
+    let mut mass = masses.as_ref().map(|_| vec![0.0f64; dofs * dofs]);
     let mut f = vec![0.0f64; dofs];
     let mut ev = elmer_core::BasisEval::default();
     for qp in &rule {
@@ -248,16 +263,10 @@ fn boundary_matrix(
             }
         }
         if let Some(sp) = &springs {
-            let spring: [f64; 6] = std::array::from_fn(|k| dot(&sp[k], bn));
-            for k in 0..3 {
-                for i in 0..nd {
-                    for j in 0..nd {
-                        stiff[(i * M + k) * dofs + j * M + k] += spring[k] * b[i] * b[j] * w;
-                        stiff[(i * M + 3 + k) * dofs + j * M + 3 + k] +=
-                            spring[k + 3] * b[i] * b[j] * w;
-                    }
-                }
-            }
+            add_diagonal(&mut stiff, std::array::from_fn(|k| dot(&sp[k], bn)), b, w);
+        }
+        if let (Some(ms), Some(mass)) = (&masses, mass.as_mut()) {
+            add_diagonal(mass, std::array::from_fn(|k| dot(&ms[k], bn)), b, w);
         }
     }
     let rhs = f.clone();
@@ -279,7 +288,23 @@ fn boundary_matrix(
             force: f,
         },
         rhs,
+        mass,
     )))
+}
+
+/// The `Spring` and `Mass` terms of `ShellBoundaryMatrix` at one point
+/// (ShellSolver.F90:4881-4909): `A((i-1)m+k, (j-1)m+k) += v(k) Basis(i)
+/// Basis(j) Weight` for the six components `k`.
+fn add_diagonal(a: &mut [f64], v: [f64; M], b: &[f64], w: f64) {
+    let nd = b.len();
+    let dofs = M * nd;
+    for (k, vk) in v.iter().enumerate() {
+        for i in 0..nd {
+            for j in 0..nd {
+                a[(i * M + k) * dofs + j * M + k] += vk * b[i] * b[j] * w;
+            }
+        }
+    }
 }
 
 /// What the live edge loads of p elements need from the solve.
@@ -374,24 +399,25 @@ fn live_rotation(
 }
 
 /// `BeamStiffnessMatrix( BGElement, 2, 3, 1, ..., CombineWithShell=.TRUE.,
-/// ApplyRotation=.TRUE. )` of a beam section.
+/// ApplyRotation=.NOT.RotateDOFs, DrillingDOFs )` of a beam section:
+/// `Stiff`, `Force`, `RHSForce` and, with `mass`, the mass matrix.
+#[allow(clippy::type_complexity)]
 fn beam_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
     ld: bool,
     prev: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SolverError> {
+    rotate: bool,
+    mass: bool,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let bp = ctx.body_params(e);
     let mat = bp
         .and_then(|b| b.material)
         .ok_or_else(|| SolverError::fatal("BeamStiffnessMatrix", "no material"))?;
-    for k in ["beam axis offset 2", "beam axis offset 3"] {
-        if mat.get(k).is_some() {
-            return Err(unsupported("Beam Axis Offset"));
-        }
-    }
-    let inp = crate::beam::beam_input(ctx, e, mat, bp.and_then(|b| b.body_force), false)?;
+    let offset = [ctx.creal(mat, "beam axis offset 2")?, ctx.creal(mat, "beam axis offset 3")?];
+    let offset = offset.iter().any(|o| o.is_some()).then(|| offset.map(|o| o.unwrap_or(0.0)));
+    let inp = crate::beam::beam_input(ctx, e, mat, bp.and_then(|b| b.body_force), mass)?;
     let xyz = [ctx.mesh.coord(el.nodes[0]), ctx.mesh.coord(el.nodes[1])];
     let fe = ctx
         .sim
@@ -428,11 +454,11 @@ fn beam_matrix(
         ))
     };
     let opts = crate::beam::BeamOpts {
-        combine_with_shell: true,
+        combine_with_shell: Some(crate::beam::ShellSection { offset, rotate }),
         large_deflection: ld,
     };
     let out = crate::beam::beam_stiffness(xyz, &inp, &points, &basis, &opts, prev)?;
-    Ok((out.stiff, out.force, out.rhs))
+    Ok((out.stiff, out.force, out.rhs, out.mass))
 }
 
 /// `SetSolidCouplingBCs`: on the `Structure Interface` boundaries, the
@@ -1032,6 +1058,7 @@ impl ShellSolver {
         opts: &KernelOpts,
         iter: usize,
         bulk_rhs: &mut [f64],
+        mass: bool,
     ) -> Result<(), SolverError> {
         let nd = pe.slots.len();
         let mut sol = vec![0.0f64; M * nd];
@@ -1066,6 +1093,12 @@ impl ShellSolver {
         let pressure = at_nodes(ctx, bp.and_then(|b| b.body_force), "normal pressure", e)?
             .map(|v| in_order(ctx, e, &pe.order, v))
             .transpose()?;
+        // ShellSolver.F90:7051-7054.
+        let mass_data = if mass {
+            Some((need("density")?, get("rayleigh damping alpha")?.unwrap_or_else(|| vec![0.0; pe.order.len()])))
+        } else {
+            None
+        };
         let el = ctx.mesh.element(e);
         let out = crate::cartesian::shell_local_matrix_cartesian(
             surface,
@@ -1081,10 +1114,15 @@ impl ShellSolver {
                 youngs: &youngs,
                 pressure: pressure.as_deref(),
                 local_sol: &sol,
+                mass: mass_data.as_ref().map(|(r, d)| (&r[..], &d[..])),
             },
             ld,
             opts.nonlinear_bending,
         )?;
+        if let Some((m, d)) = &out.mass {
+            ctx.default_update_mass(m, e)?;
+            ctx.default_update_damp(d, e)?;
+        }
         let ls = LocalSystem {
             n: M * nd,
             stiff: out.stiff,
@@ -1147,17 +1185,23 @@ impl Solver for ShellSolver {
         let p = ctx.params();
         // A p element definition switches to the Cartesian components
         // formulation unless `Cartesian Formulation` is given.
-        if pversion(p) && p.get("cartesian formulation").is_some() {
-            return Err(unsupported("Cartesian Formulation with a p element definition"));
+        let cartesian = p.logical("cartesian formulation");
+        if pversion(p) && cartesian == Some(false) {
+            return Err(unsupported("Cartesian Formulation = False with a p element definition"));
+        }
+        if !pversion(p) && cartesian == Some(true) {
+            return Err(unsupported("Cartesian Formulation without a p element definition"));
+        }
+        // ShellSolver.F90:3561-3565: `UseBubbles = Bubbles .AND. .NOT.
+        // LargeDeflection`, of ShellLocalMatrix only.
+        if flag(p, "bubbles") && !pversion(p) && !flag(p, "large deflection") {
+            return Err(unsupported("Bubbles in a linear analysis"));
         }
         if flag(p, "skip surface reconstruction") && !pversion(p) {
             return Err(unsupported("skip surface reconstruction without p elements"));
         }
         for k in [
-            "cartesian formulation",
             "mesh reparametrization",
-            "rotate dofs",
-            "bubbles",
             "principal axes output",
             "harmonic mode",
             "harmonic analysis",
@@ -1168,12 +1212,18 @@ impl Solver for ShellSolver {
                 return Err(unsupported(k));
             }
         }
-        for k in [
-            "strain reduction operator",
-            "membrane strain reduction operator",
-        ] {
-            if p.get(k).is_some() {
-                return Err(unsupported(k));
+        // ShellSolver.F90:355-367: every operator but `NoStrainReduction`
+        // (0) is the automated choice; the membrane's defaults to the other
+        // one. ShellLocalMatrixCartesian reads neither.
+        let bending = p.integer("strain reduction operator");
+        let membrane = p.integer("membrane strain reduction operator").or(bending);
+        for (k, v) in [("Strain Reduction Operator", bending), ("Membrane Strain Reduction Operator", membrane)] {
+            match v {
+                Some(v) if !(0..=4).contains(&v) => {
+                    return Err(SolverError::fatal("ListGetInteger", format!("{k} = {v} is not in 0..4")));
+                }
+                Some(0) if !pversion(p) => return Err(unsupported(&format!("{k} = 0 (no strain reduction)"))),
+                _ => {}
             }
         }
         if p.integer("variable dofs").unwrap_or(6) != 6 {
@@ -1208,6 +1258,7 @@ impl Solver for ShellSolver {
         _dt: f64,
         _transient: bool,
     ) -> Result<(), SolverError> {
+        ctx.default_start()?;
         let p = ctx.params().clone();
         // `Displace Mesh`: back to the reference position from the second
         // visit on (TotalSol associated).
@@ -1238,6 +1289,7 @@ impl Solver for ShellSolver {
             stretch_alpha: ctx.creal(&p, "stretch relaxation alpha")?.unwrap_or(0.0),
             benchmark: !ld && flag(&p, "benchmark problem"),
             drilling: None,
+            rotate: flag(&p, "rotate dofs"),
         };
         // ShellSolver.F90:310-318, 333-334: `Drilling DOFs` and its
         // `Drilling Stabilization Parameter` (default 1).
@@ -1289,26 +1341,9 @@ impl Solver for ShellSolver {
         if pv && shells.iter().any(|&e| ctx.mesh.element(e).etype.0 / 100 == 3) {
             return Err(unsupported("triangles with p elements (ShellLocalMatrixCartesian)"));
         }
-        if opts.drilling.is_some() && (pv || !beams.is_empty()) {
-            return Err(unsupported(
-                "Drilling DOFs with p elements or beam sections (ShellLocalMatrixCartesian, BeamStiffnessMatrix)",
-            ));
-        }
         // ShellSolver.F90:347-349: `MassAssembly` of an eigen analysis
-        // (transient and harmonic systems are refused at init). Only the
-        // lines-of-curvature shell element assembles its mass here.
+        // (transient and harmonic systems are refused at init).
         let mass_assembly = flag(&p, "eigen analysis");
-        if mass_assembly {
-            if pv {
-                return Err(unsupported("eigen analysis with p elements (ShellLocalMatrixCartesian mass)"));
-            }
-            if !beams.is_empty() {
-                return Err(unsupported("eigen analysis with beam sections (BeamStiffnessMatrix mass)"));
-            }
-            if ctx.sim.model.boundary_conditions.iter().any(|bc| bc.get("mass").is_some()) {
-                return Err(unsupported("eigen analysis with a boundary Mass (ShellBoundaryMatrix mass)"));
-            }
-        }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
         // ReadSurfaceDirector: the field `Director` of the mesh when there is
@@ -1375,7 +1410,7 @@ impl Solver for ShellSolver {
                         Some(g) => crate::cartesian::Surface::Patch(&g.frame),
                         None => chart(ctx, e, flag(&p, "benchmark problem")),
                     };
-                    self.p_element(ctx, e, &pelems[&e.0], surface, &total, ld, &opts, iter, &mut bulk_rhs)?;
+                    self.p_element(ctx, e, &pelems[&e.0], surface, &total, ld, &opts, iter, &mut bulk_rhs, mass_assembly)?;
                     continue;
                 }
                 let nodes = ctx.mesh.element(e).nodes.to_vec();
@@ -1473,7 +1508,10 @@ impl Solver for ShellSolver {
                         }
                     }
                 }
-                let (k, f, rhs) = beam_matrix(ctx, e, ld, &sol)?;
+                let (k, f, rhs, mass) = beam_matrix(ctx, e, ld, &sol, !opts.rotate && opts.drilling.is_none(), mass_assembly)?;
+                if let Some(m) = &mass {
+                    ctx.default_update_mass(m, e)?;
+                }
                 let ls = LocalSystem {
                     n: f.len(),
                     stiff: k,
@@ -1526,9 +1564,12 @@ impl Solver for ShellSolver {
                         }
                     }
                 }
-                let Some((ls, rhs)) = boundary_matrix(ctx, e, ld, &sol, pv, live.as_ref())? else {
+                let Some((ls, rhs, mass)) = boundary_matrix(ctx, e, ld, &sol, pv, live.as_ref(), mass_assembly)? else {
                     continue;
                 };
+                if let Some(m) = &mass {
+                    ctx.default_update_mass(m, e)?;
+                }
                 ctx.default_update(&ls, e)?;
                 if ld && iter == 1 {
                     for (i, &s) in slots.iter().enumerate() {
@@ -1629,5 +1670,34 @@ impl Solver for ShellSolver {
             displace(ctx, 1.0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Mass` (or `Spring`) of one value per component on a 2-node edge of
+    /// length 3: each component's block is `v L/6 [2 1; 1 2]`, and the
+    /// components do not couple.
+    #[test]
+    fn boundary_mass_of_an_edge() {
+        let len = 3.0;
+        let v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut a = vec![0.0; 144];
+        let g = 1.0 / 3.0f64.sqrt();
+        for u in [-g, g] {
+            add_diagonal(&mut a, v, &[(1.0 - u) / 2.0, (1.0 + u) / 2.0], len / 2.0);
+        }
+        for r in 0..12 {
+            for c in 0..12 {
+                let want = match (r % M == c % M, r / M == c / M) {
+                    (true, true) => v[r % M] * len / 3.0,
+                    (true, false) => v[r % M] * len / 6.0,
+                    _ => 0.0,
+                };
+                assert!((a[r * 12 + c] - want).abs() < 1e-14, "{r} {c}");
+            }
+        }
     }
 }

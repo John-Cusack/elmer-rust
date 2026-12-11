@@ -36,7 +36,7 @@ pub mod solver;
 pub mod tensor;
 pub mod umat;
 
-pub use boundary::{elastic_boundary_local, node_uvw, BoundaryInput, FsiInput, ParentInput};
+pub use boundary::{elastic_boundary_local, node_uvw, BoundaryInput, FsiInput, NormalSide, ParentInput};
 pub use bulk::{elastic_bulk_local, BulkInput};
 pub use error::ElasticError;
 pub use neohooke::{neo_hookean_local, NeoHookeInput};
