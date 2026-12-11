@@ -4252,12 +4252,7 @@ pub(crate) fn solve_linear(
                 .ok_or_else(|| SolverError::Unsupported("the Vanka preconditioner without the solver's elements".into()))?;
             let tot = crate::vanka::real_values(matrix, prec_c.as_ref().unwrap_or(&ac));
             let precond = crate::vanka::VankaComplex { ilu: crate::vanka::create(p, &tot, blocks)?, ndeg: block.ndeg };
-            if elmer_product {
-                crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec(&ac), &precond, &bc, &mut xc, log, comm)
-            } else {
-                crate::linsys::solve_complex_iterative_with(p, &ac, &precond, &bc, &mut xc, log, comm)
-            }
-            .map(|_| true)
+            crate::linsys::solve_complex_iterative_with(p, &product.of(&ac), &precond, &bc, &mut xc, log, comm).map(|_| true)
         } else {
             crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm).map(|_| true)
         };
