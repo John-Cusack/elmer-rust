@@ -156,6 +156,12 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
         if let Some(t) = simp.real("restart time") {
             sim.vars.set_scalar("time", t);
         }
+    } else if let Some(v) = simp.get("start time").filter(|_| simp.get("restart file").is_none() && done.contains(&false)) {
+        // ElmerSolver.F90:2669-2691: without a `Restart File` the clock
+        // starts at `Start Time`, unless each mesh had a restart of its own.
+        let t = crate::expr::eval_const(v, sim.backends.matc.as_deref())?;
+        log.info("Restart", &format!(" Found \"Start Time\" (without restart) and setting time-variable to t= {t:>24.16}"), 1);
+        sim.vars.set_scalar("time", t);
     }
     if simp.logical("restart before initial conditions") == Some(true) {
         sim.initial_conditions_after_restart(mesh, log)?;
