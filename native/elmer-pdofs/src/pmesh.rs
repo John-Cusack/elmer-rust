@@ -154,8 +154,8 @@ pub struct MeshFace {
     /// the face.
     pub left: Option<u32>,
     pub right: Option<u32>,
-    /// `EdgeIndexes`, 0-based, in face-edge-map order (0 entries of the
-    /// Fortran are `u32::MAX` until set).
+    /// `EdgeIndexes`, 0-based (0 entries of the Fortran are `u32::MAX`
+    /// until set): edge `k` joins nodes `k` and `k+1` (`FixFaceEdges`).
     pub edges: Vec<u32>,
     pub pdefs: Option<PDefs>,
     /// `BDOFs`: face DOF count.
@@ -267,6 +267,29 @@ pub fn convert_to_ac_tetra(nodes: &mut [u32]) -> Result<i32, Error> {
     }
 }
 
+/// The node order `AssignLocalNumber` (MeshBasics.F90:5826) gives a first
+/// order boundary element: that of its p parent's edge or face
+/// (`getElementBoundaryMap`). A p tetrahedron has its [`convert_to_ac_tetra`]
+/// order, which tells its `TetraType`. `None` when no edge or face of the
+/// parent has the element's nodes.
+pub fn boundary_node_order(parent_code: u16, parent: &[u32], nodes: &[u32]) -> Option<Vec<u32>> {
+    let rows: Vec<Vec<usize>> = match parent_code / 100 {
+        3 | 4 => edge_map(parent_code)?.iter().take(n_edges(parent_code)).map(|e| e.to_vec()).collect(),
+        5..=8 => {
+            let map = if parent_code == 504 {
+                tetra_face_direction(if parent[1] < parent[2] { 1 } else { 2 })
+            } else {
+                face_map(parent_code)?
+            };
+            (0..n_faces(parent_code)).map(|k| map[k][..face_node_count(parent_code, k)].to_vec()).collect()
+        }
+        _ => return None,
+    };
+    rows.into_iter()
+        .map(|row| row.into_iter().map(|l| parent[l - 1]).collect::<Vec<u32>>())
+        .find(|row| row.len() == nodes.len() && row.iter().all(|g| nodes.contains(g)))
+}
+
 fn pd_tetra_type(el: &PElement) -> i32 {
     el.pdefs.as_ref().map_or(1, |pd| pd.tetra_type.max(1))
 }
@@ -354,6 +377,9 @@ pub struct PMesh {
     /// [`MeshView::edge_order`] of a partitioned mesh: `SParEdgeNumbering`'s
     /// global numbers, by which `ElmerSolver_mpi` sorts `Mesh % Edges`.
     pub edge_keys: Option<Vec<u64>>,
+    /// [`MeshView::face_order`]: `SParFaceNumbering`'s global numbers, by
+    /// which `ElmerSolver_mpi` sorts `Mesh % Faces`.
+    pub face_keys: Option<Vec<u64>>,
 }
 
 impl PMesh {
@@ -438,6 +464,7 @@ impl PMesh {
             max_element_dofs: 0,
             max_element_nodes: 0,
             edge_keys: mesh.edge_order().map(<[u64]>::to_vec),
+            face_keys: mesh.face_order().map(<[u64]>::to_vec),
         };
         pm.non_nodal_elements(solvers, max_defs, opts)?;
         Ok(pm)
@@ -819,37 +846,7 @@ impl PMesh {
                 .map(|k| map[k][..face_node_count(code, k)].to_vec())
                 .collect()
         } else {
-            let t: &[&[usize]] = match code / 100 {
-                5 => &[&[1, 2, 3], &[1, 2, 4], &[2, 3, 4], &[3, 1, 4]],
-                6 => &[
-                    &[1, 2, 3, 4],
-                    &[1, 2, 5],
-                    &[2, 3, 5],
-                    &[3, 4, 5],
-                    &[4, 1, 5],
-                ],
-                7 => &[
-                    &[1, 2, 3],
-                    &[4, 5, 6],
-                    &[1, 2, 5, 4],
-                    &[3, 2, 5, 6],
-                    &[3, 1, 4, 6],
-                ],
-                8 => &[
-                    &[1, 2, 3, 4],
-                    &[5, 6, 7, 8],
-                    &[1, 2, 6, 5],
-                    &[2, 3, 7, 6],
-                    &[3, 4, 8, 7],
-                    &[4, 1, 5, 8],
-                ],
-                _ => {
-                    return Err(Error::Unsupported(format!(
-                        "FindMeshFaces: element type {code}"
-                    )))
-                }
-            };
-            t.iter().map(|r| r.to_vec()).collect()
+            linear_face_map(code)?.iter().map(|r| r.to_vec()).collect()
         };
         Ok(rows)
     }
@@ -911,6 +908,32 @@ impl PMesh {
             }
             self.elements[i].faces = idx;
         }
+        // A partitioned mesh's face table in global face order
+        // (`SParFaceNumbering`, SParIterComm.F90:1790-1830). Elmer remaps
+        // the `FaceIndexes` of the bulk elements only: a boundary
+        // element's keeps its index into the unsorted table.
+        if let Some(keys) = self.face_keys.as_ref() {
+            if keys.len() != faces.len() {
+                return Err(Error::Unsupported(format!(
+                    "SParFaceNumbering: {} faces numbered, {} in the mesh",
+                    keys.len(),
+                    faces.len()
+                )));
+            }
+            let mut order: Vec<usize> = (0..faces.len()).collect();
+            order.sort_by_key(|&i| keys[i]);
+            let mut new_index = vec![0u32; faces.len()];
+            for (k, &i) in order.iter().enumerate() {
+                new_index[i] = k as u32;
+            }
+            let mut slots: Vec<Option<MeshFace>> = faces.into_iter().map(Some).collect();
+            faces = order.iter().map(|&i| slots[i].take().expect("a permutation")).collect();
+            for el in &mut self.elements[..self.n_bulk] {
+                for f in &mut el.faces {
+                    *f = new_index[*f as usize];
+                }
+            }
+        }
         self.faces = faces;
         self.n_faces = self.faces.len();
         Ok(())
@@ -937,84 +960,7 @@ impl PMesh {
             };
             return Ok((em[..ne].to_vec(), fem));
         }
-        let (em, fem): (&[[usize; 2]], &[&[usize]]) = match code / 100 {
-            2 => (&[[1, 2]], &[]),
-            3 => (&[[1, 2], [2, 3], [3, 1]], &[]),
-            4 => (&[[1, 2], [2, 3], [3, 4], [4, 1]], &[]),
-            5 => (
-                &[[1, 2], [2, 3], [3, 1], [1, 4], [2, 4], [3, 4]],
-                &[&[1, 2, 3], &[1, 5, 4], &[2, 6, 5], &[3, 4, 6]],
-            ),
-            6 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [3, 4],
-                    [4, 1],
-                    [1, 5],
-                    [2, 5],
-                    [3, 5],
-                    [4, 5],
-                ],
-                &[
-                    &[1, 2, 3, 4],
-                    &[1, 6, 5],
-                    &[2, 7, 6],
-                    &[3, 8, 7],
-                    &[4, 5, 8],
-                ],
-            ),
-            7 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [1, 3],
-                    [4, 5],
-                    [5, 6],
-                    [6, 4],
-                    [1, 4],
-                    [2, 5],
-                    [3, 6],
-                ],
-                &[
-                    &[1, 2, 3],
-                    &[4, 5, 6],
-                    &[1, 8, 4, 7],
-                    &[2, 9, 5, 8],
-                    &[3, 7, 6, 9],
-                ],
-            ),
-            8 => (
-                &[
-                    [1, 2],
-                    [2, 3],
-                    [4, 3],
-                    [1, 4],
-                    [5, 6],
-                    [6, 7],
-                    [8, 7],
-                    [5, 8],
-                    [1, 5],
-                    [2, 6],
-                    [3, 7],
-                    [4, 8],
-                ],
-                &[
-                    &[1, 2, 3, 4],
-                    &[5, 6, 7, 8],
-                    &[1, 10, 5, 9],
-                    &[2, 11, 6, 10],
-                    &[3, 12, 7, 11],
-                    &[4, 9, 8, 12],
-                ],
-            ),
-            _ => {
-                return Err(Error::Unsupported(format!(
-                    "FindMeshEdges3D: element type {code}"
-                )))
-            }
-        };
-        Ok((em.to_vec(), fem.iter().map(|r| r.to_vec()).collect()))
+        linear_edge_maps(code)
     }
 
     /// `FindMeshEdges3D`: edges numbered in first-visit order over bulk then
@@ -1070,8 +1016,56 @@ impl PMesh {
             }
             self.elements[i].edges = idx;
         }
+        // A partitioned mesh's edge table in global edge order
+        // (`SParEdgeNumbering`, SParIterComm.F90:1290-1330): the element
+        // and face edge indexes follow.
+        if let Some(keys) = self.edge_keys.as_ref().filter(|k| k.len() == edges.len()) {
+            let mut order: Vec<usize> = (0..edges.len()).collect();
+            order.sort_by_key(|&i| keys[i]);
+            let mut new_index = vec![0u32; edges.len()];
+            for (k, &i) in order.iter().enumerate() {
+                new_index[i] = k as u32;
+            }
+            let mut slots: Vec<Option<MeshEdge>> = edges.into_iter().map(Some).collect();
+            edges = order.iter().map(|&i| slots[i].take().expect("a permutation")).collect();
+            for el in &mut self.elements {
+                for e in &mut el.edges {
+                    *e = new_index[*e as usize];
+                }
+            }
+            for f in &mut self.faces {
+                for e in f.edges.iter_mut().filter(|e| **e != u32::MAX) {
+                    *e = new_index[*e as usize];
+                }
+            }
+        }
         self.edges = edges;
+        self.fix_face_edges();
         Ok(())
+    }
+
+    /// `FixFaceEdges` (MeshBasics.F90:4898-4932, the end of
+    /// `FindMeshEdges3D`): a face whose edges are all set gets at
+    /// `EdgeIndexes(k)` the edge joining its nodes `k` and `k+1`.
+    fn fix_face_edges(&mut self) {
+        for f in &mut self.faces {
+            let n = f.edges.len();
+            if f.edges.contains(&u32::MAX) {
+                continue;
+            }
+            let old = f.edges.clone();
+            for &e in &old {
+                let [a, b] = self.edges[e as usize].nodes;
+                let i1 = (a.min(b), a.max(b));
+                for k in 0..n {
+                    let (c, d) = (f.nodes[k], f.nodes[(k + 1) % n]);
+                    if i1 == (c.min(d), c.max(d)) {
+                        f.edges[k] = e;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// `SetMeshEdgeFaceDOFs` with `EdgeDOFs`/`FaceDOFs`/`inDOFs` present and
@@ -1455,6 +1449,191 @@ pub fn effective_bubble_p(code: u16, p: i32, bdofs: usize, serendipity: bool) ->
     p
 }
 
+/// The edge map (1-based local end nodes) and face edge map (1-based local
+/// edges per face) of `FindMeshEdges3D`'s own tables, for an element
+/// without p definitions.
+fn linear_edge_maps(code: u16) -> Result<EdgeMaps, Error> {
+    let (em, fem): (&[[usize; 2]], &[&[usize]]) = match code / 100 {
+        2 => (&[[1, 2]], &[]),
+        3 => (&[[1, 2], [2, 3], [3, 1]], &[]),
+        4 => (&[[1, 2], [2, 3], [3, 4], [4, 1]], &[]),
+        5 => (
+            &[[1, 2], [2, 3], [3, 1], [1, 4], [2, 4], [3, 4]],
+            &[&[1, 2, 3], &[1, 5, 4], &[2, 6, 5], &[3, 4, 6]],
+        ),
+        6 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [3, 4],
+                [4, 1],
+                [1, 5],
+                [2, 5],
+                [3, 5],
+                [4, 5],
+            ],
+            &[
+                &[1, 2, 3, 4],
+                &[1, 6, 5],
+                &[2, 7, 6],
+                &[3, 8, 7],
+                &[4, 5, 8],
+            ],
+        ),
+        7 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [1, 3],
+                [4, 5],
+                [5, 6],
+                [6, 4],
+                [1, 4],
+                [2, 5],
+                [3, 6],
+            ],
+            &[
+                &[1, 2, 3],
+                &[4, 5, 6],
+                &[1, 8, 4, 7],
+                &[2, 9, 5, 8],
+                &[3, 7, 6, 9],
+            ],
+        ),
+        8 => (
+            &[
+                [1, 2],
+                [2, 3],
+                [4, 3],
+                [1, 4],
+                [5, 6],
+                [6, 7],
+                [8, 7],
+                [5, 8],
+                [1, 5],
+                [2, 6],
+                [3, 7],
+                [4, 8],
+            ],
+            &[
+                &[1, 2, 3, 4],
+                &[5, 6, 7, 8],
+                &[1, 10, 5, 9],
+                &[2, 11, 6, 10],
+                &[3, 12, 7, 11],
+                &[4, 9, 8, 12],
+            ],
+        ),
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "FindMeshEdges3D: element type {code}"
+            )))
+        }
+    };
+    Ok((em.to_vec(), fem.iter().map(|r| r.to_vec()).collect()))
+}
+
+/// The edges of a 3D mesh whose elements have no p definitions, in the
+/// order `FindMeshEdges3D` creates them: first visit over the bulk, then
+/// the boundary elements, each through its edge map; each edge as its
+/// first visitor's local end nodes. A partitioned run numbers these
+/// (`SParEdgeNumbering`) and hands the numbers back as
+/// [`MeshView::edge_order`].
+pub fn first_visit_edges_3d(mesh: &dyn MeshView) -> Result<Vec<[u32; 2]>, Error> {
+    let mut table: Vec<Vec<(u32, u32)>> = vec![Vec::new(); mesh.n_nodes()];
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    for i in 0..mesh.n_bulk() + mesh.n_boundary() {
+        let el = mesh.element(ElemId(i as u32));
+        if el.etype.0 < 200 {
+            continue;
+        }
+        let (em, _) = linear_edge_maps(el.etype.0)?;
+        for &[a, b] in &em {
+            let (na, nb) = (el.nodes[a - 1], el.nodes[b - 1]);
+            let (n1, n2) = if na < nb { (na, nb) } else { (nb, na) };
+            if !table[n1 as usize].iter().any(|&(n, _)| n == n2) {
+                table[n1 as usize].push((n2, edges.len() as u32));
+                edges.push([na, nb]);
+            }
+        }
+    }
+    Ok(edges)
+}
+
+/// `FindMeshFaces3D`'s own face maps (1-based local nodes per face) of
+/// an element without p definitions.
+fn linear_face_map(code: u16) -> Result<&'static [&'static [usize]], Error> {
+    Ok(match code / 100 {
+        3 => &[&[1, 2, 3]],
+        4 => &[&[1, 2, 3, 4]],
+        5 => &[&[1, 2, 3], &[1, 2, 4], &[2, 3, 4], &[3, 1, 4]],
+        6 => &[&[1, 2, 3, 4], &[1, 2, 5], &[2, 3, 5], &[3, 4, 5], &[4, 1, 5]],
+        7 => &[&[1, 2, 3], &[4, 5, 6], &[1, 2, 5, 4], &[3, 2, 5, 6], &[3, 1, 4, 6]],
+        8 => &[
+            &[1, 2, 3, 4],
+            &[5, 6, 7, 8],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 4, 8, 7],
+            &[4, 1, 5, 8],
+        ],
+        _ => return Err(Error::Unsupported(format!("FindMeshFaces: element type {code}"))),
+    })
+}
+
+/// One face of [`first_visit_faces_3d`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitedFace {
+    /// `NodeIndexes`, in the face map order of the first element visiting it.
+    pub nodes: Vec<u32>,
+    /// Whether two bulk elements visit it (`BoundaryInfo % Left` and
+    /// `Right` both set).
+    pub two_parents: bool,
+}
+
+/// The faces of a 3D mesh whose elements have no p definitions, in the
+/// order `FindMeshFaces3D` creates them: first visit over the bulk, then
+/// the boundary elements (types 300 and up), keyed by their three lowest
+/// node numbers. A partitioned run numbers these (`SParFaceNumbering`)
+/// and hands the numbers back as [`MeshView::face_order`].
+pub fn first_visit_faces_3d(mesh: &dyn MeshView) -> Result<Vec<VisitedFace>, Error> {
+    let mut table: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); mesh.n_nodes()];
+    let mut faces: Vec<VisitedFace> = Vec::new();
+    let mut parents: Vec<u8> = Vec::new();
+    let n_bulk = mesh.n_bulk();
+    for i in 0..n_bulk + mesh.n_boundary() {
+        let el = mesh.element(ElemId(i as u32));
+        if el.etype.0 < 300 {
+            continue;
+        }
+        for local in linear_face_map(el.etype.0)? {
+            let nodes: Vec<u32> = local.iter().map(|&l| el.nodes[l - 1]).collect();
+            let mut nf = nodes.clone();
+            nf.sort_unstable();
+            let found = table[nf[0] as usize]
+                .iter()
+                .find(|&&(a, b, _)| a == nf[1] && b == nf[2])
+                .map(|&(_, _, f)| f as usize);
+            let f = match found {
+                Some(f) => f,
+                None => {
+                    table[nf[0] as usize].push((nf[1], nf[2], faces.len() as u32));
+                    faces.push(VisitedFace { nodes, two_parents: false });
+                    parents.push(0);
+                    faces.len() - 1
+                }
+            };
+            if i < n_bulk {
+                parents[f] = parents[f].saturating_add(1);
+            }
+        }
+    }
+    for (f, &p) in faces.iter_mut().zip(&parents) {
+        f.two_parents = p >= 2;
+    }
+    Ok(faces)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,6 +1692,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One wedge 0-1-2/3-4-5 with its bottom triangle as a boundary
+    /// element, listed 2-1-0.
+    struct OneWedge {
+        wedge: Vec<u32>,
+        bottom: Vec<u32>,
+    }
+
+    impl MeshView for OneWedge {
+        fn dim(&self) -> usize {
+            3
+        }
+        fn n_nodes(&self) -> usize {
+            6
+        }
+        fn coord(&self, node: u32) -> [f64; 3] {
+            [f64::from(node % 3), 0.0, f64::from(node / 3)]
+        }
+        fn n_bulk(&self) -> usize {
+            1
+        }
+        fn n_boundary(&self) -> usize {
+            1
+        }
+        fn element(&self, e: ElemId) -> ElementRef<'_> {
+            if e.0 == 0 {
+                ElementRef { etype: ElementType(706), nodes: &self.wedge, tag: 1, parents: [None, None] }
+            } else {
+                ElementRef { etype: ElementType(303), nodes: &self.bottom, tag: 1, parents: [Some(ElemId(0)), None] }
+            }
+        }
+    }
+
+    #[test]
+    fn first_visit_edges_follow_the_wedge_edge_map() {
+        let mesh = OneWedge { wedge: vec![0, 1, 2, 3, 4, 5], bottom: vec![2, 1, 0] };
+        let edges = first_visit_edges_3d(&mesh).unwrap();
+        // The wedge's nine edges as its edge map lists them (1-3, not 3-1);
+        // the boundary triangle adds none.
+        assert_eq!(edges, vec![[0, 1], [1, 2], [0, 2], [3, 4], [4, 5], [5, 3], [0, 3], [1, 4], [2, 5]]);
     }
 
     fn prepare(def: &str, f: &mut MatcDegree<'_>) -> (PMesh, ElementDefs) {
@@ -1630,6 +1850,24 @@ mod tests {
         assert_eq!(pm.edges[0].bdofs, 1);
         assert_eq!(pm.max_edge_dofs, 3);
         assert_eq!(pm.elements[0].pdefs.as_ref().unwrap().gauss_points, 25);
+    }
+
+    /// The tetrahedron's faces by `getTetraFaceMap` of its type, a quad's
+    /// edges in its own direction, and no order for foreign nodes.
+    #[test]
+    fn a_boundary_element_takes_its_parents_order() {
+        let mut tet = [36, 152, 68, 9];
+        let t = convert_to_ac_tetra(&mut tet).unwrap();
+        let map = tetra_face_direction(t);
+        for row in map.iter().take(4) {
+            let want: Vec<u32> = row[..3].iter().map(|&l| tet[l - 1]).collect();
+            let mut given = want.clone();
+            given.rotate_left(1);
+            given.swap(0, 1);
+            assert_eq!(boundary_node_order(504, &tet, &given), Some(want));
+        }
+        assert_eq!(boundary_node_order(404, &[4, 7, 2, 9], &[7, 4]), Some(vec![4, 7]));
+        assert_eq!(boundary_node_order(404, &[4, 7, 2, 9], &[4, 2]), None);
     }
 
     #[test]

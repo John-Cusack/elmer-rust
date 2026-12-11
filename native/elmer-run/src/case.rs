@@ -349,6 +349,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_coil::PROCEDURE) {
             elmer_physics_coil::solver_defaults(params, cdim);
         }
+        // `CraigBamptonSolver_init`: the global variable of the norm.
+        if is(params, elmer_solver::craig_bampton::PROCEDURE) {
+            elmer_solver::craig_bampton::solver_defaults(params);
+        }
         // `KESolver_Init0` / `_Init` and `V2F_LDM_Init0` / `_Init`: the
         // condensed bubble element and the K-epsilon variable.
         if is(params, elmer_physics_heat::KE_PROCEDURE) {
@@ -471,6 +475,11 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         // `Procedure`, and the `Procedure` when there is none.
         let has_procedure = params.get("procedure").is_some();
         let name = params.string("equation").map(|s| s.trim().to_ascii_lowercase());
+        // `FlowSolver_init` (FlowSolve.F90:59): first order in time whatever
+        // the sif says, before the previous solutions are laid out.
+        if is(params, ("flowsolve", "flowsolver")) || (!has_procedure && name.as_deref() == Some("navier-stokes")) {
+            params.insert("Time Derivative Order", Value::Integer(vec![1]));
+        }
         let (var, dofs, procedure) = match name.as_deref() {
             Some("heat equation") => {
                 if !has_procedure && params.get("radiation solver").is_none() {
@@ -605,6 +614,29 @@ fn install_level_set_timestep(sim: &mut Simulation, mesh: &dyn MeshView, dim: us
     let live = sim.live_model(mesh);
     let udfs = Arc::clone(&sim.backends.udfs);
     register(&sim.backends.udfs, model, live, Arc::new(SifMatc), udfs);
+}
+
+/// `HarmonicSignals.F90`'s `Source`, when a Body Force names it: bound to
+/// the keyword that does, since the function reads `Body Force 1` under
+/// that keyword's namespace (`ListGetActiveName`), which the registry
+/// cannot tell it. Several keywords naming it are refused.
+fn install_harmonic_signals(sim: &mut Simulation) -> Result<(), SolverError> {
+    use elmer_physics_magneto::harmonic_signals::{keywords_naming, Source, PROCEDURE};
+    let names = keywords_naming(&sim.model.body_forces);
+    let Some(name) = names.first() else { return Ok(()) };
+    if names.len() > 1 {
+        return Err(SolverError::Unsupported(format!(
+            "HarmonicSignals Source named by several keywords ({}): the active keyword name",
+            names.join(", ")
+        )));
+    }
+    let bf = sim.model.body_forces.first().cloned().unwrap_or_default();
+    let source = Source::new(&bf, name).map_err(|m| SolverError::fatal("source", m))?;
+    for into in [&*sim.backends.udfs, elmer_expr::UdfRegistry::global()] {
+        let s = source.clone();
+        into.register_fortran(PROCEDURE.0, PROCEDURE.1, elmer_expr::Udf::Node(Arc::new(move |_node, args: &[f64]| s.value(args.first().copied().unwrap_or(0.0)))));
+    }
+    Ok(())
 }
 
 /// Refuses solver sections this build cannot run: `Simulation` skips a
@@ -776,7 +808,11 @@ impl Solver for Reinit {
 /// again (the keywords whose values changed, through `Simulation::reload`,
 /// which also starts the time and iteration counters over as
 /// `InitializeIntervals` does) and runs the simulation; the reference norms
-/// are compared once, after the loop.
+/// are compared once, after the loop. When the loop numbers a solver's
+/// constraint modes (`Run Control Constraint Modes`, or `Constraint Modes
+/// Analysis` in the section) the first run sets the loop count to the mode
+/// count, unless `Run Control Iterations` is given, and the solver's lumped
+/// matrix is finalized after the loop (ElmerSolver.F90:684-715).
 fn run_control_loop(
     rc: &mut RunControl,
     sim: &mut Simulation,
@@ -789,10 +825,10 @@ fn run_control_loop(
     if sim.model.simulation.get("control procedure").is_some() {
         return Err(SolverError::Unsupported("Simulation: Control Procedure".into()));
     }
-    if sim.model.solvers.iter().any(|p| p.logical("run control constraint modes") == Some(true)) {
-        return Err(SolverError::Unsupported("Run Control Constraint Modes".into()));
-    }
-    let iterations = rc.iterations();
+    let mut iterations = rc.iterations();
+    let got_iterations = rc.params.get("run control iterations").is_some();
+    // `CurrentModel % Control`.
+    sim.control = rc.params.clone();
     sim.defer_reference = true;
     let mut report = None;
     let mut sweep: i32 = 0;
@@ -824,10 +860,23 @@ fn run_control_loop(
         report = Some(sim.run(mesh, log, comm)?);
         let mut cost = |p: &ParamMap, key: &str| sim.creal(p, key, mesh);
         rc.post(sweep, &mut cost, log)?;
+        if sweep == 1 {
+            if let Some(j) = elmer_solver::run_control_mode_count(sim) {
+                if got_iterations {
+                    if iterations != j as i32 {
+                        log.warn("MAIN", "Incompatible number of run control iterations and constraint modes!");
+                    }
+                } else {
+                    log.info("MAIN", &format!("Setting run control iterations to constraint modes count: {j}"), 4);
+                    iterations = j as i32;
+                }
+            }
+        }
         if sweep == iterations {
             break;
         }
     }
+    elmer_solver::finalize_run_control(sim, mesh, log, comm)?;
     sim.defer_reference = false;
     elmer_solver::reference::compare_to_reference(sim, mesh, log, comm)?;
     report.ok_or_else(|| SolverError::fatal("MAIN", "the Run Control loop ran no simulation"))
@@ -955,6 +1004,7 @@ pub fn native_element(params: &ParamMap) -> bool {
         ("statelecsolvevec", "statelecsolver"),
         ("stresssolve", "stresssolver"),
         ("stokes", "stokessolver"),
+        ("compressiblens", "compressiblens"),
         ("stokes1", "stokessolver"),
         ("q1q0", "stokessolver"),
         ("poisson", "poissonsolver"),
@@ -1102,7 +1152,16 @@ fn transform_mesh(
     let Some(opts) = ExtrudeOptions::from_params(&model.simulation, current.dim(), Some(&mut density)).map_err(err)? else {
         if model.simulation.logical("increase element order") == Some(true) {
             *discont_perm = None;
-            return Ok(Some(increase_element_order(current).map_err(ops_err)?));
+            let mut quadratic = increase_element_order(current).map_err(ops_err)?;
+            // The curved boundaries are followed again after
+            // IncreaseElementOrder (the call site is not staged; the
+            // golden log of CurvedBoundaryCylHquadratic shows the two BCs'
+            // `SetP: F` after it), so the midside nodes lie on them, with
+            // the fit kept in the BC.
+            if crate::follow::any_follow(&model.boundary_conditions) {
+                crate::follow::follow_curved_boundary(&mut quadratic, model)?;
+            }
+            return Ok(Some(quadratic));
         }
         return Ok(split);
     };
@@ -1225,10 +1284,12 @@ pub struct ExtrudedSlice {
 
 /// [`ExtrudedSlice`] of `mesh` for rank `rank` of `np`. Refused alongside:
 /// `Extruded Mesh Slices Separate`, `Extruded BCs Internal`, `Parallel
-/// Mesh Modulo`, `Coordinate Scaling`, the mesh transformations that
+/// Mesh Modulo`, the mesh transformations that
 /// come before the extrusion (discontinuous boundaries, `Mesh Levels`,
 /// `Follow * Boundary`), radiation, `Extruded Mesh Name` and `Extruded
-/// Child BC Zero`. Sets every body's `Extruded Child BCs`.
+/// Child BC Zero`. `mesh` comes with its `Coordinate Scaling`
+/// (MapCoordinates, MeshLoad.F90:624-636); the division is not scaled.
+/// Sets every body's `Extruded Child BCs`.
 pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: usize) -> Result<ExtrudedSlice, SolverError> {
     const CALLER: &str = "MeshExtrudeSlices";
     let sim = &model.simulation;
@@ -1237,7 +1298,7 @@ pub fn extrude_slice(model: &mut Model, mesh: &dyn MeshView, rank: usize, np: us
             return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
         }
     }
-    for k in ["parallel mesh modulo", "coordinate scaling", "extruded mesh name"] {
+    for k in ["parallel mesh modulo", "extruded mesh name"] {
         if sim.get(k).is_some() {
             return Err(SolverError::Unsupported(format!("Extruded Mesh Slices with {k}")));
         }
@@ -1367,6 +1428,7 @@ fn periodic_assembly(
         edges: None,
         halo: None,
         rotor: None,
+        bc_values: None,
     };
     let (projectors, stop) = generate_periodic_projectors(&env, case_dir, 0)?;
     if stop {
@@ -1398,8 +1460,87 @@ pub fn conforming_map(
         edges: None,
         halo: None,
         rotor: None,
+        bc_values: None,
     };
     Ok(generate_conforming_map(&env)?)
+}
+
+/// `ConformingEdgePerm` of the `Conforming BC` boundaries on the mesh
+/// edges of a solver's dof layout ([`elmer_mortar::extend_conforming_map`]).
+struct ConformingEdgesBackend {
+    coord_dim: usize,
+}
+
+impl elmer_solver::backend::ConformingEdges for ConformingEdgesBackend {
+    fn extend(
+        &self,
+        model: &Model,
+        mesh: &dyn MeshView,
+        dofs: &dyn elmer_solver::SolverDofs,
+        map: &elmer_solver::conforming::ConformingMap,
+        solver: &dyn Params,
+        log: &dyn Logger,
+    ) -> Result<elmer_solver::conforming::ConformingMap, SolverError> {
+        // `Mesh % Edges(e) % NodeIndexes` from the elements' edges.
+        let n_edges = dofs.n_edges();
+        let mut edge_nodes = vec![[u32::MAX; 2]; n_edges];
+        for e in 0..mesh.n_bulk() + mesh.n_boundary() {
+            for (k, nodes) in dofs.element_edges(elmer_core::ElemId(e as u32)).unwrap_or_default() {
+                if let Some(slot) = edge_nodes.get_mut(k as usize) {
+                    *slot = nodes;
+                }
+            }
+        }
+        if edge_nodes.iter().any(|n| n[0] == u32::MAX) {
+            return Err(SolverError::fatal("ConformingEdgePerm", "a mesh edge on no element"));
+        }
+        let (max_edge_dofs, max_face_dofs) = dofs.max_edge_face_dofs();
+        let face_of = |e: elmer_core::ElemId| dofs.boundary_face(e);
+        // `Find_Face`'s index: the face of the parent (`Left`, else
+        // `Right`) with the boundary element's nodes.
+        let face_index = |e: elmer_core::ElemId| {
+            let el = mesh.element(e);
+            let parent = el.parents[0].or(el.parents[1])?;
+            let mut want = el.nodes.to_vec();
+            want.sort_unstable();
+            dofs.element_faces(parent)?.into_iter().find_map(|(f, mut nodes)| {
+                nodes.sort_unstable();
+                (nodes == want).then(|| (f, dofs.face_bdofs(f as usize)))
+            })
+        };
+        // `EdgeElementStyle` of the solver's section: face dofs come with
+        // the Piola basis, whose `EdgeElementInfo` the faces are checked
+        // with (`ConformingFacePerm` asks for the first-family basis).
+        let on = |k: &str| solver.logical(k) == Some(true);
+        let piola = on("use piola transform") || on("quadratic approximation") || on("second kind basis");
+        let edges = elmer_mortar::ConformingEdgeMesh {
+            edge_nodes: &edge_nodes,
+            max_edge_dofs,
+            max_face_dofs,
+            face_of: &face_of,
+            n_faces: dofs.n_faces(),
+            face_index: &face_index,
+            face_basis: piola.then_some(&elmer_physics_magneto::piola::face_edge_basis as elmer_mortar::FaceEdgeBasis),
+            basis_degree: if on("quadratic approximation") { 2 } else { 1 },
+        };
+        let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+        let bc_of = |tag: i32| model.bc_of_tag(tag);
+        let env = ProjectorEnv {
+            mesh,
+            bcs: &bcs,
+            bc_of: &bc_of,
+            simulation: &model.simulation,
+            solver: model.solvers.first().map(|s| s as &dyn Params),
+            coord_dim: self.coord_dim,
+            log,
+            discont_perm: None,
+            edges: None,
+            halo: None,
+            rotor: None,
+            bc_values: None,
+        };
+        Ok(elmer_mortar::extend_conforming_map(&env, &edges, map)?)
+    }
 }
 
 /// `SetNormalizedKeywords` (MainUtils.F90:226) for the `-distribute`
@@ -1626,6 +1767,111 @@ pub fn run_case_with_control(
     run_case_meshes(case, solver_meshes, control, log, &RunEnv { job: comm, globals: Vec::new() })
 }
 
+/// `MagnetoDynamicsCalcFields_Init0` and `_Init` of every such section.
+pub fn calcfields_init_sections(model: &mut Model, dim: usize) {
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
+            elmer_physics_magneto::calcfields2d::init_section(model, i, dim);
+        }
+    }
+}
+
+/// `WhitneyAVSolver_Init0` of every WhitneyAV section, its `Element`
+/// included, and the `_Init` of its nodal auxiliary-space solvers; the
+/// serial and the partitioned run both apply it.
+pub fn whitney_init_sections(model: &mut Model) {
+    let transient = model.simulation.string("simulation type").is_some_and(|t| t.trim().eq_ignore_ascii_case("transient"));
+    for p in &mut model.solvers {
+        elmer_physics_magneto::amsprec::init_section(p);
+        elmer_physics_magneto::solver::whitney_init_section(p, &model.body_forces, &model.boundary_conditions, transient);
+    }
+}
+
+/// The `_Init0` / `_Init` routines of the electromagnetic solvers on the
+/// model's solver sections, which LoadModel's AddEquationBasics and
+/// AddEquationSolution call in serial and partitioned runs alike.
+pub fn magneto_init_sections(model: &mut Model, dim: usize, log: &dyn Logger) -> Result<(), SolverError> {
+    whitney_init_sections(model);
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
+        elmer_physics_magneto::mgdyn2d_steady::init_section(p);
+    }
+    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
+    circuits_init_sections(model, log)?;
+    // DirectionSolver_Init0: the elemental `<var> Direction`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
+        elmer_physics_magneto::direction::init_section(p);
+    }
+    // Wsolve_Init0: the DG `W Potential` and `W Vector E`.
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::wsolve::is_section(p)) {
+        elmer_physics_magneto::wsolve::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
+        elmer_physics_magneto::bsolver::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::fourierloss::is_section(p)) {
+        elmer_physics_magneto::fourierloss::init_section(p, &model.materials);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::statmag::is_section(p)) {
+        elmer_physics_magneto::statmag::init_section(p);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emport::is_section(p)) {
+        elmer_physics_magneto::emport::init_section(p, &mut model.boundary_conditions);
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emwave::is_section(p)) {
+        elmer_physics_magneto::emwave::init_section(p);
+    }
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::emwave::is_calc_section(&model.solvers[i]) {
+            elmer_physics_magneto::emwave::calc_init_section(&mut model.solvers, i);
+        }
+    }
+    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vhnodal::is_section(p)) {
+        elmer_physics_magneto::vhnodal::init_section(p);
+    }
+    vectorhelmholtz_init_sections(model);
+    calcfields_init_sections(model, dim);
+    Ok(())
+}
+
+/// `CircuitsAndDynamics_init`, `CircuitsAndDynamicsHarmonic_init` and
+/// `CircuitsOutput_init`, which bind a circuit solver to the slots of its
+/// declared host; the serial and the partitioned run both apply it.
+pub fn circuits_init_sections(model: &mut Model, log: &dyn Logger) -> Result<(), SolverError> {
+    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)
+}
+
+/// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`
+/// on the model's solver sections, as the serial run applies them before
+/// the variables exist; a partitioned run calls it too.
+pub fn vectorhelmholtz_init_sections(model: &mut Model) {
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::vectorhelmholtz::is_section(&model.solvers[i]) {
+            elmer_physics_magneto::vectorhelmholtz::init_model(model, i);
+        }
+    }
+    for i in 0..model.solvers.len() {
+        if elmer_physics_magneto::vectorhelmholtz::is_calc_section(&model.solvers[i]) {
+            elmer_physics_magneto::vectorhelmholtz::calc_init_section(model, i);
+        }
+    }
+}
+
+/// `ReadTargetNames( Model, MeshNamePar//'/mesh.names' )` of LoadMesh
+/// (MeshLoad.F90:148-151): `Use Mesh Names`. The file is the mesh
+/// directory's own in a partitioned run too.
+pub fn target_names(model: &mut Model, mesh_dir: &Path) -> Result<(), SolverError> {
+    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
+        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))
+}
+
+/// Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact)
+/// when a solver asks for it; a partitioned run installs it too.
+pub fn install_contact(sim: &mut Simulation, case_dir: &Path, dim: usize) {
+    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
+        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.to_path_buf(), dim));
+    }
+}
+
 fn run_case_meshes(
     case: Case<'_>,
     solver_meshes: Vec<(String, Box<dyn MeshView>)>,
@@ -1640,8 +1886,7 @@ fn run_case_meshes(
     let globals = job_globals(&mut model.simulation, rank, size)?;
     let fixture_case = fixture_case(&case_dir);
     let registry = solver_registry_for(&fixture_case);
-    read_target_names(&mesh_dir.join("mesh.names"), &model.simulation, &mut model.bodies, &mut model.boundary_conditions)
-        .map_err(|e| SolverError::fatal("ReadTargetNames", e.to_string()))?;
+    target_names(&mut model, &mesh_dir)?;
     // MeshExtrudeSlices gives each rank its own share of the layers.
     if size > 1 && model.simulation.logical("extruded mesh slices") == Some(true) {
         return Err(SolverError::Unsupported("Extruded Mesh Slices in parallel".into()));
@@ -1750,58 +1995,9 @@ fn run_case_meshes(
     for p in model.solvers.iter_mut().filter(|p| elmer_physics_flow::parstokes::is_precond_section(p)) {
         elmer_physics_flow::parstokes::precond_init_section(p);
     }
-    let transient_sim = model
-        .simulation
-        .string("simulation type")
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("transient"));
-    for p in &mut model.solvers {
-        elmer_physics_magneto::solver::whitney_init_section(p, &model.body_forces, &model.boundary_conditions, transient_sim);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::mgdyn2d_steady::is_section(p)) {
-        elmer_physics_magneto::mgdyn2d_steady::init_section(p);
-    }
-    // CircuitsAndDynamicsHarmonic_init and CircuitsOutput_init.
-    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)?;
-    // DirectionSolver_Init0: the elemental `<var> Direction`.
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::direction::is_section(p)) {
-        elmer_physics_magneto::direction::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::bsolver::is_section(p)) {
-        elmer_physics_magneto::bsolver::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::fourierloss::is_section(p)) {
-        elmer_physics_magneto::fourierloss::init_section(p, &model.materials);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::statmag::is_section(p)) {
-        elmer_physics_magneto::statmag::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emport::is_section(p)) {
-        elmer_physics_magneto::emport::init_section(p, &mut model.boundary_conditions);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::emwave::is_section(p)) {
-        elmer_physics_magneto::emwave::init_section(p);
-    }
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::emwave::is_calc_section(&model.solvers[i]) {
-            elmer_physics_magneto::emwave::calc_init_section(&mut model.solvers, i);
-        }
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vhnodal::is_section(p)) {
-        elmer_physics_magneto::vhnodal::init_section(p);
-    }
-    for p in model.solvers.iter_mut().filter(|p| elmer_physics_magneto::vectorhelmholtz::is_section(p)) {
-        elmer_physics_magneto::vectorhelmholtz::init_section(p);
-    }
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::vectorhelmholtz::is_calc_section(&model.solvers[i]) {
-            elmer_physics_magneto::vectorhelmholtz::calc_init_section(&mut model, i);
-        }
-    }
-    for i in 0..model.solvers.len() {
-        if elmer_physics_magneto::calcfields2d::is_section(&model.solvers[i]) {
-            elmer_physics_magneto::calcfields2d::init_section(&mut model, i, coords.dim);
-        }
-    }
+    magneto_init_sections(&mut model, coords.dim, log)?;
+    // ScannedFieldSolver_Init: the per-scan and summed copies of its fields.
+    crate::scanned_field::init_sections(&mut model.solvers)?;
     // The `_Init` routines of BatterySolver, with SolidPhaseCons' own 1D
     // mesh (CreateLineMesh) as a solver mesh.
     let mut solver_meshes = solver_meshes;
@@ -1826,11 +2022,11 @@ fn run_case_meshes(
     if let Some(periodic) = periodic {
         sim.backends.assembly = Some(Box::new(periodic));
     }
-    sim.backends.conforming = conforming.map(Arc::new);
-    // Mortar contact (`Apply Contact BCs`, elmer-mortar's DetermineContact).
-    if sim.model.solvers.iter().any(|s| s.logical("apply contact bcs") == Some(true)) {
-        sim.backends.contact = Some(elmer_mortar::contact::MortarContact::new(case_dir.clone(), coords.dim));
+    if conforming.is_some() {
+        sim.backends.conforming_edges = Some(Arc::new(ConformingEdgesBackend { coord_dim: coords.dim }));
     }
+    sim.backends.conforming = conforming.map(Arc::new);
+    install_contact(&mut sim, &case_dir, coords.dim);
     sim.set_matc(Rc::new(SifMatc));
     for (name, value) in globals.iter().chain(&env.globals) {
         sim.vars.set_scalar(name, *value);
@@ -1860,6 +2056,7 @@ fn run_case_meshes(
     install_statelec_boundary(&mut sim, mesh);
     crate::artery_outlet::install_udfs(&mut sim, mesh)?;
     install_level_set_timestep(&mut sim, mesh, coords.dim);
+    install_harmonic_signals(&mut sim)?;
     // `SetInitialConditions`: the initial conditions (in `setup`), then the
     // solvers' and the Simulation's `Restart File` under `Mesh % Name`,
     // then the Dirichlet initialisation (in `restart`).
@@ -1948,6 +2145,10 @@ fn run_case_meshes(
             slot.set_instance(Box::new(crate::openfoam::Elmer2OpenFoamWrite { case_dir: case_dir.to_path_buf() }));
             continue;
         }
+        if crate::openfoam_fit::is_section(params) {
+            slot.set_instance(Box::new(crate::openfoam_fit::OpenFoam2ElmerFit { case_dir: case_dir.to_path_buf(), blocks: None }));
+            continue;
+        }
         if crate::gmsh_reader::is_section(params) {
             slot.set_instance(Box::new(crate::gmsh_reader::GmshOutputReader { case_dir: case_dir.to_path_buf() }));
             continue;
@@ -1967,7 +2168,12 @@ fn run_case_meshes(
     }
     // `Apply Mortar BCs`, or a `Periodic BC Use Lagrange Coefficient` of its
     // variable: the slot's solver behind the mortar constraints.
-    let special = |p: &ParamMap| crate::openfoam::is_section(p) || crate::gmsh_reader::is_section(p) || crate::saveprojection::is_section(p);
+    let special = |p: &ParamMap| {
+        crate::openfoam::is_section(p)
+            || crate::openfoam_fit::is_section(p)
+            || crate::gmsh_reader::is_section(p)
+            || crate::saveprojection::is_section(p)
+    };
     crate::mortar::wrap(&mut sim, &registry, coords.dim, &case_dir, discont_perm, &special)?;
     let mut report = match control.as_mut() {
         Some(rc) => {
@@ -2110,5 +2316,31 @@ mod extruded_child_bcs_tests {
     fn a_body_past_the_mesh_is_refused() {
         let mut m = model(3, true);
         assert!(matches!(transform(&mut m), Err(SolverError::Unsupported(_))));
+    }
+}
+
+#[cfg(test)]
+mod legacy_solvers_tests {
+    use super::*;
+
+    /// `FlowSolver_init` overrides the sif's `Time Derivative Order`, with
+    /// and without a `Procedure`, before the histories are laid out.
+    #[test]
+    fn flow_solver_is_first_order_in_time() {
+        let mut legacy = ParamMap::new();
+        legacy.insert("Equation", Value::Str("Navier-Stokes".into()));
+        legacy.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut named = ParamMap::new();
+        named.insert("Equation", Value::Str("Flow".into()));
+        named.insert("Procedure", Value::Str("FlowSolve FlowSolver".into()));
+        named.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut other = ParamMap::new();
+        other.insert("Equation", Value::Str("Elasticity Solver".into()));
+        other.insert("Time Derivative Order", Value::Integer(vec![2]));
+        let mut model = Model { solvers: vec![legacy, named, other], ..Model::default() };
+        let coords = CoordinateSystem::from_keyword(Some("cartesian 2d"), 2).unwrap();
+        legacy_solvers(&mut model, coords);
+        let orders: Vec<_> = model.solvers.iter().map(|p| p.integer("time derivative order")).collect();
+        assert_eq!(orders, [Some(1), Some(1), Some(2)]);
     }
 }

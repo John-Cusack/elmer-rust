@@ -453,7 +453,6 @@ impl ElasticSolver {
         if let Some(bf) = bp.body_force {
             for prefix in [
                 "stress volume source",
-                "update reference displacement",
                 "stress pressure im",
                 "stress bodyforce 1 im",
                 "stress bodyforce 2 im",
@@ -1105,7 +1104,8 @@ impl ElasticSolver {
         }
         let mut viscosity = props::scalar_nodes(ctx, mat, "viscosity", fe_id)?.unwrap_or_else(|| vec![0.0; fel.nodes.len()]);
         let compressible = mat.get("compressibility model").is_some();
-        if let Some(c) = bc.real("fsi drag multiplier") {
+        // ListGetCReal (ElasticSolve.F90:2622).
+        if let Some(c) = ctx.creal(bc, "fsi drag multiplier")? {
             viscosity.iter_mut().for_each(|m| *m *= c);
         }
         let table = node_uvw(fel.etype).ok_or_else(|| unsupported(&format!("FSI flow element type {}", fel.etype.0)))?;
@@ -1175,6 +1175,12 @@ impl Solver for ElasticSolver {
         if ctx.params().get("time derivative order").is_none() {
             ctx.set_time_derivative_order(2)?;
         }
+        // ElasticSolver_Init (ElasticSolve.F90:181, `ListAddNewLogical`):
+        // `Displace Mesh At Init`, so DefaultInitialize takes the n-t
+        // normals on the mesh moved by the current displacement.
+        if ctx.params().get("displace mesh at init").is_none() {
+            ctx.params_mut().insert("Displace Mesh At Init", Value::Logical(true));
+        }
         // The postprocessing fields share the displacement's permutation.
         let flags = post_flags(ctx);
         if flags.any() {
@@ -1220,6 +1226,42 @@ impl Solver for ElasticSolver {
         if elmer_physics_elastic::motion::allocations_done("ElasticSolver") && displace {
             displace_mesh(ctx, -1.0, cdim)?;
         }
+
+        // Staged construction (ElasticSolve.F90:1302-1327): `UpdatePresent`
+        // per body, and `UpdateActive`, which the assembly decides.
+        let mut staged = if ctx.sim.model.body_forces.iter().any(|bf| bf.get("update reference displacement").is_some()) {
+            if ctx.sim.vars.get("reference displacement").is_none() {
+                return Err(fatal(
+                    "\"Update Reference Displacement\" needs a variable named \"Reference Displacement\" to store the reference in: export one from this solver",
+                ));
+            }
+            if model.large {
+                return Err(fatal(
+                    "\"Update Reference Displacement\" needs \"Large Deflection = False\": the reference is subtracted through the linear stiffness, which is not the tangent of a geometrically nonlinear step",
+                ));
+            }
+            let m = &ctx.sim.model;
+            let present: Vec<bool> = m
+                .bodies
+                .iter()
+                .map(|b| {
+                    b.integer("body force")
+                        .and_then(|j| m.body_forces.get((j as usize).wrapping_sub(1)))
+                        .is_some_and(|bf| bf.get("update reference displacement").is_some())
+                })
+                .collect();
+            if present.iter().any(|&x| x) {
+                if model.neo_hookean || ctx.params().get("umat subroutine").is_some() || ctx.solver_dofs().is_some() {
+                    return Err(unsupported("\"Update Reference Displacement\" with the neo-Hookean material, a UMAT or p elements"));
+                }
+                let active = vec![false; present.len()];
+                Some((present, active))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut max_iter = ctx.params().integer("nonlinear system max iterations").unwrap_or(1).max(1);
         let mut min_iter = ctx.params().integer("nonlinear system min iterations").unwrap_or(0);
@@ -1369,11 +1411,15 @@ impl Solver for ElasticSolver {
             if model.large {
                 return Err(fatal("\"Maxwell material\" is implemented for small strain only, as in StressSolve"));
             }
-            if model.incompressible {
-                return Err(unsupported("a Maxwell material with \"Incompressible\""));
+            // ElasticSolver_Init (ElasticSolve.F90:160).
+            if model.incompressible && axi {
+                return Err(fatal("Maxwell material with \"Incompressible\" is not supported in axisymmetric coordinates"));
             }
-            if lumping || cs || cbs || cbm || geometric || ctx.solver_dofs().is_some() {
-                return Err(unsupported("a Maxwell material with Model Lumping, the Constant keywords, geometric stiffness or p elements"));
+            if lumping || cs || cbs || cbm || geometric {
+                return Err(unsupported("a Maxwell material with Model Lumping, the Constant keywords or geometric stiffness"));
+            }
+            if ctx.solver_dofs().is_some() && !model.incompressible {
+                return Err(unsupported("a compressible Maxwell material on p elements"));
             }
             let v = ctx
                 .sim
@@ -1568,6 +1614,29 @@ impl Solver for ElasticSolver {
                         None => None,
                     };
                     let new_lag = std::cell::RefCell::new(Vec::new());
+                    // `LocalDisplacement(DOFs,1:n)` and `PrevLocalDispl(DOFs,1:n)`
+                    // (PrevValues(:,1), ElasticSolve.F90:1578): the pressure now
+                    // and at the previous timestep, on the corner nodes.
+                    let pressures = (model.incompressible && maxwell_lag.is_some()).then(|| {
+                        let name = ctx.variable_name();
+                        let prev = name.and_then(|nm| ctx.sim.vars.get(nm)).and_then(|v| v.prev_values.first());
+                        let slot = |k: usize| -> Option<usize> {
+                            let s = match &pe {
+                                Some((slots, _, _)) => slots.get(k).copied(),
+                                None => match field.perm {
+                                    Some(p) => p.get(nodes[k] as usize).copied(),
+                                    None => Some(nodes[k]),
+                                },
+                            };
+                            s.filter(|&s| s != elmer_core::NO_DOF).map(|s| s as usize * field.dofs + cdim)
+                        };
+                        let of = |v: &[f64], linear: bool| -> Vec<f64> {
+                            (0..nodes.len())
+                                .map(|k| slot(k).filter(|_| !linear).and_then(|s| v.get(s)).copied().unwrap_or(0.0))
+                                .collect()
+                        };
+                        (of(field.values, model.linear_model), prev.map_or_else(|| vec![0.0; nodes.len()], |v| of(v, false)))
+                    });
                     let inp = BulkInput {
                         etype: el.etype,
                         xyz: &xyz,
@@ -1604,7 +1673,7 @@ impl Solver for ElasticSolver {
                             lag: &self.ve_prev.as_deref().expect("allocated")[nve * lo..nve * hi],
                             new_lag: &new_lag,
                             disp: &disp,
-                            pressure: None,
+                            pressure: pressures.as_ref().map(|(p, p0)| (&p[..], &p0[..])),
                         }),
                     };
                     match &pe {
@@ -1627,6 +1696,9 @@ impl Solver for ElasticSolver {
                         let v = ctx.sim.vars.get_mut("ve_stress").expect("checked above");
                         v.values[nve * lo..nve * hi].copy_from_slice(&new_lag.borrow());
                     }
+                }
+                if let Some((present, active)) = staged.as_mut() {
+                    add_reference_displacement(ctx, e, present, active, &mut local)?;
                 }
                 if transient {
                     let nn = local.n * local.n;
@@ -1858,6 +1930,7 @@ impl Solver for ElasticSolver {
                     np: rel_np(&*fe.quad, ElementType(el.etype.0), RelOrders::of(ctx.params()).bc)?,
                     stride: field.dofs,
                     fsi,
+                    p_element: ctx.solver_dofs().is_some_and(|d| d.is_p_element(e)),
                 };
                 let mut local = LocalSystem::zeros(0);
                 match &pb {
@@ -1979,6 +2052,9 @@ impl Solver for ElasticSolver {
             }
         }
 
+        if let Some((_, active)) = &staged {
+            update_reference(ctx, active)?;
+        }
         let flags = post_flags(ctx);
         if flags.any() {
             self.postprocess(ctx, flags, cdim, axi, model, &temp_ref)?;
@@ -2001,6 +2077,89 @@ impl Solver for ElasticSolver {
         }
         Ok(())
     }
+}
+
+/// `AddReferenceDisplacement` (ElasticSolve.F90:2815-2861): from the sign of
+/// the body's nodal `Update Reference Displacement`, a majority vote, either
+/// mark the body to take this step's solution as its reference (non-negative)
+/// or add `K u_ref` of the nodal block to the load.
+fn add_reference_displacement(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    present: &[bool],
+    active: &mut [bool],
+    local: &mut LocalSystem,
+) -> Result<(), SolverError> {
+    let el = ctx.mesh.element(e);
+    let Some(body) = ctx.sim.model.body_of_tag(el.tag) else { return Ok(()) };
+    if body < 1 || body > present.len() || !present[body - 1] {
+        return Ok(());
+    }
+    let Some(bf) = ctx.body_params(e).and_then(|b| b.body_force).cloned() else { return Ok(()) };
+    let Some(upd) = ctx.real_at_nodes(&bf, "update reference displacement", e)? else { return Ok(()) };
+    let neg = upd.iter().filter(|&&x| x < 0.0).count();
+    if neg <= upd.len() - neg {
+        active[body - 1] = true;
+        return Ok(());
+    }
+    active[body - 1] = false;
+    let r = ctx.sim.vars.get("reference displacement").expect("checked in solve");
+    let rd = r.dofs;
+    let n = el.nodes.len();
+    let nref = rd * n;
+    let mut refd = vec![0.0; nref];
+    for (i, &node) in el.nodes.iter().enumerate() {
+        let k = match &r.perm {
+            Some(p) => p.get(node as usize).copied().unwrap_or(elmer_core::NO_DOF),
+            None => node,
+        };
+        if k != elmer_core::NO_DOF {
+            refd[rd * i..rd * (i + 1)].copy_from_slice(&r.values[rd * k as usize..rd * (k as usize + 1)]);
+        }
+    }
+    if nref > local.n {
+        return Err(fatal("\"Reference Displacement\" has more components than the displacement"));
+    }
+    let m = local.n;
+    for i in 0..nref {
+        local.force[i] += (0..nref).fold(0.0, |a, j| a + local.stiff[i * m + j] * refd[j]);
+    }
+    Ok(())
+}
+
+/// PostProcess (ElasticSolve.F90:2693-2706): the bodies marked active take
+/// this step's displacement as their reference.
+fn update_reference(ctx: &mut SolverCtx<'_>, active: &[bool]) -> Result<(), SolverError> {
+    let (disp, dperm) = {
+        let f = ctx.primary().ok_or_else(|| fatal("solver has no displacement variable"))?;
+        (f.values.to_vec(), f.perm.map(<[u32]>::to_vec))
+    };
+    let elems: Vec<ElemId> = ctx.active_elements().collect();
+    let mut writes: Vec<(usize, usize)> = Vec::new();
+    let rd = ctx.sim.vars.get("reference displacement").expect("checked in solve").dofs;
+    let rperm = ctx.sim.vars.get("reference displacement").and_then(|r| r.perm.as_deref().map(<[u32]>::to_vec));
+    for e in elems {
+        let el = ctx.mesh.element(e);
+        let Some(body) = ctx.sim.model.body_of_tag(el.tag) else { continue };
+        if !active.get(body.wrapping_sub(1)).copied().unwrap_or(false) {
+            continue;
+        }
+        for &node in el.nodes {
+            let slot = |p: &Option<Vec<u32>>| match p {
+                Some(p) => p.get(node as usize).copied().filter(|&s| s != elmer_core::NO_DOF).map(|s| s as usize),
+                None => Some(node as usize),
+            };
+            if let (Some(k), Some(i)) = (slot(&rperm), slot(&dperm)) {
+                writes.push((k, i));
+            }
+        }
+    }
+    let r = ctx.sim.vars.get_mut("reference displacement").expect("checked in solve");
+    for (k, i) in writes {
+        r.values[rd * k..rd * (k + 1)].copy_from_slice(&disp[rd * i..rd * (i + 1)]);
+    }
+    r.values_changed = true;
+    Ok(())
 }
 
 /// `DisplaceMesh(Mesh, Displacement, sgn, StressPerm, STDOFs, UpdateDirs=dim)`

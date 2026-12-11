@@ -203,7 +203,9 @@ fn worker(a: &[String]) {
                 huti,
                 precond,
                 scaling: true,
+                row_equilibration: false,
                 ndeg: 0,
+                null_edges: None,
             };
             let mut x = vec![0.0; p.layout.n_local()];
             let s = dist_solve(&comm, &p.layout, &p.a, &p.b, &mut x, &o, None).expect("solve");

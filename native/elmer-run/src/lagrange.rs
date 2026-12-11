@@ -15,9 +15,11 @@
 //!   only their nodal values are known, so they are bilinear (linear) maps.
 //!
 //! Only 2D meshes (triangles and quadrilaterals, boundary lines), 3D meshes
-//! of hexahedra up to degree 3 (boundary quadrilaterals and triangles), and
-//! nodal p fields of a p solver are supported. In 3D the face points come
-//! from the global faces (`BrickFaceOrdering`, `LagrangeQuadFacePermutation`).
+//! of tetrahedra and prisms up to degree 4 and hexahedra up to degree 3
+//! (boundary quadrilaterals and triangles), and nodal p fields of a p solver
+//! are supported; pyramids are refused. In 3D the face points come from the
+//! global faces (`VTKTetraFaceMap`, `GetWedgeFaceMap`, `BrickFaceOrdering`,
+//! `LagrangeQuadFacePermutation`, `LagrangeTriFacePermutation`).
 
 use std::sync::Arc;
 
@@ -93,18 +95,44 @@ fn quad_points(k: usize) -> Vec<(f64, f64)> {
 }
 
 /// `LagrangeDOFCount`: (points per edge, per face, interior points) of a
-/// family; 0 for the families not ported.
+/// family; 0 for the families not ported. A prism's face count is its
+/// quadrilaterals'.
 fn dof_count(family: u16, lag_n: usize) -> (usize, usize, usize) {
     let m = lag_n - 1;
     match family {
         2 => (0, 0, m),
         3 => (m, 0, m * m.saturating_sub(1) / 2),
         4 => (m, 0, m * m),
+        5 => (m, m * m.saturating_sub(1) / 2, m * m.saturating_sub(1) * m.saturating_sub(2) / 6),
+        7 => (m, m * m, m * m.saturating_sub(1) / 2 * m),
         8 => (m, m * m, m * m * m),
         _ => (0, 0, 0),
     }
 }
 
+/// The corners of a family.
+fn n_corners(family: u16) -> usize {
+    match family {
+        5..=7 => family as usize - 1,
+        _ => family as usize,
+    }
+}
+
+/// `GetTetraEdgeMap` (PElementMaps.F90:654), 0-based, the third edge the
+/// other way round as VTK has it (MeshBasics.F90:8440, PElementVisual.F90:291).
+const TETRA_EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
+/// `VTKTetraFaceMap`, 0-based.
+const VTK_TETRA_FACES: [[usize; 3]; 4] = [[0, 1, 3], [2, 3, 1], [0, 3, 2], [0, 2, 1]];
+/// Elmer's face of each VTK face, 0-based (MeshBasics.F90:8533).
+const TETRA_FACE_ORDERING: [usize; 4] = [1, 2, 3, 0];
+/// `GetWedgeEdgeMap` (PElementMaps.F90:692), 0-based.
+const WEDGE_EDGES: [(usize, usize); 9] = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)];
+/// `GetWedgeFaceMap` (PElementMaps.F90:703), 0-based: the two triangles,
+/// then the three quadrilaterals.
+const WEDGE_TRI_FACES: [[usize; 3]; 2] = [[0, 1, 2], [3, 4, 5]];
+const WEDGE_QUAD_FACES: [[usize; 4]; 3] = [[0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 5]];
+/// `MAX_TETRA_DEGREE`, `MAX_PRISM_DEGREE` (PElementVisual.F90:70-75).
+const MAX_SIMPLEX_DEGREE: usize = 4;
 /// `GetBrickEdgeMap` (PElementMaps.F90), 0-based.
 const BRICK_EDGES: [(usize, usize); 12] =
     [(0, 1), (1, 2), (3, 2), (0, 3), (4, 5), (5, 6), (7, 6), (4, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
@@ -127,6 +155,114 @@ fn brick_edge(k: usize, lag_n: usize) -> usize {
     }
 }
 
+/// `NodesOnEdge` with `NodesW`.
+fn nodes_on_edge3(corners: &[[f64; 3]], a: usize, b: usize, k: usize, out: &mut Vec<[f64; 3]>) {
+    let mut r = [0.0; 3];
+    for c in 0..3 {
+        r[c] = corners[b][c] - corners[a][c];
+    }
+    let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+    for x in r.iter_mut() {
+        *x /= len;
+    }
+    let delta = 2.0 / k as f64;
+    let mut t = corners[a];
+    for _ in 1..k {
+        for c in 0..3 {
+            t[c] += delta * r[c];
+        }
+        out.push(t);
+    }
+}
+
+/// The interior points `inner` of a lower dimensional cell, mapped onto the
+/// face `face` of `corners` with the nodal p basis `n`.
+fn face_points<const N: usize>(
+    corners: &[[f64; 3]],
+    face: [usize; N],
+    inner: &[(f64, f64)],
+    n: impl Fn(f64, f64) -> [f64; N],
+    out: &mut Vec<[f64; 3]>,
+) {
+    for &(u, v) in inner {
+        let n = n(u, v);
+        let mut x = [0.0; 3];
+        for t in 0..N {
+            for c in 0..3 {
+                x[c] += n[t] * corners[face[t]][c];
+            }
+        }
+        out.push(x);
+    }
+}
+
+/// [`face_points`] with `QuadNodalPBasis`.
+fn quad_face_points(corners: &[[f64; 3]], face: [usize; 4], inner: &[(f64, f64)], out: &mut Vec<[f64; 3]>) {
+    let n = |u: f64, v: f64| {
+        [
+            (1.0 - u) * (1.0 - v) / 4.0,
+            (1.0 + u) * (1.0 - v) / 4.0,
+            (1.0 + u) * (1.0 + v) / 4.0,
+            (1.0 - u) * (1.0 + v) / 4.0,
+        ]
+    };
+    face_points(corners, face, inner, n, out);
+}
+
+/// [`face_points`] with `TriangleNodalPBasis` (PElementBase.F90:1493).
+fn tri_face_points(corners: &[[f64; 3]], face: [usize; 3], inner: &[(f64, f64)], out: &mut Vec<[f64; 3]>) {
+    let s3 = 3.0f64.sqrt();
+    face_points(corners, face, inner, |u, v| [(1.0 - u - v / s3) / 2.0, (1.0 + u - v / s3) / 2.0, v / s3], out);
+}
+
+/// `VTKTetraU/V/W(k, :)` (PElementVisual.F90:272-358), `k <= 4`: corners,
+/// edge points, the face interiors mapped from the triangle's, and the
+/// centre at degree 4.
+fn tetra_points(k: usize) -> Vec<[f64; 3]> {
+    let s3 = 3.0f64.sqrt();
+    let corners = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, s3, 0.0], [0.0, 1.0 / s3, 2.0 * (2.0f64 / 3.0).sqrt()]];
+    let mut p = corners.to_vec();
+    for (a, b) in TETRA_EDGES {
+        nodes_on_edge3(&corners, a, b, k, &mut p);
+    }
+    let tri = triangle_points(k);
+    for face in VTK_TETRA_FACES {
+        tri_face_points(&corners, face, &tri[3 * k..], &mut p);
+    }
+    if k == 4 {
+        p.push(std::array::from_fn(|c| corners.iter().map(|x| x[c]).sum::<f64>() / 4.0));
+    }
+    p
+}
+
+/// `VTKPrismU/V/W(k, :)` (PElementVisual.F90:420-522), `k <= 4`: corners,
+/// edge points, the interiors of the triangular then of the quadrilateral
+/// faces, and layers of the triangle's interior at the line's interior
+/// heights.
+fn prism_points(k: usize) -> Vec<[f64; 3]> {
+    let s3 = 3.0f64.sqrt();
+    let corners = [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, s3, -1.0], [-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, s3, 1.0]];
+    let mut p = corners.to_vec();
+    for (a, b) in WEDGE_EDGES {
+        nodes_on_edge3(&corners, a, b, k, &mut p);
+    }
+    let (tri, quad) = (triangle_points(k), quad_points(k));
+    let inner = &tri[3 * k..];
+    for face in WEDGE_TRI_FACES {
+        tri_face_points(&corners, face, inner, &mut p);
+    }
+    for face in WEDGE_QUAD_FACES {
+        quad_face_points(&corners, face, &quad[4 * k..], &mut p);
+    }
+    let delta = 2.0 / k as f64;
+    let mut w = -1.0;
+    for _ in 1..k {
+        w += delta;
+        p.extend(inner.iter().map(|&(u, v)| [u, v, w]));
+    }
+    p
+}
+
 /// `VTKBrickU/V/W(k, :)`: corners, edge points, the face interiors mapped
 /// from the quadrilateral's interior points, then the interior: the
 /// centre at degree 2, else layers of the quadrilateral's interior at the
@@ -145,42 +281,12 @@ fn brick_points(k: usize) -> Vec<[f64; 3]> {
     let mut p = corners.to_vec();
     for e in 0..12 {
         let (a, b) = BRICK_EDGES[brick_edge(e, k)];
-        let mut r = [0.0; 3];
-        for c in 0..3 {
-            r[c] = corners[b][c] - corners[a][c];
-        }
-        let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-        for x in r.iter_mut() {
-            *x /= len;
-        }
-        let delta = 2.0 / k as f64;
-        let mut t = corners[a];
-        for _ in 1..k {
-            for c in 0..3 {
-                t[c] += delta * r[c];
-            }
-            p.push(t);
-        }
+        nodes_on_edge3(&corners, a, b, k, &mut p);
     }
     let quad = quad_points(k);
     let inner = &quad[4 * k..];
     for face in VTK_BRICK_FACES {
-        for &(u, v) in inner {
-            // `QuadNodalPBasis` at (u, v) over the face's corners.
-            let n = [
-                (1.0 - u) * (1.0 - v) / 4.0,
-                (1.0 + u) * (1.0 - v) / 4.0,
-                (1.0 + u) * (1.0 + v) / 4.0,
-                (1.0 - u) * (1.0 + v) / 4.0,
-            ];
-            let mut x = [0.0; 3];
-            for t in 0..4 {
-                for c in 0..3 {
-                    x[c] += n[t] * corners[face[t]][c];
-                }
-            }
-            p.push(x);
-        }
+        quad_face_points(&corners, face, inner, &mut p);
     }
     if k == 2 {
         p.push([0.0, 0.0, 0.0]);
@@ -315,6 +421,8 @@ struct Layout {
     n_points: usize,
     tri: Vec<(f64, f64)>,
     quad: Vec<(f64, f64)>,
+    tetra: Vec<[f64; 3]>,
+    prism: Vec<[f64; 3]>,
     brick: Vec<[f64; 3]>,
 }
 
@@ -329,11 +437,18 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
         let fam = mesh.element(ElemId(e as u32)).etype.0 / 100;
         let ok = match dim {
             2 => fam == 3 || fam == 4,
-            3 => fam == 8,
+            3 => matches!(fam, 5 | 7 | 8),
             _ => false,
         };
         if !ok {
-            return Err(unsupported("elements other than 2D triangles and quadrilaterals or 3D hexahedra"));
+            return Err(unsupported("elements other than 2D triangles and quadrilaterals or 3D tetrahedra, prisms and hexahedra"));
+        }
+        if matches!(fam, 5 | 7) && lag_n > MAX_SIMPLEX_DEGREE {
+            let what = if fam == 5 { "tetrahedra" } else { "prisms" };
+            return Err(SolverError::fatal(
+                "HierarchicPToLagrange",
+                format!("Lagrange Element Degree ({what}) exceeds the supported maximum"),
+            ));
         }
         if fam == 8 && lag_n > MAX_BRICK_DEGREE {
             return Err(unsupported("a degree above 3 on hexahedra (more than 99 points per cell)"));
@@ -364,9 +479,10 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
     for e in 0..nb {
         let el = mesh.element(ElemId(e as u32));
         let fam = el.etype.0 / 100;
-        let nc = fam as usize;
+        // A p tetrahedron's nodes are in the p order (`ConvertToACTetra`).
+        let nodes = pdofs.element_nodes(ElemId(e as u32));
         // 1-based indexes, as the Fortran.
-        let mut ix: Vec<usize> = el.nodes[..nc].iter().map(|&n| n as usize + 1).collect();
+        let mut ix: Vec<usize> = nodes[..n_corners(fam)].iter().map(|&n| n as usize + 1).collect();
         let mut n0 = n_nodes;
         let (nedge, _, nelem) = dof_count(fam, lag_n);
         if edges_active {
@@ -374,22 +490,50 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
             let map: &[(usize, usize)] = match fam {
                 3 => &TRI_EDGES,
                 4 => &QUAD_EDGES,
+                5 => &TETRA_EDGES,
+                7 => &WEDGE_EDGES,
                 _ => &BRICK_EDGES,
             };
             for i in 0..map.len() {
                 let f = if fam == 8 { brick_edge(i, lag_n) } else { i };
-                edge_points(&mut ix, el.nodes, map[f], edges[f], nedge);
+                edge_points(&mut ix, &nodes, map[f], edges[f], nedge);
             }
             n0 += n_edges * nedge_max;
         }
         if faces_active {
-            if fam == 8 {
+            if fam >= 5 {
                 let faces = pdofs.element_faces(ElemId(e as u32)).ok_or_else(|| unsupported("an element without faces"))?;
-                let (_, _, nface) = dof_count(4, lag_n);
-                for (i, vtk) in VTK_BRICK_FACES.iter().enumerate() {
-                    let g = faces[BRICK_FACE_ORDERING[i]].0 as usize;
-                    let perm = quad_face_perm(vtk.map(|t| el.nodes[t]), lag_n);
-                    ix.extend(perm[..nface].iter().map(|&j| n0 + nface_max * g + j));
+                // The points of Elmer's face `f`, listed for its corners.
+                let mut face = |f: usize, perm: Vec<usize>, count: usize| {
+                    let g = faces[f].0 as usize;
+                    ix.extend(perm[..count].iter().map(|&j| n0 + nface_max * g + j));
+                };
+                let (tri, quad) = (dof_count(3, lag_n).2, dof_count(4, lag_n).2);
+                match fam {
+                    // Elmer asks for the permutation even without face points:
+                    // its Fatal of a degree 2 tetrahedron with faces stands.
+                    5 => {
+                        for (i, vtk) in VTK_TETRA_FACES.iter().enumerate() {
+                            face(TETRA_FACE_ORDERING[i], tri_face_perm(vtk.map(|t| nodes[t]), lag_n)?, tri);
+                        }
+                    }
+                    7 => {
+                        if tri > 0 {
+                            for (f, c) in WEDGE_TRI_FACES.iter().enumerate() {
+                                face(f, tri_face_perm(c.map(|t| nodes[t]), lag_n)?, tri);
+                            }
+                        }
+                        if quad > 0 {
+                            for (f, c) in WEDGE_QUAD_FACES.iter().enumerate() {
+                                face(2 + f, quad_face_perm(c.map(|t| nodes[t]), lag_n), quad);
+                            }
+                        }
+                    }
+                    _ => {
+                        for (i, vtk) in VTK_BRICK_FACES.iter().enumerate() {
+                            face(BRICK_FACE_ORDERING[i], quad_face_perm(vtk.map(|t| nodes[t]), lag_n), quad);
+                        }
+                    }
                 }
             }
             n0 += n_faces * nface_max;
@@ -490,8 +634,18 @@ fn layout(mesh: &dyn MeshView, pdofs: &dyn SolverDofs, lag_n: usize) -> Result<L
                 .collect()
         })
         .collect::<Result<Vec<Vec<u32>>, _>>()?;
-    let brick = if dim == 3 { brick_points(lag_n) } else { Vec::new() };
-    Ok(Layout { lag_n, elems, n_points: m as usize, tri: triangle_points(lag_n), quad: quad_points(lag_n), brick })
+    let has = |fam: u16| (0..nb).any(|e| mesh.element(ElemId(e as u32)).etype.0 / 100 == fam);
+    let solid = |fam: u16, points: fn(usize) -> Vec<[f64; 3]>| if has(fam) { points(lag_n) } else { Vec::new() };
+    Ok(Layout {
+        lag_n,
+        elems,
+        n_points: m as usize,
+        tri: triangle_points(lag_n),
+        quad: quad_points(lag_n),
+        tetra: solid(5, tetra_points),
+        prism: solid(7, prism_points),
+        brick: solid(8, brick_points),
+    })
 }
 
 /// Where the p solution of one field lives.
@@ -515,10 +669,13 @@ fn swap(mesh: &dyn MeshView, lay: &Layout, src: &Source<'_>, dofs: usize) -> Res
     for e in 0..mesh.n_bulk() {
         let id = ElemId(e as u32);
         let el = mesh.element(id);
-        let nc = (el.etype.0 / 100) as usize;
-        let pts: Vec<[f64; 3]> = match nc {
+        let fam = el.etype.0 / 100;
+        let nc = n_corners(fam);
+        let pts: Vec<[f64; 3]> = match fam {
             3 => lay.tri.iter().map(|&(u, v)| [u, v, 0.0]).collect(),
             4 => lay.quad.iter().map(|&(u, v)| [u, v, 0.0]).collect(),
+            5 => lay.tetra.clone(),
+            7 => lay.prism.clone(),
             _ => lay.brick.clone(),
         };
         let mut lsol = vec![0.0; dofs * pts.len()];
@@ -721,6 +878,48 @@ mod tests {
         let p = brick_points(3);
         assert_eq!(p[8 + 2 * 10][..2], [-1.0, 1.0]);
         assert_eq!(p[8 + 2 * 11][..2], [1.0, 1.0]);
+    }
+
+    /// The tetrahedron's and the prism's tables have the Lagrange counts
+    /// (`TetraNodeCounts`, `PrismNodeCounts`), agree with `LagrangeDOFCount`
+    /// and hold distinct points.
+    #[test]
+    fn simplex_tables_have_the_lagrange_counts() {
+        for k in 1..=MAX_SIMPLEX_DEGREE {
+            let (t, p) = (tetra_points(k), prism_points(k));
+            assert_eq!(t.len(), (k + 1) * (k + 2) * (k + 3) / 6, "tetra {k}");
+            assert_eq!(p.len(), (k + 1) * (k + 2) / 2 * (k + 1), "prism {k}");
+            let (ne, nf, ni) = dof_count(5, k);
+            assert_eq!(t.len(), 4 + 6 * ne + 4 * nf + ni);
+            let (ne, nf, ni) = dof_count(7, k);
+            assert_eq!(p.len(), 6 + 9 * ne + 2 * dof_count(3, k).2 + 3 * nf + ni);
+            for pts in [t, p] {
+                for (i, a) in pts.iter().enumerate() {
+                    for b in &pts[..i] {
+                        assert!((0..3).any(|c| (a[c] - b[c]).abs() > 1e-6), "degree {k}: a repeated point {a:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Degree 2: the prism's edge midpoints, then the centres of its
+    /// quadrilaterals; the tetrahedron has edge midpoints only.
+    #[test]
+    fn degree_two_prism_and_tetra() {
+        let s3 = 3.0f64.sqrt();
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|c| (a[c] - b[c]).abs() < 1e-14);
+        let p = prism_points(2);
+        assert_eq!(p.len(), 18);
+        assert!(near(p[6], [0.0, 0.0, -1.0]));
+        assert!(near(p[8], [-0.5, s3 / 2.0, -1.0]));
+        assert!(near(p[14], [0.0, s3, 0.0]));
+        assert!(near(p[15], [0.0, 0.0, 0.0]));
+        assert!(near(p[16], [0.5, s3 / 2.0, 0.0]));
+        assert!(near(p[17], [-0.5, s3 / 2.0, 0.0]));
+        let t = tetra_points(2);
+        assert_eq!(t.len(), 10);
+        assert!(near(t[6], [-0.5, s3 / 2.0, 0.0]));
     }
 
     /// `LagrangeQuadFacePermutation` gives a permutation for every corner

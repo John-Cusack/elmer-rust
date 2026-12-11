@@ -21,7 +21,12 @@
 //!   linear system keywords, then `LocalFixMatrix` adds
 //!   `(-grad Jfix, eta)` to the AV right-hand side.
 //!
-//! Serial only, linear elements only.
+//! Linear elements only. In a partitioned run ([`JfixPar`]) the faces on
+//! the partition interface are no outer faces (`MarkOuterNodes`), the
+//! Dirichlet conditions are communicated and the system is solved as a
+//! distributed one; the Neumann, hybrid and `Stat Current` styles, which
+//! communicate their zeroed sources (`CommunicateParallelSystemTag`), are
+//! refused there.
 
 use elmer_assembly::{build_perm_with_ndeg, create_matrix, PermOptions};
 use elmer_core::{CsrMatrix, ElemId, ElementType, ParamMap, Params, Value, NO_DOF};
@@ -45,9 +50,11 @@ pub(crate) fn namespace(sp: &ParamMap) -> ParamMap {
             ns.insert(rest.trim(), v.clone());
         }
     }
+    // `1.0e-8` is a default-kind literal (JfixPotentialSolver.F90:111-113).
+    let default_eps = f64::from(1.0e-8_f32);
     let eps = match sp.real("linear system convergence tolerance") {
-        Some(e) => (0.001 * e).min(1.0e-8),
-        None => 1.0e-8,
+        Some(e) => (0.001 * e).min(default_eps),
+        None => default_eps,
     };
     let defaults: [(&str, Value); 7] = [
         ("linear system solver", Value::Str("Iterative".into())),
@@ -71,6 +78,19 @@ pub(crate) type SourceAt<'a> = dyn Fn(&[f64], &[[f64; 3]]) -> [f64; 3] + 'a;
 
 /// Keywords of the fixing potential that are not ported.
 const REFUSED: &[&str] = &["single node projection bc", "jfix surface source save", "jfix rhs save"];
+
+/// The partitioned-run parts of phase 2, from the solver framework.
+pub(crate) struct JfixPar<'a> {
+    /// `ParallelReduction(x, 2)`.
+    pub max: &'a dyn Fn(f64) -> f64,
+    /// `DefaultDirichletBCs` of the partitioned matrix
+    /// (`CommunicateDirichletBCs`, then `EnforceDirichletConditions`).
+    #[allow(clippy::type_complexity)]
+    pub dirichlet: &'a dyn Fn(&mut CsrMatrix<f64>, &mut [f64], &[(u32, f64)], &ParamMap) -> Result<(), MagnetoError>,
+    /// `SolveSystem` of the partitioned matrix with the `jfix:` keywords.
+    #[allow(clippy::type_complexity)]
+    pub solve: &'a dyn Fn(&ParamMap, &mut CsrMatrix<f64>, &mut [f64], &mut [f64]) -> Result<(), MagnetoError>,
+}
 
 /// The fixing potential of one steady solve.
 pub(crate) struct Jfix {
@@ -138,15 +158,21 @@ impl Jfix {
     /// `ndeg` is the size of the AV variable's `Perm` (nodes and edges),
     /// which `JfixPotentialSolver` gives its own `Perm`: `CreateMatrix`
     /// then keeps the element order even when every node is used.
-    pub(crate) fn setup(case: &Case, sp: &ParamMap, active: &[usize], ndeg: usize) -> Result<Self, MagnetoError> {
+    ///
+    /// `interface` holds, in a partitioned run, the faces on the partition
+    /// interface (`FaceInterface`), each as its sorted local nodes.
+    pub(crate) fn setup(
+        case: &Case,
+        sp: &ParamMap,
+        active: &[usize],
+        ndeg: usize,
+        interface: Option<&std::collections::HashSet<Vec<u32>>>,
+    ) -> Result<Self, MagnetoError> {
         let ns = namespace(sp);
         for k in REFUSED {
             if matches!(ns.get(k), Some(v) if *v != Value::Logical(false)) {
                 return Err(MagnetoError::unsupported(format!("Fix Input Current Density with '{k}'")));
             }
-        }
-        if ns.get("precomputed fixing term").is_some_and(|v| *v != Value::Logical(false)) {
-            return Err(MagnetoError::unsupported("Precomputed Fixing Term"));
         }
         let mesh = &case.mesh;
         let mut is_active = vec![false; mesh.bulk.len()];
@@ -198,7 +224,8 @@ impl Jfix {
 
         // `MarkOuterNodes`: the nodes of faces with exactly one parent all
         // of whose nodes are in the system, kept only on boundary elements
-        // unless `Jfix without boundaries`.
+        // unless `Jfix without boundaries`. A partition interface face is
+        // skipped (Utils.F90:686-689).
         let mut face_parents: std::collections::HashMap<Vec<u32>, usize> = std::collections::HashMap::new();
         let mut face_list: Vec<Vec<u32>> = Vec::new();
         for el in &mesh.bulk {
@@ -217,6 +244,9 @@ impl Jfix {
         }
         let mut surface = vec![false; mesh.nodes.len()];
         for key in &face_list {
+            if interface.is_some_and(|f| f.contains(key)) {
+                continue;
+            }
             if face_parents[key] == 1 {
                 for &i in key {
                     surface[i as usize] = true;
@@ -252,6 +282,16 @@ impl Jfix {
             im: None,
             ns,
         })
+    }
+
+    /// The initial guess of the solve: `Jfix` is a mesh variable created on
+    /// the first call only (JfixPotentialSolver.F90:92, 148-153), so a later
+    /// time step starts from the last potential. Ignored when `perm` is not
+    /// this system's.
+    pub(crate) fn start_from(&mut self, perm: &[u32], values: &[f64]) {
+        if perm == self.perm.as_slice() && values.len() == self.values.len() {
+            self.values.copy_from_slice(values);
+        }
     }
 
     /// `ComplexSystem` (`dofs == 2`): the complex `JfixRhsC` and
@@ -353,8 +393,32 @@ impl Jfix {
         }
     }
 
+    /// `JFixRhs = JfixRhs + Var % Values` of `g fix` (`Precomputed Fixing
+    /// Term`, WhitneyAVSolver.F90:1027-1031), whose `perm` (node to slot)
+    /// Elmer takes to be that of `Jfix`: both number the nodes of the same
+    /// elements with `OptimizeBandwidth`. The values are added node by node,
+    /// which is that sum when the two agree; `g fix` on other nodes is
+    /// refused.
+    pub(crate) fn add_precomputed(&mut self, perm: &[u32], values: &[f64]) -> Result<(), MagnetoError> {
+        let nodes = self.surface_perm.len();
+        let beyond = |p: &[u32]| p.get(nodes..).is_some_and(|r| r.iter().any(|&k| k != NO_DOF));
+        if perm.len() < nodes || beyond(perm) || beyond(&self.perm) {
+            return Err(MagnetoError::unsupported("a 'g fix' with another Perm than Jfix"));
+        }
+        for (&k, &f) in self.perm[..nodes].iter().zip(perm) {
+            if (k == NO_DOF) != (f == NO_DOF) {
+                return Err(MagnetoError::unsupported("a 'g fix' on other nodes than Jfix"));
+            }
+            if k != NO_DOF {
+                let v = values.get(f as usize).ok_or_else(|| MagnetoError::Input("g fix shorter than its Perm".into()))?;
+                self.rhs[k as usize] += v;
+            }
+        }
+        Ok(())
+    }
+
     /// Phase 2: `JfixBCs`, the Dirichlet conditions and the solve.
-    pub(crate) fn solve(&mut self, case: &Case) -> Result<(), MagnetoError> {
+    pub(crate) fn solve(&mut self, case: &Case, par: Option<&JfixPar<'_>>) -> Result<(), MagnetoError> {
         let ns = &self.ns;
         let mesh = &case.mesh;
         let neu = ns.logical("jfix neumann bcs").unwrap_or(false);
@@ -380,6 +444,11 @@ impl Jfix {
             // The sign of `J . n` needs `NormalVector(..., Check=.TRUE.)`'s
             // outward orientation, which `normal` does not give.
             return Err(MagnetoError::unsupported("Jfix Hybrid BCs"));
+        }
+        if par.is_some() && !dir && (neu || stat_curr || hybrid) {
+            return Err(MagnetoError::unsupported(
+                "Jfix Neumann, hybrid or Stat Current style BCs in parallel (CommunicateParallelSystemTag)",
+            ));
         }
         for bc in case.bcs.iter().flatten() {
             if bc.get("jfix").is_some() || bc.get("jfix condition").is_some() {
@@ -425,13 +494,17 @@ impl Jfix {
             }
             if auto || hybrid {
                 let nrm_eps = ns.real("jfix norm eps").unwrap_or(0.5);
-                let jrel = ns.real("jfix relative eps").unwrap_or(1.0e-6);
+                let jrel = ns.real("jfix relative eps").unwrap_or(f64::from(1.0e-6_f32));
                 let jabs = ns.real("jfix absolute eps").unwrap_or(f64::EPSILON);
-                // `MAXVAL( ABS( JfixSurfaceVec(C) ) )`.
-                let max_j = match &self.im {
+                // `MAXVAL( ABS( JfixSurfaceVec(C) ) )`, then
+                // `ParallelReduction( MaxJVec, 2 )`.
+                let mut max_j = match &self.im {
                     Some(im) => self.surface_vec.iter().zip(&im.surface_vec).fold(0.0f64, |m, (r, i)| m.max(r.hypot(*i))),
                     None => self.surface_vec.iter().fold(0.0f64, |m, v| m.max(v.abs())),
                 };
+                if let Some(par) = par {
+                    max_j = (par.max)(max_j);
+                }
                 let jeps = jabs.max(jrel * max_j);
                 for b in &mesh.boundary {
                     if (b.code / 100) < 3 || !on_surface(&b.nodes) {
@@ -475,21 +548,35 @@ impl Jfix {
         fixed.sort_unstable();
         fixed.dedup();
         let list: Vec<(u32, f64)> = fixed.iter().map(|&k| (k, 0.0)).collect();
-        let mode = elmer_solver::assembly::dirichlet_mode(ns)?;
+        // `A % Symmetric` is the Jfix matrix's own flag, `.FALSE.` from
+        // `CreateMatrix` (GeneralUtils.F90:2222): `Linear System Symmetric`
+        // is only ever set on `Solver % Matrix` (MainUtils.F90:2685). So the
+        // Dirichlet columns stay in the other rows
+        // (BoundaryConditionUtils.F90:3353).
+        let mut dir_params = ns.clone();
+        dir_params.insert("linear system symmetric", Value::Logical(false));
+        let mode = elmer_solver::assembly::dirichlet_mode(&dir_params)?;
         // A complex system solves the same matrix for `REAL( JfixRhsC )`
         // and then `AIMAG( JfixRhsC )`, zero on the constrained rows
         // (JfixPotentialSolver.F90:259-280).
-        let solve_one = |rhs: &[f64]| -> Result<Vec<f64>, MagnetoError> {
+        // Each solve starts from the variable as it stands (`jfixpot %
+        // Values`, :268), zeros unless [`Jfix::start_from`] gave a previous one.
+        let solve_one = |rhs: &[f64], x0: &[f64]| -> Result<Vec<f64>, MagnetoError> {
             let mut a = self.a.clone();
             let mut rhs = rhs.to_vec();
-            elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
-            let mut x = vec![0.0; rhs.len()];
-            crate::steady::solve_linear(ns, &mut a, &mut rhs, &mut x)?;
+            let mut x = x0.to_vec();
+            if let Some(par) = par {
+                (par.dirichlet)(&mut a, &mut rhs, &list, &dir_params)?;
+                (par.solve)(ns, &mut a, &mut rhs, &mut x)?;
+            } else {
+                elmer_assembly::apply_dirichlet(&mut a, &mut rhs, &list, mode)?;
+                crate::steady::solve_linear(ns, &mut a, &mut rhs, &mut x)?;
+            }
             Ok(x)
         };
-        let x = solve_one(&self.rhs)?;
+        let x = solve_one(&self.rhs, &self.values)?;
         let x_im = match &self.im {
-            Some(im) => Some(solve_one(&im.rhs)?),
+            Some(im) => Some(solve_one(&im.rhs, &im.values)?),
             None => None,
         };
         self.values = x;
@@ -557,6 +644,12 @@ impl Jfix {
         Ok(force)
     }
 
+    /// The fixing potential's matrix (its pattern, for the partitioned
+    /// numbering).
+    pub(crate) fn matrix(&self) -> &CsrMatrix<f64> {
+        &self.a
+    }
+
     /// `JFixPot(1:n)` of an element's nodes (0 off the potential's
     /// permutation); `None` when `SUM(ABS(JFixPot)) < TINY(DetJ)`, which
     /// leaves `LocalFixMatrix` without a force.
@@ -608,6 +701,16 @@ mod tests {
         f.add_local(&[2], &[10.0], &[[1.0, 0.0, 0.0]]);
         assert_eq!(f.rhs, vec![13.0, 1.0]);
         assert_eq!(f.surface_vec, vec![1.5, -0.5, 4.0]);
+    }
+
+    /// A previous potential is the initial guess only on the same `Perm`.
+    #[test]
+    fn start_from_takes_a_potential_of_the_same_perm() {
+        let mut f = fixture();
+        f.start_from(&[0, NO_DOF, 1], &[5.0, 6.0]);
+        assert_eq!(f.values, vec![0.0, 0.0]);
+        f.start_from(&[1, NO_DOF, 0], &[5.0, 6.0]);
+        assert_eq!(f.values, vec![5.0, 6.0]);
     }
 
     /// `JFixPot(1:n)` through the permutation, 0 off it, and no force at

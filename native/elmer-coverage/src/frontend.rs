@@ -26,7 +26,11 @@ pub struct O2Frontend {
 
 impl Frontend for O2Frontend {
     fn load(&self, sif: &Path) -> Result<LoadedCase, String> {
-        let mut case = self.inner.load(sif)?;
+        self.load_in(sif, &elmer_run::sif::case_dir_of(sif))
+    }
+
+    fn load_in(&self, sif: &Path, case_dir: &Path) -> Result<LoadedCase, String> {
+        let mut case = self.inner.load_in(sif, case_dir)?;
         let name = sif.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         crate::fields::output_file(&mut case.model, name, self.startinfo.as_deref());
         Ok(case)

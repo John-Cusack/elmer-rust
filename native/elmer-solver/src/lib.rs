@@ -20,22 +20,26 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+mod adjoint;
 mod anderson;
 pub mod backend;
 mod components;
 mod block_alias;
 mod block_mode;
+mod block_own;
 mod block_driver;
 mod block_system;
 pub mod change;
 pub mod conforming;
 mod child;
 mod nt;
+pub mod geometry_fit;
 pub use nt::{boundary_normal, boundary_normal_from_derivatives, boundary_normal_out_body, tangent_directions};
 mod amg;
-mod pmg;
+pub mod pmg;
 mod slaveprec;
 mod constraint_modes;
+pub mod craig_bampton;
 pub mod circuits;
 mod constraints;
 mod coupling_assembly;
@@ -64,6 +68,7 @@ mod lumped;
 mod mesh_pieces;
 mod plane;
 mod cyclic;
+mod curve;
 mod matvec;
 mod monolithic;
 mod multigrid;
@@ -84,6 +89,7 @@ pub mod stl;
 mod step_size;
 pub mod time;
 pub mod variable;
+mod vanka;
 pub mod zirka;
 
 pub use assembly::ElmerAssembly;
@@ -98,22 +104,25 @@ pub use restart::{load_restart, restart, restart_partitioned};
 pub use elmer_eigen;
 pub use elmer_krylov;
 pub use backend::{
-    AssemblyBackend, Backends, ComplexParallelSolve, ContactBackend, DofsBackend, FeBackend, LinearSolverRegistry, NodeInterface, ParCollection, ParEigenBackend, ParMatrixVector, Perm, PointExchange, SolverDofs,
+    AssemblyBackend, Backends, ComplexParallelSolve, ContactBackend, DofsBackend, FeBackend, LinearSolverRegistry, NodeInterface, ParCollection, ParEigenBackend, ParMatrixVector, Perm, PFace, PointExchange, SolverDofs,
     TimeBackend, TimeTerms,
 };
 pub use coupled::{AssemblySolver, CoupledSystem};
-pub use constraint_modes::{constraint_modes_lumping, lumping_init, Lumping, CAPACITANCE, CONDUCTANCE, CONDUCTIVITY};
+pub use constraint_modes::{
+    constraint_modes_lumping, finalize_run_control, lumping_init, run_control_mode_count, Lumping, WaveFlux, WaveFluxFn, CAPACITANCE,
+    CONDUCTANCE, CONDUCTIVITY,
+};
 pub use constraints::ConstraintMatrix;
 pub use change::{compute_change, ChangeEnv, ChangeReport, SolverState};
 pub use error::SolverError;
 pub use expr::{SharedMatc, TextMatc};
 pub use live::LiveModel;
-pub use matvec::crs_matrix_vector_multiply;
+pub use matvec::{crs_matrix_vector_multiply, ElmerMatvec};
 pub use matvec::{crs_complex_matrix_vector_multiply, ElmerComplexMatvec};
 pub use model::{BodyParams, Model};
 pub use norm::{compute_norm, NormSpec};
 pub use reference::{compare_to_reference, finalize_reference, ReferenceTally};
 pub use time::ElmerTime;
 pub use sim::{ExecWhen, LinearSystem, RunReport, SaveCurrent, Simulation, SolverSlot, StabSource};
-pub use solver::{solve_other_matrix, PrecondCache, AssemblyFactory, ElementAssembly, Solver, SolverCtx, SolverFactory, SolverRegistry};
+pub use solver::{solve_given_matrix, solve_other_matrix, PrecondCache, AssemblyFactory, ElementAssembly, Solver, SolverCtx, SolverFactory, SolverRegistry};
 pub use variable::{FieldMut, Strided, StridedMut, VarHandle, VarId, Variable, VariableStore};

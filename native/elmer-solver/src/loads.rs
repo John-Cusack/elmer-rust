@@ -77,6 +77,73 @@ pub(crate) fn residual(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64
 }
 
 impl Simulation {
+    /// `CalculateLoads`' `A x - b` of solver slot `ix`'s system (its
+    /// matrix with `values`) in a partitioned run, for a solver numbered by
+    /// nodes: on the owned rows the split matrix's product less the rhs
+    /// summed over the copies (ParallelInitSolve, whose ExchangeRHSIf adds
+    /// the other holders' rhs into the owner's; ParallelMatrixVector), zero
+    /// on the others, then summed, so every copy has the owner's load
+    /// (ParallelSumVector, SolveCore.F90:419-490). Without the split product
+    /// (a matrix with rows past the solver's dofs), each rank's own product
+    /// summed over the copies stands in for it. `None` in a serial run or
+    /// for a solver with a dof layout. Collective.
+    pub(crate) fn parallel_nodal_loads(
+        &self,
+        ix: usize,
+        values: &[f64],
+        ndeg: usize,
+        x: &[f64],
+        rhs: &[f64],
+    ) -> Result<Option<Vec<f64>>, SolverError> {
+        let slot = &self.slots[ix];
+        let (Some(nodes), Some(owned), Some(perm), None, Some(id), Some(sys)) =
+            (&self.backends.nodes, self.node_owned(), slot.perm.as_deref(), slot.solver_dofs(), slot.variable, slot.system.as_ref())
+        else {
+            return Ok(None);
+        };
+        let n = x.len();
+        let dofs = self.vars.by_id(id).dofs;
+        let mut v = vec![0.0; perm.len()];
+        let mut each_dof = |y: &mut [f64], f: &dyn Fn(usize, f64) -> f64| -> Result<(), SolverError> {
+            for k in 0..dofs {
+                for (node, &j) in perm.iter().enumerate() {
+                    v[node] = if j == elmer_core::NO_DOF { 0.0 } else { f(node, y[dofs * j as usize + k]) };
+                }
+                nodes.sum_shared(&mut v)?;
+                for (node, &j) in perm.iter().enumerate() {
+                    if j != elmer_core::NO_DOF {
+                        y[dofs * j as usize + k] = v[node];
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut y = match &self.backends.matvec {
+            Some(mv) if sys.matrix.nrows == n => {
+                if std::ptr::eq(values, &sys.matrix.values[..]) {
+                    mv.owned_residual(&sys.matrix, x, rhs)?
+                } else {
+                    let mut a = sys.matrix.clone();
+                    a.values.copy_from_slice(values);
+                    mv.owned_residual(&a, x, rhs)?
+                }
+            }
+            _ => {
+                let zero = vec![0.0; n];
+                let mut y = residual(&sys.matrix, ndeg, values, x, &zero);
+                each_dof(&mut y, &|_, a| a)?;
+                let mut b = rhs.to_vec();
+                each_dof(&mut b, &|_, a| a)?;
+                for (yi, bi) in y.iter_mut().zip(&b) {
+                    *yi -= bi;
+                }
+                y
+            }
+        };
+        each_dof(&mut y, &|node, a| if owned[node] { a } else { 0.0 })?;
+        Ok(Some(y))
+    }
+
     /// The `<var> Loads` and `<var> Residual` fields of a solver that asks
     /// for them (`Calculate Loads`, `Calculate Residual`; `Calculate
     /// Boundary Fluxes` implies loads), with the solver variable's perm
@@ -394,9 +461,7 @@ impl Simulation {
         let energy_on = ["calculate energy inner product", "calculate energy norm"]
             .iter()
             .any(|k| slot.params.logical(k) == Some(true));
-        if energy_on && self.node_owned().is_some() {
-            return Err(SolverError::Unsupported("Calculate Energy Inner Product in a partitioned run".into()));
-        }
+        let parallel = self.node_owned().is_some();
         let Some(sys) = slot.system.as_ref() else { return Ok(()) };
         let x = &self.vars.by_id(id).values[..n];
         // `A % ndeg`: the dofs of the variable (CRS_CreateMatrix).
@@ -411,10 +476,27 @@ impl Simulation {
         } else {
             (&sys.matrix.values[..], &sys.rhs[..n])
         };
+        // In a partitioned run the product is the split matrix's on the
+        // owned rows (ParallelMatrixVector), zero on the others, which the
+        // sums below skip as the Fortran's owner test does; the sums are
+        // then reduced over the ranks (ParallelReduction).
+        let with_values = || {
+            let mut a = sys.matrix.clone();
+            a.values.copy_from_slice(values);
+            a
+        };
+        let owned_product = if energy_on && parallel {
+            let mv = self.backends.matvec.as_ref().filter(|_| sys.matrix.nrows == n).ok_or_else(|| {
+                SolverError::Unsupported("Calculate Energy Inner Product in a partitioned run without the split product".into())
+            })?;
+            Some(mv.owned_residual(&with_values(), x, &vec![0.0; n])?)
+        } else {
+            None
+        };
         // SolveCore.F90:431-475: `x . (A x)` of the matrix the loads take,
         // over complex pairs with `Linear System Complex`.
         let energy = energy_on.then(|| {
-            let ax = residual(&sys.matrix, ndeg, values, x, &vec![0.0; sys.matrix.nrows]);
+            let ax = owned_product.clone().unwrap_or_else(|| residual(&sys.matrix, ndeg, values, x, &vec![0.0; sys.matrix.nrows]));
             if slot.params.logical("linear system complex") == Some(true) {
                 let (mut re, mut im) = (0.0, 0.0);
                 for i in 0..n / 2 {
@@ -430,58 +512,30 @@ impl Simulation {
                 (re, None)
             }
         });
+        let energy = match (energy, &self.backends.matvec) {
+            (Some((re, im)), Some(mv)) if parallel => {
+                let re = mv.reduce_sum(re)?;
+                let im = match im {
+                    Some(v) => Some(mv.reduce_sum(v)?),
+                    None => None,
+                };
+                Some((re, im))
+            }
+            (e, _) => e,
+        };
         let var_name = self.vars.by_id(id).name.clone();
         let mut r = residual(&sys.matrix, ndeg, values, x, rhs);
-        // In a partitioned run (a solver numbered by nodes): on the owned
-        // rows the split matrix's product less the rhs summed over the
-        // copies (ParallelInitSolve, whose ExchangeRHSIf adds the other
-        // holders' rhs into the owner's; ParallelMatrixVector), zero on the
-        // others, then summed, so every copy has the owner's load
-        // (ParallelSumVector, SolveCore.F90:419-490). Without the split
-        // product (a matrix with rows past the solver's dofs), each rank's
-        // own product summed over the copies stands in for it.
-        if let (Some(nodes), Some(owned), Some(perm), None) =
-            (&self.backends.nodes, self.node_owned(), slot.perm.as_deref(), slot.solver_dofs())
-        {
-            let dofs = self.vars.by_id(id).dofs;
-            let mut v = vec![0.0; perm.len()];
-            let mut each_dof = |y: &mut [f64], f: &dyn Fn(usize, f64) -> f64| -> Result<(), SolverError> {
-                for k in 0..dofs {
-                    for (node, &j) in perm.iter().enumerate() {
-                        v[node] = if j == elmer_core::NO_DOF { 0.0 } else { f(node, y[dofs * j as usize + k]) };
-                    }
-                    nodes.sum_shared(&mut v)?;
-                    for (node, &j) in perm.iter().enumerate() {
-                        if j != elmer_core::NO_DOF {
-                            y[dofs * j as usize + k] = v[node];
-                        }
-                    }
-                }
-                Ok(())
-            };
-            let mut y = match &self.backends.matvec {
-                Some(mv) if sys.matrix.nrows == n => {
-                    if std::ptr::eq(values, &sys.matrix.values[..]) {
-                        mv.owned_residual(&sys.matrix, x, rhs)?
-                    } else {
-                        let mut a = sys.matrix.clone();
-                        a.values.copy_from_slice(values);
-                        mv.owned_residual(&a, x, rhs)?
-                    }
-                }
-                _ => {
-                    let zero = vec![0.0; n];
-                    let mut y = residual(&sys.matrix, ndeg, values, x, &zero);
-                    each_dof(&mut y, &|_, a| a)?;
-                    let mut b = rhs.to_vec();
-                    each_dof(&mut b, &|_, a| a)?;
-                    for (yi, bi) in y.iter_mut().zip(&b) {
-                        *yi -= bi;
-                    }
-                    y
-                }
-            };
-            each_dof(&mut y, &|node, a| if owned[node] { a } else { 0.0 })?;
+        if let Some(y) = self.parallel_nodal_loads(ix, values, ndeg, x, rhs)? {
+            r = y;
+        } else if parallel && slot.solver_dofs().is_some() {
+            // A solver numbered by its dof layout (edge or p elements): the
+            // same, the copies summed by the matrix's own dofs.
+            let mv = self.backends.matvec.as_ref().filter(|_| sys.matrix.nrows == n).ok_or_else(|| {
+                SolverError::Unsupported("Calculate Loads of a non-nodal solver in a partitioned run without the split product".into())
+            })?;
+            let a = with_values();
+            let mut y = mv.owned_residual(&a, x, rhs)?;
+            mv.sum_shared(&a, &mut y)?;
             r = y;
         }
         if let Some((re, im)) = energy {

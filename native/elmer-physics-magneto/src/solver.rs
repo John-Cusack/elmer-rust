@@ -36,6 +36,8 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::fourierloss::register(registry);
     crate::circuits::register(registry);
     crate::direction::register(registry);
+    crate::coordinate_transform::register(registry);
+    crate::wsolve::register(registry);
     crate::mgdyn2d_steady::register(registry);
     crate::statmag::register(registry);
     crate::emwave::register(registry);
@@ -45,6 +47,7 @@ pub fn register(registry: &mut SolverRegistry) {
     crate::vectorhelmholtz::register(registry);
     crate::vhnodal::register(registry);
     crate::dcrcomplex::register(registry);
+    crate::amsprec::register(registry);
 }
 
 pub fn calc_fields_factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
@@ -89,8 +92,15 @@ pub fn whitney_init_section(params: &mut ParamMap, body_forces: &[ParamMap], bcs
     if !harmonic && params.get("variable").is_none() {
         params.insert("Variable", Value::Str("AV".into()));
     }
+    if !harmonic {
+        crate::amsprec::whitney_init(params);
+    }
     if params.get("element").is_some() {
         return;
+    }
+    // With the solver's own `Element` (WhitneyAVSolver.F90:158-160).
+    if !harmonic && params.string("linear system solver").map(elmer_core::normalize_key).as_deref() == Some("block") {
+        params.insert("Optimize Bandwidth", Value::Logical(false));
     }
     let prefix = |s: &ParamMap, p: &str| s.0.keys().any(|k| k.starts_with(p));
     let static_cond = params.logical("static conductivity").unwrap_or_else(|| {
@@ -243,12 +253,50 @@ impl Solver for WhitneyAv {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // Coil components: the framework-assembled DoSolve, which takes the
+        // circuit matrix.
+        if self.harmonic && crate::avharmonic::applies(ctx) {
+            return crate::avharmonic::solve(ctx);
+        }
         if !self.harmonic && crate::piola::is_piola(ctx.params()) {
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         // The transient non-Piola solver: the framework-assembled DoSolve
         // of [`crate::piola`] on the lowest-order Whitney basis.
         if transient && !self.harmonic {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `auxiliary space solver`: DefaultSolve runs the `Prec Solvers`
+        // inside the Krylov method (SlavePrec), their matrices assembled
+        // along with the framework's bulk loop.
+        let aux = |s: &str| elmer_core::normalize_key(s) == "auxiliary space solver";
+        if !self.harmonic && ctx.params().string("linear system preconditioning").is_some_and(aux) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `Apply Conforming BCs`: the conformed layout (mapped edge dofs
+        // share their partner's slot) is assembled by the framework too,
+        // DefaultUpdateEquations applying the flips. So is `Apply Mortar
+        // BCs`, whose constraints the framework's SolveWithLinearRestriction
+        // adds to the assembled system.
+        let framework_bcs = ["apply conforming bcs", "apply mortar bcs"];
+        if !self.harmonic && framework_bcs.iter().any(|k| ctx.params().logical(k) == Some(true)) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // `Apply Mortar BCs`: the `Mortar BC` projectors are the framework's
+        // linear constraints (DefaultSolve -> SolveWithLinearRestriction),
+        // so the steady solve is the framework-assembled one too.
+        if !self.harmonic && ctx.params().logical("apply mortar bcs") == Some(true) {
+            return crate::piola::solve(ctx, transient, &mut self.kept);
+        }
+        // A partitioned run: Elmer's DefaultSolve is a distributed solve, so
+        // the steady solve is the framework-assembled one too. The own
+        // assemblies below solve serially, each rank its partition alone.
+        if ctx.comm.size() > 1 {
+            if self.harmonic {
+                return Err(SolverError::Unsupported(
+                    "WhitneyAVHarmonicSolver without coil components in parallel (its own assembly is solved serially)".into(),
+                ));
+            }
             return crate::piola::solve(ctx, transient, &mut self.kept);
         }
         let case = Case::from_view(ctx.mesh, &ctx.sim.model);
@@ -261,32 +309,71 @@ impl Solver for WhitneyAv {
             Some(d) => Some(elmer_order(&case, id, self.harmonic, d)?),
             None => None,
         };
+        let block_mode = ctx.block_mode();
+        if !self.harmonic && ctx.block_linear_solver() {
+            add_block_variables(ctx)?;
+        }
         if self.harmonic {
+            if block_mode {
+                return Err(SolverError::Unsupported("Linear System Block Mode of the harmonic WhitneyAVSolver".into()));
+            }
             return solve_harmonic(ctx, &case, order.as_deref());
         }
         let mag = material_magnetization(ctx)?;
         let current = body_force_current(ctx)?;
-        if ctx.comm.size() > 1 {
-            if let Some(sp) = case.solver(id) {
-                if crate::steady::jfix(&case, sp) {
-                    return Err(SolverError::Unsupported(
-                        "Fix Input Current Density (JFixPotentialSolver) in parallel".into(),
-                    ));
-                }
-            }
-        }
         if ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some()) {
+            if block_mode {
+                return Err(SolverError::Unsupported("Linear System Block Mode of the nonlinear WhitneyAVSolver".into()));
+            }
             return solve_nonlinear(ctx, &case, order.as_deref(), &mag, &current);
         }
         let ev = edge_dirichlet_values(ctx)?;
-        let inputs = crate::steady::SteadyInputs { material_mag: &mag, current_density: &current, edge_values: ev.as_ref(), ..Default::default() };
+        // `Linear System Block Mode`: DefaultSolve's SolveSystem calls
+        // BlockSolveExt on the assembled system.
+        let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
+            Ok(ctx.block_solve_own_system(a, b, x)?)
+        };
+        let block_solver = ctx.block_linear_solver();
+        let system_solve: Option<crate::steady::SystemSolve<'_>> = if block_mode || block_solver { Some(&block) } else { None };
+        let (source_term, fixing_term) = precomputed_terms(ctx, &case)?;
+        let flux = flux_density_loads(ctx)?;
+        // The variable as it stands (`GetScalarLocalSolution(Aloc)` and the
+        // iterative solver's initial guess `x % Values`): before the first
+        // solve it holds what `SetInitialConditions` wrote, the Dirichlet
+        // values included (ElmerSolver.F90:1862-2052).
+        let prev = {
+            let sp = case.solver(id).ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "no solver section"))?;
+            let with_v = crate::steady::scalar_potential(&case, sp);
+            let n = crate::layout::AvLayout::build(&case, id, with_v)?.n();
+            layout_values(ctx, order.as_deref(), n)
+        };
+        let inputs = crate::steady::SteadyInputs {
+            material_mag: &mag,
+            current_density: &current,
+            edge_values: ev.as_ref(),
+            system_solve,
+            source_term: source_term.as_deref(),
+            fixing_term: fixing_term.as_ref().map(|(p, v)| (&p[..], &v[..])),
+            prev: Some(&prev),
+            flux_density: flux.as_ref(),
+            ..Default::default()
+        };
         let s = crate::steady::solve_steady_ext(&case, id, order.as_deref(), &inputs)?;
+        if let Some((total, tree)) = s.flux_edges {
+            ctx.info("WhitneyAVSolver", &format!("Boundary tree edges: {tree} of total: {total}"), 5);
+        }
         let off = output_off(&case, id);
         store_solution(ctx, false, order.as_deref(), s.values, &s.node_slot, (s.n_nodal, off), s.n_edges, 1)?;
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, "Jfix", jperm, jvalues)?;
         }
-        ctx.nonlinear_change()?;
+        if block_mode || block_solver {
+            ctx.block_solve_own_done();
+        }
+        // SolveSystem's block mode does no ComputeChange.
+        if !block_mode {
+            ctx.nonlinear_change()?;
+        }
         Ok(())
     }
 }
@@ -320,16 +407,34 @@ fn solve_harmonic(ctx: &mut SolverCtx<'_>, case: &Case, order: Option<&[u32]>) -
     }
     let current = body_force_current(ctx)?;
     let current_im = body_force_current_im(ctx)?;
-    let mut prev: Option<Vec<num_complex::Complex64>> = None;
+    // The first solve starts from the variable as it stands, as the steady
+    // one does: what `SetInitialConditions` wrote (ElmerSolver.F90:1862-2052,
+    // nodal boundary values but no `{e}` ones) or the last time or steady
+    // state iteration. `DefaultDirichletBCs` leaves it alone (`A % Dvalues`).
+    let mut prev: Option<Vec<num_complex::Complex64>> = Some(complex_layout_values(ctx, order));
     let mut fixpot: Option<(Vec<u32>, Vec<f64>, Vec<f64>)> = None;
+    // The lowest-order basis: triangle and quadrilateral faces carry edge
+    // DOFs only.
+    let (re, im) = crate::harmonic::components(&sp)?;
+    let ev_re = edge_values_of(ctx, &re, &[3, 4])?;
+    let ev_im = edge_values_of(ctx, &im, &[3, 4])?;
+    // `Solver % Matrix % COMPLEX`, the solver slot's (see
+    // [`crate::harmonic::HarmonicInputs::complex_matrix`]).
+    let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("running solver has a slot");
     for i in 1..=max_iter {
         let inputs = crate::harmonic::HarmonicInputs {
             current: &current,
             current_im: &current_im,
             prev: prev.as_deref(),
             jfix_pot: fixpot.as_ref().map(|(p, re, im)| (&p[..], &re[..], &im[..])),
+            edge_values: [ev_re.as_ref(), ev_im.as_ref()],
+            complex_matrix: ctx.sim.slots[ix].matrix_complex,
         };
         let s = crate::harmonic::solve_harmonic_ext(case, id, order, &inputs)?;
+        // SolveLinearSystem (SolveCore.F90:1254-1261) with `Linear System
+        // Complex` True, which `_Init` adds (WhitneyAVHarmonicSolver.F90:77;
+        // False is refused): set unless `Linear System Skip Complex`.
+        ctx.sim.slots[ix].matrix_complex = sp.logical("linear system skip complex") != Some(true);
         let v = s.values.iter().flat_map(|z| [z.re, z.im]).collect();
         store_solution(ctx, true, order, v, &s.node_slot, (s.n_nodal, false), s.n_edges, 2)?;
         if let Some((perm, re, im)) = s.jfix {
@@ -360,6 +465,12 @@ type EdgeValues = std::collections::HashMap<(u32, u32), f64>;
 fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, SolverError> {
     let var = elmer_core::normalize_key(ctx.variable_name().unwrap_or("AV"));
     let var = var.split_whitespace().next().unwrap_or("av").to_string();
+    edge_values_of(ctx, &var, &[3])
+}
+
+/// [`edge_dirichlet_values`] of the component `var` (`<var> {e}`) on
+/// boundary faces of the element `families`.
+fn edge_values_of(ctx: &SolverCtx<'_>, var: &str, families: &[u16]) -> Result<Option<EdgeValues>, SolverError> {
     let prefix = format!("{var} {{e}}");
     let zero = |bc: &ParamMap| {
         bc.0.iter()
@@ -377,10 +488,11 @@ fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, Solv
             continue;
         }
         let el = ctx.mesh.element(b);
-        if el.etype.0 / 100 != 3 {
+        let fam = el.etype.0 / 100;
+        if !families.contains(&fam) {
             continue;
         }
-        for &[i, j] in crate::topology::edge_map(3) {
+        for &[i, j] in crate::topology::edge_map(fam) {
             let (lo, hi) = (el.nodes[i].min(el.nodes[j]), el.nodes[i].max(el.nodes[j]));
             let v = crate::piola::edge_dof_value(ctx, bc, &prefix, lo, hi)?;
             map.insert((lo, hi), v);
@@ -389,9 +501,84 @@ fn edge_dirichlet_values(ctx: &SolverCtx<'_>) -> Result<Option<EdgeValues>, Solv
     Ok(Some(map))
 }
 
+/// `Magnetic Flux Density 1..3` and `Magnetic Flux Density {n}` at the nodes
+/// of the boundary elements of a BC giving one (`DirichletAfromB`,
+/// WhitneyAVSolver.F90:3079-3100). `None` without any.
+fn flux_density_loads(ctx: &SolverCtx<'_>) -> Result<Option<crate::fluxbc::FluxLoads>, SolverError> {
+    use crate::fluxbc::KEY;
+    if !ctx.sim.model.boundary_conditions.iter().any(|bc| crate::case::has_prefix(bc, KEY)) {
+        return Ok(None);
+    }
+    // `TreeEdges` is SAVEd: from the second visit on GaugeTreeFluxBC returns
+    // at once and the tree edges are not set to zero again.
+    if ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).is_some_and(|s| s.times_visited > 0) {
+        return Err(SolverError::Unsupported(format!("boundary condition '{KEY}' at a later visit of the solver")));
+    }
+    let nb = ctx.mesh.n_bulk() as u32;
+    let mut map = crate::fluxbc::FluxLoads::new();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let normal = format!("{KEY} {{n}}");
+    for b in boundary {
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        if !crate::case::has_prefix(bc, KEY) || matches!(ctx.mesh.element(b).etype.0 / 100, 1 | 2) {
+            continue;
+        }
+        let known = |k: &str| k == KEY || k == normal || (1..=3).any(|c| k == format!("{KEY} {c}"));
+        if let Some(k) = bc.0.keys().find(|k| k.starts_with(KEY) && !known(k)) {
+            return Err(SolverError::Unsupported(format!("boundary condition '{k}'")));
+        }
+        let v = crate::piola::nodal_vector(ctx, bc, KEY, b)?;
+        let n = ctx.real_at_nodes(bc, &normal, b)?;
+        let nn = ctx.mesh.element(b).nodes.len();
+        let load = (0..nn)
+            .map(|k| {
+                let l = v.as_ref().map_or([0.0; 3], |v| v[k]);
+                [l[0], l[1], l[2], n.as_ref().map_or(0.0, |n| n[k])]
+            })
+            .collect();
+        map.insert((b.0 - nb) as usize, load);
+    }
+    Ok(Some(map))
+}
+
 /// `WhitneyAVSolver_Init0` (WhitneyAVSolver.F90:163): steady without
 /// `Static Conductivity` (or the Lagrange gauge), `Variable Output = False`
 /// unless the sif gives it (`ListAddNewLogical`).
+/// `g fix` and `g` of `Precomputed Fixing Term` and `Precomputed Source
+/// Term` (WhitneyAVSolver.F90:1027-1051, `VariableGet( Mesh % Variables,
+/// 'g fix' )` and `'g'`), with their messages; `g` must share the solver's
+/// `Perm`, as `Solver % Matrix % Rhs + Var % Values` takes it to.
+#[allow(clippy::type_complexity)]
+fn precomputed_terms(ctx: &SolverCtx<'_>, case: &Case) -> Result<(Option<Vec<f64>>, Option<(Vec<u32>, Vec<f64>)>), SolverError> {
+    const CALLER: &str = "WhitneyAVSolver";
+    let p = ctx.params();
+    // Inside `IF( JFixSolve )`: with `Fix Input Current Density`.
+    let fix = if p.logical("precomputed fixing term") == Some(true) && crate::steady::jfix(case, p) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g fix", 4);
+        let v = ctx.sim.vars.get("g fix").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g fix'"))?;
+        let perm = v.perm.as_deref().ok_or_else(|| SolverError::Unsupported("a 'g fix' without a Perm".into()))?;
+        if v.dofs != 1 {
+            return Err(SolverError::Unsupported(format!("a 'g fix' of {} components", v.dofs)));
+        }
+        Some((perm.to_vec(), v.values.clone()))
+    } else {
+        None
+    };
+    let source = if p.logical("precomputed source term") == Some(true) {
+        ctx.log.info(CALLER, "Adding precomputed source term: g", 4);
+        let v = ctx.sim.vars.get("g").ok_or_else(|| SolverError::fatal(CALLER, "no variable 'g'"))?;
+        let id = ctx.solver_id();
+        let own = ctx.sim.slots.iter().find(|s| s.id == id).and_then(|s| s.perm.as_deref());
+        if v.dofs != 1 || v.perm.as_deref() != own {
+            return Err(SolverError::Unsupported("a 'g' that does not share the solver's Perm".into()));
+        }
+        Some(v.values.clone())
+    } else {
+        None
+    };
+    Ok((source, fix))
+}
+
 fn output_off(case: &Case, id: usize) -> bool {
     case.solver(id).is_some_and(|sp| {
         sp.get("variable output").is_none() && !crate::steady::static_conductivity(case, sp) && sp.logical("use lagrange gauge") != Some(true)
@@ -483,6 +670,18 @@ fn layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>, n: usize) -> Vec<f6
     }
 }
 
+/// [`layout_values`] of the harmonic solver's interleaved variable, complex;
+/// empty where the variable is not in the solver's numbering yet.
+fn complex_layout_values(ctx: &SolverCtx<'_>, order: Option<&[u32]>) -> Vec<num_complex::Complex64> {
+    let Some(v) = ctx.primary() else { return Vec::new() };
+    let z: Vec<_> = v.values.as_chunks::<2>().0.iter().map(|c| num_complex::Complex64::new(c[0], c[1])).collect();
+    match order {
+        Some(order) if z.len() == order.len() => crate::layout::from_order(&z, order),
+        Some(_) => Vec::new(),
+        None => z,
+    }
+}
+
 /// The nonlinear iteration of `WhitneyAVSolver` (WhitneyAVSolver.F90:
 /// 649-686) where a material has a `Reluctivity Function`: `DoSolve` until
 /// the nonlinear change converges (at least `Nonlinear System Min
@@ -520,6 +719,7 @@ fn solve_nonlinear(
     };
     let mut prev = layout_values(ctx, order, n);
     let ev = edge_dirichlet_values(ctx)?;
+    let block_solver = ctx.block_linear_solver();
     let mut fixpot: Option<(Vec<u32>, Vec<f64>)> = None;
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
@@ -537,6 +737,11 @@ fn solve_nonlinear(
                 let m = bp.material.ok_or_else(|| MagnetoError::Input(format!("body {} has no material", bp.body_id)))?;
                 Ok(crate::reluct::function_at(view, m, el, basis, t, b, CALLER)?)
             };
+            // `Linear System Solver = Block`: SolveLinearSystem's
+            // BlockSolveExt on the assembled system.
+            let block = |a: &elmer_core::CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), MagnetoError> {
+                Ok(view.block_solve_own_system(a, b, x)?)
+            };
             let inputs = crate::steady::SteadyInputs {
                 edge_values: ev.as_ref(),
                 material_mag: mag,
@@ -545,6 +750,13 @@ fn solve_nonlinear(
                 prev: Some(&prev),
                 newton_eps: newton.then_some(newton_eps),
                 jfix_pot: fixpot.as_ref().map(|(p, v)| (&p[..], &v[..])),
+                system_solve: if block_solver { Some(&block) } else { None },
+                // The precomputed terms are refused in the nonlinear solve.
+                source_term: None,
+                fixing_term: None,
+                // `TreeEdges` is SAVEd, so a second `DoSolve` sets other
+                // values: refused in the nonlinear solve.
+                flux_density: None,
             };
             crate::steady::solve_steady_ext(case, id, order, &inputs)?
         };
@@ -555,6 +767,9 @@ fn solve_nonlinear(
         if let Some((jperm, jvalues)) = s.jfix {
             store_jfix(ctx, "Jfix", jperm.clone(), jvalues.clone())?;
             fixpot = Some((jperm, jvalues));
+        }
+        if block_solver {
+            ctx.block_solve_own_done();
         }
         ctx.nonlinear_change()?;
         prev = s.values;
@@ -680,6 +895,45 @@ fn body_force_current_im(ctx: &SolverCtx<'_>) -> Result<Vec<Option<Vec<[f64; 3]>
     Ok(out)
 }
 
+/// `Linear System Solver = Block`: at its first call the solver adds
+/// `<variable> 1` and `<variable> 2`, copies of the nodal and of the edge
+/// values as they then stand, which nothing updates later
+/// (WhitneyAVSolver.F90:587-609).
+fn add_block_variables(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let parts = {
+        let v = ctx.primary().ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "the solver has no variable"))?;
+        let perm = v.perm.ok_or_else(|| SolverError::fatal("WhitneyAVSolver", "the solver's variable has no Perm"))?;
+        let names = [format!("{} 1", v.name), format!("{} 2", v.name)];
+        if ctx.sim.vars.id(&names[0]).is_some() {
+            return Ok(());
+        }
+        let [nodal, edge] = block_parts(perm, v.values, ctx.mesh.n_nodes());
+        names.into_iter().zip([nodal, edge])
+    };
+    for (name, (perm, values)) in parts {
+        let v = elmer_solver::Variable::new(&name, elmer_core::FieldKind::Nodal, 1, Some(perm.into()), values);
+        ctx.sim.vars.add(v)?;
+    }
+    Ok(())
+}
+
+/// `Vperm, Vvals` and `Aperm, Avals` of WhitneyAVSolver.F90:589-602: the
+/// leading `n_n` values and the rest, numbered in turn from the first node
+/// and the first edge on.
+fn block_parts(perm: &[u32], values: &[f64], n_nodes: usize) -> [(Vec<u32>, Vec<f64>); 2] {
+    let n = n_nodes.min(perm.len());
+    let nodal = perm[..n].iter().filter(|&&s| s != elmer_core::NO_DOF).count();
+    let numbered = |first: usize, count: usize| -> Vec<u32> {
+        let mut p = vec![elmer_core::NO_DOF; perm.len()];
+        for (i, s) in p[first..first + count].iter_mut().enumerate() {
+            *s = i as u32;
+        }
+        p
+    };
+    let (v, a) = values.split_at(nodal);
+    [(numbered(0, nodal), v.to_vec()), (numbered(n, perm[n..].iter().filter(|&&s| s != elmer_core::NO_DOF).count()), a.to_vec())]
+}
+
 /// `VariableAddVector(..., name, 1, fixpot, Perm)` at the first solve,
 /// then its values.
 pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, values: Vec<f64>) -> Result<(), SolverError> {
@@ -696,4 +950,37 @@ pub(crate) fn store_jfix(ctx: &mut SolverCtx<'_>, name: &str, perm: Vec<u32>, va
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+
+    #[test]
+    fn the_block_variables_split_nodes_and_edges() {
+        let none = elmer_core::NO_DOF;
+        let [v, a] = block_parts(&[0, 1, 2, 3, 4], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
+        assert_eq!(v, (vec![0, 1, 2, none, none], vec![1.0, 2.0, 3.0]));
+        assert_eq!(a, (vec![none, none, none, 0, 1], vec![4.0, 5.0]));
+    }
+
+    #[test]
+    fn a_block_solver_keeps_the_initial_numbering() {
+        let section = |solver: &str, element: bool| {
+            let mut p = ParamMap::new();
+            p.insert("Procedure", Value::Str("MagnetoDynamics WhitneyAVSolver".into()));
+            p.insert("Linear System Solver", Value::Str(solver.into()));
+            p.insert("Use Lagrange Gauge", Value::Logical(true));
+            if element {
+                p.insert("Element", Value::Str("n:1 e:1".into()));
+            }
+            whitney_init_section(&mut p, &[], &[], false);
+            assert_eq!(p.string("element"), Some("n:1 e:1"));
+            p.logical("optimize bandwidth")
+        };
+        assert_eq!(section("Block", false), Some(false));
+        assert_eq!(section("Iterative", false), None);
+        // Init0 sets it only along with the Element it chooses.
+        assert_eq!(section("Block", true), None);
+    }
 }

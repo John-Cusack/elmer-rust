@@ -239,6 +239,9 @@ pub struct SolverSlot {
     /// `A % FCT_D`, `A % BulkValues` and `A % MassValuesLumped` of the last
     /// `CRS_FCTLowOrder` (`Linear System FCT`), for `FCT_Correction`.
     pub(crate) fct: Option<crate::fct::FctData>,
+    /// `A % BulkMassValues`: the mass matrix of the same snapshot
+    /// (`CopyBulkMatrix( A, BulkMass = ... )`, MatrixAssembly.F90:645-660).
+    pub(crate) saved_bulk_mass: Option<Vec<f64>>,
     /// The constraint rows `Apply Integral BCs` generated for this solve.
     pub(crate) constraints: Option<crate::constraints::ConstraintMatrix>,
     /// Constraint rows the solver set itself.
@@ -255,11 +258,22 @@ pub struct SolverSlot {
     pub(crate) finished: bool,
     /// `Variable % LinConverged` of the last linear solve.
     pub(crate) lin_converged: bool,
+    /// `Solver % Matrix % COMPLEX`: `.FALSE.` (the `Matrix_t` default)
+    /// until `SolveLinearSystem` sets it from `Linear System Complex`
+    /// ([`SolverSlot::note_solve_linear_system`]). It picks the diagonal
+    /// the Dirichlet rows are scaled by ([`SolverSlot::dirichlet_params`]).
+    pub matrix_complex: bool,
     /// The coarser meshes of geometric multigrid, coarsest first
     /// ([`Simulation::set_multigrid_meshes`]).
     pub(crate) mg_meshes: Option<Vec<Box<dyn MeshView>>>,
     /// The constraint modes `DefaultDirichletBCs` set up.
     pub(crate) cmodes: Option<crate::constraint_modes::Modes>,
+    /// `Solver % Lumped` of `StoreLumpedFluxes`: the lumped matrix rows of
+    /// the modes an external loop solved so far.
+    pub(crate) lumped: Option<crate::constraint_modes::Lumped>,
+    /// `BoundaryWaveFlux` (LumpingUtils.F90:1802) of the solver's edge
+    /// basis, for the `Constraint Modes EM Wave` fluxes.
+    pub(crate) wave_flux: Option<crate::constraint_modes::WaveFluxFn>,
     /// The CutFEM state of a `CutFEM` solver (`CutFEMUtils` module data).
     pub(crate) cutfem: Option<Box<crate::cutfem::CutFemRun>>,
     /// `Var % Upper/LowerLimitActive` of `Apply Limiter`.
@@ -288,6 +302,24 @@ pub struct SolverSlot {
 }
 
 impl SolverSlot {
+    /// What `SolveLinearSystem` does to `A % COMPLEX` of the solver's matrix
+    /// (SolveCore.F90:1254-1261): `Linear System Skip Complex` clears it,
+    /// else a given `Linear System Complex` sets it to its value.
+    pub fn note_solve_linear_system(&mut self) {
+        if self.params.logical("linear system skip complex") == Some(true) {
+            self.matrix_complex = false;
+        } else if let Some(c) = self.params.logical("linear system complex") {
+            self.matrix_complex = c;
+        }
+    }
+
+    /// The solver section as `EnforceDirichletConditions` reads it for the
+    /// solver's own matrix, carrying its `A % COMPLEX`
+    /// ([`crate::assembly::with_matrix_complex`]).
+    pub fn dirichlet_params(&self) -> std::borrow::Cow<'_, ParamMap> {
+        crate::assembly::with_matrix_complex(&self.params, self.matrix_complex)
+    }
+
     /// The solver's non-nodal dofs (`None` for a nodal solver): what
     /// `Var % Solver` gives `EvaluateVariableAtGivenPoint`.
     pub fn solver_dofs(&self) -> Option<&dyn crate::SolverDofs> {
@@ -325,6 +357,7 @@ impl SolverSlot {
             nlts_bulk: None,
             bulk_residual: None,
             fct: None,
+            saved_bulk_mass: None,
             constraints: None,
             own_constraints: None,
             add_matrix: None,
@@ -333,8 +366,11 @@ impl SolverSlot {
             started: false,
             finished: false,
             lin_converged: true,
+            matrix_complex: false,
             mg_meshes: None,
             cmodes: None,
+            lumped: None,
+            wave_flux: None,
             cutfem: None,
             limiter: None,
             local_store: None,
@@ -508,6 +544,8 @@ pub struct Simulation {
     node_gids: Option<Arc<[u64]>>,
     /// `NeighbourList` of every node ([`Simulation::set_node_parts`]).
     node_parts: Option<Arc<[Vec<usize>]>>,
+    /// The faces with `FaceInterface` ([`Simulation::set_interface_faces`]).
+    interface_faces: Option<Arc<std::collections::HashSet<Vec<u32>>>>,
     /// ARPACK's saved state (`dgetv0`'s seed), kept across eigen solves as
     /// in one ElmerSolver process.
     pub(crate) arpack: elmer_eigen::arpack::saupd::Arpack,
@@ -558,6 +596,9 @@ pub struct Simulation {
     /// reference norms once, after its last run: [`run`](Self::run) then
     /// leaves `CompareToReferenceSolution` to the caller.
     pub defer_reference: bool,
+    /// `CurrentModel % Control`: the `Run Control` section while its loop
+    /// runs (empty otherwise).
+    pub control: ParamMap,
     /// The circuit models of the circuit solvers (`CurrentModel %
     /// CircuitModels`, [`crate::circuits`]).
     pub circuits: crate::circuits::Circuits,
@@ -730,6 +771,7 @@ impl Simulation {
             element_gids: None,
             node_gids: None,
             node_parts: None,
+            interface_faces: None,
             arpack: Default::default(),
             zarpack: Default::default(),
             extra_meshes: Vec::new(),
@@ -740,6 +782,7 @@ impl Simulation {
             stab: Vec::new(),
             restart_follows: false,
             defer_reference: false,
+            control: ParamMap::new(),
             circuits: Default::default(),
             zirka: Default::default(),
             saved_timesteps: 1,
@@ -817,6 +860,12 @@ impl Simulation {
         self.slots[ix].dofs.clone()
     }
 
+    /// `Solver % PeriodicFlipActive` of slot `ix` (`Apply Conforming BCs`
+    /// with a flipped dof in the field).
+    pub fn slot_flip_active(&self, ix: usize) -> bool {
+        self.slots[ix].conforming_flip
+    }
+
     pub fn set_node_owned(&mut self, owned: Arc<[bool]>) {
         self.node_owned = Some(owned);
     }
@@ -877,6 +926,18 @@ impl Simulation {
     /// [`Simulation::set_node_parts`]'s lists.
     pub fn node_parts(&self) -> Option<&[Vec<usize>]> {
         self.node_parts.as_deref()
+    }
+
+    /// The faces of a partitioned 3D mesh on the partition interface
+    /// (`ParallelInfo % FaceInterface`, from `SParFaceNumbering`), each as
+    /// its local nodes in ascending order.
+    pub fn set_interface_faces(&mut self, faces: Arc<std::collections::HashSet<Vec<u32>>>) {
+        self.interface_faces = Some(faces);
+    }
+
+    /// [`Simulation::set_interface_faces`]'s faces, `None` when not numbered.
+    pub fn interface_faces(&self) -> Option<&std::collections::HashSet<Vec<u32>>> {
+        self.interface_faces.as_deref()
     }
 
     /// [`Simulation::set_halo_elements`]'s flags, `None` without halo.
@@ -1817,6 +1878,34 @@ impl Simulation {
         Ok(())
     }
 
+    /// The conforming map for a solver numbered by the layout `d`: the
+    /// node map with the edge and face entries added (`ConformingEdgePerm`,
+    /// `ConformingFacePerm` with the basis of the solver section `params`)
+    /// the first time a layout needs them. `None` without a map.
+    fn conforming_for_layout(
+        &mut self,
+        mesh: &dyn MeshView,
+        d: &dyn crate::SolverDofs,
+        id: usize,
+        params: &dyn elmer_core::Params,
+    ) -> Result<Option<Arc<crate::conforming::ConformingMap>>, SolverError> {
+        let Some(map) = self.backends.conforming.clone() else { return Ok(None) };
+        if map.edges_done {
+            return Ok(Some(map));
+        }
+        // `isActivePModel`: PeriodicPermutation maps no edges of a p model,
+        // which is not ported.
+        if (0..mesh.n_bulk()).any(|e| d.is_p_element(ElemId(e as u32))) {
+            return Err(SolverError::Unsupported(format!("Solver {id}: Apply Conforming BCs with p element dofs")));
+        }
+        let ext = self.backends.conforming_edges.clone().ok_or_else(|| {
+            SolverError::Unsupported(format!("Solver {id}: Apply Conforming BCs with edge dofs (no ConformingEdgePerm backend)"))
+        })?;
+        let full = Arc::new(ext.extend(&self.model, mesh, d, &map, params, &elmer_core::NullLogger)?);
+        self.backends.conforming = Some(full.clone());
+        Ok(Some(full))
+    }
+
     fn add_solver_variable(
         &mut self,
         slot: &mut SolverSlot,
@@ -1859,13 +1948,19 @@ impl Simulation {
             None => None,
         };
         let conforming = slot.params.logical("apply conforming bcs") == Some(true);
-        let perm = match (&layout, &self.backends.assembly) {
-            (Some(_), _) if conforming => {
-                return Err(SolverError::Unsupported(format!(
-                    "Solver {}: Apply Conforming BCs with p element dofs",
-                    slot.id
-                )))
+        // A layout with `Apply Conforming BCs`: its Perm conformed over the
+        // dof indexes, the edge entries of the map built first.
+        let mut layout = layout;
+        let mut layout_conformed = false;
+        if let (Some(d), true) = (&layout, conforming) {
+            if let Some(map) = self.conforming_for_layout(mesh, d.as_ref(), slot.id, &slot.params)? {
+                let (w, flip) = crate::conforming::ConformingDofs::new(d.clone(), map);
+                slot.conforming_flip = flip;
+                layout = Some(Arc::new(w));
+                layout_conformed = true;
             }
+        }
+        let perm = match (&layout, &self.backends.assembly) {
             (Some(d), asm) => {
                 let perm = d.perm();
                 if let (Some(a), Some(v)) = (asm, slot.params.string("variable")) {
@@ -1907,6 +2002,7 @@ impl Simulation {
             // the front end did not build (the partitioned runner) would run
             // without them.
             match &self.backends.conforming {
+                Some(_) if layout_conformed => {}
                 Some(map) => {
                     slot.conforming_flip = crate::conforming::apply_conforming(&mut perm, map);
                 }
@@ -2419,7 +2515,7 @@ impl Simulation {
     ) -> Result<(), SolverError> {
         self.sync_prev_value_variables();
         if self.meshes.is_empty() {
-            return self.solver_activate_on(ix, dt, transient, mesh, mesh, log, comm);
+            return self.solver_activate_on(ix, dt, transient, mesh, None, log, comm);
         }
         // A solver of its own mesh (`mesh` is the run's first mesh): that
         // mesh's variables, with the other meshes' fields it reads
@@ -2430,7 +2526,7 @@ impl Simulation {
         self.enter_mesh(m);
         let r = self
             .refresh_mesh_copies_for(mr.get(), mesh, log, Some(ix))
-            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), mesh, log, comm))
+            .and_then(|_| self.solver_activate_on(ix, dt, transient, mr.get(), (m != 0).then_some(mesh), log, comm))
             .and_then(|_| self.mesh_to_mesh_pending(mr.get(), mesh, log, comm));
         if r.is_ok() {
             self.invalidate_mesh_copies(ix);
@@ -2439,8 +2535,8 @@ impl Simulation {
         r
     }
 
-    /// `first` is the run's first mesh, which `mesh` is unless the solver
-    /// has a mesh of its own.
+    /// `first` is the run's first mesh when `mesh` is a solver mesh
+    /// ([`SolverCtx::main_mesh`]).
     #[allow(clippy::too_many_arguments)]
     fn solver_activate_on(
         &mut self,
@@ -2448,7 +2544,7 @@ impl Simulation {
         dt: f64,
         transient: bool,
         mesh: &dyn MeshView,
-        first: &dyn MeshView,
+        first: Option<&dyn MeshView>,
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2515,7 +2611,7 @@ impl Simulation {
         // every list until it is popped.
         let namespace = if auxiliary { None } else { p.string("namespace").map(str::to_string) };
         let overlay = namespace.as_deref().map(|ns| self.push_namespace(ns, log));
-        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, mesh, first, log, comm);
+        let r = self.activate_rounds(ix, dt, dts, time_derivative_active, auxiliary, (mesh, first), log, comm);
         if let Some(o) = overlay {
             self.pop_namespace(o);
         }
@@ -2524,8 +2620,10 @@ impl Simulation {
 
     /// `ListPushNamespace(ns)` over the model's sections and the solvers'
     /// lists: each `<ns> <key>` entry (lower-cased, as `ListFind` builds it)
-    /// takes the place of `<key>`. Returns what it replaced.
-    fn push_namespace(&mut self, ns: &str, log: &dyn Logger) -> Vec<(usize, String, Option<Value>)> {
+    /// takes the place of `<key>`. Returns what it replaced. Also
+    /// `ListSetNamespace(ns)` of a solver that sets and clears its own
+    /// namespace (DirectionSolver's `body i:`).
+    pub fn push_namespace(&mut self, ns: &str, log: &dyn Logger) -> Vec<(usize, String, Option<Value>)> {
         let ns = ns.trim().to_lowercase();
         log.info("ListPushNameSpace", &format!("Adding name space: {ns}"), 12);
         let mut saved = Vec::new();
@@ -2545,7 +2643,7 @@ impl Simulation {
     }
 
     /// `ListPopNamespace`: puts back what [`push_namespace`](Self::push_namespace) replaced.
-    fn pop_namespace(&mut self, saved: Vec<(usize, String, Option<Value>)>) {
+    pub fn pop_namespace(&mut self, saved: Vec<(usize, String, Option<Value>)>) {
         let mut lists = self.namespace_lists();
         for (i, k, old) in saved.into_iter().rev() {
             match old {
@@ -2566,6 +2664,7 @@ impl Simulation {
         v.extend(m.body_forces.iter_mut());
         v.extend(m.initial_conditions.iter_mut());
         v.extend(m.boundary_conditions.iter_mut());
+        v.extend(m.components.iter_mut());
         v.extend(self.slots.iter_mut().map(|s| &mut s.params));
         v
     }
@@ -2579,8 +2678,7 @@ impl Simulation {
         dts: f64,
         time_derivative_active: bool,
         auxiliary: bool,
-        mesh: &dyn MeshView,
-        first: &dyn MeshView,
+        (mesh, first): (&dyn MeshView, Option<&dyn MeshView>),
         log: &dyn Logger,
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
@@ -2644,35 +2742,16 @@ impl Simulation {
                         comm,
                     )
                 } else {
-                    let mut ctx = SolverCtx::new(self, ix, mesh, log, comm);
-                    ctx.first = Some(first);
-                    inst.solve(&mut ctx, dts * dt, time_derivative_active)
+                    inst.solve(
+                        &mut SolverCtx::new(self, ix, mesh, log, comm).with_first_mesh(first),
+                        dts * dt,
+                        time_derivative_active,
+                    )
                 };
                 self.slots[ix].instance = Some(inst);
                 // The `res:` results of user functions the solver evaluated.
                 self.apply_live_results();
                 r?;
-            }
-            // MainUtils.F90:5879-5900: `Save Scanning Modes` keeps the
-            // field of scan `s` as mode `s` with eigenvalue `s`; the modes
-            // are allocated for all `Scanning Loops` on the first scan.
-            if let Some(n_loops) = loops {
-                if self.slots[ix].params.logical("save scanning modes") == Some(true) {
-                    if let Some(id) = self.slots[ix].variable {
-                        let var = self.vars.by_id_mut(id);
-                        let n = var.values.len();
-                        let n_loops = usize::try_from(n_loops).unwrap_or(0);
-                        if var.eigen_values.len() != n_loops || var.eigen_vectors.iter().any(|v| v.len() != n) {
-                            var.eigen_values = vec![num_complex::Complex64::new(0.0, 0.0); n_loops];
-                            var.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); n]; n_loops];
-                        }
-                        let s = scan as usize - 1;
-                        var.eigen_values[s] = num_complex::Complex64::new(f64::from(scan), 0.0);
-                        for (z, &v) in var.eigen_vectors[s].iter_mut().zip(&var.values) {
-                            *z = num_complex::Complex64::new(v, 0.0);
-                        }
-                    }
-                }
             }
             // `Pre Solvers` and `Post Solvers` run from DefaultStart and
             // DefaultFinish; a procedure that calls neither would skip them.
@@ -2698,6 +2777,10 @@ impl Simulation {
             }
             // ... and the exported velocities (SolverBasics.F90:3548-3554).
             self.derivate_exported_variables(ix);
+            // MainUtils.F90:5879-5900, after SingleSolver and its updates.
+            if let Some(n) = loops.filter(|_| self.slots[ix].params.logical("save scanning modes") == Some(true)) {
+                self.save_scanning_mode(ix, scan, n, log)?;
+            }
             self.slots[ix].times_visited += 1;
         }
         Ok(())
@@ -2717,6 +2800,37 @@ impl Simulation {
                 })
                 .then_some(slot.id)
         })
+    }
+
+    /// `Save Scanning Modes` (MainUtils.F90:5880-5900): after scanning round
+    /// `scan` of `loops`, the solver variable's values become its
+    /// `EigenVectors(scan, :)` (real) with `EigenValues(scan) = scan`. The
+    /// tables are made at the first round (`Creating modes over scanned
+    /// fields`), `loops` modes of the variable's size; its components see
+    /// the strided columns (resolved through the parent here).
+    fn save_scanning_mode(&mut self, ix: usize, scan: i32, loops: i32, log: &dyn Logger) -> Result<(), SolverError> {
+        let Some(id) = self.slots[ix].variable else {
+            return Err(SolverError::fatal("SolverActivate", "Save Scanning Modes without a solver variable"));
+        };
+        let v = self.vars.by_id_mut(id);
+        let n = v.values.len();
+        let loops = loops.max(0) as usize;
+        if v.eigen_values.is_empty() {
+            log.info("MainUtils", "Creating modes over scanned fields", 8);
+            v.eigen_values = vec![num_complex::Complex64::new(0.0, 0.0); loops];
+            v.eigen_vectors = vec![vec![num_complex::Complex64::new(0.0, 0.0); n]; loops];
+        }
+        let k = scan as usize;
+        if k == 0 || k > v.eigen_values.len() || v.eigen_vectors.iter().any(|m| m.len() != n) {
+            return Err(SolverError::Unsupported(format!(
+                "Save Scanning Modes: mode {k} of {} into modes of another size or count",
+                v.name
+            )));
+        }
+        v.eigen_values[k - 1] = num_complex::Complex64::new(k as f64, 0.0);
+        let row: Vec<num_complex::Complex64> = v.values.iter().map(|&x| num_complex::Complex64::new(x, 0.0)).collect();
+        v.eigen_vectors[k - 1] = row;
+        Ok(())
     }
 
     /// `DefaultSlaveSolvers(Solver, name)` (DefUtils.F90:3750): every solver
@@ -3132,6 +3246,12 @@ impl Simulation {
                 }
                 self.vars.set_scalar("coupled iter", i as f64);
             }
+            // MainUtils.F90:3348: `IF( GetNamespaceCheck() ) CALL
+            // ListPushNamespace('coupled '//i2s(i)//': ')` (`Additive
+            // Namespaces`, ElmerSolver.F90:437), popped after the sequence
+            // (:3512).
+            let coupled_ns = (self.model.simulation.logical("additive namespaces") == Some(true))
+                .then(|| self.push_namespace(&format!("coupled {i}: "), log));
             done.iter_mut().for_each(|d| *d = false);
             for k in 0..ns {
                 // The slot's own mesh and variable list (solver meshes).
@@ -3222,6 +3342,9 @@ impl Simulation {
                 if done.iter().all(|&d| d) {
                     break;
                 }
+            }
+            if let Some(o) = coupled_ns {
+                self.pop_namespace(o);
             }
             self.enter_mesh(0);
             if divergence_exit || done.iter().all(|&d| d) {

@@ -737,6 +737,7 @@ fn stress_namespace(section: &elmer_core::ParamMap) -> elmer_core::ParamMap {
 impl Projector {
     /// The projector of `mass` for the running solver.
     pub fn new(ctx: &elmer_solver::SolverCtx<'_>, mass: &MassSystem) -> Result<Self, elmer_solver::SolverError> {
+        use elmer_core::Params;
         let a = mass.to_csr();
         // NodalProjectorBegin (Stress.F90) sets `Linear System Refactorize`
         // False for the bracket, so the first component's solve computes the
@@ -748,11 +749,49 @@ impl Projector {
         // component, and one whose section asks for reuse is refused.
         // Known divergence: a stress-only gap after a transient's first step starts here.
         let section = stress_namespace(ctx.params());
-        let params = if ctx.times_visited() <= 1 {
+        let mut params = if ctx.times_visited() <= 1 {
             elmer_solver::linsys::without_precond_reuse(&section)
         } else {
             section
         };
+        // In a partitioned run the projector's `PSolver % Matrix` is a
+        // nodal matrix of the solver's mesh (`CreateMatrix`, Stress.F90:2458)
+        // solved in parallel by DefaultSolve: its rows take the nodes' global
+        // numbers through the displacement's permutation, one dof each. A p
+        // element layout is not numbered this way; its solve stays refused.
+        if ctx.solver_dofs().is_none() {
+            if let (Some(b), Some(perm)) = (ctx.sim.backends.assembly.as_ref(), ctx.primary().and_then(|f| f.perm)) {
+                b.register_other(&elmer_solver::Perm { perm: perm.to_vec(), n_slots: a.nrows }, 1, &a);
+            }
+        }
+        // Under `No Precondition Recompute` (which an iterative eigen solve
+        // leaves set, EigenSolve.F90:450-457) IterSolve.F90:1108 never factors
+        // the projection matrix, a new one (NodalProjectorSetup), so its ILU
+        // preconditioner is the fallback of CRS_LUSolve, taken afresh from the
+        // matrix at every solve. Only while no visit could have factored it:
+        // the first, or every visit of an eigen analysis.
+        let no_recompute = ctx.params().logical("no precondition recompute") == Some(true);
+        let iterative = ctx
+            .params()
+            .string("linear system solver")
+            .is_some_and(|m| elmer_core::normalize_key(m) == "iterative");
+        if no_recompute && iterative {
+            let eigen = ctx.params().logical("eigen analysis") == Some(true);
+            if ctx.times_visited() > 1 && !eigen {
+                return Err(elmer_solver::SolverError::Unsupported(
+                    "NodalProjectorSolve: No Precondition Recompute on a later visit".into(),
+                ));
+            }
+            params = elmer_solver::linsys::without_precond_reuse(ctx.params());
+            let name = elmer_core::normalize_key(params.string("linear system preconditioning").unwrap_or("none"));
+            if name.starts_with("ilu") {
+                params.insert(elmer_solver::linsys::UNFACTORED_LU_KEY, elmer_core::Value::Logical(true));
+            } else if name != "none" && name != "diagonal" {
+                return Err(elmer_solver::SolverError::Unsupported(format!(
+                    "NodalProjectorSolve: preconditioner {name} under No Precondition Recompute"
+                )));
+            }
+        }
         Ok(match ctx.sim.backends.linear.select_for(&params, &a, ctx.log)? {
             elmer_solver::backend::LinearSolverChoice::Direct(mut d) => {
                 d.factor(&a).map_err(|e| elmer_solver::SolverError::fatal("NodalProjectorSolve", e.to_string()))?;
@@ -763,7 +802,7 @@ impl Projector {
                 simulation: ctx.simulation_params().clone(),
                 params,
                 matrix: a,
-                kept: Some(Default::default()),
+                kept: (!no_recompute).then(Default::default),
             },
         })
     }

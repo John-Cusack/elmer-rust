@@ -47,7 +47,7 @@ fn unsupported(m: &str) -> SolverError {
 /// `CreateFOAMMesh`: the cell centres of a `C` file (header up to
 /// `internalField`, then the count and one `(x y z)` per line, or all of
 /// them inline).
-fn read_centres(text: &str, max_cells: Option<i32>) -> Result<Vec<[f64; 3]>, SolverError> {
+pub(crate) fn read_centres(text: &str, max_cells: Option<i32>) -> Result<Vec<[f64; 3]>, SolverError> {
     let lines: Vec<&str> = text.lines().collect();
     // The first 100 lines are searched for the header.
     let h = lines

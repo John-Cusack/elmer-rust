@@ -35,8 +35,17 @@
 //! Bricks only: the 8-node one, and the 27-node one whose geometry and
 //! nodal (scalar potential) basis are its own 27-node functions.
 //!
+//! Coil components (WhitneyAVSolver.F90:895-916) on the transient
+//! lowest-order Whitney basis: the conductivity of
+//! `GetElectricConductivityTensor(CoilBody)`, turned by the element's
+//! `RotM` in a foil winding (and by the zero `RotM` of a stranded coil),
+//! without the nodal conductor terms unless `Activate Constraint`, without
+//! `<C A, eta>` in a stranded coil. The circuit matrix of
+//! `CircuitsAndDynamics` is merged by `DefaultSolve`.
+//!
 //! Refused: the second-kind basis, other element types, the boundary terms of
-//! `LocalMatrixBC` / air gaps / thin lines, coils, velocities, `Fix Input
+//! `LocalMatrixBC` / air gaps / thin lines, coils of a steady or Piola
+//! solve, `Activate Constraint`, velocities, `Fix Input
 //! Current Density` over more than one nonlinear iteration and the options
 //! [`crate::steady`] refuses.
 
@@ -119,8 +128,16 @@ fn jfix_on(ctx: &SolverCtx<'_>, sp: &ParamMap) -> bool {
 }
 
 fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
-    for k in crate::steady::REFUSED_SOLVER_KEYS.iter().chain(&["use lagrange gauge"]) {
-        if matches!(*k, "use piola transform" | "quadratic approximation" | "constant system") {
+    for k in crate::steady::REFUSED_SOLVER_KEYS {
+        if matches!(
+            *k,
+            "use piola transform"
+                | "quadratic approximation"
+                | "constant system"
+                | "current density name"
+                | "use nodal coilcurrent"
+                | "use elemental coilcurrent"
+        ) {
             continue;
         }
         match sp.get(k) {
@@ -138,6 +155,17 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     if !st.starts_with("steady") && st != "transient" {
         return Err(unsupported(format!("Simulation Type = {sim_type}")));
     }
+    // `SteadyGauge` (WhitneyAVSolver.F90:444): of the lowest-order basis on
+    // `n:1 e:1`, as the own steady assembly has it; `TransientGauge` (the
+    // collected constraint) is not ported.
+    if sp.logical("use lagrange gauge") == Some(true) {
+        if st == "transient" || degree(sp) != 0 {
+            return Err(unsupported("'Use Lagrange Gauge' in a transient run or with the Piola basis"));
+        }
+        if sp.logical("static conductivity") == Some(true) {
+            return Err(unsupported("the Lagrange gauge with Static Conductivity"));
+        }
+    }
     if st == "transient" {
         if sp.logical("use global mass matrix") != Some(true) {
             return Err(SolverError::fatal(CALLER, "a transient run without the global mass matrix of WhitneyAVSolver_Init0"));
@@ -154,20 +182,34 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
         _ => {}
     }
     if jfix_on(ctx, sp) {
-        if ctx.comm.size() > 1 {
-            return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) in parallel"));
-        }
-        // The later nonlinear iterations reuse the potential in the source
-        // (`L - grad JFixPot`, WhitneyAVSolver.F90:2268): not ported.
-        if sp.integer("nonlinear system max iterations").is_some_and(|i| i > 1) {
-            return Err(unsupported("Fix Input Current Density with more than one nonlinear iteration"));
+        // JfixBulkAssembly skips the halo elements (`PartIndex /= MyPe`),
+        // MarkOuterNodes their faces: not ported.
+        if ctx.comm.size() > 1 && ctx.sim.halo_elements().is_some() {
+            return Err(unsupported("Fix Input Current Density (JFixPotentialSolver) with halo elements"));
         }
     }
     if !model.components.is_empty() {
-        return Err(unsupported("Component sections (coils)"));
+        if st != "transient" || degree(sp) != 0 {
+            return Err(unsupported("Component sections (coils) outside a transient lowest-order Whitney solve"));
+        }
+        for cp in &model.components {
+            if cp.logical("activate constraint") == Some(true) {
+                return Err(unsupported("'Activate Constraint' (the automatic electrode BC)"));
+            }
+        }
+        for bf in &model.body_forces {
+            if has_prefix(bf, "electric potential") {
+                return Err(unsupported("body force 'electric potential' with coil components"));
+            }
+        }
     }
     for bf in &model.body_forces {
         for k in ["angular velocity", "lorentz velocity", "local lagrange gauge", "current density multiplier"] {
+            // The steady motion terms (HasVelocity, WhitneyAVSolver.F90:
+            // 2131-2135, 2354-2391); the transient ones are not ported.
+            if st != "transient" && matches!(k, "angular velocity" | "lorentz velocity") {
+                continue;
+            }
             if has_prefix(bf, k) {
                 return Err(unsupported(format!("body force '{k}'")));
             }
@@ -186,9 +228,6 @@ fn check(ctx: &SolverCtx<'_>, sp: &ParamMap) -> Result<(), SolverError> {
     // `Apply Mortar BCs`: the framework's mortar constraints (elmer-run's
     // MortarSolver) take the `Mortar BC` boundaries.
     let mortar = sp.logical("apply mortar bcs") == Some(true);
-    if mortar && degree(sp) == 0 {
-        return Err(unsupported("mortar BCs on the non-Piola basis"));
-    }
     for bc in &model.boundary_conditions {
         for k in crate::steady::REFUSED_BC_PREFIXES.iter().chain(BC_TERMS) {
             if mortar && *k == "mortar bc" {
@@ -227,9 +266,13 @@ fn zero_current_density(bc: &ParamMap) -> bool {
 
 /// `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the Piola basis: 27 points on
 /// the brick for either degree (the p-reference brick is the standard
-/// one), 11 on the p-reference tetrahedron (first order). Other element
-/// types are refused.
-fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
+/// one), 11 on the p-reference tetrahedron (first order), and 18 on the
+/// p-reference wedge (first order): `GaussPoints(Element, Np=18,
+/// PReferenceElement=.TRUE.)` takes `GaussPointsWedge2(6, 3)`
+/// (Integration.F90, `CASE (7)`), the 6-point p-reference triangle times
+/// the 3-point segment, the triangle's points outer. Other element types
+/// are refused.
+pub(crate) fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, SolverError> {
     let fatal = |e: elmer_fe::FeError| SolverError::fatal(CALLER, e.to_string());
     if degree == 0 {
         // `GaussPointsAdapt(EdgeBasis=.TRUE.)` of the non-Piola basis: the
@@ -247,6 +290,27 @@ fn rule(code: u16, degree: u8) -> Result<elmer_fe::quadrature::GaussRule, Solver
                 p.v[i] = 3.0f64.sqrt() * vq + 1.0 / 3.0f64.sqrt() * wq;
                 p.w[i] = 8.0f64.sqrt() / 3.0f64.sqrt() * wq;
                 p.s[i] = 8.0f64.sqrt() * 2.0 * sq;
+            }
+            Ok(p)
+        }
+        706 if degree == 1 => {
+            let mut t = elmer_fe::quadrature::gauss_points_triangle(6).map_err(fatal)?;
+            let sqrt3 = 3.0f64.sqrt();
+            for i in 0..t.len() {
+                let (uq, vq, sq) = (t.u[i], t.v[i], t.s[i]);
+                t.u[i] = -1.0 + 2.0 * uq + vq;
+                t.v[i] = sqrt3 * vq;
+                t.s[i] = sqrt3 * 2.0 * sq;
+            }
+            let seg = elmer_fe::quadrature::gauss_points(ElementType(202), Some(3)).map_err(fatal)?;
+            let mut p = elmer_fe::quadrature::GaussRule { u: Vec::new(), v: Vec::new(), w: Vec::new(), s: Vec::new() };
+            for i in 0..t.len() {
+                for j in 0..seg.len() {
+                    p.u.push(t.u[i]);
+                    p.v.push(t.v[i]);
+                    p.w.push(seg.u[j]);
+                    p.s.push(t.s[i] * seg.s[j]);
+                }
             }
             Ok(p)
         }
@@ -309,6 +373,9 @@ pub(crate) fn edge_initial_conditions(ctx: &mut SolverCtx<'_>) -> Result<(), Sol
     if ctx.solver_dofs().is_none() {
         return Err(SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"));
     }
+    if ctx.periodic_flip().is_some() {
+        return Err(unsupported("'{e}' initial conditions with antiperiodic conforming dofs"));
+    }
     let nb = ctx.mesh.n_bulk();
     let active: Vec<ElemId> = ctx.active_elements().filter(|e| (e.0 as usize) < nb).collect();
     let mut slots = Vec::new();
@@ -359,7 +426,7 @@ pub(crate) fn material_magnetization(ctx: &SolverCtx<'_>, material: &ParamMap, e
 /// constant `name` array, else the components `name 1..3` evaluated at the
 /// nodes (with their dependencies, `time` included). `None` when the
 /// section gives none.
-pub(crate) fn nodal_vector(ctx: &SolverCtx<'_>, section: &ParamMap, name: &str, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+pub fn nodal_vector(ctx: &SolverCtx<'_>, section: &ParamMap, name: &str, e: ElemId) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
     let n = ctx.mesh.element(e).nodes.len();
     if section.get(name).is_some() {
         return Ok(const_vector(section, name).map_err(magneto)?.map(|m| vec![m; n]));
@@ -406,7 +473,18 @@ struct Nonlin<'a> {
     newton_eps: Option<f64>,
 }
 
+/// What a steady `LocalMatrix` takes beyond the element: the
+/// `SteadyGauge` and, after the first nonlinear iteration, the solved
+/// fixing potential (`L = L - grad JFixPot`, WhitneyAVSolver.F90:2124,
+/// 2267-2268).
+#[derive(Default)]
+struct SteadyTerms<'a> {
+    gauge: Option<crate::local::Gauge>,
+    jfix: Option<&'a crate::jfix::Jfix>,
+}
+
 /// The bulk element's local system.
+#[allow(clippy::too_many_arguments)]
 fn local_matrix(
     ctx: &SolverCtx<'_>,
     e: ElemId,
@@ -415,6 +493,8 @@ fn local_matrix(
     transient: bool,
     fix: Option<&mut crate::jfix::Jfix>,
     nl: Option<&Nonlin<'_>>,
+    steady: &SteadyTerms<'_>,
+    mut aux: Option<&mut crate::amsprec::AuxLocal>,
 ) -> Result<(Local, usize, Option<Vec<f64>>), SolverError> {
     let el = ctx.mesh.element(e);
     let code = el.etype.0;
@@ -426,25 +506,61 @@ fn local_matrix(
     // `HasReluctivityFunction`, else `GetReluctivity(..., HasTensorReluctivity)`
     // (WhitneyAVSolver.F90:921-939).
     let has_function = crate::reluct::has_function(material);
-    let tensor = if has_function { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
-    let nu = if has_function || tensor.is_some() { 0.0 } else { reluctivity(material, &ctx.sim.model.constants).map_err(magneto)? };
+    // `HasHBCurve` (WhitneyAVSolver.F90:886).
+    let hb = if has_function { None } else { crate::material::hb_curve(material).map_err(magneto)? };
+    let tensor = if has_function || hb.is_some() { None } else { crate::reluct::nodal_tensor(ctx, material, e, CALLER)? };
+    let nu = if has_function || hb.is_some() || tensor.is_some() {
+        0.0
+    } else {
+        reluctivity(material, &ctx.sim.model.constants).map_err(magneto)?
+    };
+    // CoilBody, CoilType, RotM and ConstraintActive (WhitneyAVSolver.F90:
+    // 895-916): a stranded coil's RotM stays zero.
+    let coil = match crate::avharmonic::element_coil(ctx, e)? {
+        Some((ct, constraint, rotm)) if !ct.is_empty() => {
+            let rotm = if ct == "stranded" { Some(vec![[[0.0; 3]; 3]; n]) } else { rotm };
+            Some((ct, constraint, rotm))
+        }
+        _ => None,
+    };
     let sigma = conductivity(material).map_err(magneto)?;
     let mut load = [0.0; 7];
     let mut found_mag = false;
     // `GetRealVector( BodyForce, Load(1:3,1:n), 'Current Density' )`
     // (WhitneyAVSolver.F90:872).
-    let mut current: Option<Vec<[f64; 3]>> = None;
+    let current: Option<Vec<[f64; 3]>>;
+    let mut motion: Option<crate::local::Motion> = None;
+    let mut potential: Option<Vec<f64>> = None;
     if let Some(bf) = bp.body_force {
-        current = nodal_vector(ctx, bf, "current density", e)?;
+        // HasAngularVelocity / HasLorentzVelocity (WhitneyAVSolver.F90:
+        // 2131-2135), steady only (`check`), constant over the element as
+        // the own steady assembly reads them.
+        let omega = const_vector(bf, "angular velocity").map_err(magneto)?;
+        let lorentz = const_vector(bf, "lorentz velocity").map_err(magneto)?;
+        if omega.is_some() || lorentz.is_some() {
+            let at_nodes = |v: [f64; 3]| [vec![v[0]; n], vec![v[1]; n], vec![v[2]; n]];
+            motion = Some(crate::local::Motion { omega: omega.map(at_nodes), lorentz: lorentz.map(at_nodes) });
+        }
+        current = match coil_current(ctx, e, true)? {
+            Some(j) => Some(j),
+            None => nodal_vector(ctx, bf, "current density", e)?,
+        };
         if let Some(m) = const_vector(bf, "magnetization").map_err(magneto)? {
             load[3..6].copy_from_slice(&m);
             found_mag = true;
         }
-        if let Some(v) = const_real(bf, "electric potential").map_err(magneto)? {
-            load[6] = v;
-        }
+        // `Load(7,1:n) = GetReal( BodyForce, 'Electric Potential' )`
+        // (WhitneyAVSolver.F90:880).
+        potential = ctx.real_at_nodes(bf, "electric potential", e)?;
+    } else {
+        current = coil_current(ctx, e, false)?;
     }
     let mut loads = vec![load; n];
+    if let Some(v) = potential {
+        for (l, v) in loads.iter_mut().zip(v) {
+            l[6] = v;
+        }
+    }
     if let Some(j) = current {
         for (l, jv) in loads.iter_mut().zip(j) {
             l[..3].copy_from_slice(&jv);
@@ -457,13 +573,24 @@ fn local_matrix(
             }
         }
     }
-    let co = BulkCoeffs { nu: vec![nu; n], sigma: vec![sigma; n], load: loads };
+    let sigma = match &coil {
+        Some((ct, ..)) => crate::wsolve::conductivity_tensor(ctx, e, false, Some(ct))?,
+        None => vec![sigma; n],
+    };
+    let co = BulkCoeffs { nu: vec![nu; n], sigma, load: loads };
+    let coil_terms = coil.as_ref().map(|(ct, constraint, rotm)| crate::local::CoilTerms {
+        constraint_active: *constraint,
+        stranded: ct == "stranded",
+        rotm: rotm.as_deref(),
+    });
     let lam = laminate_low_frequency(material, n)?;
-    let nl = if has_function {
-        Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function without the local solution"))?)
+    let nl = if has_function || hb.is_some() {
+        Some(nl.ok_or_else(|| SolverError::fatal(CALLER, "a Reluctivity Function or H-B Curve without the local solution"))?)
     } else {
         None
     };
+    // `JFixPot(1:n)` once solved.
+    let jfix_pot = steady.jfix.and_then(|f| f.nodal_potential(el.nodes));
     let mut jac = nl.and_then(|s| s.newton_eps).map(|_| vec![0.0; nd * nd]);
     let rule = rule(code, degree)?;
     let mut loc = Local::new(nd);
@@ -480,7 +607,7 @@ fn local_matrix(
             Some(p) if p == 0 || p == n => p,
             _ => return Err(SolverError::fatal(CALLER, format!("{nd} element DOFs for {} edge basis functions", ev.dofs))),
         };
-        let a_t = match (nl, &tensor) {
+        let a_t = match (nl.filter(|_| has_function), &tensor) {
             (Some(state), _) => {
                 let curl = &ev.curl[..ev.dofs];
                 let mut eval = |b: &[f64; 3]| crate::reluct::function_at(ctx, material, e, &basis, t + 1, b, CALLER);
@@ -493,8 +620,38 @@ fn local_matrix(
             (None, Some(tn)) => Some(crate::reluct::interp_tensor(&basis[..n], tn)),
             (None, None) => None,
         };
-        let extra = PointExtra { a_t, jfix_pot: None, ..Default::default() };
+        // HasHBCurve (WhitneyAVSolver.F90:2157-2166): `mu = H(babs)/babs`
+        // and, Newton, `muder = (dH/dB - mu)/babs`.
+        let mu = match (&hb, nl) {
+            (Some(c), Some(state)) => {
+                let curl = &ev.curl[..ev.dofs];
+                let (b_ip, babs) = crate::local::b_at_point(&state.aloc[np..], curl);
+                let mu = c.h(babs) / babs;
+                if let Some(jac) = jac.as_mut() {
+                    let muder = (c.dh(babs) - mu) / babs;
+                    crate::local::add_hb_newton_point(jac, nd, np, curl, muder, &b_ip, babs, ev.det, rule.s[t]);
+                }
+                Some(mu)
+            }
+            _ => None,
+        };
+        let velo = motion.as_ref().map(|m| m.velocity(&basis[..n], &xyz));
+        let extra = PointExtra {
+            a_t,
+            jfix_pot: jfix_pot.as_deref(),
+            mu,
+            gauge: steady.gauge,
+            velo,
+            coil: coil_terms.as_ref(),
+        };
         add_bulk_point_ext(&mut loc, &basis, &dbasis, &ev.edge, &ev.curl, ev.det, rule.s[t], np, &co, &extra);
+        if let Some(l) = aux.as_deref_mut() {
+            if a_t.is_some() {
+                return Err(unsupported("the AMS matrices with a tensor reluctivity or a Reluctivity Function"));
+            }
+            let mu = mu.unwrap_or_else(|| basis.iter().zip(&co.nu).fold(0.0, |s, (b, a)| s + b * a));
+            l.add_point(&dbasis[..n], mu, ev.det * rule.s[t]);
+        }
         if let Some((force, vec)) = jforce.as_mut() {
             let l = crate::local::sources(&basis[..n], &dbasis[..n], &co).1;
             for i in 0..n {
@@ -506,7 +663,7 @@ fn local_matrix(
             }
         }
         if let Some(m) = mass.as_mut() {
-            crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co);
+            crate::local::add_mass_point(m, nd, &basis, &dbasis, &ev.edge, ev.det, rule.s[t], np, &co, coil_terms.as_ref());
             if let Some((thick, cond)) = &lam {
                 crate::local::add_laminate_mass_point(m, nd, np, &basis[..n], &ev.curl[..ev.dofs], ev.det, rule.s[t], thick, cond);
             }
@@ -555,8 +712,11 @@ fn add_fix_force(
             *f += (l[0] * w[0] + l[1] * w[1] + l[2] * w[2]) * ev.det * rule.s[t];
         }
     }
+    // DefaultUpdateForce negates a flipped dof's entry (`PeriodicFlipActive`).
+    let flips = ctx.conforming_flips(e).unwrap_or_default();
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     for (i, v) in force.iter().enumerate() {
+        let v = if flips.get(np + i).copied().unwrap_or(false) { -v } else { *v };
         sys.rhs[slots[np + i] as usize] += v;
     }
     Ok(())
@@ -574,6 +734,22 @@ pub fn face_edge_basis(
 ) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
     let (ev, basis, _) = edge_element_info_nodal(ElementType(code), nodes, gindex, uvw, 1, 3)?;
     Ok((ev.edge[..ev.dofs].to_vec(), basis))
+}
+
+/// `ElementInfo( Face, Nodes, u, v, w, detJ, Basis, dBasisdx )` and
+/// `GetEdgeBasis( Face, WBasis, RotWBasis, Basis, dBasisdx )` of a linear
+/// triangle or quadrilateral face at a point of its standard element, in
+/// a 3D coordinate system (the mortar level projector of the Whitney
+/// basis): the edge basis, oriented by `gindex`. The nodal basis is not
+/// returned.
+pub fn whitney_face_edge_basis(
+    code: u16,
+    nodes: &[[f64; 3]],
+    gindex: &[i64],
+    uvw: [f64; 3],
+) -> Result<(Vec<[f64; 3]>, Vec<f64>), String> {
+    let ev = elmer_fe_hp::edge::get_edge_basis(ElementType(code), nodes, gindex, uvw, 3)?;
+    Ok((ev.edge[..ev.dofs].to_vec(), Vec::new()))
 }
 
 /// The edge basis, nodal `Basis` and `dBasisdx` at a point.
@@ -622,13 +798,198 @@ pub(crate) fn edge_info_cdim(
             elmer_fe::basis::nodal_first_derivatives(def, uvw[0], uvw[1], uvw[2], &mut d);
             edge_element_info_geometry(ElementType(808), xyz, &gindex[..8], uvw, degree, cdim, b, d).map_err(fatal)
         }
+        // A 6-node background triangle of the second-order basis
+        // (ElementDescription.F90 EdgeElementInfo, `n == 6`): the Lagrange
+        // interpolation basis on the p-approximation reference element.
+        306 if degree == 2 => {
+            let (b, d) = triangle6_p_basis(uvw[0], uvw[1]);
+            edge_element_info_geometry(ElementType(303), xyz, &gindex[..3], uvw, degree, cdim, b, d).map_err(fatal)
+        }
         _ => edge_element_info_nodal(etype, xyz, gindex, uvw, degree, cdim).map_err(fatal),
     }
 }
 
-/// `DefaultDirichletBCs` for `<var> {e}`: the slots of the boundary face's
-/// edges and face DOFs in the parent, all zero.
-fn edge_dirichlet(
+/// `Basis(1:6)` and `dLBasisdx(1:6,1:2)` of a 306 element on the
+/// p-reference triangle, as EdgeElementInfo writes them out.
+fn triangle6_p_basis(u: f64, v: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let s3 = 3.0f64.sqrt();
+    let b = vec![
+        (3.0 * (u * u) + v * (-s3 + v) + u * (-3.0 + 2.0 * s3 * v)) / 6.0,
+        (3.0 * (u * u) + v * (-s3 + v) + u * (3.0 - 2.0 * s3 * v)) / 6.0,
+        (v * (-s3 + 2.0 * v)) / 3.0,
+        (3.0 - 3.0 * (u * u) - 2.0 * s3 * v + v * v) / 3.0,
+        (2.0 * (s3 + s3 * u - v) * v) / 3.0,
+        (-2.0 * v * (-s3 + s3 * u + v)) / 3.0,
+    ];
+    let d = vec![
+        [-0.5 + u + v / s3, (-s3 + 2.0 * s3 * u + 2.0 * v) / 6.0, 0.0],
+        [0.5 + u - v / s3, (-s3 - 2.0 * s3 * u + 2.0 * v) / 6.0, 0.0],
+        [0.0, -(1.0 / s3) + (4.0 * v) / 3.0, 0.0],
+        [-2.0 * u, (-2.0 * (s3 - v)) / 3.0, 0.0],
+        [(2.0 * v) / s3, (2.0 * (s3 + s3 * u - 2.0 * v)) / 3.0, 0.0],
+        [(-2.0 * v) / s3, (-2.0 * (-s3 + s3 * u + 2.0 * v)) / 3.0, 0.0],
+    ];
+    (b, d)
+}
+
+/// The nodes of the mesh face on the corners `corners` of a boundary
+/// element, in the order `FindMeshFaces3D` (MeshBasics.F90:4135) stores
+/// them: its face map on the first bulk element holding the face.
+fn mesh_square_face(ctx: &SolverCtx<'_>, parents: &[Option<ElemId>; 2], corners: &[u32]) -> Option<[u32; 4]> {
+    const WEDGE: [[usize; 4]; 3] = [[0, 1, 4, 3], [2, 1, 4, 5], [2, 0, 3, 5]];
+    const BRICK: [[usize; 4]; 6] = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    let n_bulk = ctx.mesh.n_bulk();
+    let first = parents.iter().flatten().filter(|p| (p.0 as usize) < n_bulk).min_by_key(|p| p.0)?;
+    let p = ctx.mesh.element(*first);
+    let maps: &[[usize; 4]] = match p.etype.0 {
+        706 => &WEDGE,
+        808 => &BRICK,
+        _ => return None,
+    };
+    maps.iter().map(|m| m.map(|k| p.nodes[k])).find(|f| f.iter().all(|n| corners.contains(n)))
+}
+
+/// `SolveLocalFaceDOFs` (DefUtils.F90:7395-7471) on the square mesh face
+/// `face`, first-order basis: the best approximation in L2 of `g x n` by the
+/// traces of the two face functions, `edge` the values of the DOFs of the
+/// face's edges `(k, k+1)` already set. `g` are the components `Name 1..3`
+/// at the face's nodes.
+fn solve_local_face_dofs(
+    xyz: &[[f64; 3]; 4],
+    gindex: &[i64; 4],
+    vload: &[[f64; 4]; 3],
+    edge: &[f64; 4],
+) -> Result<[f64; 2], String> {
+    const E: usize = 4;
+    const F: usize = 2;
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // EdgeElementGaussPoints(4, .TRUE., 1): GaussPointsQuad(9).
+    let ip = elmer_fe::quadrature::gauss_points(ElementType(404), Some(9)).map_err(|e| e.to_string())?;
+    let mut mass = [0.0; F * F];
+    let mut force = [0.0; F];
+    for p in 0..ip.len() {
+        let ev = elmer_fe_hp::edge::trace_edge_element_info(ElementType(404), xyz, gindex, [ip.u[p], ip.v[p]], 1)?;
+        let vl: [f64; 3] = std::array::from_fn(|c| {
+            let mut s = 0.0;
+            for q in 0..4 {
+                s += vload[c][q] * ev.basis[q];
+            }
+            s
+        });
+        let n = ev.normal;
+        let g = [vl[1] * n[2] - vl[2] * n[1], -vl[0] * n[2] + vl[2] * n[0], vl[0] * n[1] - vl[1] * n[0]];
+        let s = ip.s[p] * ev.det;
+        for i in 0..F {
+            for j in 0..F {
+                mass[i + j * F] += dot(&ev.edge[E + i], &ev.edge[E + j]) * s;
+            }
+            force[i] += dot(&g, &ev.edge[E + i]) * s;
+            for (j, ej) in edge.iter().enumerate() {
+                force[i] -= ej * dot(&ev.edge[j], &ev.edge[E + i]) * s;
+            }
+        }
+    }
+    let mut pivot = [0usize; F];
+    elmer_fe::lu_decomp(&mut mass, F, &mut pivot).ok_or("LU-decomposition fails")?;
+    elmer_fe::lu_solve_pivot(&mass, F, &mut force, &pivot);
+    Ok(force)
+}
+
+/// The values of a square face's two DOFs for a boundary element of section
+/// `bc` ([`solve_local_face_dofs`] on the mesh face).
+fn face_dof_values(ctx: &SolverCtx<'_>, bc: &ParamMap, name: &str, b: ElemId) -> Result<[f64; 2], SolverError> {
+    let el = ctx.mesh.element(b);
+    if el.etype.0 != 404 {
+        return Err(unsupported(format!("a nonzero edge Dirichlet value on element type {}", el.etype.0)));
+    }
+    let face = mesh_square_face(ctx, &el.parents, el.nodes)
+        .ok_or_else(|| unsupported("a nonzero edge Dirichlet value on a square face of another element than a linear brick or wedge"))?;
+    let mut vload = [[0.0; 4]; 3];
+    for (c, v) in vload.iter_mut().enumerate() {
+        if let Some(x) = ctx.real_at_node_list(bc, &format!("{name} {}", c + 1), &face)? {
+            v.copy_from_slice(&x[..4]);
+        }
+    }
+    let mut edge = [0.0; 4];
+    for (k, v) in edge.iter_mut().enumerate() {
+        *v = edge_dof_value(ctx, bc, name, face[k], face[(k + 1) % 4])?;
+    }
+    let xyz = face.map(|n| ctx.mesh.coord(n));
+    let gindex = face.map(|n| ctx.node_gid(n) as i64);
+    solve_local_face_dofs(&xyz, &gindex, &vload, &edge).map_err(|m| SolverError::fatal("SolveLocalFaceDOFs", m))
+}
+
+/// `GetVectorLocalSolution( Load, UVariable=CoilCurrentVar )`
+/// (WhitneyAVSolver.F90:453-478, 857-866): the source current from the
+/// field `Current Density Name`, or `CoilCurrent` / `CoilCurrent e` of `Use
+/// Nodal / Elemental CoilCurrent`. An elemental field counts in every
+/// element that has it, a nodal one only under a body force. `None` without
+/// such a field or where the element has no value of it.
+fn coil_current(ctx: &SolverCtx<'_>, e: ElemId, has_body_force: bool) -> Result<Option<Vec<[f64; 3]>>, SolverError> {
+    let sp = ctx.params();
+    let name = match sp.string("current density name") {
+        Some(n) => n,
+        None if sp.logical("use nodal coilcurrent") == Some(true) => "CoilCurrent",
+        None if sp.logical("use elemental coilcurrent") == Some(true) => "CoilCurrent e",
+        None => return Ok(None),
+    };
+    let id = ctx
+        .sim
+        .vars
+        .id(name)
+        .ok_or_else(|| SolverError::fatal(CALLER, format!("Elemental current requested but not found:{name}")))?;
+    if !has_body_force && ctx.sim.vars.by_id(id).kind != elmer_core::FieldKind::Dg {
+        return Ok(None);
+    }
+    crate::wsolve::local_vector_of(ctx, id, e)
+}
+
+/// `ReleaseDir` (DefUtils.F90:6662-6726): the edge DOFs of the boundary
+/// faces with `release <var> {e}`, which no Dirichlet condition then sets.
+/// The face's own DOFs are not released. The parent is the left one, where
+/// there is one, as Fortran takes it.
+fn released_edges(
+    ctx: &SolverCtx<'_>,
+    var: &str,
+    degree: u8,
+    n_parent_nodal: &dyn Fn(ElemId) -> usize,
+) -> Result<std::collections::HashSet<u32>, SolverError> {
+    let edofs = if degree == 2 { 2 } else { 1 };
+    let key = format!("release {var} {{e}}");
+    let mut out = std::collections::HashSet::new();
+    if !ctx.sim.model.boundary_conditions.iter().any(|bc| has_prefix(bc, &key)) {
+        return Ok(out);
+    }
+    let nb = ctx.mesh.n_bulk();
+    let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
+    let mut slots = Vec::new();
+    for b in ctx.boundary_elements() {
+        if ctx.bc_params(b).and_then(|bc| bc.logical(&key)) != Some(true) {
+            continue;
+        }
+        let el = ctx.mesh.element(b);
+        if !matches!(el.etype.0 / 100, 3 | 4) {
+            continue;
+        }
+        let Some(parent) = el.parents.iter().flatten().copied().next() else { continue };
+        if parent.0 as usize >= nb || !active.contains(&parent.0) {
+            continue;
+        }
+        let pel = ctx.mesh.element(parent);
+        let np = n_parent_nodal(parent);
+        ctx.element_slots(parent, &mut slots);
+        for (l, &[i, j]) in edge_map(pel.etype.0 / 100).iter().enumerate() {
+            if el.nodes.contains(&pel.nodes[i]) && el.nodes.contains(&pel.nodes[j]) {
+                out.extend(slots[np + edofs * l..np + edofs * (l + 1)].iter().copied().filter(|&s| s != NO_DOF));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `DefaultDirichletBCs` for `<var> {e}` (DefUtils.F90:6700-6915): the
+/// slots and values of the boundary face's edges and square-face DOFs.
+pub(crate) fn edge_dirichlet(
     ctx: &SolverCtx<'_>,
     var: &str,
     degree: u8,
@@ -664,6 +1025,9 @@ fn edge_dirichlet(
         if nonzero && degree == 2 {
             return Err(unsupported("a nonzero edge Dirichlet value of the second-order basis"));
         }
+        if nonzero && ctx.periodic_flip().is_some() {
+            return Err(unsupported("a nonzero edge Dirichlet value with antiperiodic conforming dofs"));
+        }
         let el = ctx.mesh.element(b);
         let fam = el.etype.0 / 100;
         // A point element: DefaultDirichletBCs (DefUtils.F90) takes
@@ -686,10 +1050,11 @@ fn edge_dirichlet(
         let faces: Vec<Vec<usize>> = match pel.etype.0 {
             504 => TETRA_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
             808 | 827 => BRICK_FACE_MAP.iter().map(|f| f.iter().map(|&k| k - 1).collect()).collect(),
-            // The lowest-order basis (`degree 0`) has edge DOFs only; the
-            // corners of the wedge's faces (`WedgeFaceMap`, any order) just
-            // locate the boundary face in its parent.
-            706 if degree == 0 => vec![vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![2, 0, 3, 5]],
+            // The corners of the wedge's faces (`WedgeFaceMap`, any order)
+            // locate the boundary face in its parent. The lowest-order
+            // basis (`degree 0`) has edge DOFs only; the first-order Piola
+            // one adds its square faces' DOFs.
+            706 if degree <= 1 => vec![vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![2, 0, 3, 5]],
             c => return Err(unsupported(format!("'{prefix}' on a parent of type {c}"))),
         };
         // The face map holds corners; a quadratic boundary element lists its
@@ -711,13 +1076,25 @@ fn edge_dirichlet(
             }
         }
         // The square face's own DOFs (a tetrahedron's faces have none in
-        // the first-order basis).
+        // the first-order basis, nor a wedge's triangles, which come first).
         if pel.etype.0 / 100 == 8 && degree > 0 {
-            if nonzero {
-                return Err(unsupported("a nonzero edge Dirichlet value on bricks (SolveLocalFaceDOFs)"));
-            }
             let first = np + edofs * emap.len() + fdofs * q;
-            fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+            if nonzero {
+                let v = face_dof_values(ctx, bc, &prefix, b)?;
+                fixed.extend(slots[first..first + fdofs].iter().copied().zip(v));
+            } else {
+                fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+            }
+        } else if pel.etype.0 == 706 && degree == 1 {
+            if q >= 2 {
+                let first = np + edofs * emap.len() + fdofs * (q - 2);
+                if nonzero {
+                    let v = face_dof_values(ctx, bc, &prefix, b)?;
+                    fixed.extend(slots[first..first + fdofs].iter().copied().zip(v));
+                } else {
+                    fixed.extend(slots[first..first + fdofs].iter().map(|&s| (s, 0.0)));
+                }
+            }
         } else if degree == 2 {
             return Err(unsupported("second-order '{e}' conditions on tetrahedra"));
         }
@@ -796,6 +1173,9 @@ fn thin_lines(ctx: &mut SolverCtx<'_>, degree: u8, transient: bool) -> Result<()
             lines.push([el.nodes[0], el.nodes[1]]);
         }
     }
+    if !lines.is_empty() && ctx.periodic_flip().is_some() {
+        return Err(unsupported("thin lines with antiperiodic conforming dofs"));
+    }
     let orientation = if lines.is_empty() { HashMap::new() } else { thin_line_orientation(ctx, &lines)? };
     for b in boundary {
         let Some(bc) = ctx.bc_params(b).cloned() else { continue };
@@ -861,60 +1241,102 @@ type LineOrientation = HashMap<(u32, u32), (u32, bool)>;
 /// same element (`FindMeshFaces3D`, MeshBasics.F90:4135), nodes in its
 /// `TetraFaceMap` order, and `FixFaceEdges` puts the edge of face nodes
 /// `(k, k+1)` at `EdgeIndexes(k)`, so `PickActiveFace` returns that `k` and
-/// `FaceElementOrientation` (ElemInfo.F90:3720, triangle) reverses where
-/// node `k+1` has the smaller global index. Only a linear tetrahedron as
-/// the creating element is ported.
+/// `FaceElementOrientation` (ElemInfo.F90:3720, triangle and
+/// quadrilateral) reverses where node `k+1` has the smaller global index.
+/// Linear tetrahedra, wedges and bricks as the creating element are ported.
 fn thin_line_orientation(ctx: &SolverCtx<'_>, lines: &[[u32; 2]]) -> Result<LineOrientation, SolverError> {
-    // FindMeshFaces3D's TetraFaceMap and FindMeshEdges3D's TetraFaceEdgeMap
-    // (the first face, in face order, holding each edge).
-    const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
-    const FIRST_FACE: [usize; 6] = [0, 0, 0, 1, 1, 2];
     let mut want: HashMap<(u32, u32), Option<(u32, bool)>> =
         lines.iter().map(|&[a, b]| ((a.min(b), a.max(b)), None)).collect();
     let mut left = want.len();
-    let emap = edge_map(5);
     for i in 0..ctx.mesh.n_bulk() {
         if left == 0 {
             break;
         }
         let p = ctx.mesh.element(ElemId(i as u32));
         let fam = p.etype.0 / 100;
-        let pairs: Vec<(u32, u32)> = edge_map(fam).iter().filter(|m| m[1] < p.nodes.len()).map(|m| (p.nodes[m[0]], p.nodes[m[1]])).collect();
-        for (k, &(n1, n2)) in pairs.iter().enumerate() {
+        for (k, m) in edge_map(fam).iter().enumerate() {
+            if m[1] >= p.nodes.len() {
+                continue;
+            }
+            let (n1, n2) = (p.nodes[m[0]], p.nodes[m[1]]);
             let Some(slot) = want.get_mut(&(n1.min(n2), n1.max(n2))) else { continue };
             if slot.is_some() {
                 continue;
             }
-            if p.etype.0 != 504 {
+            let Some((first, f)) = creating_face(p.etype.0, k) else {
                 return Err(unsupported(format!("a thin line whose mesh edge is created by element type {}", p.etype.0)));
-            }
-            let first = p.nodes[emap[k][0]];
-            let f = FACES[FIRST_FACE[k]].map(|j| p.nodes[j]);
-            let j = (0..3)
+            };
+            let f: Vec<u32> = f.iter().map(|&j| p.nodes[j]).collect();
+            let j = (0..f.len())
                 .find(|&j| {
-                    let (u, v) = (f[j], f[(j + 1) % 3]);
+                    let (u, v) = (f[j], f[(j + 1) % f.len()]);
                     (u, v) == (n1, n2) || (v, u) == (n1, n2)
                 })
                 .ok_or_else(|| SolverError::fatal(CALLER, "thin line edge not on its parent face"))?;
-            let rev = ctx.node_gid(f[(j + 1) % 3]) < ctx.node_gid(f[j]);
-            *slot = Some((first, rev));
+            let rev = ctx.node_gid(f[(j + 1) % f.len()]) < ctx.node_gid(f[j]);
+            *slot = Some((p.nodes[first], rev));
             left -= 1;
         }
     }
     Ok(want.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect())
 }
 
-/// `ConstrainUnused`: rows with a zero diagonal become identity rows.
+/// For edge `k` of an element that creates it: the local node its
+/// `FindMeshEdges3D` edge map starts the edge with (`WedgeEdgeMap(3,:)` is
+/// `[1,3]`), and the local nodes of the first face whose row of
+/// `TetraFaceEdgeMap`, `WedgeFaceEdgeMap` or `BrickFaceEdgeMap` holds it,
+/// in `FindMeshFaces3D`'s face map order (MeshBasics.F90:4175-4197,
+/// 4612-4673).
+fn creating_face(code: u16, k: usize) -> Option<(usize, &'static [usize])> {
+    let (first, faces, face): (&[usize], &'static [&'static [usize]], &[usize]) = match code {
+        504 => (&[0, 1, 2, 0, 1, 2], &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]], &[0, 0, 0, 1, 1, 2]),
+        706 => (
+            &[0, 1, 0, 3, 4, 5, 0, 1, 2],
+            &[&[0, 1, 2], &[3, 4, 5], &[0, 1, 4, 3], &[2, 1, 4, 5], &[2, 0, 3, 5]],
+            &[0, 0, 0, 1, 1, 1, 2, 2, 3],
+        ),
+        808 => (
+            &[0, 1, 3, 0, 4, 5, 7, 4, 0, 1, 2, 3],
+            &[&[0, 1, 2, 3], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]],
+            &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 4],
+        ),
+        _ => return None,
+    };
+    Some((*first.get(k)?, faces[*face.get(k)?]))
+}
+
+/// `ConstrainUnused`: rows with a zero diagonal (summed over the partitions
+/// in parallel) become identity rows. With coil components they are also marked `ConstrainedDOF`, which the
+/// circuit matrix merge of `DefaultSolve` reads.
 fn constrain_unused(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    let mark = !ctx.sim.model.components.is_empty();
+    // In parallel the diagonal is summed over the partitions first
+    // (`ParallelSumVector`).
+    let mut d = {
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        let diag = a.diag.as_ref().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
+        let d: Vec<f64> = diag.iter().map(|&k| a.values[k]).collect();
+        d
+    };
+    if ctx.comm.size() > 1 {
+        let mv = ctx.sim.backends.matvec.as_deref().ok_or_else(|| SolverError::NotWired("ParallelSumVector".into()))?;
+        let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix;
+        mv.sum_shared(a, &mut d)?;
+    }
     let sys = ctx.system_mut().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?;
     let a = &mut sys.matrix;
     let diag = a.diag.clone().ok_or_else(|| SolverError::fatal(CALLER, "matrix without a diagonal"))?;
+    let mut rows = Vec::new();
     for r in 0..a.nrows {
-        if a.values[diag[r]] == 0.0 {
+        if d[r] == 0.0 {
             a.values[a.row_ptr[r]..a.row_ptr[r + 1]].fill(0.0);
             a.values[diag[r]] = 1.0;
             sys.rhs[r] = 0.0;
+            rows.push(r as u32);
         }
+    }
+    if mark {
+        ctx.mark_constrained(&rows);
     }
     Ok(())
 }
@@ -939,6 +1361,10 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     }
     let degree = degree(&sp);
     check(ctx, &sp)?;
+    if !ctx.sim.model.components.is_empty() {
+        // GetComponentParams reads the bodies' `Component`.
+        crate::circuits::add_components_to_body_lists(ctx)?;
+    }
     if ctx.solver_dofs().is_none() {
         return Err(SolverError::fatal(CALLER, "the edge element DOFs (no DofsBackend)"));
     }
@@ -966,14 +1392,44 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         let case = crate::case::Case::from_view(ctx.mesh, &ctx.sim.model);
         let ndeg = ctx.primary().and_then(|v| v.perm.map(|p| p.len())).unwrap_or(n_nodes + 1);
         let act: Vec<usize> = active.iter().map(|e| e.0 as usize).collect();
-        let f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg).map_err(magneto)?;
+        let interface = if ctx.comm.size() > 1 {
+            Some(ctx.sim.interface_faces().ok_or_else(|| {
+                unsupported("Fix Input Current Density in parallel without the face numbering (SParFaceNumbering)")
+            })?)
+        } else {
+            None
+        };
+        let mut f = crate::jfix::Jfix::setup(&case, &sp, &act, ndeg, interface).map_err(magneto)?;
+        if let Some(v) = ctx.sim.vars.id("jfix").map(|j| ctx.sim.vars.by_id(j)) {
+            if let Some(p) = &v.perm {
+                f.start_from(p, &v.values);
+            }
+        }
+        // ParallelInitMatrix of the potential's nodal matrix.
+        if ctx.comm.size() > 1 {
+            let perm = elmer_solver::Perm { perm: f.perm.clone(), n_slots: f.matrix().nrows };
+            let asm = ctx.sim.backends.assembly.as_deref().ok_or_else(|| SolverError::NotWired("assembly backend".into()))?;
+            asm.pattern_changed(&perm, 1, f.matrix());
+        }
         Some((f, case))
     } else {
         None
     };
     // The nonlinear iteration (WhitneyAVSolver.F90:649-686) where a
-    // material has a `Reluctivity Function`; one `DoSolve` otherwise.
-    let nonlinear = ctx.sim.model.materials.iter().any(crate::reluct::has_function);
+    // material has a `Reluctivity Function` or an `H-B Curve`; one
+    // `DoSolve` otherwise.
+    let nonlinear = ctx.sim.model.materials.iter().any(|m| crate::reluct::has_function(m) || m.get("h-b curve").is_some());
+    // `SteadyGauge` (WhitneyAVSolver.F90:444, 520-529).
+    let gauge = if sp.logical("use lagrange gauge") == Some(true) && !transient {
+        let pc = ctx.creal(&sp, "lagrange gauge penalization coefficient")?;
+        let pm = ctx.creal(&sp, "lagrange gauge penalization coefficient mass")?;
+        Some(crate::local::Gauge {
+            coeff: ctx.creal(&sp, "lagrange gauge coefficient")?.unwrap_or(1.0),
+            penalize: (pc.is_some() || pm.is_some()).then(|| (pc.unwrap_or(0.0), pm.unwrap_or(0.0))),
+        })
+    } else {
+        None
+    };
     let (max_iter, min_iter) = if nonlinear {
         (
             sp.integer("nonlinear system max iterations").unwrap_or(1),
@@ -1011,6 +1467,11 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             return Err(unsupported("'Edge Basis' with a preconditioner kept over the nonlinear iterations (Linear System Refactorize = False)"));
         }
     }
+    // `AmsMat` and `AmsScalMat`.
+    let aux = crate::amsprec::Aux::find(ctx)?;
+    if aux.is_some() && constant {
+        return Err(unsupported("Constant System with the AMS matrices of the 'Prec Solvers'"));
+    }
     for i in 1..=max_iter {
         let newton = match sp.logical("newton-raphson iteration") {
             Some(b) => b,
@@ -1033,16 +1494,39 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         } else {
             // `GetScalarLocalSolution(Aloc)`.
             let sol: Option<Vec<f64>> = if nonlinear { ctx.primary().map(|v| v.values.to_vec()) } else { None };
+            if let Some(a) = &aux {
+                a.begin(ctx)?;
+            }
             for &e in &active {
                 ctx.element_slots(e, &mut slots);
                 if slots.contains(&NO_DOF) {
                     return Err(SolverError::fatal(CALLER, format!("element {} lacks DOFs", e.0)));
                 }
                 let nd = slots.len();
-                let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| slots.iter().map(|&k| v[k as usize]).collect());
+                // A flipped dof's value is its partner's negated
+                // (`PeriodicFlipActive`, DefUtils.F90:737-745).
+                let flips = ctx.conforming_flips(e).unwrap_or_default();
+                let aloc: Option<Vec<f64>> = sol.as_ref().map(|v| {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| if flips.get(i).copied().unwrap_or(false) { -v[k as usize] } else { v[k as usize] })
+                        .collect()
+                });
                 let state = aloc.as_deref().map(|a| Nonlin { aloc: a, newton_eps: newton.then_some(newton_eps) });
-                let fix_now = if i == 1 { fix.as_mut().map(|(f, _)| f) } else { None };
-                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref())?;
+                // `JFixSolve` on the first iteration only; the solved
+                // potential in the source after it (WhitneyAVSolver.F90:704).
+                let (fix_now, jfix) = match fix.as_mut() {
+                    Some((f, _)) if i == 1 => (Some(f), None),
+                    Some((f, _)) => (None, Some(&*f)),
+                    None => (None, None),
+                };
+                let steady = SteadyTerms { gauge, jfix };
+                let mut ams = aux.as_ref().map(|_| crate::amsprec::AuxLocal::new(ctx.mesh.element(e).nodes.len()));
+                let (loc, np, mass) = local_matrix(ctx, e, nd, degree, transient, fix_now, state.as_ref(), &steady, ams.as_mut())?;
+                if let (Some(a), Some(l)) = (&aux, ams) {
+                    a.update(ctx, e, l)?;
+                }
                 nodal.insert(e.0, np);
                 // DefaultUpdateMass: the global mass matrix (`Use Global Mass
                 // Matrix`), whose time terms DefaultFinishAssembly adds.
@@ -1060,7 +1544,29 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
             // Phase 2 and `LocalFixMatrix` (WhitneyAVSolver.F90:1020-1046).
             if i == 1 {
                 if let Some((f, case)) = fix.as_mut() {
-                    f.solve(case).map_err(magneto)?;
+                    if ctx.comm.size() > 1 {
+                        let comm = ctx.comm;
+                        let sim = &*ctx.sim;
+                        let log = ctx.log;
+                        let max = |v: f64| {
+                            let mut x = [v];
+                            comm.max_f64(&mut x);
+                            x[0]
+                        };
+                        let dirichlet = |a: &mut elmer_core::CsrMatrix<f64>, b: &mut [f64], fixed: &[(u32, f64)], p: &ParamMap| {
+                            let asm = sim.backends.assembly.as_deref().ok_or_else(|| SolverError::NotWired("assembly backend".into()))?;
+                            asm.try_apply_dirichlet(a, b, fixed, p).map_err(crate::error::MagnetoError::from)
+                        };
+                        let solve = |p: &ParamMap, a: &mut elmer_core::CsrMatrix<f64>, b: &mut [f64], x: &mut [f64]| {
+                            elmer_solver::solve_other_matrix(&sim.backends.linear, &sim.model.simulation, p, a, b, x, None, log, comm)
+                                .map(|_| ())
+                                .map_err(crate::error::MagnetoError::from)
+                        };
+                        let par = crate::jfix::JfixPar { max: &max, dirichlet: &dirichlet, solve: &solve };
+                        f.solve(case, Some(&par)).map_err(magneto)?;
+                    } else {
+                        f.solve(case, None).map_err(magneto)?;
+                    }
                     for &e in &active {
                         ctx.element_slots(e, &mut slots);
                         let np = nodal.get(&e.0).copied().unwrap_or(0);
@@ -1081,7 +1587,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
         ctx.default_finish_boundary_assembly()?;
         let fixed = edge_dirichlet(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
-        ctx.default_dirichlet_after(&fixed)?;
+        let released = released_edges(ctx, &var, degree, &|p| nodal.get(&p.0).copied().unwrap_or(0))?;
+        ctx.default_dirichlet_released(&fixed, &released)?;
         constrain_unused(ctx)?;
         ctx.default_solve()?;
         if ctx.default_converged() && i >= min_iter {
@@ -1099,4 +1606,61 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A constant field `g` is in the first-order space on a parallelogram:
+    /// the face DOFs found from the edge integrals reproduce `g x n`.
+    #[test]
+    fn face_dofs_reproduce_a_constant_field() {
+        let xyz = [[0.0, 0.0, 0.3], [2.0, 0.5, 0.3], [2.5, 1.5, 0.3], [0.5, 1.0, 0.3]];
+        let g = [0.7, -1.3, 0.0];
+        for gindex in [[1i64, 2, 3, 4], [7, 3, 9, 1], [4, 8, 2, 6]] {
+            let vload = std::array::from_fn(|c| [g[c]; 4]);
+            let edge: [f64; 4] = std::array::from_fn(|k| {
+                let l = (k + 1) % 4;
+                let v: f64 = (0..3).map(|c| g[c] * (xyz[l][c] - xyz[k][c])).sum();
+                if gindex[l] < gindex[k] {
+                    -v
+                } else {
+                    v
+                }
+            });
+            let f = solve_local_face_dofs(&xyz, &gindex, &vload, &edge).unwrap();
+            for uv in [[0.1, -0.4], [0.8, 0.6]] {
+                let ev = elmer_fe_hp::edge::trace_edge_element_info(ElementType(404), &xyz, &gindex, uv, 1).unwrap();
+                let mut t = [0.0; 3];
+                for (d, b) in edge.iter().chain(&f).zip(&ev.edge) {
+                    for c in 0..3 {
+                        t[c] += d * b[c];
+                    }
+                }
+                let n = ev.normal;
+                let want = [g[1] * n[2] - g[2] * n[1], g[2] * n[0] - g[0] * n[2], g[0] * n[1] - g[1] * n[0]];
+                for c in 0..3 {
+                    assert!((t[c] - want[c]).abs() < 1e-13, "{gindex:?} {t:?} {want:?}");
+                }
+            }
+        }
+    }
+
+    /// The first face of an edge holds the edge as two successive nodes, and
+    /// the edge map's start is one of them.
+    #[test]
+    fn creating_face_holds_its_edge() {
+        for code in [504u16, 706, 808] {
+            for (k, m) in edge_map(code / 100).iter().enumerate() {
+                let (first, f) = creating_face(code, k).unwrap();
+                assert!(m.contains(&first));
+                assert!((0..f.len()).any(|j| {
+                    let (u, v) = (f[j], f[(j + 1) % f.len()]);
+                    [u, v] == *m || [v, u] == *m
+                }));
+            }
+        }
+        assert!(creating_face(605, 0).is_none());
+    }
 }

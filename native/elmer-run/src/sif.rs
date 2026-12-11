@@ -189,6 +189,10 @@ pub fn case_dir_of(sif: &Path) -> PathBuf {
 
 impl Frontend for SifFrontend {
     fn load(&self, sif: &Path) -> Result<LoadedCase, String> {
+        self.load_in(sif, &case_dir_of(sif))
+    }
+
+    fn load_in(&self, sif: &Path, case_dir: &Path) -> Result<LoadedCase, String> {
         let path = sif.to_str().ok_or("non-UTF-8 case path")?;
         let mut control = run_control(path)?;
         let mut parsed = elmer_sif::parse_file(path).map_err(|e| e.to_string())?;
@@ -213,6 +217,13 @@ impl Frontend for SifFrontend {
             }
             reloads.push(to_model(block)?);
         }
+        // The parameters have to be set before the first reading of the model
+        // (ElmerSolver.F90:360-382), so a section that `run_control` did not
+        // reach, behind another section or in an included file, is refused
+        // instead of running the case once without its loop.
+        if control.is_none() && first.control.is_some() {
+            return Err("a Run Control section that is not the first section of the case file itself".into());
+        }
         if let Some(rc) = control.as_mut() {
             if !reloads.is_empty() {
                 return Err("Run Control with more than one RUN block".into());
@@ -231,7 +242,7 @@ impl Frontend for SifFrontend {
             });
             rc.set_reparse(reparse, model.clone());
         }
-        let case_dir = case_dir_of(sif);
+        let case_dir = case_dir.to_path_buf();
         let (db, name) = first.header.mesh_db.clone().ok_or("no Mesh DB in Header")?;
         let mesh_dir = case_dir.join(&db).join(&name);
         // `Mesh % Name`: the Output File goes to `<case>/<name>/`, whatever

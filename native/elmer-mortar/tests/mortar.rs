@@ -212,6 +212,7 @@ fn check(case: &str, pristine: f64, tol_t: f64, tol_l: f64) {
         edges: None,
         halo: None,
         rotor: None,
+        bc_values: None,
     };
     let (projectors, _) = generate_mortar_projectors(&env, &[], false, &dir, 0)
         .unwrap()
@@ -224,6 +225,7 @@ fn check(case: &str, pristine: f64, tol_t: f64, tol_l: f64) {
         dim: 2,
         perm: &perm,
         n_rows: sys.matrix.nrows,
+        flip: None,
     };
     let c = generate_constraint_matrix(&bcs, &projectors, &target, &NullLogger)
         .unwrap()

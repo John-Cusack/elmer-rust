@@ -13,15 +13,25 @@
 //! With a repeating (rotational) interface the master element is shifted by
 //! whole periods `ArcRange` until it meets the slave element, and an
 //! antisymmetric one changes sign on odd periods. Ported: nodal dofs, the
-//! edge dofs of the lowest-order Piola basis on triangles (`DoEdges`: row
+//! edge dofs of the lowest-order Piola basis and of the Whitney basis
+//! (`GetEdgeBasis`) on triangles and quadrilaterals (`DoEdges`: row
 //! of slave edge `j` gets `W_j . W_i w` on the slave edges and `-sgn
 //! EdgeScale W_j . M_k w` on the master edges, entries above 1e-12),
 //! `Projector Node Multiplier`, `Projector Edge Multiplier`, `Projector Max
 //! Distance`, full circles, and axial interfaces (`Naxial`, `Axial Projector
 //! Periods`): elements prefiltered by their radius range, the master turned
 //! about the axis by whole periods found from the elements' angles.
-//! Refused (by the caller): other edge bases, p-elements, biorthogonal bases,
-//! `Projector Symmetry X/Y`; here `Axial Projector Periods` on a full circle.
+//! With a biorthogonal basis each triangle also gives the dual rows
+//! (`Projector % Child`): the slave basis times the inverse of the slave
+//! mass matrix on the triangle, row `i` scaled by the integral of basis `i`.
+//! On p elements (`pElemBasis`) the slave and master functions are the p
+//! basis of the mesh faces, on the p reference triangle (but not in the
+//! mass matrix of the biorthogonal basis, as the Fortran has it), and the
+//! edge and face dofs are rows and columns too unless `Projector Linear
+//! Basis` (`pElemProj`).
+//! Refused (by the caller): other edge bases, the dual
+//! Lagrange coefficients, `Projector Symmetry X/Y`; here `Axial Projector
+//! Periods` on a full circle.
 
 use std::collections::BTreeMap;
 
@@ -29,6 +39,7 @@ use elmer_core::{BasisEval, ElemId, ElementType, Logger, MeshView};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_interp::geom::{global_to_local, point_in_element, PointTol};
 use elmer_interp::shape::Shape;
+use elmer_solver::PFace;
 
 use crate::interface::InterfaceMesh;
 use crate::MortarError;
@@ -99,6 +110,14 @@ pub(crate) struct GenericEdges<'a> {
     /// `EdgeScale` (= `NodeScale`).
     pub edge_scale: f64,
     pub basis: crate::projector::FaceEdgeBasis<'a>,
+    /// `PiolaVersion`: the basis at the p-reference triangle's point, with
+    /// its nodal basis; else `GetEdgeBasis` at the standard element's
+    /// point, the nodal basis `ElementInfo`'s.
+    pub piola: bool,
+    /// `FaceRow0`: the face rows follow the edge rows.
+    pub face_row0: usize,
+    /// The first face dof of a boundary element's mesh face.
+    pub face_dof0: crate::projector::FaceDof0<'a>,
 }
 
 /// The geometry `LevelProjector` sets up for the integrator.
@@ -111,6 +130,8 @@ pub(crate) struct GenericSetup<'a> {
     pub xtol: f64,
     pub ytol: f64,
     pub xrange: f64,
+    /// `RelTolX`: 1e-6 for a repeating interface or a full circle, else
+    /// `RelTolY`.
     pub rel_tol_x: f64,
     pub rel_tol_y: f64,
     pub repeating: bool,
@@ -122,6 +143,26 @@ pub(crate) struct GenericSetup<'a> {
     pub gauss_points: Option<usize>,
     pub coord_dim: usize,
     pub edges: Option<GenericEdges<'a>>,
+    /// `BiOrthogonalBasis`, with `DualMaster`: the dual rows
+    /// (`Projector % Child`) test with the biorthogonal basis, the master
+    /// columns too when `DualMaster`.
+    pub biorth: Option<Biorth>,
+    pub p: Option<GenericP<'a>>,
+}
+
+/// `pElemBasis`: the p faces of the two interface meshes, by element.
+#[derive(Clone, Copy)]
+pub(crate) struct GenericP<'a> {
+    pub slave: &'a [PFace],
+    pub master: &'a [PFace],
+    /// `pElemProj`: the dofs beyond the nodes are rows and columns.
+    pub proj: bool,
+}
+
+/// The biorthogonal basis keywords of `LevelProjector`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Biorth {
+    pub dual_master: bool,
 }
 
 /// `ConvertToPReference(303, u, v, w)`.
@@ -253,6 +294,7 @@ pub(crate) fn weak_generic(
     node_perm: &[usize],
     inv_perm: &mut [u32],
     list: &mut [BTreeMap<u32, f64>],
+    mut child: Option<&mut [BTreeMap<u32, f64>]>,
     log: &dyn Logger,
 ) -> Result<(), MortarError> {
     const CALLER: &str = "AddProjectorWeakGeneric";
@@ -317,12 +359,28 @@ pub(crate) fn weak_generic(
         let ymin = min_of(nodes[..ne].iter().map(|c| c[1]));
         let ymax = max_of(nodes[..ne].iter().map(|c| c[1]));
         let (zmin, zmax) = z_range(b1, ind, ne);
-        element_info(def, &nodes, [0.0; 3], cd, &mut st, &mut bs).map_err(fe)?;
-        let ref_area = bs.det_j * gauss_points(el.etype, None).map_err(fe)?.s.iter().sum::<f64>();
+        let pf = s.p.map(|p| &p.slave[ind]);
+        // `Indexes(1:nd)` (the nodes alone off p elements), and how many
+        // of them are rows and columns.
+        let ix: Vec<u32> = match pf {
+            Some(f) => f.dofs.clone(),
+            None => el.nodes.iter().map(|&k| b1.inv_perm[k as usize]).collect(),
+        };
+        let nd = ix.len();
+        let nr = if s.p.is_some_and(|p| p.proj) { nd } else { n };
+        let ref_area = match pf {
+            Some(f) => {
+                f.basis.eval(el.etype, &nodes, [0.0; 3], &mut bs).map_err(MortarError::Fatal)?;
+                bs.det_j * f.weight
+            }
+            None => {
+                element_info(def, &nodes, [0.0; 3], cd, &mut st, &mut bs).map_err(fe)?;
+                bs.det_j * gauss_points(el.etype, None).map_err(fe)?.s.iter().sum::<f64>()
+            }
+        };
         let mut sum_area = 0.0f64;
-        // List_AddMatrixIndex: the rows of the slave nodes exist.
-        for &k in el.nodes {
-            let j = b1.inv_perm[k as usize];
+        // List_AddMatrixIndex: the rows of the slave dofs exist.
+        for &j in &ix[..nr] {
             let nrow = node_perm[j as usize];
             if nrow != 0 {
                 list[nrow - 1].entry(j).or_insert(0.0);
@@ -334,6 +392,12 @@ pub(crate) fn weak_generic(
             let code_m = elm.etype.0;
             let def_m = element_type(code_m).map_err(fe)?;
             let n_m = elm.nodes.len();
+            let pf_m = s.p.map(|p| &p.master[indm]);
+            let ix_m: Vec<u32> = match pf_m {
+                Some(f) if s.p.is_some_and(|p| p.proj) => f.dofs.clone(),
+                Some(f) => f.dofs[..n_m].to_vec(),
+                None => elm.nodes.iter().map(|&k| b2.inv_perm[k as usize]).collect(),
+            };
             let ne_corner = (code_m / 100) as usize;
             if let Some(md) = s.max_distance {
                 let (zminm, zmaxm) = z_range(b2, indm, ne_corner);
@@ -523,6 +587,46 @@ pub(crate) fn weak_generic(
                                     continue;
                                 }
                                 let tnodes = [[x[0], y[0], 0.0], [x[k + 1], y[k + 1], 0.0], [x[k + 2], y[k + 2], 0.0]];
+                                // The biorthogonal basis on the triangle
+                                // (MortarUtils.F90:5129-5180): the slave
+                                // mass matrix's inverse, row i scaled by
+                                // the integral of basis i.
+                                let mut mass = Vec::new();
+                                if s.biorth.is_some() {
+                                    mass = vec![0.0; nd * nd];
+                                    let mut coeff = vec![0.0; nd];
+                                    for g in 0..ip.s.len() {
+                                        if element_info(tri, &tnodes, [ip.u[g], ip.v[g], ip.w[g]], cd, &mut st, &mut bt).is_err() {
+                                            break;
+                                        }
+                                        let xq = bt.basis[0] * tnodes[0][0] + bt.basis[1] * tnodes[1][0] + bt.basis[2] * tnodes[2][0];
+                                        let yq = bt.basis[0] * tnodes[0][1] + bt.basis[1] * tnodes[1][1] + bt.basis[2] * tnodes[2][1];
+                                        let wtemp = bt.det_j * ip.s[g];
+                                        let uvw = global_to_local(shape, &nodes[..ne], [xq, yq, 0.0], cd);
+                                        // A p triangle at the standard element's
+                                        // point: no ConvertToPReference here.
+                                        let bad = match pf {
+                                            Some(f) => f.basis.eval(el.etype, &nodes, uvw, &mut bs).is_err(),
+                                            None => element_info(def, &nodes, uvw, cd, &mut st, &mut bs).is_err(),
+                                        };
+                                        if bad {
+                                            continue;
+                                        }
+                                        for i in 0..nd {
+                                            for j in 0..nd {
+                                                mass[i + j * nd] += wtemp * bs.basis[i] * bs.basis[j];
+                                            }
+                                            coeff[i] += wtemp * bs.basis[i];
+                                        }
+                                    }
+                                    elmer_fe::invert_matrix(&mut mass, nd)
+                                        .ok_or_else(|| MortarError::Fatal(format!("{CALLER}: singular biorthogonal mass matrix")))?;
+                                    for i in 0..nd {
+                                        for j in 0..nd {
+                                            mass[i + j * nd] *= coeff[i];
+                                        }
+                                    }
+                                }
                                 for g in 0..ip.s.len() {
                                     if element_info(tri, &tnodes, [ip.u[g], ip.v[g], ip.w[g]], cd, &mut st, &mut bt).is_err() {
                                         break;
@@ -536,28 +640,57 @@ pub(crate) fn weak_generic(
                                     // With edges `ElementInfo( TrueElement, ..., EdgeBasis )`
                                     // on the p-reference triangle gives the nodal basis too.
                                     let (mut wb, mut wbm) = (Vec::new(), Vec::new());
-                                    if let Some(ed) = &s.edges {
+                                    if let Some(ed) = s.edges.as_ref().filter(|ed| !ed.piola) {
+                                        // ElementInfo( TrueElement, ..., dBasisdx ) and
+                                        // GetEdgeBasis at the standard element's point.
                                         let gi: Vec<i64> = el.nodes.iter().map(|&k| i64::from(b1.inv_perm[k as usize])).collect();
-                                        let (w, nb) = (ed.basis)(code, &nodes[..n], &gi, p_reference_triangle(uvw))
+                                        element_info(def, &nodes, uvw, cd, &mut st, &mut bs).map_err(fe)?;
+                                        wb = (ed.basis)(code, &nodes[..n], &gi, uvw)
+                                            .map_err(|e| MortarError::Fatal(format!("{CALLER}: {e}")))?
+                                            .0;
+                                        let gim: Vec<i64> = elm.nodes.iter().map(|&k| i64::from(b2.inv_perm[k as usize])).collect();
+                                        if element_info(def_m, &nodes_m, uvw_m, cd, &mut st, &mut bm).is_err() {
+                                            continue;
+                                        }
+                                        let Ok((w, _)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, uvw_m) else {
+                                            continue;
+                                        };
+                                        wbm = w;
+                                    } else if let Some(ed) = &s.edges {
+                                        let gi: Vec<i64> = el.nodes.iter().map(|&k| i64::from(b1.inv_perm[k as usize])).collect();
+                                        // ConvertToPReference(303) for triangles only.
+                                        let pref = |c: u16, p: [f64; 3]| if c / 100 == 3 { p_reference_triangle(p) } else { p };
+                                        let (w, nb) = (ed.basis)(code, &nodes[..n], &gi, pref(code, uvw))
                                             .map_err(|e| MortarError::Fatal(format!("{CALLER}: {e}")))?;
                                         wb = w;
                                         bs.basis.clear();
                                         bs.basis.extend_from_slice(&nb[..n]);
                                         let gim: Vec<i64> = elm.nodes.iter().map(|&k| i64::from(b2.inv_perm[k as usize])).collect();
-                                        let Ok((w, nb)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, p_reference_triangle(uvw_m)) else {
+                                        let Ok((w, nb)) = (ed.basis)(code_m, &nodes_m[..n_m], &gim, pref(code_m, uvw_m)) else {
                                             continue;
                                         };
                                         wbm = w;
                                         bm.basis.clear();
                                         bm.basis.extend_from_slice(&nb[..n_m]);
+                                    } else if let (Some(f), Some(fm)) = (pf, pf_m) {
+                                        let pref = |c: u16, p: [f64; 3]| if c / 100 == 3 { p_reference_triangle(p) } else { p };
+                                        f.basis.eval(el.etype, &nodes, pref(code, uvw), &mut bs).map_err(MortarError::Fatal)?;
+                                        if fm.basis.eval(elm.etype, &nodes_m, pref(code_m, uvw_m), &mut bm).is_err() {
+                                            continue;
+                                        }
                                     } else {
                                         element_info(def, &nodes, uvw, cd, &mut st, &mut bs).map_err(fe)?;
                                         if element_info(def_m, &nodes_m, uvw_m, cd, &mut st, &mut bm).is_err() {
                                             continue;
                                         }
                                     }
-                                    for jn in 0..n {
-                                        let jj = b1.inv_perm[el.nodes[jn] as usize];
+                                    // CoeffBasis: the biorthogonal basis here.
+                                    let dual: Vec<f64> = if s.biorth.is_some() {
+                                        (0..nd).map(|i| (0..nd).map(|j| mass[i + j * nd] * bs.basis[j]).sum()).collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    for (jn, &jj) in ix[..nr].iter().enumerate() {
                                         let nrow = node_perm[jj as usize];
                                         if nrow == 0 {
                                             continue;
@@ -565,41 +698,70 @@ pub(crate) fn weak_generic(
                                         inv_perm[nrow - 1] = jj;
                                         let val = bs.basis[jn] * wtemp;
                                         let row = &mut list[nrow - 1];
-                                        for i in 0..n {
-                                            nslave += 1;
-                                            *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) +=
-                                                s.node_coeff * bs.basis[i] * val;
+                                        nslave += nd;
+                                        for (i, &ii) in ix[..nr].iter().enumerate() {
+                                            *row.entry(ii).or_insert(0.0) += s.node_coeff * bs.basis[i] * val;
                                         }
-                                        for i in 0..n_m {
+                                        for (i, &ii) in ix_m.iter().enumerate() {
                                             nmaster += 1;
-                                            *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
+                                            *row.entry(ii).or_insert(0.0) +=
                                                 -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * val;
+                                        }
+                                        if let (Some(bo), Some(ch)) = (s.biorth, child.as_deref_mut()) {
+                                            let val_dual = dual[jn] * wtemp;
+                                            let row = &mut ch[nrow - 1];
+                                            for (i, &ii) in ix[..nr].iter().enumerate() {
+                                                *row.entry(ii).or_insert(0.0) += s.node_coeff * bs.basis[i] * val_dual;
+                                            }
+                                            let vm = if bo.dual_master { val_dual } else { val };
+                                            for (i, &ii) in ix_m.iter().enumerate() {
+                                                *row.entry(ii).or_insert(0.0) +=
+                                                    -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * vm;
+                                            }
                                         }
                                     }
                                     if let Some(ed) = &s.edges {
-                                        let edges = b1.element_edges(ind);
-                                        let edges_m = b2.element_edges(indm);
-                                        for (j, &jj) in edges.iter().enumerate() {
-                                            let er = ed.edge_perm[jj as usize];
-                                            if er == 0 {
-                                                continue;
+                                        // `Indexes(nn+1:)`: the face's edge dofs, then its
+                                        // face dofs (`vecdofs = edofs + bdofs`).
+                                        let dofs = |m: &InterfaceMesh, e: usize, nw: usize| -> Result<Vec<u32>, MortarError> {
+                                            let mut d: Vec<u32> = m.element_edges(e).iter().map(|&k| (ed.n_nodes + k as usize) as u32).collect();
+                                            let bd = nw.saturating_sub(d.len());
+                                            if bd > 0 {
+                                                let f0 = (ed.face_dof0)(m.parent(e)).ok_or_else(|| {
+                                                    MortarError::Fatal(format!("{CALLER}: a boundary element without its mesh face"))
+                                                })?;
+                                                d.extend((0..bd).map(|i| (f0 + i) as u32));
                                             }
-                                            let nrow = ed.edge_row0 + er;
-                                            inv_perm[nrow - 1] = (ed.n_nodes + jj as usize) as u32;
+                                            Ok(d)
+                                        };
+                                        let ix = dofs(b1, ind, wb.len())?;
+                                        let ix_m = dofs(b2, indm, wbm.len())?;
+                                        let edofs = b1.element_edges(ind).len();
+                                        let bdofs = ix.len() - edofs;
+                                        for (j, &jdof) in ix.iter().enumerate() {
+                                            let nrow = if j < edofs {
+                                                let er = ed.edge_perm[b1.element_edges(ind)[j] as usize];
+                                                if er == 0 {
+                                                    continue;
+                                                }
+                                                ed.edge_row0 + er
+                                            } else {
+                                                ed.face_row0 + bdofs * ind + (j - edofs) + 1
+                                            };
+                                            inv_perm[nrow - 1] = jdof;
                                             let row = &mut list[nrow - 1];
-                                            for (i, &ii) in edges.iter().enumerate() {
+                                            for (i, &ii) in ix.iter().enumerate() {
                                                 let val = wtemp * dot3(&wb[j], &wb[i]);
                                                 if val.abs() > 1.0e-12 {
                                                     nslave += 1;
-                                                    *row.entry((ed.n_nodes + ii as usize) as u32).or_insert(0.0) += ed.edge_coeff * val;
+                                                    *row.entry(ii).or_insert(0.0) += ed.edge_coeff * val;
                                                 }
                                             }
-                                            for (i, &ii) in edges_m.iter().enumerate() {
+                                            for (i, &ii) in ix_m.iter().enumerate() {
                                                 let val = -wtemp * sgn0 * dot3(&wb[j], &wbm[i]);
                                                 if val.abs() > 1.0e-12 {
                                                     nmaster += 1;
-                                                    *row.entry((ed.n_nodes + ii as usize) as u32).or_insert(0.0) +=
-                                                        ed.edge_scale * ed.edge_coeff * val;
+                                                    *row.entry(ii).or_insert(0.0) += ed.edge_scale * ed.edge_coeff * val;
                                                 }
                                             }
                                         }
@@ -679,5 +841,31 @@ mod tests {
         // As the Fortran sorts: descending.
         assert_eq!(b, vec![2.0, 0.3, 0.1, -0.5, -1.0]);
         assert_eq!(a, vec![2, 0, 3, 4, 1]);
+    }
+
+    #[test]
+    fn segment_origin_distance2_as_the_fortran() {
+        // The nearer end when the origin lies behind either end.
+        assert_eq!(segment_origin_distance2(1.0, 0.0, 2.0, 0.0), 1.0);
+        assert_eq!(segment_origin_distance2(2.0, 0.0, 1.0, 0.0), 1.0);
+        // A degenerate segment, or one starting at the origin.
+        assert_eq!(segment_origin_distance2(3.0, 4.0, 3.0, 4.0), 25.0);
+        assert_eq!(segment_origin_distance2(0.0, 0.0, 1.0, 1.0), 0.0);
+        // q is scaled by |p1| |p1 - p2|, not |p1 - p2|^2: across the x
+        // axis q = 1/sqrt(2) where the foot of the normal has 1/2, so the
+        // result is 4 - 2 sqrt(2), not the true 1.
+        let d = segment_origin_distance2(1.0, 1.0, 1.0, -1.0);
+        assert!((d - (4.0 - 2.0 * 2.0f64.sqrt())).abs() < 1e-15, "{d}");
+        let d = segment_origin_distance2(1.0, 0.0, 0.0, 1.0);
+        let q = 1.0 / 2.0f64.sqrt();
+        assert!((d - ((1.0 - q).powi(2) + q * q)).abs() < 1e-15, "{d}");
+    }
+
+    #[test]
+    fn rotate_turns_about_the_axis() {
+        let mut c = [[1.0, 0.0, 0.5]];
+        rotate(&mut c, std::f64::consts::FRAC_PI_2);
+        assert!(c[0][0].abs() < 1e-15 && (c[0][1] - 1.0).abs() < 1e-15);
+        assert_eq!(c[0][2], 0.5);
     }
 }

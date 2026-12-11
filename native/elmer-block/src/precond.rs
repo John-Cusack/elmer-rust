@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use elmer_core::{CsrMatrix, ParamMap, Preconditioner};
 
-use crate::{BlockError, BlockSystem, InnerSolver, LiveBlocks};
+use crate::{BlockError, BlockSystem, InnerSolver};
 
 /// A tailored preconditioning matrix solved in place of a diagonal block
 /// (`SubMatrix(i,i) % PrecMat`, here the `Block Matrix Schur Variable`
@@ -42,9 +42,12 @@ pub struct PrecSettings<'a> {
     pub passive: Vec<Vec<bool>>,
     /// Per block, the matrix solved instead of `A(i,i)`, if any.
     pub prec: Vec<Option<PrecBlock<'a>>>,
-    /// Per block, factors the right-hand side is multiplied by before the
-    /// inner solve (`Block Scaling`: back to the unscaled system).
-    pub rhs_scale: Vec<Option<Vec<f64>>>,
+    /// `Block Scaling`: per block row, the `DiagScaling` of
+    /// `CreateBlockMatrixScaling`; the system the sweep reads is scaled by it.
+    /// Each block is taken back to the unscaled system around its solve as
+    /// `DoBlockMatrixScaling(.TRUE./.FALSE., i, i, b, UsePrecMat)` does, in
+    /// place (BlockSolve.F90:3929, :4105).
+    pub scaling: Option<Vec<Vec<f64>>>,
 }
 
 /// One inner solve of a sweep.
@@ -60,10 +63,17 @@ pub struct InnerRecord {
 /// each solving `A(i,i) u(i) = v(i)` (Gauss-Seidel: `v(i)` less the
 /// already solved blocks' coupling). Inner failures are kept and reported
 /// by [`take_error`](Self::take_error) since `apply` cannot fail.
+///
+/// The block system is shared with the outer product ([`crate::BlockOperator`])
+/// and changed in place as Elmer changes it: `Block Scaling` takes a diagonal
+/// block back to the unscaled system and scales it again around its solve,
+/// and the inner solve ([`InnerSolver::solve_in_place`]) may scale and
+/// back-scale it (`SolveLinearSystem`), each leaving its rounding in the
+/// matrix the outer iteration multiplies with. The tailored matrices are the
+/// preconditioner's own copies, changed in place likewise.
 pub struct BlockPreconditioner<'a> {
-    sys: &'a BlockSystem,
+    sys: &'a Mutex<BlockSystem>,
     settings: PrecSettings<'a>,
-    live: Option<&'a LiveBlocks>,
     state: Mutex<State<'a>>,
 }
 
@@ -72,28 +82,29 @@ struct State<'a> {
     records: Vec<InnerRecord>,
     applications: usize,
     error: Option<BlockError>,
+    /// The tailored matrices (`PrecMat`), per block.
+    prec: Vec<Option<CsrMatrix<f64>>>,
+    /// `TotMatrix % SubVector(k) % DiagScaling`, inverted and back around
+    /// each block solve.
+    diag: Option<Vec<Vec<f64>>>,
 }
 
 impl<'a> BlockPreconditioner<'a> {
-    pub fn new(sys: &'a BlockSystem, settings: PrecSettings<'a>, inner: Box<dyn InnerSolver + 'a>) -> Self {
+    pub fn new(sys: &'a Mutex<BlockSystem>, mut settings: PrecSettings<'a>, inner: Box<dyn InnerSolver + 'a>) -> Self {
+        let prec = settings.prec.iter().map(|p| p.as_ref().map(|p| p.matrix.clone())).collect();
+        let diag = settings.scaling.take();
         BlockPreconditioner {
             sys,
             settings,
-            live: None,
             state: Mutex::new(State {
                 inner,
                 records: Vec::new(),
                 applications: 0,
                 error: None,
+                prec,
+                diag,
             }),
         }
-    }
-
-    /// The blocks with a [`LiveBlocks`] matrix are solved on it, in place
-    /// ([`InnerSolver::solve_live`]).
-    pub fn with_live(mut self, live: &'a LiveBlocks) -> Self {
-        self.live = Some(live);
-        self
     }
 
     /// The first inner failure, if any.
@@ -116,13 +127,18 @@ impl<'a> BlockPreconditioner<'a> {
     }
 
     fn sweep(&self, st: &mut State<'a>, v: &[f64], u: &mut [f64]) -> Result<(), BlockError> {
-        let sys = self.sys;
+        let mut guard = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = &mut *guard;
         let s = &self.settings;
         // `apply` counted this sweep already.
         let views = if st.applications > 1 { &s.later } else { &s.inner };
         let n = sys.size();
+        let nb = sys.nblocks();
         u[..n].fill(0.0);
-        let mut vtmp = if s.gauss_seidel { Some(v[..n].to_vec()) } else { None };
+        // Block Gauss-Seidel works on a copy of v; block Jacobi hands v's
+        // own pieces to the solves, which Elmer scales in place: here a copy
+        // of the piece is scaled.
+        let mut vtmp = v[..n].to_vec();
         let mut rtmp = Vec::new();
         for (j, &i) in s.order.iter().enumerate() {
             let ri = sys.range(i);
@@ -130,52 +146,71 @@ impl<'a> BlockPreconditioner<'a> {
                 u[ri.clone()].copy_from_slice(&v[ri]);
                 continue;
             }
-            let b = match &vtmp {
-                Some(t) => &t[ri.clone()],
-                None => &v[ri.clone()],
+            let mut own_b;
+            let b: &mut [f64] = if s.gauss_seidel {
+                &mut vtmp[ri.clone()]
+            } else {
+                own_b = v[ri.clone()].to_vec();
+                &mut own_b
             };
-            let scaled_b: Vec<f64>;
-            let b = match &s.rhs_scale[i] {
-                Some(f) => {
-                    scaled_b = b.iter().zip(f).map(|(b, f)| f * b).collect();
-                    &scaled_b[..]
+            let use_prec = st.prec[i].is_some();
+            if !use_prec && sys.block(i, i).is_none() {
+                continue;
+            }
+            // DoBlockMatrixScaling(.TRUE., i, i, b, UsePrecMat): the inverted
+            // scaling applied, then inverted back.
+            if let Some(d) = st.diag.as_mut() {
+                let d = &mut d[i];
+                for x in d.iter_mut() {
+                    *x = 1.0 / *x;
                 }
-                None => b,
-            };
-            let stats = match &s.prec[i] {
-                Some(PrecBlock {
-                    matrix,
-                    unscale: Some((d, rhs)),
-                }) => {
+                if !use_prec {
+                    scale_block_rows(sys.blocks[i * nb + i].as_mut(), d);
+                }
+                for (bk, dk) in b.iter_mut().zip(d.iter()) {
+                    *bk *= dk;
+                }
+                for x in d.iter_mut() {
+                    *x = 1.0 / *x;
+                }
+            }
+            let x = &mut u[ri.clone()];
+            let stats = match (&mut st.prec[i], &s.prec[i]) {
+                (Some(matrix), Some(PrecBlock { unscale: Some((d, rhs)), .. })) => {
                     // x and b to the unscaled system and the solution back.
-                    let x = &mut u[ri.clone()];
                     for (xk, dk) in x.iter_mut().zip(d) {
                         *xk = *xk * dk * rhs;
                     }
-                    let bt: Vec<f64> = b.iter().zip(d).map(|(bk, dk)| bk / dk * rhs).collect();
-                    let stats = st.inner.solve(i, &views[i], matrix, &bt, x)?;
+                    let mut bt: Vec<f64> = b.iter().zip(d).map(|(bk, dk)| bk / dk * rhs).collect();
+                    let stats = st.inner.solve_in_place(i, &views[i], matrix, &mut bt, x)?;
                     for (xk, dk) in x.iter_mut().zip(d) {
                         *xk /= dk * rhs;
                     }
                     stats
                 }
-                Some(PrecBlock { matrix, unscale: None }) => {
-                    st.inner.solve(i, &views[i], matrix, b, &mut u[ri.clone()])?
+                (Some(matrix), _) => st.inner.solve_in_place(i, &views[i], matrix, b, x)?,
+                (None, _) => {
+                    let a = sys.blocks[i * nb + i].as_mut().expect("checked above");
+                    st.inner.solve_in_place(i, &views[i], a, b, x)?
                 }
-                None => match self.live.and_then(|l| l.get(i)) {
-                    Some(mut a) => st.inner.solve_live(i, &views[i], &mut a, b, &mut u[ri.clone()])?,
-                    None => {
-                        let Some(a) = sys.block(i, i) else { continue };
-                        st.inner.solve(i, &views[i], a, b, &mut u[ri.clone()])?
-                    }
-                },
             };
+            // DoBlockMatrixScaling(.FALSE., i, i, b, UsePrecMat).
+            if let Some(d) = st.diag.as_ref() {
+                if !use_prec {
+                    scale_block_rows(sys.blocks[i * nb + i].as_mut(), &d[i]);
+                }
+                for (bk, dk) in b.iter_mut().zip(&d[i]) {
+                    *bk *= dk;
+                }
+            }
             st.records.push(InnerRecord {
                 block: i,
                 iterations: stats.iterations,
                 residual: stats.residual,
             });
-            let Some(vt) = vtmp.as_mut() else { continue };
+            if !s.gauss_seidel {
+                continue;
+            }
             for &k in &s.order[j + 1..] {
                 if s.passive[k][i] {
                     continue;
@@ -184,7 +219,7 @@ impl<'a> BlockPreconditioner<'a> {
                 rtmp.clear();
                 rtmp.resize(aki.nrows, 0.0);
                 sys.matvec(k, i, &u[ri.clone()], &mut rtmp);
-                for (t, r) in vt[sys.range(k)].iter_mut().zip(&rtmp) {
+                for (t, r) in vtmp[sys.range(k)].iter_mut().zip(&rtmp) {
                     *t -= r;
                 }
             }
@@ -193,16 +228,50 @@ impl<'a> BlockPreconditioner<'a> {
     }
 }
 
+/// Every row `r` of `a` times `d[r]` (DoBlockMatrixScaling's matrix loop).
+fn scale_block_rows(a: Option<&mut CsrMatrix<f64>>, d: &[f64]) {
+    let Some(a) = a else { return };
+    for (r, &dr) in d.iter().enumerate().take(a.nrows) {
+        for v in &mut a.values[a.row_ptr[r]..a.row_ptr[r + 1]] {
+            *v *= dr;
+        }
+    }
+}
+
 impl Preconditioner<f64> for BlockPreconditioner<'_> {
     fn apply(&self, v: &[f64], u: &mut [f64]) {
         let mut st = self.lock();
         st.applications += 1;
         if st.error.is_some() {
-            u[..self.sys.size()].copy_from_slice(&v[..self.sys.size()]);
+            let n = self.sys.lock().unwrap_or_else(|e| e.into_inner()).size();
+            u[..n].copy_from_slice(&v[..n]);
             return;
         }
         if let Err(e) = self.sweep(&mut st, v, u) {
             st.error = Some(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_block_rows_scales_each_row_in_place() {
+        let mut a = CsrMatrix {
+            nrows: 2,
+            ncols: 2,
+            row_ptr: vec![0, 2, 3],
+            col_idx: vec![0, 1, 1],
+            values: vec![1.0, 2.0, 3.0],
+            diag: None,
+        };
+        scale_block_rows(Some(&mut a), &[0.5, 2.0]);
+        assert_eq!(a.values, vec![0.5, 1.0, 6.0]);
+        // DoBlockMatrixScaling(.TRUE.) then (.FALSE.): 1/d, then d.
+        scale_block_rows(Some(&mut a), &[2.0, 0.5]);
+        assert_eq!(a.values, vec![1.0, 2.0, 3.0]);
+        scale_block_rows(None, &[2.0]);
     }
 }

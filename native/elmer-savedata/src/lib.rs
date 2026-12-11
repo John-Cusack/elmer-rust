@@ -72,6 +72,7 @@
 
 mod boundary_values;
 mod dependence;
+mod filter_time_series;
 mod integrals;
 mod line;
 mod materials;
@@ -150,6 +151,11 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(SAVE_BOUNDARY_VALUES.0, SAVE_BOUNDARY_VALUES.1, |p| Ok(Box::new(SaveBoundaryValues::from_params(p)?)));
     registry.register(SAVE_DEPENDENCE.0, SAVE_DEPENDENCE.1, dependence_factory);
     registry.register(TRANSIENT_COST.0, TRANSIENT_COST.1, transient_cost::transient_cost_factory);
+    registry.register(
+        filter_time_series::FILTER_TIME_SERIES.0,
+        filter_time_series::FILTER_TIME_SERIES.1,
+        filter_time_series::filter_time_series_factory,
+    );
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`SaveScalars`]: reads

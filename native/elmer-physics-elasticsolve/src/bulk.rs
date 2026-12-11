@@ -237,8 +237,11 @@ pub fn elastic_bulk_local_p(
                 m.lag.len() / nve
             )));
         }
-        if !matches!(inp.law, ElasticLaw::Isotropic { .. }) || inp.incompressible || large {
-            return Err(ElasticError::Input("\"Maxwell material\" needs an isotropic compressible small strain law".into()));
+        if !matches!(inp.law, ElasticLaw::Isotropic { .. }) || large {
+            return Err(ElasticError::Input("\"Maxwell material\" needs an isotropic small strain law".into()));
+        }
+        if inp.incompressible && !m.pressure.is_some_and(|(p, p0)| p.len() >= n && p0.len() >= n) {
+            return Err(ElasticError::Input("\"Maxwell material\" with \"Incompressible\" needs the nodal pressures".into()));
         }
         m.new_lag.borrow_mut().resize(nve * points.len(), 0.0);
     }
@@ -357,8 +360,27 @@ pub fn elastic_bulk_local_p(
             }
         };
 
+        // ElasticSolve.F90:4284: `MaxVisc` (EffectiveViscosity of a Newtonian
+        // fluid is the viscosity), `xPhi` and the lag stress of the point, less
+        // the previous step's pressure under `Incompressible` (`LagStress -
+        // Pres0*Identity`, :4298-4310); `Pres` is the pressure now.
+        let mut x_phi = 1.0;
+        let mut lag = ZERO;
+        let mut pres = None;
+        if let (Some(m), PointLaw::Iso { lame2, .. }) = (maxwell, &law) {
+            let visc: f64 = (0..n).map(|k| m.viscosity[k] * bas[k]).sum();
+            x_phi = 1.0 / (1.0 + *lame2 / visc * m.dt);
+            let mut v = [0.0; 6];
+            v[..nve].copy_from_slice(&m.lag[nve * ipt..nve * (ipt + 1)]);
+            lag = voigt_to_tensor(&v, cdim, axi);
+            if let (true, Some((p, p0))) = (inp.incompressible, m.pressure) {
+                pres = Some((0..n).map(|k| bas[k] * p[k]).sum::<f64>());
+                let pres0: f64 = (0..n).map(|k| bas[k] * p0[k]).sum();
+                lag = t3::sub(&lag, &t3::scale(&eye, pres0));
+            }
+        }
         // ElasticSolve.F90:4495-4575: `Tau` of the pressure stabilization,
-        // `MuEff = Lame2`, `Kfam` per element family.
+        // `MuEff = Lame2` (`Lame2 / xPhi` of a Maxwell material), `Kfam` per element family.
         let tau = match (inp.pstab, &law) {
             (Some((coeff, hk)), PointLaw::Iso { lame2, .. }) if inp.incompressible => {
                 let kfam = match inp.etype.family() {
@@ -369,28 +391,18 @@ pub fn elastic_bulk_local_p(
                     7 => 0.0090,
                     _ => 0.0232,
                 };
+                let mu_eff = if maxwell.is_some() { lame2 / x_phi } else { *lame2 };
                 let gpa_mag = gpa_ip.unwrap_or(0.0).abs();
                 let t = if gpa_mag * hk > 0.0 {
-                    let pe = f64::min(1.0, 2.0 * kfam * gpa_mag * hk / lame2);
+                    let pe = f64::min(1.0, 2.0 * kfam * gpa_mag * hk / mu_eff);
                     hk * pe / (2.0 * gpa_mag)
                 } else {
-                    kfam * (hk * hk) / lame2
+                    kfam * (hk * hk) / mu_eff
                 };
                 Some(coeff * t)
             }
             _ => None,
         };
-        // ElasticSolve.F90:4284: `MaxVisc` (EffectiveViscosity of a Newtonian
-        // fluid is the viscosity), `xPhi` and the lag stress of the point.
-        let mut x_phi = 1.0;
-        let mut lag = ZERO;
-        if let (Some(m), PointLaw::Iso { lame2, .. }) = (maxwell, &law) {
-            let visc: f64 = (0..n).map(|k| m.viscosity[k] * bas[k]).sum();
-            x_phi = 1.0 / (1.0 + *lame2 / visc * m.dt);
-            let mut v = [0.0; 6];
-            v[..nve].copy_from_slice(&m.lag[nve * ipt..nve * (ipt + 1)]);
-            lag = voigt_to_tensor(&v, cdim, axi);
-        }
         // The affine part of the response: sigma = C(eps - eps0) + sigma0.
         let mut stress_offset = ZERO;
         if got_offset {
@@ -441,8 +453,12 @@ pub fn elastic_bulk_local_p(
             stress2 = t3::add(&stress2, &stress_offset);
         }
         if let Some(m) = maxwell {
-            // NewLagStress = (1 - xPhi) ElasticStress + xPhi LagStress.
-            let new = t3::add(&t3::scale(&geom_stress, 1.0 - x_phi), &t3::scale(&lag, x_phi));
+            // NewLagStress = (1 - xPhi) ElasticStress + xPhi (LagStress -
+            // Pres0 I) + Pres I (:4399).
+            let mut new = t3::add(&t3::scale(&geom_stress, 1.0 - x_phi), &t3::scale(&lag, x_phi));
+            if let Some(pres) = pres {
+                new = t3::add(&new, &t3::scale(&eye, pres));
+            }
             tensor_to_packed(&new, cdim, axi, &mut m.new_lag.borrow_mut()[nve * ipt..nve * (ipt + 1)]);
         }
         let stress1 = t3::mul(&defg, &stress2);

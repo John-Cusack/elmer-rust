@@ -58,6 +58,7 @@ pub mod contact;
 mod generic;
 pub mod interface;
 pub mod level;
+pub mod normal;
 pub mod overlay;
 pub mod projector;
 pub mod restriction;
@@ -65,16 +66,16 @@ pub mod save;
 pub mod weighted;
 
 pub use backend::PeriodicAssembly;
-pub use conforming::generate_conforming_map;
+pub use conforming::{extend_conforming_map, generate_conforming_map, ConformingEdgeMesh};
 pub use constrain::{
-    add_projector_topology, periodic_active, periodic_scale, set_periodic_boundaries,
-    PeriodicTarget,
+    add_projector_topology, explicit_periodic_values, periodic_active, periodic_scale,
+    set_periodic_boundaries, PeriodicTarget,
 };
 pub use constraint::{generate_constraint_matrix, ConstraintMatrix, ConstraintTarget};
 pub use interface::{create_interface_meshes, create_interface_meshes_faces, map_interface_coordinate, FaceOf, InterfaceMesh};
 pub use overlay::overlay_interface_meshes;
 pub use projector::{
-    EdgeEnv, FaceEdgeBasis,
+    BcNodeValues, EdgeEnv, FaceEdgeBasis,
     generate_mortar_projectors, generate_periodic_projectors, nodal_projector,
     nodal_projector_discont, periodic_projector, save_request, GeneratedProjectors, Projector,
     ProjectorEnv, SaveRequest,

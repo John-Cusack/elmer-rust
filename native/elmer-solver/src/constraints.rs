@@ -35,6 +35,11 @@ pub struct ConstraintMatrix {
     pub matrix: CsrMatrix<f64>,
     pub rhs: Vec<f64>,
     pub inv_perm: Vec<u32>,
+    /// `TValues`: the rows on `matrix`'s pattern from a biorthogonal
+    /// projector's dual (`Projector % Child`). Their presence also stands
+    /// for the `Use Transpose Values = True` that `LevelProjector` adds to
+    /// the solver section when it is absent.
+    pub tvalues: Option<Vec<f64>>,
 }
 
 impl SolverCtx<'_> {
@@ -42,6 +47,11 @@ impl SolverCtx<'_> {
     /// with the system by every later `default_solve`.
     pub fn set_constraint_matrix(&mut self, c: Option<ConstraintMatrix>) {
         self.sim.slots[self.slot].own_constraints = c;
+    }
+
+    /// Sets (or with `None` clears) this solver's `Matrix % AddMatrix`.
+    pub fn set_add_matrix(&mut self, a: Option<crate::circuits::AddMatrix>) {
+        self.sim.slots[self.slot].add_matrix = a;
     }
 }
 
@@ -325,6 +335,7 @@ pub(crate) fn generate(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
         },
         rhs: Vec::new(),
         inv_perm: Vec::new(),
+        tvalues: None,
     };
     for bc in (1..=nbc + nbf).rev() {
         let Some(proj) = &projectors[bc - 1] else { continue };
@@ -454,12 +465,17 @@ pub(crate) fn refuse_options(p: &ParamMap) -> Result<(), SolverError> {
 /// right-hand side `[b; d]`, built in the Fortran's order. With `Enforce
 /// Exact Dirichlet BCs` (default) a Dirichlet dof's column is moved to the
 /// right-hand side, and a row whose representative dof has a Dirichlet
-/// condition becomes `lambda = 0`.
+/// condition becomes `lambda = 0` when that dof is a node's
+/// (SolveCore.F90:5864-5877: `iperm` of the dof's slot at most
+/// `NumberOfNodes`; `nodal` by slot, all nodal when `None`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collection(
     a: &CsrMatrix<f64>,
     b: &[f64],
     c: &ConstraintMatrix,
     fixed: &[(u32, f64)],
+    nodal: Option<&[bool]>,
+    dofs: usize,
     p: &ParamMap,
     log: &dyn Logger,
 ) -> (CsrMatrix<f64>, Vec<f64>) {
@@ -514,7 +530,8 @@ pub(crate) fn collection(
         // offset (a multiple of the matrix size); the dof is it modulo n.
         let rep = c.inv_perm.get(i).copied().unwrap_or(NO_DOF);
         let rep = if rep == NO_DOF || n == 0 { NO_DOF } else { (rep as usize % n) as u32 };
-        if enforce && rep != NO_DOF && dval.get(rep as usize).copied().flatten().is_some() {
+        let rep_nodal = rep != NO_DOF && nodal.is_none_or(|v| v.get(rep as usize / dofs).copied().unwrap_or(true));
+        if enforce && rep_nodal && dval.get(rep as usize).copied().flatten().is_some() {
             rows[k].values_mut().for_each(|v| *v = 0.0);
             rows[k].insert(k as u32, 1.0);
             rhs[k] = 0.0;
@@ -580,16 +597,18 @@ pub(crate) fn collection(
 /// constraint's slave dof row replaced by the constraint equation, the
 /// Lagrange multipliers eliminated into the master rows and, with
 /// `Eliminate Slave`, the slave dofs substituted out of the other rows. The
-/// list matrix keeps zero entries; so do these rows. Refused: `Eliminate
-/// From Master`, a recursive elimination (a constraint with more than one
-/// slave dof) and constraint rows without a slave dof.
+/// list matrix keeps zero entries; so do these rows. A constraint with
+/// more than one slave dof goes through the `Recursive elimination round`s
+/// first. Also returns the eliminated rows ([`Eliminated`]). Refused:
+/// `Eliminate From Master` and constraint rows without a slave dof.
+#[allow(clippy::type_complexity)]
 pub(crate) fn eliminate(
     a: &CsrMatrix<f64>,
     b: &[f64],
     c: &ConstraintMatrix,
     p: &ParamMap,
     log: &dyn Logger,
-) -> Result<(CsrMatrix<f64>, Vec<f64>), SolverError> {
+) -> Result<(CsrMatrix<f64>, Vec<f64>, Eliminated), SolverError> {
     const CALLER: &str = "EliminateLinearRestriction";
     const AEPS: f64 = 10.0 * f64::EPSILON;
     let tiny = f64::MIN_POSITIVE;
@@ -599,9 +618,12 @@ pub(crate) fn eliminate(
     let eliminate_slave = p.logical("eliminate slave") == Some(true);
     let (n, m) = (a.nrows, c.matrix.nrows);
     let r = &c.matrix;
-    // `TValues` would be the dual projector's; without one (and so also
-    // with `Use Transpose Values`) the constraint's own values.
-    let tvals = &r.values;
+    // `Tvals`: the dual projector's `TValues`, else the constraint's own
+    // values; `Vals`, the rows copied in for the eliminated dofs, are
+    // `Tvals` under `Use Transpose Values`.
+    let tvals = c.tvalues.as_ref().unwrap_or(&r.values);
+    let use_transpose = p.logical("use transpose values").unwrap_or(c.tvalues.is_some());
+    let vals = if use_transpose { tvals } else { &r.values };
     log.info(CALLER, "Eliminating Constraints from CollectionMatrix", 12);
     let mut lmat: Vec<BTreeMap<u32, f64>> = vec![BTreeMap::new(); n];
     let mut cvec = vec![0.0; n];
@@ -654,27 +676,56 @@ pub(crate) fn eliminate(
             if j as usize >= n {
                 continue;
             }
-            *lmat[i].entry(j).or_insert(0.0) += r.values[l];
+            *lmat[i].entry(j).or_insert(0.0) += vals[l];
         }
         cvec[i] = c.rhs[mm];
     }
-    // A constraint coupling more than one slave dof needs the recursive
-    // elimination (`Recursive elimination round`).
-    let mut q = 0;
-    for i in (0..m).rev() {
-        q = (r.row_ptr[i]..r.row_ptr[i + 1])
-            .rev()
-            .filter(|&j| {
-                let k = r.col_idx[j] as usize;
-                k < n && slave_perm[k] > 0 && tvals[j].abs() > AEPS
-            })
-            .count();
-        if q > 1 {
+    // "Eliminate slave dof cycles": while a row couples more than one
+    // slave dof, each slave dof but its own is replaced by that dof's row
+    // (`Xmat`, the previous round's), the small entries dropped.
+    let mut xmat: Vec<Vec<(u32, f64)>> = (0..m)
+        .map(|i| (r.row_ptr[i]..r.row_ptr[i + 1]).map(|j| (r.col_idx[j], tvals[j])).collect())
+        .collect();
+    let mut round = 0;
+    loop {
+        let coupled = |row: &Vec<(u32, f64)>| {
+            row.iter().filter(|&&(k, v)| (k as usize) < n && slave_perm[k as usize] > 0 && v.abs() > AEPS).count() > 1
+        };
+        if !xmat.iter().any(coupled) {
             break;
         }
-    }
-    if q > 1 {
-        return Err(SolverError::Unsupported(format!("{CALLER}: recursive elimination")));
+        round += 1;
+        // The Fortran has no limit: a cycle of slave dofs would not end.
+        if round > 1000 {
+            return Err(SolverError::fatal(CALLER, "the recursive elimination does not end"));
+        }
+        log.info(CALLER, &format!("Recursive elimination round: {round}"), 15);
+        let mut tmat: Vec<BTreeMap<u32, f64>> = vec![BTreeMap::new(); m];
+        for (t, row) in tmat.iter_mut().zip(&xmat) {
+            for &(k, v) in row.iter().rev().filter(|e| e.1.abs() > AEPS) {
+                *t.entry(k).or_insert(0.0) += v;
+            }
+        }
+        for (mm, t) in tmat.iter_mut().enumerate() {
+            for &(k, v) in &xmat[mm] {
+                if k as usize >= n || k as usize == slave_iperm[mm] {
+                    continue;
+                }
+                let l = slave_perm[k as usize];
+                if l == 0 || v.abs() < AEPS {
+                    continue;
+                }
+                let scl = -v / slave_diag[l - 1];
+                t.remove(&k);
+                for &(ix, vq) in xmat[l - 1].iter().rev() {
+                    if vq.abs() < AEPS || ix == k {
+                        continue;
+                    }
+                    *t.entry(ix).or_insert(0.0) += scl * vq;
+                }
+            }
+        }
+        xmat = tmat.into_iter().map(|t| t.into_iter().collect()).collect();
     }
     log.info(CALLER, "Eliminating Lagrange Coefficients", 15);
     for mm in 0..m {
@@ -683,8 +734,8 @@ pub(crate) fn eliminate(
             log.warn(CALLER, &format!("UseDiag too small: {} {}", mm + 1, slave_diag[mm]));
             continue;
         }
-        for j in r.row_ptr[mm]..r.row_ptr[mm + 1] {
-            let mut k = r.col_idx[j] as usize;
+        for &(col, tval) in &xmat[mm] {
+            let mut k = col as usize;
             if k < n {
                 if slave_perm[k] != 0 {
                     continue;
@@ -692,7 +743,7 @@ pub(crate) fn eliminate(
             } else {
                 k = slave_iperm[k - n];
             }
-            let scl = -tvals[j] / slave_diag[mm];
+            let scl = -tval / slave_diag[mm];
             for l in (a.row_ptr[i]..a.row_ptr[i + 1]).rev() {
                 *lmat[k].entry(a.col_idx[l]).or_insert(0.0) += scl * a.values[l];
             }
@@ -760,7 +811,31 @@ pub(crate) fn eliminate(
         ),
         8,
     );
-    Ok((out, cvec))
+    Ok((out, cvec, Eliminated { rows: slave_iperm, diag: slave_diag }))
+}
+
+/// `UseIPerm` and `UseDiag` of [`eliminate`]: the dof row each constraint
+/// replaced and its own entry there.
+pub(crate) struct Eliminated {
+    rows: Vec<usize>,
+    diag: Vec<f64>,
+}
+
+impl Eliminated {
+    /// "Compute eliminated l-coefficient values" (SolveCore.F90:6178-6192):
+    /// `MultiplierValues(i) = (f - A x)(m) / UseDiag(i)`, `m = UseIPerm(i)`,
+    /// with the stiffness matrix `a` and its right-hand side `f`.
+    pub(crate) fn multipliers(&self, a: &CsrMatrix<f64>, f: &[f64], x: &[f64]) -> Vec<f64> {
+        self.rows
+            .iter()
+            .zip(&self.diag)
+            .map(|(&m, &d)| {
+                let scl = 1.0 / d;
+                (a.row_ptr[m]..a.row_ptr[m + 1])
+                    .fold(scl * f[m], |v, j| v - scl * a.values[j] * x[a.col_idx[j] as usize])
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -812,12 +887,12 @@ mod tests {
     fn eliminated_system_solves_the_constrained_problem() {
         let a = csr(&[&[(0, 2.0), (1, -1.0)], &[(0, -1.0), (1, 2.0), (2, -1.0)], &[(1, -1.0), (2, 2.0)]], 3);
         let b = [1.0, 0.0, 0.0];
-        let c = ConstraintMatrix { matrix: csr(&[&[(2, 1.0), (0, -1.0)]], 3), rhs: vec![0.0], inv_perm: vec![2] };
+        let c = ConstraintMatrix { matrix: csr(&[&[(2, 1.0), (0, -1.0)]], 3), rhs: vec![0.0], inv_perm: vec![2], tvalues: None };
         let log = elmer_core::NullLogger;
         for slave in [false, true] {
             let mut p = ParamMap::new();
             p.insert("eliminate slave", elmer_core::Value::Logical(slave));
-            let (m, r) = eliminate(&a, &b, &c, &p, &log).unwrap();
+            let (m, r, _) = eliminate(&a, &b, &c, &p, &log).unwrap();
             assert_eq!(m.nrows, 3);
             let x = dense_solve(&m, &r);
             for v in x {
@@ -826,6 +901,74 @@ mod tests {
             if slave {
                 let row0: Vec<(u32, f64)> = (m.row_ptr[0]..m.row_ptr[1]).map(|j| (m.col_idx[j], m.values[j])).collect();
                 assert!(row0.contains(&(2, 0.0)), "{row0:?}");
+            }
+        }
+    }
+
+    /// `u3 - u2 = 0` couples two slave dofs, the other being that of
+    /// `u2 - u0 = 0`: the recursive elimination sends row 3 to the master
+    /// 0, so the solution is the saddle-point system's, and a multiplier
+    /// is its eliminated row's residual over the slave entry.
+    #[test]
+    fn chained_slave_dofs_are_eliminated_recursively() {
+        let a = csr(
+            &[
+                &[(0, 2.0), (1, -1.0)],
+                &[(0, -1.0), (1, 2.0), (2, -1.0)],
+                &[(1, -1.0), (2, 2.0), (3, -1.0)],
+                &[(2, -1.0), (3, 2.0)],
+            ],
+            4,
+        );
+        let b = [1.0, 0.5, 0.0, 2.0];
+        let c = ConstraintMatrix {
+            matrix: csr(&[&[(3, 2.0), (2, -2.0)], &[(2, 1.0), (0, -1.0)]], 4),
+            rhs: vec![0.0, 0.0],
+            inv_perm: vec![3, 2],
+            tvalues: None,
+        };
+        // u0 = u2 = u3 = s: 4 s - 2 u1 = 3, -2 s + 2 u1 = 0.5.
+        let want = [1.75, 2.0, 1.75, 1.75];
+        let log = elmer_core::NullLogger;
+        for slave in [false, true] {
+            let mut p = ParamMap::new();
+            p.insert("eliminate slave", elmer_core::Value::Logical(slave));
+            let (m, r, e) = eliminate(&a, &b, &c, &p, &log).unwrap();
+            let x = dense_solve(&m, &r);
+            for (v, w) in x.iter().zip(want) {
+                assert!((v - w).abs() < 1e-13, "{slave}: {x:?}");
+            }
+            // ((f - A u)(3) / 2, (f - A u)(2) / 1)
+            let l = e.multipliers(&a, &b, &x);
+            assert!((l[0] - 0.125).abs() < 1e-13 && (l[1] - 0.25).abs() < 1e-13, "{l:?}");
+        }
+    }
+
+    /// The dual (`TValues`) of `u2 - u0 = 0`, here twice the row: the slave
+    /// row is copied from it by default (`Use Transpose Values`), from the
+    /// row itself when that is false, and either way the solution keeps
+    /// the constraint.
+    #[test]
+    fn transpose_values_are_copied_into_the_slave_row() {
+        let a = csr(&[&[(0, 2.0), (1, -1.0)], &[(0, -1.0), (1, 2.0), (2, -1.0)], &[(1, -1.0), (2, 2.0)]], 3);
+        let b = [1.0, 0.0, 0.0];
+        let c = ConstraintMatrix {
+            matrix: csr(&[&[(0, -1.0), (2, 1.0)]], 3),
+            rhs: vec![0.0],
+            inv_perm: vec![2],
+            tvalues: Some(vec![-2.0, 2.0]),
+        };
+        let log = elmer_core::NullLogger;
+        for (transpose, scale) in [(None, 2.0), (Some(false), 1.0)] {
+            let mut p = ParamMap::new();
+            if let Some(t) = transpose {
+                p.insert("use transpose values", elmer_core::Value::Logical(t));
+            }
+            let (m, r, _) = eliminate(&a, &b, &c, &p, &log).unwrap();
+            let row2: Vec<(u32, f64)> = (m.row_ptr[2]..m.row_ptr[3]).map(|j| (m.col_idx[j], m.values[j])).collect();
+            assert_eq!(row2, vec![(0, -scale), (2, scale)], "{transpose:?}");
+            for v in dense_solve(&m, &r) {
+                assert!((v - 0.5).abs() < 1e-14, "{transpose:?}: {v}");
             }
         }
     }
@@ -842,18 +985,19 @@ mod tests {
             matrix: csr(&[&[(0, 1.0), (1, -1.0)]], 4),
             rhs: vec![0.25],
             inv_perm: vec![inv],
+            tvalues: None,
         };
         let log = elmer_core::NullLogger;
         let p = ParamMap::new();
         for inv in [0, 3, 6] {
-            let (m, rhs) = collection(&a, &b, &row(inv), &fixed, &p, &log);
+            let (m, rhs) = collection(&a, &b, &row(inv), &fixed, None, 1, &p, &log);
             let k = 3;
             let entries: Vec<(u32, f64)> = (m.row_ptr[k]..m.row_ptr[k + 1]).map(|j| (m.col_idx[j], m.values[j])).collect();
             assert!(entries.iter().all(|&(c, v)| if c == 3 { v == 1.0 } else { v == 0.0 }), "inv {inv}: {entries:?}");
             assert_eq!(rhs[k], 0.0, "inv {inv}");
         }
         // A free representative keeps the row.
-        let (m, rhs) = collection(&a, &b, &row(4), &fixed, &p, &log);
+        let (m, rhs) = collection(&a, &b, &row(4), &fixed, None, 1, &p, &log);
         let k = 3;
         assert!((m.row_ptr[k]..m.row_ptr[k + 1]).any(|j| m.col_idx[j] == 1 && m.values[j] == -1.0));
         assert_eq!(rhs[k], 0.25 - 0.5);

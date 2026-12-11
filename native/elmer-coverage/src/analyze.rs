@@ -19,7 +19,7 @@
 //! | `fatal` | the solver stopped on a fatal error (a bug or an unlisted gap) |
 //! | `crash` | the process panicked or timed out, with the panic site |
 
-use elmer_core::{normalize_key, DependentKind, ParamMap, Value};
+use elmer_core::{normalize_key, DependentKind, ParamMap, Params, Value};
 use elmer_solver::solver::procedure_of;
 use elmer_solver::Model;
 
@@ -68,17 +68,21 @@ fn is_true(v: &Value) -> bool {
     matches!(v, Value::Logical(true))
 }
 
-/// Features named by one section's keywords.
-fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
+/// Features named by one section's keywords. `contact`: a solver applies
+/// contact BCs (`Apply Contact BCs`), whose keywords elmer-mortar's
+/// DetermineContact serves, refusing its unported variants at run time.
+fn section_features(kind: &str, p: &ParamMap, contact: bool, out: &mut Vec<String>) {
     let mut feature = |name: &str| out.push(format!("feature: {name}"));
     for (key, v) in &p.0 {
         let key = normalize_key(key);
         let t = text(v).unwrap_or_default();
         match key.as_str() {
             // `Eigen Analysis` runs serially and partitioned (real,
-            // consistent mass); what is not ported refuses at run time.
+            // consistent mass); what is not ported refuses at run time. So
+            // does `Linear System Complex`: its partitioned solve is
+            // `elmer-mpi-run`'s (`complex.rs`), which refuses the splits and
+            // preconditioners it does not have.
             "harmonic analysis" if is_true(v) => feature("harmonic analysis"),
-            "linear system complex" if is_true(v) => feature("complex linear system"),
             "element" if elmer_run::case::native_element(p) => {}
             "element" if t.contains("p:") => feature("p-hierarchic elements"),
             "element" if t.contains("e:") => feature("edge elements"),
@@ -91,7 +95,7 @@ fn section_features(kind: &str, p: &ParamMap, out: &mut Vec<String>) {
         // refuses its unported variants at run time.
         let mortar = key.starts_with("mortar bc");
         if kind == "boundary condition"
-            && ((key.contains("mortar") && !mortar) || (key.contains("periodic") && !periodic) || key.contains("contact"))
+            && ((key.contains("mortar") && !mortar) || (key.contains("periodic") && !periodic) || (key.contains("contact") && !contact))
         {
             feature("mortar / periodic / contact BC");
         }
@@ -168,9 +172,10 @@ pub fn blockers(model: &Model, registry: &elmer_solver::SolverRegistry, local_mo
         ("initial condition", model.initial_conditions.iter().collect()),
         ("boundary condition", model.boundary_conditions.iter().collect()),
     ];
+    let contact = model.solvers.iter().any(|p| p.logical("apply contact bcs") == Some(true));
     for (kind, maps) in sections {
         for p in maps {
-            section_features(kind, p, &mut out);
+            section_features(kind, p, contact, &mut out);
             for (key, v) in &p.0 {
                 if kind == "solver" && key == "procedure" {
                     continue; // judged above
@@ -366,7 +371,11 @@ mod tests {
     fn features() {
         let model = Model {
             simulation: pm(&[("simulation type", st("scanning"))]),
-            solvers: vec![pm(&[("procedure", st("\"HeatSolve\" \"HeatSolver\"")), ("eigen analysis", Value::Logical(true))])],
+            solvers: vec![pm(&[
+                ("procedure", st("\"HeatSolve\" \"HeatSolver\"")),
+                ("eigen analysis", Value::Logical(true)),
+                ("linear system complex", Value::Logical(true)),
+            ])],
             boundary_conditions: vec![pm(&[("contact bc", Value::Integer(vec![1]))])],
             ..Model::default()
         };
@@ -375,6 +384,12 @@ mod tests {
             b,
             vec!["feature: mortar / periodic / contact BC"]
         );
+        // With `Apply Contact BCs` the contact keywords are served.
+        let mut model = model;
+        model.solvers[0].insert("Apply Contact BCs", Value::Logical(true));
+        model.boundary_conditions = vec![pm(&[("contact type", st("slide")), ("contact depth offset initial", Value::real(1e-3))])];
+        let b = blockers(&model, &elmer_run::solver_registry(), &[], "");
+        assert!(b.iter().all(|x| !x.contains("contact")), "{b:?}");
     }
 
     #[test]

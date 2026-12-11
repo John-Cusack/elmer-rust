@@ -13,6 +13,10 @@ use crate::error::ScalarError;
 /// (`ListGetElementReal`'s `Rdim`): one value, a diagonal or a full tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Coefficient {
+    /// A constant keyword on an element of `n` nodes: `ListGetElementReal`
+    /// returns its value as it is, without `SUM(Basis * values)`, which
+    /// differs from it in the last bits (Lists.F90:7025, 7057).
+    Constant { value: f64, n: usize },
     Scalar(Vec<f64>),
     Diagonal(Vec<[f64; 3]>),
     Full(Vec<[[f64; 3]; 3]>),
@@ -21,6 +25,7 @@ pub enum Coefficient {
 impl Coefficient {
     pub fn len(&self) -> usize {
         match self {
+            Coefficient::Constant { n, .. } => *n,
             Coefficient::Scalar(v) => v.len(),
             Coefficient::Diagonal(v) => v.len(),
             Coefficient::Full(v) => v.len(),
@@ -31,16 +36,28 @@ impl Coefficient {
         self.len() == 0
     }
 
-    /// `C grad`, restricted to the first `dim` components, at the point with
-    /// basis values `phi`.
-    pub(crate) fn times(&self, phi: &[f64], grad: &[f64; 3], dim: usize) -> [f64; 3] {
+    /// `CondAtIp` of a scalar keyword at the point with basis values `phi`;
+    /// `None` for a tensor.
+    fn scalar_at(&self, phi: &[f64]) -> Option<f64> {
+        match self {
+            Coefficient::Constant { value, .. } => Some(*value),
+            Coefficient::Scalar(c) => Some(interp(phi, c)),
+            Coefficient::Diagonal(_) | Coefficient::Full(_) => None,
+        }
+    }
+
+    /// `scale C grad`, restricted to the first `dim` components, at the point
+    /// with basis values `phi`; a scalar as `EpsAtIp = Eps0 * eps`, then
+    /// `EpsAtIp * Grad` (StatElecSolve.F90:1281-1297).
+    pub(crate) fn times(&self, phi: &[f64], grad: &[f64; 3], dim: usize, scale: f64) -> [f64; 3] {
         let mut out = [0.0; 3];
         match self {
-            Coefficient::Scalar(c) => {
-                let c = interp(phi, c);
+            Coefficient::Constant { .. } | Coefficient::Scalar(_) => {
+                let c = scale * self.scalar_at(phi).expect("a scalar");
                 for i in 0..dim {
                     out[i] = c * grad[i];
                 }
+                return out;
             }
             Coefficient::Diagonal(c) => {
                 for i in 0..dim {
@@ -56,24 +73,37 @@ impl Coefficient {
                 }
             }
         }
+        out.iter_mut().for_each(|v| *v *= scale);
         out
     }
 
-    /// `int`-ready stiffness integrand `grad phi_p . C grad phi_q`: the first
-    /// `dim` components for a tensor, all three for a scalar (`MATMUL`).
-    pub(crate) fn stiffness(
-        &self,
-        phi: &[f64],
-        dphi: &[[f64; 3]],
-        p: usize,
-        q: usize,
-        dim: usize,
-    ) -> f64 {
-        match self {
-            Coefficient::Scalar(c) => {
-                let s: f64 = (0..3).map(|i| dphi[p][i] * dphi[q][i]).sum();
-                interp(phi, c) * s
+    /// Adds one point's stiffness of weight `w` to the row-major `n x n`
+    /// `stiff` as `LocalMatrix` forms it (StatCurrentSolve.F90:671-692): for
+    /// a scalar `(Weight * CondAtIp) * MATMUL(dBasisdx, TRANSPOSE(dBasisdx))`,
+    /// for a tensor `Weight * A` with `A` over the first `dim` components.
+    pub(crate) fn add_stiffness(&self, stiff: &mut [f64], w: f64, phi: &[f64], dphi: &[[f64; 3]], dim: usize) {
+        let n = dphi.len();
+        if let Some(c) = self.scalar_at(phi) {
+            let wc = w * c;
+            for (row, dp) in stiff.chunks_exact_mut(n).zip(dphi) {
+                for (s, dq) in row.iter_mut().zip(dphi) {
+                    *s += wc * (dp[0] * dq[0] + dp[1] * dq[1] + dp[2] * dq[2]);
+                }
             }
+            return;
+        }
+        for p in 0..n {
+            for q in 0..n {
+                stiff[p * n + q] += w * self.tensor_integrand(phi, dphi, p, q, dim);
+            }
+        }
+    }
+
+    /// `A` of a tensor coefficient: `grad phi_p . C grad phi_q` over the
+    /// first `dim` components.
+    fn tensor_integrand(&self, phi: &[f64], dphi: &[[f64; 3]], p: usize, q: usize, dim: usize) -> f64 {
+        match self {
+            Coefficient::Constant { .. } | Coefficient::Scalar(_) => 0.0,
             Coefficient::Diagonal(c) => (0..dim)
                 .map(|i| {
                     phi.iter().zip(c).map(|(b, c)| b * c[i]).sum::<f64>() * dphi[p][i] * dphi[q][i]
@@ -125,6 +155,11 @@ pub struct PotentialPostLocal {
     pub heat_integral: f64,
     /// `int V dV`.
     pub potential_integral: f64,
+    /// `Weight`, `Weight * Heat` and `Weight * SUM(Basis * ElementPot)` at
+    /// each integration point: the solvers' totals over all elements add
+    /// these one by one (StatCurrentSolve.F90:1124-1135), not the element
+    /// integrals above.
+    pub points: Vec<[f64; 3]>,
 }
 
 /// The postprocessing integrals of one element for the potential `pot` at its
@@ -166,6 +201,7 @@ pub fn potential_post_local(
     out.volume = 0.0;
     out.heat_integral = 0.0;
     out.potential_integral = 0.0;
+    out.points.clear();
 
     let ips = quad.gauss_points(etype, cfg.quad_points);
     if ips.is_empty() {
@@ -180,7 +216,7 @@ pub fn potential_post_local(
         let dphi = &be.dbasis_dx[..n];
         let mut w = qp.weight * be.det_j;
         if cfg.axisymmetric {
-            w *= 2.0 * PI * phi.iter().zip(xyz).map(|(b, x)| b * x[0]).sum::<f64>();
+            w = w * 2.0 * PI * phi.iter().zip(xyz).map(|(b, x)| b * x[0]).sum::<f64>();
         }
 
         for i in 0..n {
@@ -193,8 +229,7 @@ pub fn potential_post_local(
         for (j, g) in grad.iter_mut().enumerate().take(dim) {
             *g = (0..n).map(|k| dphi[k][j] * pot[k]).sum();
         }
-        let mut cgrad = coef.times(phi, &grad, dim);
-        cgrad.iter_mut().for_each(|c| *c *= scale);
+        let cgrad = coef.times(phi, &grad, dim, scale);
         let heat: f64 = (0..dim).map(|j| grad[j] * cgrad[j]).sum();
         for j in 0..dim {
             for i in 0..n {
@@ -205,45 +240,61 @@ pub fn potential_post_local(
         for i in 0..n {
             out.heat[i] += heat * w * phi[i];
         }
-        out.volume += w;
-        out.heat_integral += w * heat;
-        out.potential_integral += w * interp(phi, pot);
+        let terms = [w, w * heat, w * interp(phi, pot)];
+        out.volume += terms[0];
+        out.heat_integral += terms[1];
+        out.potential_integral += terms[2];
+        out.points.push(terms);
     }
     Ok(())
 }
 
-/// `LUdecomp` of the small element mass matrix (partial pivoting), for
-/// repeated `LUSolve`s against different right-hand sides.
+/// `LUDecomp` (LinearAlgebra.F90:191) of the small element mass matrix: `AP =
+/// LU` with column pivoting and the reciprocal diagonal, for repeated
+/// `LUSolve`s (:132) against different right-hand sides.
 pub struct DenseLu {
     n: usize,
     lu: Vec<f64>,
+    /// `pivot(i)`: the column swapped with column `i`.
     piv: Vec<usize>,
 }
 
 impl DenseLu {
     /// Factors the row-major `n x n` matrix `a`.
     pub fn new(mut a: Vec<f64>, n: usize) -> Result<Self, ScalarError> {
-        let mut piv = vec![0usize; n];
-        for c in 0..n {
-            let p = (c..n)
-                .max_by(|&x, &y| a[x * n + c].abs().total_cmp(&a[y * n + c].abs()))
-                .expect("non-empty range");
-            if a[p * n + c] == 0.0 {
-                return Err(ScalarError::Invalid("LU-decomposition fails".into()));
-            }
-            piv[c] = p;
-            if p != c {
-                for j in 0..n {
-                    a.swap(c * n + j, p * n + j);
+        let singular = || ScalarError::Invalid("LU-decomposition fails".into());
+        let at = |i: usize, j: usize| i * n + j;
+        let mut piv: Vec<usize> = (0..n).collect();
+        for i in 0..n {
+            let mut j = i;
+            for k in i + 1..n {
+                if a[at(i, k)].abs() > a[at(i, j)].abs() {
+                    j = k;
                 }
             }
-            for i in c + 1..n {
-                let f = a[i * n + c] / a[c * n + c];
-                a[i * n + c] = f;
-                for j in c + 1..n {
-                    a[i * n + j] -= f * a[c * n + j];
+            if a[at(i, j)] == 0.0 {
+                return Err(singular());
+            }
+            piv[i] = j;
+            if j != i {
+                for k in 0..=i {
+                    a.swap(at(k, j), at(k, i));
                 }
             }
+            for k in i + 1..n {
+                a[at(i, k)] /= a[at(i, i)];
+            }
+            for k in i + 1..n {
+                if j != i {
+                    a.swap(at(k, i), at(k, j));
+                }
+                for l in i + 1..n {
+                    a[at(k, l)] -= a[at(k, i)] * a[at(i, l)];
+                }
+            }
+        }
+        for i in 0..n {
+            a[at(i, i)] = 1.0 / a[at(i, i)];
         }
         Ok(Self { n, lu: a, piv })
     }
@@ -251,21 +302,51 @@ impl DenseLu {
     /// Solves `A x = b` in place.
     pub fn solve(&self, x: &mut [f64]) {
         let n = self.n;
-        // LAPACK order: all row interchanges first, then the unit lower factor
-        // (whose rows carry the later interchanges).
-        for (c, &p) in self.piv.iter().enumerate() {
-            x.swap(c, p);
-        }
-        for c in 0..n {
-            for i in c + 1..n {
-                x[i] -= self.lu[i * n + c] * x[c];
+        for i in 0..n {
+            let mut s = x[i];
+            for j in 0..i {
+                s -= self.lu[i * n + j] * x[j];
             }
+            x[i] = self.lu[i * n + i] * s;
         }
         for i in (0..n).rev() {
+            let mut s = x[i];
             for j in i + 1..n {
-                x[i] -= self.lu[i * n + j] * x[j];
+                s -= self.lu[i * n + j] * x[j];
             }
-            x[i] /= self.lu[i * n + i];
+            x[i] = s;
         }
+        for i in (0..n).rev() {
+            if self.piv[i] != i {
+                x.swap(i, self.piv[i]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A constant conductivity is used as it is, and multiplied into the
+    /// weight before the gradient product (StatCurrentSolve.F90:671-672).
+    #[test]
+    fn constant_coefficient_is_not_interpolated() {
+        let (c, w) = (58.14e6, 0.037);
+        let phi = [0.5854101966249685, 0.1381966011250105, 0.1381966011250105, 0.1381966011250105];
+        let dphi = [[-1.1, -0.7, 0.3], [0.9, 0.2, -0.4], [0.1, 0.6, 0.7], [0.1, -0.1, -0.6]];
+        // The nodal form differs: the basis sums to one only to rounding.
+        assert_ne!(interp(&phi, &[c; 4]).to_bits(), f64::to_bits(c));
+        let k = Coefficient::Constant { value: c, n: 4 };
+        let mut stiff = vec![0.0; 16];
+        k.add_stiffness(&mut stiff, w, &phi, &dphi, 3);
+        for p in 0..4 {
+            for q in 0..4 {
+                let s = dphi[p][0] * dphi[q][0] + dphi[p][1] * dphi[q][1] + dphi[p][2] * dphi[q][2];
+                assert_eq!(stiff[p * 4 + q].to_bits(), (w * c * s).to_bits());
+            }
+        }
+        let g = k.times(&phi, &dphi[0], 3, 1.0);
+        assert_eq!(g, [c * dphi[0][0], c * dphi[0][1], c * dphi[0][2]]);
     }
 }
