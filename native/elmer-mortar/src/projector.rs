@@ -231,7 +231,16 @@ pub struct EdgeEnv<'a> {
     /// of the first face dof of a boundary element's mesh face
     /// (`Find_Face`); `None` when it has no mesh face.
     pub face_dof0: FaceDof0<'a>,
+    /// The p basis and dofs of a boundary element's mesh face
+    /// (`p_elements`).
+    pub p_face: PFaceOf<'a>,
+    /// The dof slots of the mesh (`Mesh % MaxNDOFs * NumberOfNodes`, the
+    /// edge, face and bubble dofs), the projector's column numbers.
+    pub n_dofs: usize,
 }
+
+/// See [`EdgeEnv::p_face`].
+pub type PFaceOf<'a> = &'a dyn Fn(elmer_core::ElemId) -> Result<elmer_solver::PFace, String>;
 
 /// See [`EdgeEnv::face_dof0`].
 pub type FaceDof0<'a> = &'a dyn Fn(elmer_core::ElemId) -> Option<usize>;
@@ -500,12 +509,16 @@ pub fn periodic_projector(
             naxial: axial_periods.or_else(|| bc.integer("axial projector periods")).unwrap_or(0),
             do_nodes,
             edges: if do_edges { env.edges } else { None },
+            p: env.edges.filter(|e| e.p_elements),
             halo: env.halo,
             bc_values: env.bc_values,
             bc_index: this,
         };
         crate::level::level_projector(&b1, &b2, &o, env.log)?
     } else if normal {
+        if env.edges.is_some_and(|e| e.p_elements) {
+            return Err(MortarError::Unsupported("the normal projector on p-elements".into()));
+        }
         // AntiRepeating: (Rotational .OR. Axial) .AND. .NOT. FullCircle
         // with `Antisymmetric BC`, by default the anti projectors.
         let anti = (rotational || axial)

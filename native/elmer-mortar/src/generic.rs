@@ -24,7 +24,12 @@
 //! With a biorthogonal basis each triangle also gives the dual rows
 //! (`Projector % Child`): the slave basis times the inverse of the slave
 //! mass matrix on the triangle, row `i` scaled by the integral of basis `i`.
-//! Refused (by the caller): other edge bases, p-elements, the dual
+//! On p elements (`pElemBasis`) the slave and master functions are the p
+//! basis of the mesh faces, on the p reference triangle (but not in the
+//! mass matrix of the biorthogonal basis, as the Fortran has it), and the
+//! edge and face dofs are rows and columns too unless `Projector Linear
+//! Basis` (`pElemProj`).
+//! Refused (by the caller): other edge bases, the dual
 //! Lagrange coefficients, `Projector Symmetry X/Y`; here `Axial Projector
 //! Periods` on a full circle.
 
@@ -34,6 +39,7 @@ use elmer_core::{BasisEval, ElemId, ElementType, Logger, MeshView};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_interp::geom::{global_to_local, point_in_element, PointTol};
 use elmer_interp::shape::Shape;
+use elmer_solver::PFace;
 
 use crate::interface::InterfaceMesh;
 use crate::MortarError;
@@ -152,6 +158,16 @@ pub(crate) struct GenericSetup<'a> {
     /// (`Projector % Child`) test with the biorthogonal basis, the master
     /// columns too when `DualMaster`.
     pub biorth: Option<Biorth>,
+    pub p: Option<GenericP<'a>>,
+}
+
+/// `pElemBasis`: the p faces of the two interface meshes, by element.
+#[derive(Clone, Copy)]
+pub(crate) struct GenericP<'a> {
+    pub slave: &'a [PFace],
+    pub master: &'a [PFace],
+    /// `pElemProj`: the dofs beyond the nodes are rows and columns.
+    pub proj: bool,
 }
 
 /// The biorthogonal basis keywords of `LevelProjector`.
@@ -354,12 +370,28 @@ pub(crate) fn weak_generic(
         let ymin = min_of(nodes[..ne].iter().map(|c| c[1]));
         let ymax = max_of(nodes[..ne].iter().map(|c| c[1]));
         let (zmin, zmax) = z_range(b1, ind, ne);
-        element_info(def, &nodes, [0.0; 3], cd, &mut st, &mut bs).map_err(fe)?;
-        let ref_area = bs.det_j * gauss_points(el.etype, None).map_err(fe)?.s.iter().sum::<f64>();
+        let pf = s.p.map(|p| &p.slave[ind]);
+        // `Indexes(1:nd)` (the nodes alone off p elements), and how many
+        // of them are rows and columns.
+        let ix: Vec<u32> = match pf {
+            Some(f) => f.dofs.clone(),
+            None => el.nodes.iter().map(|&k| b1.inv_perm[k as usize]).collect(),
+        };
+        let nd = ix.len();
+        let nr = if s.p.is_some_and(|p| p.proj) { nd } else { n };
+        let ref_area = match pf {
+            Some(f) => {
+                f.basis.eval(el.etype, &nodes, [0.0; 3], &mut bs).map_err(MortarError::Fatal)?;
+                bs.det_j * f.weight
+            }
+            None => {
+                element_info(def, &nodes, [0.0; 3], cd, &mut st, &mut bs).map_err(fe)?;
+                bs.det_j * gauss_points(el.etype, None).map_err(fe)?.s.iter().sum::<f64>()
+            }
+        };
         let mut sum_area = 0.0f64;
-        // List_AddMatrixIndex: the rows of the slave nodes exist.
-        for &k in el.nodes {
-            let j = b1.inv_perm[k as usize];
+        // List_AddMatrixIndex: the rows of the slave dofs exist.
+        for &j in &ix[..nr] {
             let nrow = node_perm[j as usize];
             if nrow != 0 {
                 list[nrow - 1].entry(j).or_insert(0.0);
@@ -371,6 +403,12 @@ pub(crate) fn weak_generic(
             let code_m = elm.etype.0;
             let def_m = element_type(code_m).map_err(fe)?;
             let n_m = elm.nodes.len();
+            let pf_m = s.p.map(|p| &p.master[indm]);
+            let ix_m: Vec<u32> = match pf_m {
+                Some(f) if s.p.is_some_and(|p| p.proj) => f.dofs.clone(),
+                Some(f) => f.dofs[..n_m].to_vec(),
+                None => elm.nodes.iter().map(|&k| b2.inv_perm[k as usize]).collect(),
+            };
             let ne_corner = (code_m / 100) as usize;
             if let Some(md) = s.max_distance {
                 let (zminm, zmaxm) = z_range(b2, indm, ne_corner);
@@ -566,8 +604,8 @@ pub(crate) fn weak_generic(
                                 // the integral of basis i.
                                 let mut mass = Vec::new();
                                 if s.biorth.is_some() {
-                                    mass = vec![0.0; n * n];
-                                    let mut coeff = vec![0.0; n];
+                                    mass = vec![0.0; nd * nd];
+                                    let mut coeff = vec![0.0; nd];
                                     for g in 0..ip.s.len() {
                                         if element_info(tri, &tnodes, [ip.u[g], ip.v[g], ip.w[g]], cd, &mut st, &mut bt).is_err() {
                                             break;
@@ -576,21 +614,27 @@ pub(crate) fn weak_generic(
                                         let yq = bt.basis[0] * tnodes[0][1] + bt.basis[1] * tnodes[1][1] + bt.basis[2] * tnodes[2][1];
                                         let wtemp = bt.det_j * ip.s[g];
                                         let uvw = global_to_local(shape, &nodes[..ne], [xq, yq, 0.0], cd);
-                                        if element_info(def, &nodes, uvw, cd, &mut st, &mut bs).is_err() {
+                                        // A p triangle at the standard element's
+                                        // point: no ConvertToPReference here.
+                                        let bad = match pf {
+                                            Some(f) => f.basis.eval(el.etype, &nodes, uvw, &mut bs).is_err(),
+                                            None => element_info(def, &nodes, uvw, cd, &mut st, &mut bs).is_err(),
+                                        };
+                                        if bad {
                                             continue;
                                         }
-                                        for i in 0..n {
-                                            for j in 0..n {
-                                                mass[i + j * n] += wtemp * bs.basis[i] * bs.basis[j];
+                                        for i in 0..nd {
+                                            for j in 0..nd {
+                                                mass[i + j * nd] += wtemp * bs.basis[i] * bs.basis[j];
                                             }
                                             coeff[i] += wtemp * bs.basis[i];
                                         }
                                     }
-                                    elmer_fe::invert_matrix(&mut mass, n)
+                                    elmer_fe::invert_matrix(&mut mass, nd)
                                         .ok_or_else(|| MortarError::Fatal(format!("{CALLER}: singular biorthogonal mass matrix")))?;
-                                    for i in 0..n {
-                                        for j in 0..n {
-                                            mass[i + j * n] *= coeff[i];
+                                    for i in 0..nd {
+                                        for j in 0..nd {
+                                            mass[i + j * nd] *= coeff[i];
                                         }
                                     }
                                 }
@@ -639,6 +683,12 @@ pub(crate) fn weak_generic(
                                         wbm = w;
                                         bm.basis.clear();
                                         bm.basis.extend_from_slice(&nb[..n_m]);
+                                    } else if let (Some(f), Some(fm)) = (pf, pf_m) {
+                                        let pref = |c: u16, p: [f64; 3]| if c / 100 == 3 { p_reference_triangle(p) } else { p };
+                                        f.basis.eval(el.etype, &nodes, pref(code, uvw), &mut bs).map_err(MortarError::Fatal)?;
+                                        if fm.basis.eval(elm.etype, &nodes_m, pref(code_m, uvw_m), &mut bm).is_err() {
+                                            continue;
+                                        }
                                     } else {
                                         element_info(def, &nodes, uvw, cd, &mut st, &mut bs).map_err(fe)?;
                                         if element_info(def_m, &nodes_m, uvw_m, cd, &mut st, &mut bm).is_err() {
@@ -647,12 +697,11 @@ pub(crate) fn weak_generic(
                                     }
                                     // CoeffBasis: the biorthogonal basis here.
                                     let dual: Vec<f64> = if s.biorth.is_some() {
-                                        (0..n).map(|i| (0..n).map(|j| mass[i + j * n] * bs.basis[j]).sum()).collect()
+                                        (0..nd).map(|i| (0..nd).map(|j| mass[i + j * nd] * bs.basis[j]).sum()).collect()
                                     } else {
                                         Vec::new()
                                     };
-                                    for jn in 0..n {
-                                        let jj = b1.inv_perm[el.nodes[jn] as usize];
+                                    for (jn, &jj) in ix[..nr].iter().enumerate() {
                                         let nrow = node_perm[jj as usize];
                                         if nrow == 0 {
                                             continue;
@@ -660,26 +709,24 @@ pub(crate) fn weak_generic(
                                         inv_perm[nrow - 1] = jj;
                                         let val = bs.basis[jn] * wtemp;
                                         let row = &mut list[nrow - 1];
-                                        for i in 0..n {
-                                            nslave += 1;
-                                            *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) +=
-                                                s.node_coeff * bs.basis[i] * val;
+                                        nslave += nd;
+                                        for (i, &ii) in ix[..nr].iter().enumerate() {
+                                            *row.entry(ii).or_insert(0.0) += s.node_coeff * bs.basis[i] * val;
                                         }
-                                        for i in 0..n_m {
+                                        for (i, &ii) in ix_m.iter().enumerate() {
                                             nmaster += 1;
-                                            *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
+                                            *row.entry(ii).or_insert(0.0) +=
                                                 -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * val;
                                         }
                                         if let (Some(bo), Some(ch)) = (s.biorth, child.as_deref_mut()) {
                                             let val_dual = dual[jn] * wtemp;
                                             let row = &mut ch[nrow - 1];
-                                            for i in 0..n {
-                                                *row.entry(b1.inv_perm[el.nodes[i] as usize]).or_insert(0.0) +=
-                                                    s.node_coeff * bs.basis[i] * val_dual;
+                                            for (i, &ii) in ix[..nr].iter().enumerate() {
+                                                *row.entry(ii).or_insert(0.0) += s.node_coeff * bs.basis[i] * val_dual;
                                             }
                                             let vm = if bo.dual_master { val_dual } else { val };
-                                            for i in 0..n_m {
-                                                *row.entry(b2.inv_perm[elm.nodes[i] as usize]).or_insert(0.0) +=
+                                            for (i, &ii) in ix_m.iter().enumerate() {
+                                                *row.entry(ii).or_insert(0.0) +=
                                                     -sgn0 * s.node_scale * s.node_coeff * bm.basis[i] * vm;
                                             }
                                         }

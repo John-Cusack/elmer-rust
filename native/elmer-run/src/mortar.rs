@@ -253,6 +253,7 @@ impl MortarSolver {
             let (max_edge, max_face) = d.max_edge_face_dofs();
             Some(ctx.mesh.n_nodes() + max_edge * d.n_edges() + max_face * face as usize)
         };
+        let p_face = |e: elmer_core::ElemId| dofs.ok_or("no dof layout")?.p_face(e);
         let edges = dofs.map(|d| elmer_mortar::EdgeEnv {
             face_of: &face_of,
             n_edges: d.n_edges(),
@@ -267,6 +268,8 @@ impl MortarSolver {
                 &elmer_physics_magneto::piola::whitney_face_edge_basis
             },
             face_dof0: &face_dof0,
+            p_face: &p_face,
+            n_dofs: d.perm().perm.len(),
         });
         let bc_values = |bc: usize, key: &str, e: elmer_core::ElemId| -> Result<Option<Vec<(u32, f64)>>, String> {
             let section = model.boundary_conditions.get(bc.wrapping_sub(1)).ok_or_else(|| format!("no boundary condition {bc}"))?;
