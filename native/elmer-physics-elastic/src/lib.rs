@@ -34,7 +34,7 @@ pub mod solver;
 mod spring_assembly;
 pub mod staged;
 
-pub use boundary::{normal_vector, stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
+pub use boundary::{normal_vector, NormalSide, stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
 pub use bulk::{shape_at_points, stress_bulk_local, stress_bulk_local_p, CoordSystem, Geometric, IpProps, StressBulkInput};
 pub use error::StressError;
 pub use material::{diagonal_c, ElasticLaw};

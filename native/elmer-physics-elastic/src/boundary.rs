@@ -22,6 +22,49 @@ pub enum Spring<'a> {
     Tensor(&'a [[[f64; 3]; 3]]),
 }
 
+/// The side `CheckNormalDirection` (ElementGeometry.F90:455-565) turns the
+/// normal of a boundary element to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalSide {
+    /// Away from the element with this centre.
+    Away([f64; 3]),
+    /// Into the element with this centre (the `Normal Target Body`).
+    Into([f64; 3]),
+    /// Between two elements of one body: as the boundary element's node order
+    /// gives it.
+    AsIs,
+}
+
+impl NormalSide {
+    /// Which of a boundary element's parents (the left, then the right; each
+    /// its body number) `CheckNormalDirection` measures the normal against, and
+    /// whether the normal points into it: `out_body` is the condition's `Normal
+    /// Target Body` (0 without one), `passive` tells a parent's
+    /// `CheckPassiveElement`.
+    pub fn parent(left: Option<usize>, right: Option<usize>, out_body: usize, passive: [bool; 2]) -> Option<(usize, bool)> {
+        let (side, body) = match (left, right) {
+            (Some(l), Some(r)) if out_body > 0 => {
+                if l == out_body {
+                    (1, r)
+                } else {
+                    (0, l)
+                }
+            }
+            (Some(l), Some(r)) if l > r => (0, l),
+            (Some(l), Some(r)) if l < r => (1, r),
+            (Some(l), Some(r)) => match passive {
+                [true, false] => (1, r),
+                [false, true] => (0, l),
+                _ => return None,
+            },
+            (Some(l), None) => (0, l),
+            (None, Some(r)) => (1, r),
+            (None, None) => return None,
+        };
+        Some((side, out_body > 0 && body == out_body))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StressBoundaryInput<'a> {
     /// Boundary element type (202, 303, 404, ...).
@@ -35,10 +78,8 @@ pub struct StressBoundaryInput<'a> {
     /// outward normal).
     pub normal_traction: &'a [f64],
     pub spring: Spring<'a>,
-    /// Centre of the parent element Elmer chose for the boundary (left parent,
-    /// else right), as `NodalBasisFunctions` at `u = 1/3 | 0` gives it. The
-    /// normal is turned to point away from it (`CheckNormalDirectionParent`).
-    pub parent_center: [f64; 3],
+    /// The orientation of the boundary normal.
+    pub side: NormalSide,
     /// Gauss points per element; `None` is the Elmer default rule.
     pub np: Option<usize>,
     /// Dofs per basis function in the local system (`cdim`, or `cdim + 1`
@@ -171,7 +212,7 @@ fn boundary_impl(
 
     // CheckNormalDirection: the element's centre (NodalBasisFunctions at
     // u = 1/3 | 0) against the parent's; the normal at each point is turned
-    // to point away from the parent.
+    // to its side.
     let centre_uvw = if inp.etype.family() == 3 {
         [1.0 / 3.0, 1.0 / 3.0, 0.0]
     } else {
@@ -183,7 +224,15 @@ fn boundary_impl(
         .map_err(StressError::Basis)?;
     let centre: [f64; 3] =
         std::array::from_fn(|a| (0..n).map(|k| be.basis[k] * inp.xyz[k][a]).sum());
-    let dcoord: [f64; 3] = std::array::from_fn(|a| inp.parent_center[a] - centre[a]);
+    // Whether a normal points to the wrong side (`SUM( dCoord * Normal ) > 0`).
+    let wrong = |normal: &[f64; 3]| {
+        let towards = |c: &[f64; 3]| (0..3).map(|a| (c[a] - centre[a]) * normal[a]).sum::<f64>() > 0.0;
+        match &inp.side {
+            NormalSide::Away(c) => towards(c),
+            NormalSide::Into(c) => !towards(c),
+            NormalSide::AsIs => false,
+        }
+    };
 
     for qp in points {
         basis
@@ -203,7 +252,7 @@ fn boundary_impl(
         // the same (CofDefG = I) and `MetricTerm = SQRT(SUM(Normal**2))`.
         let mut normal = normal_vector(inp.etype, inp.xyz, qp.uvw[0], qp.uvw[1], inp.p_element)
             .ok_or_else(|| StressError::Basis("degenerate boundary element".into()))?;
-        if (0..3).map(|a| dcoord[a] * normal[a]).sum::<f64>() > 0.0 {
+        if wrong(&normal) {
             for v in &mut normal {
                 *v = -*v;
             }

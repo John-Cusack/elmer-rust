@@ -12,7 +12,7 @@ use elmer_core::{
 use elmer_solver::sim::VarSpec;
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
-use crate::boundary::{stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
+use crate::boundary::{NormalSide, stress_boundary_local, stress_boundary_local_p, Spring, StressBoundaryInput};
 use crate::bulk::{stress_bulk_local_p, stress_bulk_local, CoordSystem, IpProps, StressBulkInput};
 use crate::material::{diagonal_c, ElasticLaw, Tensor3};
 use crate::post::{self, stress_strain_local, StressPostInput};
@@ -339,6 +339,26 @@ fn parent_center(basis: &dyn ElementBasis, mesh: &dyn MeshView, parent: ElemId) 
         .eval(pe.etype, &xyz, uvw, &mut be)
         .map_err(|e| SolverError::fatal(CALLER, e))?;
     Ok(std::array::from_fn(|a| (0..xyz.len()).map(|k| be.basis[k] * xyz[k][a]).sum()))
+}
+
+/// The side `NormalVector( Element, Nodes, u, v, .TRUE. )` turns the normal to
+/// (`CheckNormalDirection`, ElementGeometry.F90:455-565): between two bodies the
+/// normal points into the one of the lower number, or into the condition's
+/// `Normal Target Body`, whichever of them the solver has.
+pub fn normal_side(ctx: &SolverCtx<'_>, basis: &dyn ElementBasis, e: ElemId, bc: &ParamMap) -> Result<NormalSide, SolverError> {
+    let parents = ctx.mesh.element(e).parents;
+    let body = |p: Option<ElemId>| p.map(|p| ctx.sim.model.body_of_tag(ctx.mesh.element(p).tag).unwrap_or(0));
+    let (l, r) = (body(parents[0]), body(parents[1]));
+    let out_body = bc.integer("normal target body").unwrap_or(0).max(0) as usize;
+    let mut passive = [false; 2];
+    if l.is_some() && l == r {
+        for (v, p) in passive.iter_mut().zip(parents) {
+            *v = p.map_or(Ok(false), |p| ctx.is_passive(p))?;
+        }
+    }
+    let Some((k, into)) = NormalSide::parent(l, r, out_body, passive) else { return Ok(NormalSide::AsIs) };
+    let c = parent_center(basis, ctx.mesh, parents[k].expect("chosen among the parents"))?;
+    Ok(if into { NormalSide::Into(c) } else { NormalSide::Away(c) })
 }
 
 /// The 6x6 `C` of one node from a `Youngs Modulus` block, as `InputTensor`
@@ -1389,11 +1409,11 @@ impl Solver for StressSolver {
                     continue;
                 }
 
-                let parent = el.parents[0]
-                    .or(el.parents[1])
-                    .ok_or_else(|| SolverError::fatal(CALLER, format!("boundary element {} has no parent", e.0)))?;
+                if el.parents == [None, None] {
+                    return Err(SolverError::fatal(CALLER, format!("boundary element {} has no parent", e.0)));
+                }
                 let fe = self.fe();
-                let center = parent_center(&*fe.basis, ctx.mesh, parent)?;
+                let side = normal_side(ctx, &*fe.basis, e, &bc)?;
                 let nodes: &[u32] = p_nodes.as_deref().unwrap_or(el.nodes);
                 let xyz: Vec<[f64; 3]> = nodes.iter().map(|&nn| ctx.mesh.coord(nn)).collect();
                 let nt = beta.unwrap_or_else(|| vec![0.0; n]);
@@ -1412,7 +1432,7 @@ impl Solver for StressSolver {
                     traction: &traction,
                     normal_traction: &nt,
                     spring,
-                    parent_center: center,
+                    side,
                     np: None,
                     stride: ctx.primary().map_or(0, |f| f.dofs),
                     // ElasticSolve.F90:1560, :2536-2537.
