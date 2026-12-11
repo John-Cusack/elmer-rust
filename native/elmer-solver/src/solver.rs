@@ -4577,9 +4577,8 @@ pub(crate) fn solve_linear(
         // on the block view (`Linear System Block CRS`, on by default), which
         // is CRS_ComplexMatrixVectorMultiply's default branch bit for bit
         // whatever `A % ndeg` is. Without the view that routine takes a dense
-        // block branch for an even `ndeg` above 2, which is not ported.
-        let block_crs = p.logical("linear system block crs") != Some(false);
-        let elmer_product = block_crs || !(block.ndeg > 2 && block.ndeg.is_multiple_of(2));
+        // block branch for an even `ndeg` above 2.
+        let product = crate::linsys::ComplexProduct::from_params(p, block.ndeg);
         // `Linear System Preconditioning = multigrid` with `MG Method = p`:
         // MultigridPrec over the scaled interleaved system (`GlobalMatrix`).
         let pmg = crate::amg::wants_preconditioner(p)? == Some(crate::amg::MgPrec::PElement)
@@ -4599,8 +4598,8 @@ pub(crate) fn solve_linear(
                 LinearSolverChoice::Direct(d) => d,
                 _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
             };
-            let m = crate::pmg::complex_preconditioner(p, &ar, block.ndeg, degrees, direct)?;
-            let op = crate::matvec::ElmerComplexMatvec(&ac);
+            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, block.ndeg, direct)?;
+            let op = product.of(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
         } else if crate::vanka::wanted(p) {
             // SolveCore.F90:1593: VankaCreate on the scaled matrix (its
@@ -4613,14 +4612,9 @@ pub(crate) fn solve_linear(
                 .ok_or_else(|| SolverError::Unsupported("the Vanka preconditioner without the solver's elements".into()))?;
             let tot = crate::vanka::real_values(matrix, prec_c.as_ref().unwrap_or(&ac));
             let precond = crate::vanka::VankaComplex { ilu: crate::vanka::create(p, &tot, blocks)?, ndeg: block.ndeg };
-            if elmer_product {
-                crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec(&ac), &precond, &bc, &mut xc, log, comm)
-            } else {
-                crate::linsys::solve_complex_iterative_with(p, &ac, &precond, &bc, &mut xc, log, comm)
-            }
-            .map(|_| true)
+            crate::linsys::solve_complex_iterative_with(p, &product.of(&ac), &precond, &bc, &mut xc, log, comm).map(|_| true)
         } else {
-            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), elmer_product, &bc, &mut xc, log, comm).map(|_| true)
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm).map(|_| true)
         };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
@@ -4732,7 +4726,7 @@ pub(crate) fn solve_linear(
             // Elmer (HAVE_UMFPACK), not `banded`.
             let p_dm = crate::linsys::serial_direct_default(p, comm);
             let p = p_dm.as_ref().unwrap_or(p);
-            match linear.select_for(p, matrix, log) {
+            match linear.select_for_ndeg(p, matrix, block.ndeg, log) {
             Err(e) => Err(e),
             Ok(LinearSolverChoice::Direct(mut d)) => d
                 .factor(matrix)
@@ -4754,7 +4748,7 @@ pub(crate) fn solve_linear(
             }
             Ok(LinearSolverChoice::Iterative { mut solver, precond }) => {
                 let m: Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> = match precond {
-                    _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs),
+                    _ if amg_prec => crate::amg::preconditioner(p, matrix, block.dofs, block.ndeg),
                     _ if pmg_prec => {
                         // The lowest level's direct solver (`mglowest:`
                         // namespace, the section's direct method).
@@ -4765,7 +4759,7 @@ pub(crate) fn solve_linear(
                             .p_degrees
                             .ok_or_else(|| SolverError::Unsupported("p-multigrid of a constrained or block system".into()))?;
                         match linear.select_for(q, matrix, log)? {
-                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, d),
+                            LinearSolverChoice::Direct(d) => crate::pmg::preconditioner(p, matrix, degrees, block.ndeg, d),
                             _ => Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
                         }
                     }

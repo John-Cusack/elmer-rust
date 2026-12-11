@@ -240,3 +240,29 @@ fn transient_displacement_current_matches_elmer() {
     // 1e-3 conductivity) agree to the solvers' conditioning, not to round-off.
     assert!(d < 1e-7, "{d:e}");
 }
+
+/// `GetCReal(Params, 'Current Control')` (StatCurrentSolve.F90:1346): a
+/// target given by a table of time scales as the constant it equals.
+#[test]
+fn a_time_dependent_current_control_is_evaluated() {
+    let table = Value::Dependent(Dependent {
+        variables: vec!["Time".into()],
+        kind: DependentKind::Table { x: vec![0.0, 2.0], y: vec![0.0, 0.2], cubic: false, monotone: false },
+        rows: 1,
+        cols: 1,
+    });
+    let mesh = step_mesh("current_control");
+    let scaling = |control: Value| {
+        let m = step_model(
+            steady(1),
+            stat_current_solver(&[("Current Control", control)]),
+            sec(&[("Electric Conductivity", real(1.0e-3))]),
+            vec![
+                sec(&[("Target Boundaries", ints(&[1])), ("Potential", real(1.0))]),
+                sec(&[("Target Boundaries", ints(&[2])), ("Potential", real(0.0))]),
+            ],
+        );
+        run(m, &mesh).unwrap().model.simulation.real("res: currentsolver scaling").unwrap()
+    };
+    assert_rel(scaling(table), scaling(real(0.1)), 1e-12);
+}

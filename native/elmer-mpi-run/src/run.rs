@@ -63,6 +63,20 @@ fn runs_never(params: &ParamMap) -> bool {
     params.string("exec solver").is_some_and(|s| s.eq_ignore_ascii_case("never"))
 }
 
+/// Solvers that run serially only: their `_Init` is not called by the
+/// partitioned run, nor are their own parallel parts ported.
+fn unported_in_parallel(p: &ParamMap) -> Result<(), &'static str> {
+    // Its sums of the weights are `ParallelReduction`s (DataToFieldSolver.F90:511).
+    if elmer_run::elmer_physics_datatofield::is_section(p) {
+        return Err("DataToFieldSolver");
+    }
+    // The dofs on the cut edges have no global numbers here.
+    if p.logical("cutfem") == Some(true) || p.logical("cutfem solver") == Some(true) {
+        return Err("CutFEM");
+    }
+    Ok(())
+}
+
 /// What this composition cannot run in parallel, refused before any rank
 /// reads its partition. The serial checks of `elmer-run` that are public
 /// ([`elmer_run::unported::check`]) apply too.
@@ -118,6 +132,7 @@ fn preflight(model: &Model, registry: &elmer_solver::SolverRegistry, np: usize) 
         if elmer_run::output::is_result_output(p) {
             continue;
         }
+        unported_in_parallel(p).map_err(|what| unsupported(format!("Solver {id}: {what} in parallel")))?;
         if registry.get(&lib, &entry).is_none() {
             return Err(unsupported(format!("Solver {id}: Procedure \"{lib}\" \"{entry}\"")));
         }
@@ -1065,6 +1080,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     let _motion = moving.install();
     elmer_run::elmer_fixtures::registry::init_sections(&fixture_case, &mut model);
     elmer_run::case::isosurface_init_sections(&mut model);
+    elmer_run::case::scanned_field_init_sections(&mut model)?;
     // The lumped-matrix flags' `_init` expansion (constraint modes, `Optimize
     // Bandwidth = False`) before the permutations exist.
     elmer_run::lumped_matrix_inits(&mut model);
@@ -1112,6 +1128,9 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // ConformingEdgePerm of its own partition, as PeriodicPermutation
     // makes them.
     sim.backends.conforming = elmer_run::conforming_map(&sim.model, &mesh, coords.dim, log)?.map(Arc::new);
+    if let Some(map) = &sim.backends.conforming {
+        ctx.set_conformed(&map.partner);
+    }
     // `SetInitialConditions`: the initial conditions (in `setup`), the
     // solvers' and the Simulation's `Restart File`, then the Dirichlet
     // initialisation (in the restart), as the serial run composes them.
@@ -1348,5 +1367,17 @@ mod tests {
         assert!(ending(EngineOutcome::Done(ExitCode::Fail), 3, 4).abort);
         let e = ending(EngineOutcome::Refused(vec!["x".into()]), 0, 1);
         assert_eq!((e.code, e.abort), (ExitCode::Refuse, false));
+    }
+
+    #[test]
+    fn serial_only_solvers_are_refused_by_name() {
+        let mut p = ParamMap::new();
+        p.insert("Procedure", Value::Str("DataToFieldSolver DataToFieldSolver".into()));
+        assert_eq!(unported_in_parallel(&p), Err("DataToFieldSolver"));
+        let mut p = ParamMap::new();
+        p.insert("Procedure", Value::Str("ModelPDE AdvDiffSolver".into()));
+        assert_eq!(unported_in_parallel(&p), Ok(()));
+        p.insert("CutFEM", Value::Logical(true));
+        assert_eq!(unported_in_parallel(&p), Err("CutFEM"));
     }
 }

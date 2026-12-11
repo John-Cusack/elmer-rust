@@ -15,6 +15,7 @@ use elmer_core::{
 pub struct Gcr<T: IterScalar> {
     cfg: IterMethodsConfig,
     stop: Option<StopFn<T>>,
+    mask: Option<Vec<bool>>,
     history: History,
     messages: Vec<String>,
 }
@@ -24,6 +25,7 @@ impl<T: IterScalar> Gcr<T> {
         Gcr {
             cfg: cfg.clone(),
             stop: None,
+            mask: None,
             history: History::default(),
             messages: Vec::new(),
         }
@@ -32,6 +34,13 @@ impl<T: IterScalar> Gcr<T> {
     /// Uses `f(x, b, r)` instead of `||r|| / ||b||` (HUTI's user stop criterion).
     pub fn with_stop_criterion(mut self, f: StopFn<T>) -> Self {
         self.stop = Some(f);
+        self
+    }
+
+    /// `MaskedDotProd` and `MaskedNorm` (IterSolve.F90:236-366): the entries
+    /// set in `mask` take no part in the products and norms.
+    pub fn with_mask(mut self, mask: Vec<bool>) -> Self {
+        self.mask = Some(mask);
         self
     }
 
@@ -139,6 +148,21 @@ impl<T: IterScalar> IterativeSolver<T> for Gcr<T> {
         let tol = cfg.tolerance;
         let max_tol = cfg.divergence_limit;
 
+        if self.mask.as_ref().is_some_and(|m| m.len() != n || cplx || pseudo != PseudoComplex::Off) {
+            return Err(LinalgError::Unsupported("GCR with a mask of another length or on a complex system".into()));
+        }
+        let kept = self.mask.as_deref();
+        let dot = |comm: &dyn Communicator, x: &[T], y: &[T]| match kept {
+            None => dot(comm, x, y),
+            Some(m) => {
+                let pick = |v: &[T]| -> Vec<T> { v.iter().zip(m).filter(|(_, &s)| !s).map(|(&x, _)| x).collect() };
+                dot(comm, &pick(x), &pick(y))
+            }
+        };
+        let nrm2 = |comm: &dyn Communicator, x: &[T]| match kept {
+            None => nrm2(comm, x),
+            Some(m) => nrm2(comm, &x.iter().zip(m).filter(|(_, &s)| !s).map(|(&x, _)| x).collect::<Vec<T>>()),
+        };
         let mut r = vec![T::zero(); n];
         let mut t1 = vec![T::zero(); n];
         let mut t2 = vec![T::zero(); n];

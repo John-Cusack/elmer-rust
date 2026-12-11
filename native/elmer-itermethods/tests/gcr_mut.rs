@@ -160,3 +160,34 @@ fn a_failing_step_ends_the_solve() {
     assert!(BiCgStabL::<f64>::new(&cfg("bicgstabl")).solve_mut(&a, &mut q, &b, &mut x, &SerialComm).is_err());
     assert_eq!(q.0, 0);
 }
+
+/// `MaskedDotProd` / `MaskedNorm`: a masked entry's residual does not count.
+/// On a diagonal matrix the other entries then take the steps of the system
+/// without it, bit for bit.
+#[test]
+fn a_masked_entry_is_left_out_of_products_and_norms() {
+    let diag = |d: &[f64]| {
+        let n = d.len();
+        elmer_core::CsrMatrix {
+            nrows: n,
+            ncols: n,
+            row_ptr: (0..=n).collect(),
+            col_idx: (0..n as u32).collect(),
+            values: d.to_vec(),
+            diag: Some((0..n).collect()),
+        }
+    };
+    let cfg = IterMethodsConfig { tolerance: 1e-12, max_iterations: 3, ..IterMethodsConfig::default() };
+    let run = |d: &[f64], b: &[f64], mask: Option<Vec<bool>>| {
+        let mut s = Gcr::<f64>::new(&cfg);
+        if let Some(m) = mask {
+            s = s.with_mask(m);
+        }
+        let mut x = vec![0.0; b.len()];
+        elmer_core::IterativeSolver::solve(&mut s, &diag(d), &elmer_core::IdentityPrecond, b, &mut x, &elmer_core::SerialComm).unwrap();
+        x
+    };
+    let masked = run(&[2.0, 50.0, 5.0, 3.0], &[1.0, 1e3, 0.3, -0.7], Some(vec![false, true, false, false]));
+    let small = run(&[2.0, 5.0, 3.0], &[1.0, 0.3, -0.7], None);
+    assert_eq!([masked[0], masked[2], masked[3]], small[..]);
+}

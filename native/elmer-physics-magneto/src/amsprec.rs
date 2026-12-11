@@ -14,7 +14,7 @@
 //!
 //! Ported for a real system, the lowest-order edge basis of the first kind
 //! without face DOFs, in serial. Refused: `Monolithic Solver`, complex
-//! systems, `Extruded Solution`, `Edge Skip Mask`, conforming periodic
+//! systems, `Extruded Solution`, `Zero Mortar Fix`, conforming periodic
 //! pairs, nodal DOFs in the edge variable, body-force Dirichlet values of
 //! the vector components, `AmsVSolver`.
 
@@ -298,9 +298,6 @@ impl AmsSolver {
             }
         }
         let model = &ctx.sim.model;
-        if model.boundary_conditions.iter().any(|b| b.logical("edge skip mask") == Some(true)) {
-            return Err(unsupported(caller, "'Edge Skip Mask'"));
-        }
         if ctx.periodic_flip().is_some() || ctx.params().logical("apply conforming bcs") == Some(true) {
             return Err(unsupported(caller, "conforming periodic boundaries"));
         }
@@ -398,6 +395,20 @@ impl Solver for AmsSolver {
         let proj = self.proj.as_ref().expect("made above");
         let mut allrhs = vec![0.0; proj.ncols];
         transpose_multiply(proj, &ctx.sim.vars.by_id(res).values, &mut allrhs);
+        // `CreateNodeSkipMask` (SolveCore.F90:1141-1184; AmsPrecSolver.F90:
+        // 308-331): no residual on the nodes of the boundaries with `Edge
+        // Skip Mask`.
+        let dofs = if self.vector { 3 } else { 1 };
+        for b in ctx.boundary_elements() {
+            if ctx.bc_params(b).and_then(|bc| bc.logical("edge skip mask")) != Some(true) {
+                continue;
+            }
+            for &n in ctx.mesh.element(b).nodes {
+                if let Some(k) = ctx.sim.vars.by_id(nodal).slot(n) {
+                    allrhs[dofs * k..dofs * (k + 1)].fill(0.0);
+                }
+            }
+        }
         if self.vector {
             let keep = self.field(ctx, "", "nodal amsa rhs")?;
             ctx.sim.vars.by_id_mut(keep).values.copy_from_slice(&allrhs);

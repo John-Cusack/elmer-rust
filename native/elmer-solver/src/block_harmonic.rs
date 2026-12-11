@@ -220,7 +220,7 @@ fn complex_iterative(
     };
     let bc = crate::linsys::pair_up(b);
     let mut xc = crate::linsys::pair_up(x);
-    let stats = crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec(&ac), &**m, &bc, &mut xc, log, comm)?;
+    let stats = crate::linsys::solve_complex_iterative_with(p, &crate::matvec::ElmerComplexMatvec::new(&ac), &**m, &bc, &mut xc, log, comm)?;
     for (v, z) in x.as_chunks_mut::<2>().0.iter_mut().zip(&xc) {
         v[0] = z.re;
         v[1] = z.im;
