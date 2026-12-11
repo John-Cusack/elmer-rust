@@ -4536,7 +4536,8 @@ pub(crate) fn solve_linear(
                 x.copy_from_slice(&al.borrow()[..x.len()]);
                 own
             });
-            let r = elmer_block::block_solve(p, block.dofs, matrix, b, x, &opts, log, comm)
+            let inner = crate::cmg::elmer_inner(log, comm, opts.global_abort);
+            let r = elmer_block::block_solve_with(p, block.dofs, matrix, b, x, &opts, Box::new(inner), log, comm)
                 .map(|_| true)
                 .map_err(block_error);
             if let (Some(al), Some(own)) = (block.alias, own) {
