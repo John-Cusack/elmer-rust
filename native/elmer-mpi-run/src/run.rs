@@ -1116,6 +1116,7 @@ pub fn run_partitioned(sif: &Path, ex: Box<dyn Exchange>, log: &dyn Logger) -> R
     // solvers' and the Simulation's `Restart File`, then the Dirichlet
     // initialisation (in the restart), as the serial run composes them.
     let restarts = sim.model.simulation.get("restart file").is_some()
+        || sim.model.simulation.get("start time").is_some()
         || sim.model.simulation.logical("restart before initial conditions") == Some(true)
         || sim.model.solvers.iter().any(|p| p.get("restart file").is_some());
     sim.restart_follows = restarts;
