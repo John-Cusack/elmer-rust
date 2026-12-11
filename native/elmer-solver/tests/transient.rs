@@ -148,3 +148,45 @@ fn bdf2_starts_with_bdf1() {
     }
     close(&got, &want);
 }
+
+/// `Transient Restart` (CreateTimeDerivativeVariables, MainUtils.F90:
+/// 2286-2302): `u PrevValues1` mirrors the first previous-values column,
+/// synchronised when a solver runs; without the keyword it is absent.
+#[test]
+fn transient_restart_mirrors_the_previous_values() {
+    let model = |restart: bool| {
+        let mut solver = sec(&[
+            ("Equation", Value::Str("decay".into())),
+            ("Variable", Value::Str("u".into())),
+            ("Procedure", Value::Str("\"Test\" \"Decay\"".into())),
+            ("Timestepping Method", Value::Str("implicit euler".into())),
+        ]);
+        if restart {
+            solver.insert("Transient Restart", Value::Logical(true));
+        }
+        Model {
+            simulation: sec(&[
+                ("Simulation Type", Value::Str("transient".into())),
+                ("Timestep Intervals", Value::Integer(vec![STEPS])),
+                ("Timestep Sizes", Value::real(DT)),
+            ]),
+            solvers: vec![solver],
+            equations: vec![sec(&[("Active Solvers", Value::Integer(vec![1]))])],
+            bodies: vec![sec(&[("Equation", Value::Integer(vec![1])), ("Initial Condition", Value::Integer(vec![1]))])],
+            initial_conditions: vec![sec(&[("u", Value::real(1.0))])],
+            ..Model::default()
+        }
+    };
+    let mut reg = SolverRegistry::new();
+    reg.register("Test", "Decay", |_| Ok(Box::new(Decay)));
+    let mut sim = Simulation::new(model(false));
+    sim.setup(&Point, &reg, &NullLogger, &SerialComm).unwrap();
+    assert!(sim.vars.get("u prevvalues1").is_none());
+    let mut sim = Simulation::new(model(true));
+    sim.setup(&Point, &reg, &NullLogger, &SerialComm).unwrap();
+    assert!(sim.vars.get("u prevvalues1").unwrap().secondary);
+    sim.run(&Point, &NullLogger, &SerialComm).unwrap();
+    sim.sync_prev_value_variables();
+    let u = sim.vars.get("u").unwrap();
+    assert_eq!(sim.vars.get("u prevvalues1").unwrap().values, u.prev_values[0]);
+}

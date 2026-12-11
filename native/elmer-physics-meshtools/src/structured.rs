@@ -36,6 +36,8 @@ pub struct StructuredMeshMapper {
     min_height: f64,
     /// `MaskPerm` of `Mapping Mask Variable` / `Name`.
     mask: Option<Mask>,
+    /// `Cnt`: the visits since the last `MeshStabParams`.
+    stab_count: i32,
 }
 
 fn unsupported(what: &str) -> SolverError {
@@ -153,6 +155,15 @@ impl Solver for StructuredMeshMapper {
                 return Err(unsupported(k));
             }
         }
+        // StructuredMeshMapper.F90:138-155.
+        let recompute = params.logical("recompute stabilization").unwrap_or(true) && {
+            self.stab_count += 1;
+            let due = self.stab_count == params.integer("recompute stabilization interval").unwrap_or(1);
+            if due {
+                self.stab_count = 0;
+            }
+            due
+        };
         let dim = ctx.mesh.dim();
         let nnodes = ctx.mesh.n_nodes();
         let reinitialize = params.logical("always detect structure").unwrap_or(false);
@@ -229,7 +240,11 @@ impl Solver for StructuredMeshMapper {
             bot_proj,
         );
         self.structure = Some(s);
-        r
+        r?;
+        if recompute {
+            ctx.stab_mesh_params()?;
+        }
+        Ok(())
     }
 }
 

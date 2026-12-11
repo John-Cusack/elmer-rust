@@ -420,7 +420,8 @@ fn unsupported_cases_are_refused_at_setup() {
         run_sim(&mut sim, &mesh).unwrap_err().to_string()
     };
 
-    // fluxsolver3's DG machinery.
+    // A DG solver whose section lacks FluxSolver_Init's edits
+    // (`dg_init_section`, made by the front end before the variables).
     let m = model(
         &[
             ("Calculate Grad", lg(true)),
@@ -518,4 +519,28 @@ fn target_expression_reads_a_material_keyword() {
         assert_close(name, &got, &vec![0.0; 341], 1e-12);
     }
     assert!(sim.vars.resolve("temperature grad").is_none());
+}
+
+/// FluxSolver_Init's section edits for a DG solver: the hidden variable and
+/// the requested fields as exported variables (FluxSolver.F90:633-686); a
+/// continuous solver is left alone.
+#[test]
+fn dg_init_section_exports_the_fields() {
+    let mut p = ParamMap::new();
+    p.insert("Equation", Value::Str("ComputeFlux".into()));
+    p.insert("Calculate Grad", Value::Logical(true));
+    p.insert("Calculate Flux", Value::Logical(true));
+    p.insert("Calculate Grad Abs", Value::Logical(true));
+    p.insert("Target Variable", Value::Str("Temperature".into()));
+    let plain = p.clone();
+    let mut q = plain.clone();
+    elmer_physics_flux::dg_init_section(&mut q, 2);
+    assert_eq!(q.0, plain.0);
+    p.insert("Discontinuous Galerkin", Value::Logical(true));
+    elmer_physics_flux::dg_init_section(&mut p, 2);
+    assert_eq!(p.string("variable"), Some("-nooutput ComputeFlux_temp"));
+    assert_eq!(p.string("exported variable 1"), Some("Temperature Flux[Temperature Flux:2]"));
+    assert_eq!(p.string("exported variable 2"), Some("Temperature Grad[Temperature Grad:2]"));
+    assert_eq!(p.string("exported variable 3"), Some("Temperature Grad_abs"));
+    assert!(p.get("exported variable 4").is_none());
 }

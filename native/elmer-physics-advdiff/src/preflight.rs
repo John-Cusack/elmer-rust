@@ -72,10 +72,6 @@ fn scan(params: &dyn Params, section: &'static str, rules: &[Rule]) -> Result<()
 
 const ADVDIFF_SOLVER: &[Rule] = &[
     flag(
-        "Use Global Mass Matrix",
-        "the global mass matrix path (FCT) is not implemented",
-    ),
-    flag(
         "Discontinuous Galerkin",
         "DG advection-diffusion is not implemented",
     ),
@@ -91,10 +87,6 @@ const ADVDIFF_BOUNDARY: &[Rule] = &[
         "Solubility Change Boundary",
         "the mixed bulk-boundary assembly is not implemented",
     ),
-    present(
-        "Normal Target Body",
-        "the mixed bulk-boundary assembly is not implemented",
-    ),
 ];
 
 /// `Concentration Units`, as `ListGetString` returns it (lower case).
@@ -106,34 +98,19 @@ pub(crate) fn concentration_units(equation: &dyn Params) -> Option<String> {
 
 /// Fails with the first unsupported keyword found in `sections`.
 ///
-/// `component` is the lower-cased solver variable name that prefixes the
-/// per-species keywords (`<name> Solubility Change Boundary`).
+/// `_component` is the lower-cased solver variable name that prefixes the
+/// per-species keywords; none of those is refused (`<name> Solubility
+/// Change Boundary` is the mixed bulk-boundary assembly).
 pub fn check_advdiff_supported(
     sections: &AdvDiffSections<'_>,
-    component: &str,
+    _component: &str,
 ) -> Result<(), AdvDiffError> {
     scan(sections.solver, "solver", ADVDIFF_SOLVER)?;
-    if let Some(e) = sections.equation {
-        if concentration_units(e).as_deref() == Some("mass to max solubility") {
-            return Err(AdvDiffError::Unsupported {
-                section: "equation",
-                keyword: "Concentration Units".into(),
-                reason: "mass to max solubility needs the mixed bulk-boundary assembly",
-            });
-        }
-    }
     if let Some(m) = sections.material {
         scan(m, "material", ADVDIFF_MATERIAL)?;
     }
     for bc in &sections.boundaries {
         scan(*bc, "boundary condition", ADVDIFF_BOUNDARY)?;
-        if bc.logical(&format!("{component} Solubility Change Boundary")) == Some(true) {
-            return Err(AdvDiffError::Unsupported {
-                section: "boundary condition",
-                keyword: format!("{component} Solubility Change Boundary"),
-                reason: "the mixed bulk-boundary assembly is not implemented",
-            });
-        }
     }
     Ok(())
 }

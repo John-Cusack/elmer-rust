@@ -11,9 +11,11 @@
 //! i bc <k>`).
 //!
 //! The parent is the left one if the field covers its first nodes, else the
-//! right one; its material gives `Viscosity` at its nodes. Refused: `Shear
-//! Stress Output` (a file of its own) and coordinate systems other than
-//! Cartesian.
+//! right one; its material gives `Viscosity` at its nodes. In the
+//! axisymmetric systems the weight is `2 pi r` (FluidicForce.F90:405-415)
+//! and the compressible divergence has the `u_r / r` term (:461-467).
+//! Refused: `Shear Stress Output` (a file of its own) and the coordinate
+//! systems other than Cartesian, axisymmetric and cylindric symmetric.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -73,9 +75,10 @@ impl Solver for ForceCompute {
         let csys = ctx.simulation_params().string("coordinate system");
         let cs = CoordinateSystem::from_keyword(csys, ctx.mesh.dim())
             .ok_or_else(|| SolverError::fatal("SetCoordinateSystem", "Unknown Coordinate System"))?;
-        if cs.kind != CoordinateKind::Cartesian {
-            return Err(unsupported("coordinate systems other than Cartesian"));
+        if cs.kind != CoordinateKind::Cartesian && !cs.is_axisymmetric() {
+            return Err(unsupported("coordinate systems other than Cartesian and the axisymmetric ones"));
         }
+        let cartesian = cs.kind == CoordinateKind::Cartesian;
         let dim = cs.dim;
         if params.logical("shear stress output") == Some(true) && dim != 3 {
             return Err(unsupported("Shear Stress Output"));
@@ -167,8 +170,15 @@ impl Solver for ForceCompute {
                 let uvw = [rule.u[l], rule.v[l], rule.w[l]];
                 basis.eval(el.etype, &xyz, uvw, &mut ev).map_err(|m| SolverError::fatal("ElementInfo", m))?;
                 let b = ev.basis[..n].to_vec();
-                // s * SqrtMetric * detJ * S_Integ(t), s = SqrtMetric = 1.
-                let s = ev.det_j * rule.s[l];
+                // s = 2*PI off Cartesian; s * SqrtMetric * detJ * S_Integ(t).
+                let xpos = (0..n).fold(0.0, |a, i| a + xyz[i][0] * b[i]);
+                let s = if cartesian {
+                    ev.det_j * rule.s[l]
+                } else {
+                    let ypos = (0..n).fold(0.0, |a, i| a + xyz[i][1] * b[i]);
+                    let zpos = (0..n).fold(0.0, |a, i| a + xyz[i][2] * b[i]);
+                    2.0 * std::f64::consts::PI * cs.sqrt_metric(xpos, ypos, zpos) * ev.det_j * rule.s[l]
+                };
                 let normal = elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [uvw[0], uvw[1]])?;
                 let puvw: [f64; 3] = std::array::from_fn(|c| (0..n).fold(0.0, |a, i| a + b[i] * loc[i][c]));
                 basis.eval(pel.etype, &pxyz, puvw, &mut pev).map_err(|m| SolverError::fatal("ElementInfo", m))?;
@@ -188,10 +198,15 @@ impl Solver for ForceCompute {
                     if viscosity_model {
                         ctx.warn("FluidicForce", "Viscosity models ignored in fluidic force computation");
                     }
-                    if compressible {
+                    if compressible && cartesian {
                         for i in 0..dim {
                             div += grad[i][i];
                         }
+                    } else if compressible {
+                        let s1 = (0..pn).fold(0.0, |a, q| a + velocity[q][0] * pdb[q][0]);
+                        let s2 = (0..pn).fold(0.0, |a, q| a + velocity[q][0] * pb[q]);
+                        let s3 = (0..pn).fold(0.0, |a, q| a + velocity[q][1] * pdb[q][1]);
+                        div = s1 + s2 / xpos + s3;
                     }
                     for i in 0..3 {
                         for j in 0..3 {

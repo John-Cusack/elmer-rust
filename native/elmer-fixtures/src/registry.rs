@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use elmer_core::{ElemId, MeshView, ParamMap, Params};
-use elmer_expr::{Udf, UdfRegistry};
+use elmer_expr::{MatcEngine, Udf, UdfRegistry};
 use elmer_solver::solver::procedure_of;
 use elmer_solver::{ElementAssembly, Model, Simulation, SolverFactory, SolverRegistry};
 
@@ -33,6 +33,7 @@ use crate::benchmark_shell;
 use crate::block_lin_elast;
 use crate::bentonite;
 use crate::edge_element_test;
+use crate::edge_element_solve;
 use crate::edge_fe_interpolation;
 use crate::hooks::{BlockPoissonBulk, PoissonBoundary, PoissonBulk};
 use crate::hrot;
@@ -46,6 +47,9 @@ use crate::compute_error;
 use crate::face_fe_interpolation;
 use crate::count_solver;
 use crate::linear_forms_assembly;
+use crate::calculate_fraction;
+use crate::cylinder_normal;
+use crate::difference;
 use crate::keyword_compare;
 use crate::sun_angle;
 use crate::mesh_colour;
@@ -81,6 +85,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircX", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_x))),
     ("SD_CurvedBndryPFEM2", "./Poisson", "CircY", |_| Udf::Const(Arc::new(curved_bndry_pfem::circ_y))),
     ("ConstantParamFunc", "MySource", "MySource", |_| Udf::Node(my_source_fn())),
+    // `OptimizeSimplexFourHeaters/CostFunction.f90`: the FindOptimum cost.
+    ("OptimizeSimplexFourHeaters", "CostFunction", "CostFunction", |m| {
+        Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
+    }),
     // `OptimizeSimplexFourHeatersInt/CostFunction.f90`: the Run Control cost.
     ("OptimizeSimplexFourHeatersInt", "CostFunction", "CostFunction", |m| {
         Udf::Node(crate::four_heaters::CostFunction::new(m).into_fn())
@@ -130,6 +138,10 @@ const FIXTURES: &[(&str, &str, &str, Build)] = &[
     ("fsi_beam", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Youngs", |m| Udf::Node(crate::udf::fsi_youngs_fn(m))),
     ("fsi_beam_nodalforce", "FsiStuff", "Inflow", |m| Udf::Node(crate::udf::fsi_inflow_fn(m))),
+    // `Motion.f90`: the pump's displacement, of its argument (`Time`).
+    ("ArteryOutlet", "./Motion", "Motion", |_| {
+        Udf::Node(Arc::new(|_, t| crate::udf::artery_motion(t.first().copied().unwrap_or(0.0))))
+    }),
     // Its argument `cpar` exists only through `Apply Explicit Control`,
     // which `elmer-run` refuses by name until it is implemented; with it
     // missing, `elmer-expr` would evaluate the argument as zero.
@@ -280,6 +292,8 @@ const MODEL_FIXTURES: &[(&str, &str, &str, ModelBuild)] = &[
     // pressure derivative, with the material's reference state.
     ("CompressIdealGas2", "DensityFun", "GasDensity", |_, s, m| crate::density_fun::gas_density(s, m)),
     ("CompressIdealGas2", "DensityFun", "GasDrhodp", |_, s, m| crate::density_fun::gas_drhodp(s, m)),
+    // `Zirka/udfs.F90`: the boundary potential `x * a_mult(time)`.
+    ("Zirka", "udfs", "a", |v, s, m| crate::zirka_udfs::a(s, m, v)),
     // `mgdyn2D_bh_relfun/reluctivity.F90`: the 2x2 one, `diag(nu, 1.5 nu)`.
     ("mgdyn2D_bh_relfun", "reluctivity", "reluctfun", crate::reluctivity::reluctfun_hb_2d),
 ];
@@ -320,6 +334,7 @@ pub fn procedures(case: &str) -> Vec<(&'static str, &'static str)> {
         .chain(SIM_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .chain(MODEL_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .chain(SECTION_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
+        .chain(MATC_FIXTURES.iter().filter(|f| f.0 == case).map(|f| (f.1, f.2)))
         .collect()
 }
 
@@ -383,6 +398,28 @@ pub fn install_live(case: &str, sim: &mut Simulation, mesh: &dyn MeshView) -> us
     }
     n
 }
+
+/// Registers the fixtures of `case` that evaluate keywords with MATC at
+/// run time into the simulation's function registry, with `matc` (the
+/// simulation's own engine is not `Send`). Call it after [`install_live`].
+pub fn install_matc(case: &str, sim: &mut Simulation, mesh: &dyn MeshView, matc: Arc<dyn MatcEngine + Send + Sync>) -> usize {
+    let c = source_case(case);
+    let Some(&(_, lib, entry)) = MATC_FIXTURES.iter().find(|f| f.0 == c) else { return 0 };
+    let model = &sim.model;
+    let nb = mesh.n_bulk();
+    let bc_of = (0..nb + mesh.n_boundary())
+        .map(|t| if t < nb { None } else { model.bc_of_tag(mesh.element(ElemId(t as u32)).tag).map(|b| b - 1) })
+        .collect();
+    let bcs = model.boundary_conditions.clone();
+    let live: Arc<dyn ModelView> = sim.live_model(mesh);
+    let udfs = Arc::clone(&sim.backends.udfs);
+    let f = crate::time_profile::time_profile_fn(live, bcs, bc_of, matc, Arc::clone(&udfs), stdout_sink());
+    sim.backends.udfs.register_fortran(lib, entry, Udf::Node(f));
+    1
+}
+
+/// The fixtures [`install_matc`] registers: `TimeProfileBC/TimeProfile.F90`.
+const MATC_FIXTURES: &[(&str, &str, &str)] = &[("TimeProfileBC", "TimeProfile", "TimeProfile")];
 
 /// A solver procedure or an element assembly routine.
 #[derive(Clone, Copy)]
@@ -463,7 +500,7 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // P Elements = False`.
     ("Classical2DShell", "BenchmarkShell", "ShellSolver", Hook::Solver(benchmark_shell::factory)),
     ("L2ndDerivatives", "L2ndDerivativesTest", "TestSolver", Hook::Solver(l2nd_derivatives::factory)),
-    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
+    ("P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory_plain)),
     ("H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory)),
     ("SD_H1BasisEvaluation", "H1BasisEvaluation", "H1BasisEvaluation", Hook::Solver(crate::h1_basis_evaluation::factory_sd)),
     ("SD_P2ndDerivatives", "P2ndDerivativesTest", "TestSolver", Hook::Solver(crate::p2nd_derivatives::factory)),
@@ -493,6 +530,12 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
         "BestApproximationSolver",
         Hook::Solver(edge_fe_interpolation::factory),
     ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        Hook::Solver(edge_fe_interpolation::factory),
+    ),
     ("FaceElement2D_BCs", "FaceFEInterpolationTest", "BestApproximationSolver", Hook::Solver(face_fe_interpolation::factory)),
     // fem/src/modules/SunAngle.F90, built into the case as `./SunAngle`.
     ("SunAngle", "./SunAngle", "SunAngleSolver", Hook::Solver(sun_angle::factory)),
@@ -516,6 +559,14 @@ const HOOKS: &[(&str, &str, &str, Hook)] = &[
     // on `nd + nb` functions and `LCondensate` of the non-global bubbles.
     ("pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
     ("SD_pmultg", "./Poisson", "PoissonSolver", Hook::Solver(elmer_pdofs::solver::poisson_pfem)),
+    // `EdgeElementInterpolation/EdgeElementSolve.f90`.
+    ("EdgeElementInterpolation", "EdgeElementSolve", "EdgeElementSolver", Hook::Solver(edge_element_solve::factory)),
+    // `ParticleFallingBlock/CalculateFraction.F90`.
+    ("ParticleFallingBlock", "CalculateFraction", "CalculateFraction", Hook::Solver(calculate_fraction::factory)),
+    // `Shell_With_NormalSolver/CylinderNormalSolver.F90`.
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", Hook::Solver(cylinder_normal::factory)),
+    // `L2norm/Difference.f90`.
+    ("L2norm", "./Difference", "DifferenceSolver", Hook::Solver(difference::factory)),
     ("1sttime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::first_factory)),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", Hook::Solver(time_integrate::second_factory)),
 ];
@@ -526,6 +577,8 @@ type SectionInit = fn(&mut ParamMap);
 /// `<Proc>_init` routines that only edit their solver section, before its
 /// variable exists: `(case, library, entry, edit)`.
 const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
+    ("L2norm", "Difference", "DifferenceSolver", difference::init_section),
+    ("Shell_With_NormalSolver", "CylinderNormalSolver", "NormalSolver", cylinder_normal::init_section),
     ("ElementUnitTest_h1", "SingleElements", "SingleElements", single_elements::init_section),
     ("SunAngle", "SunAngle", "SunAngleSolver", sun_angle::init_section),
     ("2ndtime", "TimeIntegrate", "TimeIntTest", time_integrate::init_second),
@@ -539,6 +592,12 @@ const SECTION_INITS: &[(&str, &str, &str, SectionInit)] = &[
     ("ElementUnitTest_edge_quadratic", "SingleEdgeElements", "SingleEdgeElements", single_edge_elements::init_section),
     (
         "SecondOrderEdgeElement2D_BCs",
+        "EdgeFEInterpolationTest",
+        "BestApproximationSolver",
+        edge_fe_interpolation::init_section,
+    ),
+    (
+        "SecondOrderEdgeElement3D_BCs",
         "EdgeFEInterpolationTest",
         "BestApproximationSolver",
         edge_fe_interpolation::init_section,

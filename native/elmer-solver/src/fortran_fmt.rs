@@ -69,6 +69,26 @@ pub fn g(x: f64, w: usize, d: usize) -> String {
     }
 }
 
+/// `Ew.d`: `0.d1..dd` and the exponent (`E+dd`, or `+ddd` past 99); the
+/// leading zero is dropped when it does not fit.
+pub fn e(x: f64, w: usize, d: usize) -> String {
+    if !x.is_finite() {
+        return fit(non_finite(x), w);
+    }
+    let (digits, k) = round_sig(x, d);
+    let mut s = String::new();
+    if x.is_sign_negative() {
+        s.push('-');
+    }
+    s.push_str("0.");
+    s.push_str(&digits);
+    s.push_str(&exponent(if x == 0.0 { 0 } else { k }));
+    if s.len() > w {
+        s = s.replacen("0.", ".", 1);
+    }
+    fit(s, w)
+}
+
 /// Elmer `I2S`: an integer with no padding (`I0`).
 pub fn i2s(i: i64) -> String {
     i.to_string()
@@ -132,6 +152,16 @@ mod tests {
         assert_eq!(es(1.069559e-15, 13, 6), " 1.069559E-15");
         assert_eq!(es(0.0, 15, 8), " 0.00000000E+00");
         assert_eq!(es(-2.5e-120, 15, 8), "-2.50000000-120");
+    }
+
+    #[test]
+    fn e_matches_gfortran() {
+        assert_eq!(e(0.4909e-9, 11, 4), " 0.4909E-09");
+        assert_eq!(e(4.3911e-4, 11, 4), " 0.4391E-03");
+        assert_eq!(e(-12.5, 11, 4), "-0.1250E+02");
+        assert_eq!(e(0.0, 11, 4), " 0.0000E+00");
+        // gfortran rounds the exact tie to even: 0.1234E+04.
+        assert_eq!(e(1234.5, 15, 4), "     0.1234E+04");
     }
 
     #[test]
