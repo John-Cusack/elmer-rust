@@ -374,10 +374,44 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
         return record;
     }
 
+    // The runs whose `TEST.PASSED` the test reads before the next one.
+    let mut checked: Vec<bool> = Vec::new();
+    for s in &recipe.steps {
+        match s {
+            Step::Solve(_) => checked.push(false),
+            Step::CheckPassed => {
+                if let Some(c) = checked.last_mut() {
+                    *c = true;
+                }
+            }
+            Step::CompareFactors(a, b) => {
+                record.steps.push(format!("not checked: compare_files {a} {b} (the factors are computed in process)"));
+            }
+            _ => {}
+        }
+    }
+
     let start = Instant::now();
     let mut verdict: Option<Verdict> = None;
     let mut libs = Vec::new();
+    // The files `file(WRITE)` gives each run, just before it.
+    let mut writes: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
+    for s in &recipe.steps {
+        match s {
+            Step::Write(f, text) => writes.last_mut().expect("never empty").push((f, text)),
+            Step::Solve(_) => writes.push(Vec::new()),
+            _ => {}
+        }
+    }
     for (i, sif) in sifs.iter().enumerate() {
+        for (f, text) in &writes[i] {
+            if let Err(e) = stage::write_file(&dir, f, text) {
+                record.verdict = Verdict::Error;
+                record.detail = format!("stage: {e}");
+                record.blockers = blockers;
+                return record;
+            }
+        }
         let mut via_mpi = false;
         let r = match mpi_run {
             // The static screen first: a case it refuses is not run.
@@ -392,7 +426,8 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             }
             _ => run_child(cfg, &dir, sif, &recipe, static_only),
         };
-        // ctest judges only the last run's TEST.PASSED: a run before it
+        // ctest judges only the last run's TEST.PASSED, unless the test
+        // itself reads the file after an earlier one: a run before it
         // (`EXECUTE_ELMER_SOLVER(x.sif)`) decides nothing by its own
         // reference comparison, as Elmer's next run rewrites the file. A
         // preparatory run without a reference (writing a restart file) or
@@ -405,7 +440,8 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             let text = fs::read_to_string(&log).unwrap_or_default();
             record.steps.extend(comparison_lines(&text).into_iter().map(|l| format!("{sif}: {l}")));
         }
-        let prestep_unchecked = !last && matches!(r.verdict, Verdict::NoOracle | Verdict::Mismatch);
+        let own_check = checked.get(i).copied().unwrap_or(false);
+        let prestep_unchecked = !last && !own_check && matches!(r.verdict, Verdict::NoOracle | Verdict::Mismatch);
         if !prestep_unchecked {
             verdict = Some(match verdict {
                 None => r.verdict.clone(),
@@ -429,6 +465,10 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
             record.detail = detail;
         }
     }
+    if let Some(detail) = skipped_comparisons(&record.verdict, &recipe.steps) {
+        record.verdict = Verdict::Unverified;
+        record.detail = detail;
+    }
     libs.sort();
     libs.dedup();
     record.libs = libs;
@@ -444,9 +484,32 @@ pub fn run_test(cfg: &Config, test: &QuickTest) -> Record {
     record
 }
 
+/// Why a run that passed everything else is only unverified: its recipe
+/// compares view factor files the native path does not write, so some of the
+/// test's own assertions were not made. `None` leaves the verdict as it is.
+fn skipped_comparisons(verdict: &Verdict, steps: &[Step]) -> Option<String> {
+    let n = steps.iter().filter(|s| matches!(s, Step::CompareFactors(..))).count();
+    (*verdict == Verdict::Match && n > 0)
+        .then(|| format!("{n} compare_files steps of the test were not performed (the factors are computed in process)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reference norms alone pass when a view factor method silently
+    /// falls back to another; the test's own comparisons are what tells.
+    #[test]
+    fn a_skipped_factor_comparison_is_never_a_match() {
+        let cmp = Step::CompareFactors("vf_a.dat".into(), "vf_b.dat".into());
+        let steps = [Step::Solve(None), cmp.clone(), cmp];
+        let detail = skipped_comparisons(&Verdict::Match, &steps).unwrap();
+        assert!(detail.starts_with("2 compare_files steps"), "{detail}");
+        assert_eq!(skipped_comparisons(&Verdict::Match, &steps[..1]), None);
+        for worse in [Verdict::Unverified, Verdict::Mismatch, Verdict::NoOracle, Verdict::Refused, Verdict::Error] {
+            assert_eq!(skipped_comparisons(&worse, &steps), None);
+        }
+    }
 
     /// The reasons of the `refused:` lines, whatever else stderr holds.
     #[test]

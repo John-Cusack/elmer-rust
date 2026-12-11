@@ -7,7 +7,8 @@
 //! as name, permutation and values. Binary files also have a `<file>.pos`
 //! index which [`ResultEncoder`] regenerates.
 //!
-//! Versions 1 and 2 of the format (obsolete) are rejected with
+//! The obsolete versions are read, not written: version 2, and version 1 of
+//! an ASCII file. A binary version 1 file is rejected with
 //! [`SaveIoError::Unsupported`].
 
 use crate::error::{format_err, Result, SaveIoError};
@@ -497,13 +498,15 @@ fn parse(bytes: &[u8]) -> Result<ResultFile> {
     };
     // Format version 2 (before Elmer 6) differs in the variable lines only:
     // `name dofs :equation`, every field and perm of the mesh's size
-    // (`FmtVersion < 3` in LoadRestartFile, ModelDescription.F90).
-    let v2 = match version.as_str() {
-        "3" => false,
-        "2" => true,
+    // (`FmtVersion < 3` in LoadRestartFile, ModelDescription.F90:4506-4580).
+    // An ASCII version 1 file is read the same way; the binary one has its
+    // byte order before the word BINARY (4498-4501).
+    let v2 = match (version.as_str(), format) {
+        ("3", _) => false,
+        ("2", _) | ("1", ResultFormat::Ascii) => true,
         _ => {
             return Err(SaveIoError::Unsupported(format!(
-                "result file version '{version}' (only 2 and 3)"
+                "result file version '{version}' (only 2 and 3, and ASCII 1)"
             )))
         }
     };

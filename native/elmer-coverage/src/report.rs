@@ -117,7 +117,7 @@ fn verdict_table(out: &mut String, records: &[&Record]) {
     let _ = writeln!(out, "| Verdict | Tests | Share |\n|---|---:|---:|");
     for (label, v) in [
         ("match (reference norm within tolerance, fields within Tier A)", Verdict::Match),
-        ("unverified (reference norm passed, fields not gradable)", Verdict::Unverified),
+        ("unverified (reference norm passed, fields or the test's own comparisons not graded)", Verdict::Unverified),
         ("mismatch (ran, reference check failed)", Verdict::Mismatch),
         ("no-oracle (ran, no reference)", Verdict::NoOracle),
         ("refused (missing feature)", Verdict::Refused),

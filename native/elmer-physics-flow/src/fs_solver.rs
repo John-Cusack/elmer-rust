@@ -150,8 +150,16 @@ impl Solver for FreeSurfaceSolver {
         };
         let perm = perm.ok_or_else(|| SolverError::fatal(CALLER, "no permutation"))?;
         if !perm.iter().any(|&s| s != NO_DOF) {
-            ctx.warn(&caller, "A serial run without a free surface, but the solver switched in - weird!");
-            return Ok(());
+            if ctx.comm.size() <= 1 {
+                ctx.warn(&caller, "A serial run without a free surface, but the solver switched in - weird!");
+                return Ok(());
+            }
+            // FreeSurfaceSolver.F90:318-327 returns here too, but the other
+            // partitions then solve and reduce over `ParEnv % ActiveComm`,
+            // which this one is not part of. Here every reduction is over all
+            // the ranks, so a partition without a free surface goes on with
+            // no elements and no dofs.
+            ctx.warn(&caller, &format!("Partition {} has no free surface", ctx.comm.rank()));
         }
         let dim = ctx.mesh.dim();
         if !(2..=3).contains(&dim) {

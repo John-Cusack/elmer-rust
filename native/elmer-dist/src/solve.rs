@@ -393,8 +393,8 @@ pub fn scaling_round_trip(a: &mut CsrMatrix<f64>, d: &[f64]) {
 
 /// `ScaleLinearSystemDiagonal` with `RhsScaling`: `A <- D A D`, `b <- D b / |D b|`,
 /// `x <- x / (D |D b|)` with `D = 1/sqrt(|diag A|)` from the summed diagonal.
-/// Returns `D` per local dof and the rhs scaling.
-fn scale_diagonal(
+/// Returns `D` per local dof and the rhs scaling. Collective.
+pub fn scale_diagonal(
     comm: &dyn Exchange,
     layout: &DofLayout,
     a: &mut CsrMatrix<f64>,

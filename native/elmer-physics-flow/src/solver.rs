@@ -55,6 +55,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register("RichardsSolver", "RichardsPostprocess", crate::richards::post_factory);
     registry.register("VelocityPrecond", "VelocityPrecond", crate::parstokes::velocity_precond_factory);
     registry.register("PressurePrecond", "PressurePrecond", crate::parstokes::pressure_precond_factory);
+    let (lib, entry) = crate::acoustics::PROCEDURE;
+    registry.register(lib, entry, crate::acoustics::factory);
 }
 
 /// [`SolverFactory`](elmer_solver::SolverFactory) for [`FlowSolver`]: the

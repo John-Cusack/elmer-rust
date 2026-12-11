@@ -370,7 +370,7 @@ impl Solver for StructuredFlowLine {
         let sum = disp.values.iter().fold(0.0, |s, x| s + x * x);
         let norm = (sum / nslots as f64).sqrt();
         ctx.info(CALLER, &format!(" Result Norm: {}", list_real(norm)), 4);
-        if let Some(relax) = p.real("nonlinear system relaxation factor") {
+        if let Some(relax) = ctx.creal(&p, "nonlinear system relaxation factor")? {
             if (relax - 1.0).abs() > f64::MIN_POSITIVE {
                 disp.values.iter_mut().for_each(|x| *x *= relax);
             }

@@ -442,6 +442,14 @@ pub trait AssemblyBackend: Send + Sync {
     /// the periodic passes. Ignored by default.
     fn set_periodic_jump_weights(&self, _name: &str, _weights: &[f64]) {}
 
+    /// The Dirichlet conditions of a `Total Feti` solve, which stay out of
+    /// the matrix: local row and value, each row once, in the order
+    /// `FetiAddDtoB` (Feti.F90:559) meets them. Only a partitioned run has
+    /// a FETI solver to hand them to.
+    fn total_feti_conditions(&self, _a: &CsrMatrix<f64>, _conditions: &[(u32, f64)]) -> Result<(), SolverError> {
+        Err(SolverError::Unsupported("Total Feti outside a partitioned run".into()))
+    }
+
     /// The Dirichlet values of `Periodic BC Explicit` boundaries
     /// (`SetPeriodicBoundariesPass1`) for the solver section `params`, from
     /// the variable's current `values`. None by default.
@@ -539,6 +547,8 @@ pub struct LinearSolverRegistry {
     direct: BTreeMap<String, DirectFactory>,
     precond: BTreeMap<String, PrecondFactory>,
     complex_parallel: Option<ComplexParallelSolve>,
+    /// Whole solvers behind their own `Linear System Solver` name (`feti`).
+    solvers: BTreeMap<String, IterativeMatrixFactory>,
 }
 
 /// Preconditioners IterSolve knows (IterSolve.F90:1074-1093) that are not
@@ -570,6 +580,13 @@ impl LinearSolverRegistry {
     /// entry of the same name there.
     pub fn register_iterative_with_matrix(&mut self, method: &str, f: IterativeMatrixFactory) {
         self.iterative_matrix.insert(normalize_key(method), f);
+    }
+
+    /// Registers the solver of a `Linear System Solver` value of its own
+    /// (`feti` of a partitioned run), built from the assembled matrix. It
+    /// takes no preconditioner from the section.
+    pub fn register_solver(&mut self, kind: &str, f: IterativeMatrixFactory) {
+        self.solvers.insert(normalize_key(kind), f);
     }
 
     /// The factory for iterative method names with no explicit entry (it
@@ -688,7 +705,10 @@ impl LinearSolverRegistry {
                 };
                 Ok(LinearSolverChoice::Iterative { solver, precond })
             }
-            other => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
+            other => match (matrix, self.solvers.get(other)) {
+                (Some((a, ndeg)), Some(f)) => Ok(LinearSolverChoice::Iterative { solver: f(params, a, ndeg)?, precond: None }),
+                _ => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
+            },
         }
     }
 }

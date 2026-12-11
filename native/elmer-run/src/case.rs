@@ -378,6 +378,10 @@ pub fn legacy_solvers(model: &mut Model, coords: CoordinateSystem) {
         if is(params, elmer_physics_flux::PROCEDURE) {
             elmer_physics_flux::dg_init_section(params, cdim);
         }
+        // `AcousticsSolver_init`: the complex system and the variable.
+        if is(params, elmer_physics_flow::acoustics::PROCEDURE) {
+            elmer_physics_flow::acoustics::solver_defaults(params, cdim);
+        }
         if is(params, elmer_physics_flux::DIVERGENCE_PROCEDURE) {
             elmer_physics_flux::divergence_defaults(params);
         }
@@ -970,6 +974,8 @@ pub fn native_element(params: &ParamMap) -> bool {
     let Some((lib, entry)) = procedure_of(params) else { return false };
     let lib = lib.trim_start_matches("./");
     const P_DOFS: &[(&str, &str)] = &[
+        // AcousticsSolver condenses its `p:1 b:1` bubbles.
+        ("acoustics", "acousticssolver"),
         ("advreactdg_p", "advectionreactionsolver"),
         // The condensed bubbles of `_Init0` (p:1 elements only).
         ("kesolver", "kesolver"),

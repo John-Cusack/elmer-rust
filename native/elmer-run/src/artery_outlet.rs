@@ -431,7 +431,9 @@ impl Solver for OutletCompute {
                 let nodes = el.nodes.to_vec();
                 let etype = el.etype;
                 let n = nodes.len();
-                let body = usize::try_from(el.tag).ok().filter(|&b| (1..=ctx.sim.model.bodies.len()).contains(&b));
+                // `Element % BodyId`, which `Target Bodies` may give another
+                // number than a 1D mesh's file (MeshLoad.F90:311-323).
+                let body = ctx.sim.model.body_of_tag(el.tag);
                 let body = body.ok_or_else(|| SolverError::fatal(CALLER, format!("element body {} has no Body section", el.tag)))?;
                 let mat_id = ctx.sim.model.bodies[body - 1].integer("material").unwrap_or(0);
                 if prev_mat != Some(mat_id) {
