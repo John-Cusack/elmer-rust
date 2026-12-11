@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use elmer_core::{NullLogger, ParamMap, SerialComm, Value};
+use elmer_core::{NullLogger, ParamMap, Params, SerialComm, Value};
 use elmer_solver::{Model, Simulation, SolverRegistry};
 
 static CWD: Mutex<()> = Mutex::new(());
@@ -93,31 +93,34 @@ fn steady_solver_through_the_simulation() {
     assert_eq!(passed, 1, "CompareToReferenceSolution for Solver 1");
 }
 
+/// See [`harmonic_solver_through_the_simulation`].
+fn one_word_components(m: &mut Model) {
+    let s = &mut m.solvers[0];
+    s.insert("Linear System Convergence Tolerance", Value::real(1e-10));
+    s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
+    for sec in m.boundary_conditions.iter_mut().chain(m.initial_conditions.iter_mut()) {
+        let renamed = sec
+            .0
+            .iter()
+            .map(|(k, v)| {
+                let k = match (k.strip_prefix("p re"), k.strip_prefix("p im")) {
+                    (Some(rest), _) => format!("pre{rest}"),
+                    (_, Some(rest)) => format!("pim{rest}"),
+                    _ => k.clone(),
+                };
+                (k, v.clone())
+            })
+            .collect();
+        sec.0 = renamed;
+    }
+}
+
 #[test]
 fn harmonic_solver_through_the_simulation() {
     // elmer-solver's variable spec parser takes one-word component names
     // only, so `P[P re:1 P im:1]` becomes `P[Pre:1 Pim:1]` with the
     // condition keywords renamed to match.
-    let (norm, n, _) = run("mgdyn_airgap_harmonic", "airgap.sif", |m| {
-        let s = &mut m.solvers[0];
-        s.insert("Linear System Convergence Tolerance", Value::real(1e-10));
-        s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
-        for sec in m.boundary_conditions.iter_mut().chain(m.initial_conditions.iter_mut()) {
-            let renamed = sec
-                .0
-                .iter()
-                .map(|(k, v)| {
-                    let k = match (k.strip_prefix("p re"), k.strip_prefix("p im")) {
-                        (Some(rest), _) => format!("pre{rest}"),
-                        (_, Some(rest)) => format!("pim{rest}"),
-                        _ => k.clone(),
-                    };
-                    (k, v.clone())
-                })
-                .collect();
-            sec.0 = renamed;
-        }
-    });
+    let (norm, n, _) = run("mgdyn_airgap_harmonic", "airgap.sif", one_word_components);
     assert_eq!(n, 2 * (265 + 1202));
     // The pristine run at the same tolerance (tests/data/README.md).
     let reference = 2.42424125e-03;
@@ -188,7 +191,7 @@ fn airgap_fields(m: &mut Model, calc: &[&str]) {
 /// `SUM(x . NF)` over the nodes: `SUM_k x_k(l) dN_k/dx_m = delta_lm` makes
 /// it `INT 2 H.B - 3 w = 2 coenergy - energy`, whatever the mesh.
 fn assert_virial(mesh: &elmer_mesh::Mesh, sim: &Simulation) {
-    use elmer_core::{MeshView, Params};
+    use elmer_core::MeshView;
     let nf = sim.vars.get("nodal force").unwrap();
     let mut virial = 0.0;
     for n in 0..mesh.n_nodes() as u32 {
@@ -245,4 +248,27 @@ fn a_precomputed_electric_potential_is_refused() {
         m.solvers[1].insert("Precomputed Electric Potential", Value::Str("phi".into()));
     });
     assert!(err.to_lowercase().contains("precomputed electric potential"), "{err}");
+}
+
+#[test]
+fn a_thin_sheet_reports_its_current_power() {
+    // CalcFields.F90:3073-3176, linear in the sheet's thickness.
+    let power = |thickness: f64| {
+        let (_, sim) = simulate("mgdyn_airgap_harmonic", "airgap.sif", 2, |m| {
+            one_word_components(m);
+            airgap_fields(m, &[]);
+            // Read by the potential solver too: only CalcFields' part here.
+            let bc = &mut m.boundary_conditions[2];
+            bc.insert("Thin Sheet Thickness", Value::real(thickness));
+            bc.insert("Thin Sheet Electric Conductivity", Value::real(0.0));
+            let bc = &mut m.boundary_conditions[3];
+            bc.insert("Thin Sheet Thickness", Value::real(thickness));
+            bc.insert("Thin Sheet Electric Conductivity", Value::real(1e3));
+        });
+        sim.model.simulation.real("res: thin sheet current power").unwrap()
+    };
+    let p = power(1e-9);
+    let q = power(2e-9);
+    assert!(p > 0.0, "{p}");
+    assert!((q / p - 2.0).abs() < 1e-3, "{p} {q}");
 }

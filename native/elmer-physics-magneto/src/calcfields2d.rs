@@ -1532,6 +1532,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin line crossection area").is_some()) {
         thin_line_power(ctx, pvar, &edge, vdofs)?;
     }
+    if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin sheet thickness").is_some()) {
+        thin_sheet_power(ctx, pvar, &edge, vdofs, harm_power)?;
+    }
     if norm_index > 0 {
         ctx.info(CALLER, &format!("Reverting norm to: {save_norm}"), 4);
         ctx.sim.vars.by_id_mut(hr).conv.norm = save_norm;
@@ -2883,6 +2886,104 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
     Ok(())
 }
 
+/// One face of [`thin_sheet_power`]: `v` the nodal scalar potential of each
+/// component; without `HarmPowerCoeff`.
+fn sheet_face_power(etype: elmer_core::ElementType, xyz: &[[f64; 3]], gindex: &[i64], v: &[Vec<f64>], thickness: f64, cond: f64) -> Result<f64, SolverError> {
+    let fatal = |m: String| SolverError::fatal(CALLER, m);
+    let rule = elmer_fe::quadrature::gauss_points(etype, None).map_err(|e| fatal(e.to_string()))?;
+    let mut total = 0.0;
+    for j in 0..rule.len() {
+        let (ev, basis, db) = elmer_fe_hp::edge::edge_element_info_nodal(etype, xyz, gindex, [rule.u[j], rule.v[j], rule.w[j]], 1, 3).map_err(fatal)?;
+        let at = |c: f64| basis.iter().fold(0.0, |a, b| a + b * c);
+        let s = ev.det * rule.s[j];
+        let mut e2 = 0.0;
+        for vc in v {
+            for k in 0..3 {
+                let g = vc.iter().zip(&db).fold(0.0, |a, (x, d)| a + x * d[k]);
+                e2 += at(cond) * g * g;
+            }
+        }
+        total += at(thickness) * e2 * s;
+    }
+    Ok(total)
+}
+
+/// The thin sheets' Joule power (CalcFields.F90:3073-3176): over the mesh
+/// face of each boundary element of a BC with `Thin Sheet Thickness`,
+/// `thickness * C * SUM(E**2) * s` (both parts times `HarmPowerCoeff` for a
+/// harmonic target), with `Thin Sheet Electric Conductivity` one when not
+/// given. The total goes to `res: Thin sheet current power`.
+///
+/// As for the thin lines, `nd` and `np` are this solver's, so `E = -grad V`
+/// without the `dA/dt` part. `GaussPoints(Element)` is the standard rule
+/// while `EdgeElementInfo` takes the p-reference element: the weights of a
+/// triangle then sum to its area over `2 sqrt(3)`, kept as Elmer has it.
+fn thin_sheet_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Option<EdgeTarget>, vdofs: usize, harm_power: f64) -> Result<(), SolverError> {
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("'Thin Sheet Thickness' with antiperiodic conforming dofs"));
+    }
+    let Some(edge) = edge else {
+        return Err(unsupported("'Thin Sheet Thickness' with a nodal target"));
+    };
+    if ctx.solver_dofs().is_some() {
+        return Err(unsupported("'Thin Sheet Thickness' with a CalcFields 'Element' definition"));
+    }
+    let target = ctx.sim.slots.iter().position(|s| s.variable == Some(pvar)).and_then(|ix| ctx.sim.slot_dofs(ix));
+    let own = ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).and_then(|s| s.perm.clone());
+    let pv = ctx.sim.vars.by_id(pvar);
+    let mut total = 0.0;
+    let mut slots = Vec::new();
+    let nb = ctx.mesh.n_bulk();
+    for i in nb..nb + ctx.mesh.n_boundary() {
+        let b = ElemId(i as u32);
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        let Some(thickness) = ctx.creal(bc, "thin sheet thickness")? else { continue };
+        let cond = ctx.creal(bc, "thin sheet electric conductivity")?.unwrap_or(1.0);
+        let el = ctx.mesh.element(b);
+        match el.etype.0 {
+            101 => continue,
+            303 | 404 => {}
+            t => return Err(unsupported(format!("'Thin Sheet Thickness' on boundary elements of type {t}"))),
+        }
+        // ActiveBoundaryElement(Face): the nodes of this solver.
+        if own.as_ref().is_some_and(|p| el.nodes.iter().any(|&k| p.get(k as usize).is_none_or(|&s| s == NO_DOF))) {
+            continue;
+        }
+        // `SOL(1:vDOFs,1:np)`: the nodal V, first in the target's layout.
+        let n = el.nodes.len();
+        match (&target, edge) {
+            (Some(d), _) => d.element_slots(b, &mut slots),
+            (None, EdgeTarget::Whitney(_, lay)) if lay.with_v => {
+                slots.clear();
+                slots.extend(el.nodes.iter().map(|&k| lay.node_slot[k as usize]));
+                slots.resize(2 * n, 0);
+            }
+            (None, _) => slots.clear(),
+        }
+        if slots.len() < 2 * n {
+            return Err(unsupported("'Thin Sheet Thickness' with a target without the nodal scalar potential"));
+        }
+        if slots[..n].contains(&NO_DOF) {
+            continue;
+        }
+        let v: Vec<Vec<f64>> = (0..vdofs).map(|c| slots[..n].iter().map(|&s| pv.values[vdofs * s as usize + c]).collect()).collect();
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = el.nodes.iter().map(|&k| ctx.node_gid(k) as i64).collect();
+        total += if vdofs == 1 { 1.0 } else { harm_power } * sheet_face_power(el.etype, &xyz, &gindex, &v, thickness, cond)?;
+    }
+    // `ParallelReduction(Power) / NoSlices`.
+    if ctx.comm.size() > 1 {
+        let slices = ctx.simulation_params().integer("number of slices").unwrap_or(1).max(1) as f64;
+        let mut x = [total];
+        ctx.comm.sum_f64(&mut x);
+        total = x[0] / slices;
+    }
+    let msg = format!(" Thin sheet current power (the Joule effect): {}", elmer_sparse::save::list_f64(total));
+    ctx.info(CALLER, msg.trim_end(), 4);
+    elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Thin sheet current power", total);
+    Ok(())
+}
+
 /// CalcFields' `mu0` (`SAVE :: mu0 = 1.2566370614359173e-6_dp`, :626).
 const MU0_CALCFIELDS: f64 = 1.2566370614359173e-6;
 
@@ -3207,6 +3308,20 @@ mod tests {
         for (xi, want) in x.iter().zip([1.0, 2.0, 3.0]) {
             assert!((xi - want).abs() < 1e-13, "{x:?}");
         }
+    }
+
+    #[test]
+    fn a_thin_sheet_face_has_the_reference_weights_of_elmer() {
+        // V = 2 x + 3 y + 5 z on faces of the plane z = 0: |E_t|^2 = 13.
+        let v = |p: &[[f64; 3]]| vec![p.iter().map(|x| 2.0 * x[0] + 3.0 * x[1] + 5.0 * x[2]).collect::<Vec<f64>>()];
+        let tri = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.5, 3.0, 0.0]];
+        let p = sheet_face_power(elmer_core::ElementType(303), &tri, &[1, 2, 3], &v(&tri), 0.5, 4.0).unwrap();
+        let want = 0.5 * 4.0 * 13.0 * 3.0 / (2.0 * 3.0f64.sqrt());
+        assert!((p - want).abs() < 1e-12 * want, "{p} {want}");
+        let quad = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.5, 3.0, 0.0], [0.0, 2.0, 0.0]];
+        let p = sheet_face_power(elmer_core::ElementType(404), &quad, &[1, 2, 3, 4], &v(&quad), 0.5, 4.0).unwrap();
+        let want = 0.5 * 4.0 * 13.0 * 5.5;
+        assert!((p - want).abs() < 1e-12 * want, "{p} {want}");
     }
 
     #[test]
