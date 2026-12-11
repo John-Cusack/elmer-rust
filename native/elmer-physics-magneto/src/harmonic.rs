@@ -718,6 +718,15 @@ fn enforce_dirichlet(
     }
 }
 
+/// The keyword that changes the factors of the first solve: no ILU at all,
+/// or a scaled diagonal (IterSolve.F90:1108-1130).
+fn ilu_option(sp: &ParamMap) -> Option<&'static str> {
+    if sp.logical("no precondition recompute") == Some(true) {
+        return Some("no precondition recompute");
+    }
+    sp.real("linear system ilu factor").is_some_and(|f| f > f64::EPSILON).then_some("linear system ilu factor")
+}
+
 /// `SolveLinearSystem` for `Linear System Complex`: diagonal scaling of the
 /// complex system, then the iterative method and preconditioner of the
 /// section (elmer-solver's complex path: `BiCGStabl`, `GCR` and `IDRS` from
@@ -778,6 +787,9 @@ fn solve_complex(
         )),
     };
     let pre = elmer_core::normalize_key(sp.string("linear system preconditioning").unwrap_or("none"));
+    if let Some(k) = ilu_option(sp).filter(|_| pre.starts_with("ilu")) {
+        return Err(MagnetoError::unsupported(format!("WhitneyAVHarmonicSolver option '{k}'")));
+    }
     let precond: Box<dyn Preconditioner<Complex64>> = match pre.as_str() {
         "none" => Box::new(elmer_core::IdentityPrecond),
         "diagonal" => Box::new(elmer_sparse::Ilu::diagonal(a)),
@@ -807,6 +819,18 @@ fn solve_complex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_of_the_ilu_factors() {
+        let mut p = ParamMap::new();
+        p.insert("No Precondition Recompute", Value::Logical(false));
+        p.insert("Linear System ILU Factor", Value::real(0.0));
+        assert_eq!(ilu_option(&p), None);
+        p.insert("Linear System ILU Factor", Value::real(0.1));
+        assert_eq!(ilu_option(&p), Some("linear system ilu factor"));
+        p.insert("No Precondition Recompute", Value::Logical(true));
+        assert_eq!(ilu_option(&p), Some("no precondition recompute"));
+    }
 
     #[test]
     fn component_names_of_the_variable_spec() {
