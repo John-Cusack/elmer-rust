@@ -168,6 +168,17 @@ fn variable_emissivity_in_the_gebhart_factors() {
     assert!(same(with(Some([0.6, 0.1]), &[]), want));
     assert!(same(with(None, &[("Update Gebhart Factors", Value::Logical(true))]), want));
     assert!(same(with(None, &[("Update Gebhardt Factors", Value::Logical(true))]), want));
+    // The first factors are at the true emissivity also with a limit of 0.
+    assert!(same(
+        with(
+            None,
+            &[
+                ("Update Gebhart Factors", Value::Logical(true)),
+                ("Gebhart Factors Fixed After Iterations", Value::Integer(vec![0])),
+            ]
+        ),
+        want
+    ));
     let half = with(Some([0.5, 0.5]), &[]);
     assert!(!same(half, want), "{half} {want}");
     assert!(same(with(None, &[]), half));

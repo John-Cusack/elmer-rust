@@ -988,7 +988,11 @@ impl DiffuseGray {
         if self.radiosity.is_some() || gebhart_key("Update Gebhart Factors", |k| p.logical(k)) != Some(true) {
             return Ok(());
         }
-        if gebhart_key("Gebhart Factors Fixed After Iterations", |k| p.integer(k)).is_some_and(|n| n < self.visited) {
+        // The first solve computes them whatever the limit: with `Update
+        // Gebhart Factors` there was no TopoCall (MainUtils.F90:1715-1721),
+        // so it is the one with `FirstTime` (RadiationFactors.F90:146).
+        let fixed = |n: i32| self.visited > 1 && n < self.visited;
+        if gebhart_key("Gebhart Factors Fixed After Iterations", |k| p.integer(k)).is_some_and(fixed) {
             return Ok(());
         }
         if let Some(tol) = gebhart_key("Gebhart Factors Fixed Tolerance", |k| p.real(k)) {
