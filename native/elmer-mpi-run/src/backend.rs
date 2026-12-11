@@ -16,7 +16,7 @@ use elmer_core::{
 };
 use elmer_dist::{
     dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
-    KeptPrecond, Scaling,
+    KeptPrecond,
 };
 use elmer_krylov::Huti;
 use elmer_itermethods::IterMethodsConfig;
