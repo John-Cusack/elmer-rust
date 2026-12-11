@@ -1764,14 +1764,17 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
         constrain_unused(ctx)?;
         if keeps_prec {
             let a = &ctx.system().ok_or_else(|| SolverError::fatal(CALLER, "no linear system"))?.matrix.values;
-            match &first_matrix {
-                None => first_matrix = Some(a.clone()),
-                Some(f) if f == a => {}
-                Some(_) => {
-                    return Err(unsupported(
-                        "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
-                    ))
-                }
+            // Every rank learns of a change on one of them, so that none
+            // goes on into the solve alone.
+            let mut changed = [f64::from(u8::from(first_matrix.as_ref().is_some_and(|f| f != a)))];
+            if first_matrix.is_none() {
+                first_matrix = Some(a.clone());
+            }
+            ctx.comm.max_f64(&mut changed);
+            if changed[0] != 0.0 {
+                return Err(unsupported(
+                    "'Edge Basis' with a preconditioner kept over iterations whose matrix changes (Linear System Refactorize = False)",
+                ));
             }
         }
         ctx.default_solve()?;

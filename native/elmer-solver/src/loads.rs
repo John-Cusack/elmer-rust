@@ -56,10 +56,10 @@ pub(crate) fn keeps_bulk(p: &ParamMap) -> Result<bool, SolverError> {
     }
 }
 
-/// `A x - b` over the first `n` rows, the product `MatrixVectorMultiply`'s
-/// (`CRS_MatrixVectorMultiply` for a matrix of `A % ndeg = ndeg`,
-/// SolveCore.F90:428).
-pub(crate) fn residual(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64], b: &[f64]) -> Vec<f64> {
+/// `A x` with `values` for the coefficients of `a`: `MatrixVectorMultiply`
+/// (`CRS_MatrixVectorMultiply` for a matrix of `A % ndeg = ndeg`) after
+/// `A % Values => A % BulkValues`.
+pub(crate) fn product(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64]) -> Vec<f64> {
     let m = CsrMatrix {
         nrows: a.nrows,
         ncols: a.ncols,
@@ -70,6 +70,12 @@ pub(crate) fn residual(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64
     };
     let mut r = vec![0.0; a.nrows];
     crate::matvec::crs_matrix_vector_multiply(&m, ndeg, x, &mut r);
+    r
+}
+
+/// `A x - b` over the first `n` rows (SolveCore.F90:428).
+pub(crate) fn residual(a: &CsrMatrix<f64>, ndeg: usize, values: &[f64], x: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut r = product(a, ndeg, values, x);
     for (ri, bi) in r.iter_mut().zip(b) {
         *ri -= bi;
     }

@@ -925,6 +925,8 @@ impl Solver for VectorHelmholtz {
             mass_proportional,
             curl_curl_prec,
         };
+        // VectorHelmholtz.F90:372.
+        ctx.default_start()?;
         ctx.default_initialize()?;
         let mut slots = Vec::new();
         for &e in &active {
@@ -977,7 +979,8 @@ impl Solver for VectorHelmholtz {
         ctx.default_dirichlet_prec()?;
         ctx.set_wave_flux(boundary_wave_flux);
         ctx.default_solve()?;
-        Ok(())
+        // VectorHelmholtz.F90:380.
+        ctx.default_finish()
     }
 }
 
@@ -1317,13 +1320,22 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         if ctx.mesh.element(b).etype.0 / 100 < 3 {
             return Err(unsupported(format!("{FLUX} on boundary element {} of an edge", b.0)));
         }
-        let Some((parent, fnodes)) = face_of(ctx, b) else {
-            return Err(unsupported(format!("{FLUX} on boundary element {} outside the tetrahedra and bricks", b.0)));
+        // `mGetElementDofs` of `Mesh % Faces(k)` (LumpingUtils.F90:1997): the
+        // edges' DOFs, then the face's own (a Piola brick's or a prism's).
+        let (parent, fnodes, slots) = match prism_face(ctx, b, basis)? {
+            Some(f) => f,
+            None => {
+                let Some((parent, fnodes)) = face_of(ctx, b) else {
+                    return Err(unsupported(format!("{FLUX} on boundary element {} outside the tetrahedra, bricks and prisms", b.0)));
+                };
+                let fcode = if fnodes.len() == 4 { 404 } else { 303 };
+                let slots = face_slots(ctx, parent, &fnodes, fcode, basis.edge_dofs())?;
+                (parent, fnodes, slots)
+            }
         };
         let fcode: u16 = if fnodes.len() == 4 { 404 } else { 303 };
         let rule = rule_for(fcode, basis)?;
         let xyz: Vec<[f64; 3]> = fnodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
-        let slots = face_slots(ctx, parent, &fnodes, fcode, basis.edge_dofs())?;
         let e_local: Vec<C> = slots
             .iter()
             .map(|&s| if s == NO_DOF { zero } else { C::new(values[2 * s as usize], values[2 * s as usize + 1]) })
@@ -1333,6 +1345,9 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
         let absorb = bc.logical("absorbing bc") == Some(true);
         for t in 0..rule.len() {
             let pt = point_for(fcode, &xyz, &fnodes, [rule.u[t], rule.v[t], rule.w[t]], basis)?;
+            if pt.w.len() != e_local.len() {
+                return Err(SolverError::fatal(FLUX, format!("{} face DOFs for {} edge basis functions", e_local.len(), pt.w.len())));
+            }
             let weight = rule.s[t] * pt.det;
             let (bcoef, mut l) = if absorb {
                 (im * rob0 * (epsr / mur).sqrt(), [zero; 3])
@@ -1354,6 +1369,16 @@ fn boundary_wave_flux(ctx: &SolverCtx<'_>, masters: &[usize], _port_bc: bool) ->
             trans += bcoef * weight / omega;
             area += weight;
         }
+    }
+    // ParallelReduction of area, trans, int_el and int_norm
+    // (LumpingUtils.F90:1889-1917).
+    if ctx.comm.size() > 1 {
+        let mut s = [area, trans.re, trans.im, int_el.re, int_el.im, int_norm.re, int_norm.im];
+        ctx.comm.sum_f64(&mut s);
+        area = s[0];
+        trans = C::new(s[1], s[2]);
+        int_el = C::new(s[3], s[4]);
+        int_norm = C::new(s[5], s[6]);
     }
     let zimp = 1.0 / trans;
     if int_norm.norm() < 1.0e-20 {
@@ -1467,7 +1492,9 @@ impl Solver for CalcFields {
                 mv.owned_residual(&sys.matrix, &xx, &vec![0.0; xx.len()])?
             } else {
                 let mut tv = vec![0.0; sys.matrix.nrows];
-                elmer_core::LinearOperator::apply(&sys.matrix, &xx[..sys.matrix.ncols], &mut tv);
+                // MatrixVectorMultiply (VectorHelmholtz.F90:1821), `A % ndeg` 2:
+                // the real and the imaginary columns in a partial sum each.
+                elmer_solver::crs_matrix_vector_multiply(&sys.matrix, 2, &xx[..sys.matrix.ncols], &mut tv);
                 tv
             };
             let (mut re, mut im) = (0.0, 0.0);

@@ -824,7 +824,7 @@ fn solve_complex(
     // IterSolver's complex product: CRS_BlockComplexMatrixVectorMultiply on
     // the block view (four accumulators per row), as elmer-solver's own
     // complex path applies it.
-    let solved = solver.solve(&elmer_solver::ElmerComplexMatvec(a), &*precond, b, x, &SerialComm);
+    let solved = solver.solve(&elmer_solver::ElmerComplexMatvec::new(a), &*precond, b, x, &SerialComm);
     if let Some(rs) = scaling {
         rs.unscale(a, Some(b), Some(x));
     }
