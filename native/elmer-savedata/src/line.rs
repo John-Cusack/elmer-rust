@@ -141,11 +141,29 @@ pub(crate) fn default_variables(store: &elmer_solver::VariableStore, dim: usize)
     out
 }
 
+/// `WriteFieldsAtElement` writes every eigenvector of a variable that has
+/// them, not its values (SaveLine.F90:279, `GotEigen` of
+/// `EvaluateVariableAtGivenPoint`): refused.
+fn refuse_modes(ctx: &SolverCtx<'_>, name: &str) -> Result<(), SolverError> {
+    use elmer_solver::VarHandle;
+    let vars = &ctx.sim.vars;
+    let id = match vars.resolve(name).or_else(|| vars.resolve(&format!("{name} 1"))) {
+        Some(VarHandle::Primary(id)) => id,
+        Some(VarHandle::Component { parent, .. }) => parent,
+        None => return Ok(()),
+    };
+    if vars.by_id(id).eigen_vectors.is_empty() {
+        return Ok(());
+    }
+    Err(SolverError::Unsupported(format!("{CALLER}: the eigenvectors of '{name}' on a line")))
+}
+
 /// `VariableGetN` for every `Variable n` up to the first one that does not
 /// resolve, then the columns they add.
 fn columns<'a>(ctx: &'a SolverCtx<'_>, plan: &LinePlan) -> Result<Vec<Column<'a>>, SolverError> {
     let mut cols = Vec::new();
     for (i, name) in plan.variables.iter().enumerate() {
+        refuse_modes(ctx, name)?;
         match resolve_line(&ctx.sim.vars, name)? {
             None => {
                 ctx.warn("VariableGetN", &format!("Variable given but not found: {name}"));
@@ -1075,6 +1093,9 @@ impl Solver for SaveLine {
             if plan.norm_index > 0 {
                 if let Some(id) = ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).and_then(|s| s.variable) {
                     set_variable_norm(ctx, id, norm);
+                    // `Solver % Variable % Norm = Norm` (SaveLine.F90:378),
+                    // where SaveScalars takes the absolute value.
+                    ctx.sim.vars.by_id_mut(id).conv.norm = norm;
                 }
             }
         };

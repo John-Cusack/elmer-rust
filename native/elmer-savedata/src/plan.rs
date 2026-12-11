@@ -231,7 +231,6 @@ impl ScalarPlan {
                 ("polyline coordinates", "integrals over polylines"),
                 ("save coordinate elements", "given elements of the save coordinates"),
                 ("save coordinate indexes", "given nodes of the save coordinates"),
-                ("simulation timing", "run-dependent timing columns"),
                 ("json format", "JSON side file"),
                 ("filename numbering", "numbered file names"),
                 ("run control numbering", "run-control numbered file names"),
