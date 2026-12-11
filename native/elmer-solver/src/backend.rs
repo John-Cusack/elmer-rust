@@ -30,6 +30,18 @@ pub struct Perm {
     pub n_slots: usize,
 }
 
+/// A mesh face of an active p element ([`SolverDofs::p_face`]).
+pub struct PFace {
+    /// `Indexes - 1` of `mGetElementDOFs`: the nodes in the face's order,
+    /// the edge dofs, the face dofs (dof slots before `Perm`).
+    pub dofs: Vec<u32>,
+    /// `ElementInfo` of the face on its p reference element, its functions
+    /// in the order of `dofs`.
+    pub basis: Box<dyn ElementBasis + Send + Sync>,
+    /// `SUM(IP % s)` of `GaussPoints(Face)`.
+    pub weight: f64,
+}
+
 /// Non-nodal dofs of one solver (Elmer `Element = "p:..."`): edge, face
 /// and bubble dofs next to the nodal ones. `elmer-pdofs` provides it
 /// through a [`DofsBackend`]; a solver without one is nodal.
@@ -156,6 +168,12 @@ pub trait SolverDofs: Send + Sync {
     fn boundary_face(&self, e: ElemId) -> Option<(Vec<u32>, Vec<u32>)> {
         let _ = e;
         None
+    }
+    /// The mesh face of boundary element `e` as a p element (`Find_Face`,
+    /// `mGetElementDOFs`, `ElementInfo`), for the mortar projectors.
+    fn p_face(&self, e: ElemId) -> Result<PFace, String> {
+        let _ = e;
+        Err("the mesh faces of this layout have no p basis".into())
     }
     /// The parts of Elmer's `Ndeg` beyond the nodes that this layout gives
     /// the mesh: `MaxBDOFs * NumberOfBulkElements`, and `MaxEDOFs *
