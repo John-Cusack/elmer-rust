@@ -358,6 +358,9 @@ pub(crate) fn iterative(
         .unwrap_or_else(|| "bicgstab".into());
     Ok(match m.as_str() {
         "bicgstabl" | "gcr" | "idrs" => {
+            if m != "bicgstabl" {
+                refuse_backward_error(p, &m)?;
+            }
             let cfg = IterMethodsConfig::from_params(p)?;
             match m.as_str() {
                 "bicgstabl" => Box::new(BiCgStabL::<f64>::new(&cfg)),
@@ -377,6 +380,25 @@ pub(crate) fn iterative(
         }
         _ => Box::new(Huti::<f64>::new(HutiConfig::from_params(p)?)),
     })
+}
+
+/// IterSolve.F90:889-923: a backward error as GCR's and IDR(s)'s stop
+/// criterion (IterativeMethods.F90:1315, 1643) is not ported for block
+/// systems, where it would be silently replaced by `||r|| / ||b||`.
+/// `RealBiCGStabl` never calls `stopcfun`, and the HUTI configuration
+/// refuses these keywords itself.
+fn refuse_backward_error(p: &ParamMap, method: &str) -> Result<(), BlockError> {
+    for (key, name) in [
+        ("linear system componentwise backward error", "Componentwise"),
+        ("linear system normwise backward error", "Normwise"),
+    ] {
+        if p.logical(key) == Some(true) {
+            return Err(BlockError::Unsupported(format!(
+                "Linear System {name} Backward Error with {method} in a block linear system"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// [`Sgs`] borrows its matrix; this keeps a copy for the solve.
@@ -523,4 +545,28 @@ fn direct(p: &ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, BlockError>
             DirectKind::SparseCholesky => Box::new(FaerCholesky::<f64>::new()),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::Value;
+
+    /// A backward-error stop criterion is refused by name where the method
+    /// would use it, and ignored where the Fortran ignores it.
+    #[test]
+    fn backward_error_is_refused_for_gcr_and_idrs() {
+        for key in ["Linear System Normwise Backward Error", "Linear System Componentwise Backward Error"] {
+            for (method, refused) in [("gcr", true), ("idrs", true), ("bicgstabl", false)] {
+                let mut p = ParamMap::new();
+                p.insert("Linear System Iterative Method", Value::Str(method.into()));
+                p.insert("Linear System Convergence Tolerance", Value::Real { rows: 1, cols: 1, data: vec![1e-8] });
+                p.insert("Linear System Max Iterations", Value::Integer(vec![10]));
+                p.insert(key, Value::Logical(false));
+                assert!(iterative(&p, None).is_ok(), "{method} {key} = False");
+                p.insert(key, Value::Logical(true));
+                assert_eq!(matches!(iterative(&p, None), Err(BlockError::Unsupported(_))), refused, "{method} {key}");
+            }
+        }
+    }
 }

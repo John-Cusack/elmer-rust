@@ -404,6 +404,7 @@ impl DistIterative {
     fn new(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Self, SolverError> {
         let opts = dist_options(p)?;
         let itermethod = if ITERMETHODS.contains(&method_of(p).as_str()) {
+            refuse_backward_error(p)?;
             Some(IterMethodsConfig::from_params(p)?)
         } else {
             None
@@ -425,6 +426,23 @@ impl DistIterative {
             ctx.dofs_of(&self.a)
         }
     }
+}
+
+/// GCR and IDR(s) take a backward error as their stop criterion
+/// (IterSolve.F90:889-923, IterativeMethods.F90:1315, 1643); the distributed
+/// ones stop on `||r|| / ||b||` only. `RealBiCGStabl` never calls `stopcfun`,
+/// and the HUTI methods have the componentwise one (`elmer-dist`).
+fn refuse_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+    let method = method_of(p);
+    if method == "bicgstabl" {
+        return Ok(());
+    }
+    for kind in ["Componentwise", "Normwise"] {
+        if p.logical(&normalize_key(&format!("Linear System {kind} Backward Error"))) == Some(true) {
+            return Err(SolverError::Unsupported(format!("Linear System {kind} Backward Error with {method} in parallel")));
+        }
+    }
+    Ok(())
 }
 
 /// One distributed solve of the matrix it was built from: HUTI through
@@ -808,6 +826,20 @@ mod tests {
         assert_eq!(DistIterative::new(&p, &a).expect("base").ndeg(&ctx), 3);
         p.insert(elmer_solver::linsys::COLLECTION_KEY, Value::Logical(true));
         assert_eq!(DistIterative::new(&p, &a).expect("collection").ndeg(&ctx), 0);
+    }
+
+    #[test]
+    fn backward_error_is_refused_for_parallel_gcr_and_idrs() {
+        for (method, refused) in [("gcr", true), ("idrs", true), ("bicgstabl", false)] {
+            for key in ["Linear System Componentwise Backward Error", "Linear System Normwise Backward Error"] {
+                let mut p = ParamMap::new();
+                p.insert("Linear System Iterative Method", Value::Str(method.into()));
+                p.insert(key, Value::Logical(false));
+                assert!(refuse_backward_error(&p).is_ok());
+                p.insert(key, Value::Logical(true));
+                assert_eq!(refuse_backward_error(&p).is_err(), refused, "{method} {key}");
+            }
+        }
     }
 
     /// Rank `r`'s own system: a banded matrix of `n = 12 + 7 r` rows whose

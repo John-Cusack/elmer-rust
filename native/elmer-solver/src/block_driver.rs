@@ -103,7 +103,7 @@ pub(crate) fn block_solver(
                 schur: schur.as_ref(),
                 ..Default::default()
             };
-            elmer_block::block_solve(p, dofs, &sys.matrix, &sys.rhs[..n], x, &opts, log, comm)
+            elmer_block::block_solve(&block_section(p, scale), dofs, &sys.matrix, &sys.rhs[..n], x, &opts, log, comm)
                 .map_err(crate::solver::block_error)
         };
         if let Some(rs) = scaling {
@@ -119,6 +119,20 @@ pub(crate) fn block_solver(
     log.info(CALLER, "All done", 8);
     log.info(CALLER, "-------------------------------------------------", 6);
     Ok(())
+}
+
+/// The section during the block solve: `BlockSolver` writes the plain
+/// `Linear System Scaling = False` once it has scaled the monolithic system
+/// (MainUtils.F90:4496, back to true at :4621). An inner solve that does not
+/// skip its scaling (a Schur block, `Eliminate Nested Scaling = False`,
+/// `Block Preconditioner = False`) reads it, unless a namespaced spelling
+/// answers first.
+fn block_section(p: &elmer_core::ParamMap, scaled: bool) -> elmer_core::ParamMap {
+    let mut q = p.clone();
+    if scaled {
+        q.insert("Linear System Scaling", Value::Logical(false));
+    }
+    q
 }
 
 /// `CoupledSolver` for a `Coupled Solver` or `Assembly Solver` section with a
@@ -180,4 +194,20 @@ pub(crate) fn coupled_with_procedure(
     log.info(CALLER, "All done", 8);
     log.info(CALLER, LONG_RULE, 5);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmer_core::ParamMap;
+
+    #[test]
+    fn inner_solves_see_scaling_off_after_the_monolithic_scaling() {
+        let view = |p: &ParamMap| elmer_block::namespace::resolve(p, &["outer:", "block:", "block 22:"], false);
+        let mut p = ParamMap::new();
+        assert_eq!(view(&block_section(&p, true)).logical("linear system scaling"), Some(false));
+        assert_eq!(view(&block_section(&p, false)).logical("linear system scaling"), None);
+        p.insert("block 22: Linear System Scaling", Value::Logical(true));
+        assert_eq!(view(&block_section(&p, true)).logical("linear system scaling"), Some(true));
+    }
 }
