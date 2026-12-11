@@ -63,6 +63,8 @@ pub(crate) mod reluct;
 pub mod solver;
 pub mod statmag;
 pub mod steady;
+#[cfg(test)]
+mod test2d;
 pub mod topology;
 pub mod zlapack;
 pub mod vectorhelmholtz;

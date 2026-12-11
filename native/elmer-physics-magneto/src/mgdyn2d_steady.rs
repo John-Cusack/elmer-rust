@@ -904,3 +904,87 @@ fn slot_index(ctx: &SolverCtx<'_>) -> usize {
     let id = ctx.solver_id();
     ctx.sim.slots.iter().position(|s| s.id == id).expect("every solver has a slot")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test2d::{body1_integral, close, int, model, run, with_ctx, Twin};
+    use elmer_core::Params;
+
+    /// Three steps of a conducting square with a current in body 1, the
+    /// potential zero on the bottom.
+    fn transient(bdf: i32) -> elmer_solver::Model {
+        let mut m = model(PROCEDURE, &[("Variable", Value::Str("Potential".into())), ("Time Derivative Order", int(bdf))]);
+        for (k, v) in [
+            ("Simulation Type", Value::Str("Transient".into())),
+            ("Timestep Intervals", int(3)),
+            ("Timestep Sizes", Value::real(0.1)),
+            ("Timestepping Method", Value::Str("BDF".into())),
+            ("BDF Order", int(1)),
+        ] {
+            m.simulation.insert(k, v);
+        }
+        for mat in &mut m.materials {
+            mat.insert("Electric Conductivity", Value::real(1.0e6));
+        }
+        m.body_forces[0].insert("Current Density", Value::real(1.0e6));
+        m.body_forces[0].insert("Calculate Potential", Value::Logical(true));
+        m.boundary_conditions[0].insert("Potential", Value::real(0.0));
+        m
+    }
+
+    /// `Calculate Potential` in a transient run: the area and the mean rate
+    /// of the potential over the body force's bodies.
+    #[test]
+    fn transient_potential_is_the_mean_rate() {
+        let (mesh, sim) = run(transient(1)).unwrap();
+        let v = sim.vars.get("potential").unwrap();
+        let prev = &v.prev_values[0];
+        let want = body1_integral(&mesh, |n| {
+            let s = v.slot(n).unwrap();
+            (v.values[s] - prev[s]) / 0.1
+        });
+        assert!(want != 0.0);
+        let res = |k: &str| sim.model.simulation.real(k).unwrap();
+        close(res("res: area / bodyforce 1"), 1.0, 1e-12);
+        close(res("res: potential / bodyforce 1"), want, 1e-10);
+        assert!(sim.model.simulation.get("res: area / bodyforce 2").is_none());
+    }
+
+    /// The second-order rate is exact for a quadratic in time.
+    #[test]
+    fn potential_rate_of_a_quadratic() {
+        let f = |t: f64| 3.0 * t * t - t + 2.0;
+        let (t, dt) = (0.7, 0.1);
+        let d = potential_rate(&[f(t)], &[f(t - dt)], Some(&[f(t - 2.0 * dt)]), dt);
+        close(d[0], 6.0 * t - 1.0, 1e-12);
+        let d = potential_rate(&[f(t)], &[f(t - dt)], None, dt);
+        close(d[0], (f(t) - f(t - dt)) / dt, 1e-14);
+    }
+
+    /// `CalculateLumpedTransient` on two partitions: the sums are added up
+    /// (the mean is not), and a partition without a `Rotor Radius` takes the
+    /// other's, with its share of the inertia.
+    #[test]
+    fn lumped_sums_over_the_partitions() {
+        let mut m = transient(1);
+        m.materials[0].insert("Density", Value::real(3.0));
+        m.bodies[0].insert("Calculate Inertial Moment", Value::Logical(true));
+        let (mesh, mut sim) = run(m).unwrap();
+        let old = sim.model.simulation.real("res: potential / bodyforce 1").unwrap();
+        assert!(sim.model.simulation.get("res: inertial moment").is_none());
+        let mut solver = MagnetoDynamics2DSteady::default();
+        with_ctx(&mesh, &mut sim, &Twin { max: 10.0 }, |ctx| solver.calculate_lumped(ctx, 0.1, true)).unwrap();
+        let res = |k: &str| sim.model.simulation.real(k).unwrap();
+        close(res("res: area / bodyforce 1"), 2.0, 1e-12);
+        close(res("res: potential / bodyforce 1"), old, 1e-12);
+        close(res("res: inertial volume"), 2.0, 1e-12);
+        // 3 INT r over the unit square, twice.
+        close(res("res: inertial moment"), 2.0 * 3.0 * 0.765_195_716, 1e-3);
+        assert_eq!(res("res: air gap torque"), 0.0);
+        // The inertia is computed once.
+        sim.model.simulation.insert("res: inertial moment", Value::real(0.0));
+        with_ctx(&mesh, &mut sim, &Twin { max: 10.0 }, |ctx| solver.calculate_lumped(ctx, 0.1, true)).unwrap();
+        assert_eq!(sim.model.simulation.real("res: inertial moment"), Some(0.0));
+    }
+}

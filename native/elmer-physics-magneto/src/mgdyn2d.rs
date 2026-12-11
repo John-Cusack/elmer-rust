@@ -1149,4 +1149,92 @@ mod tests {
         let a = f64::from(0.1f32);
         assert_eq!(p[0][0], 1.0 / (a * a) * a);
     }
+
+    use crate::test2d::{body1_integral, close, model, run, with_ctx, Twin};
+
+    /// The unit squares with a current in body 1, conducting, the potential
+    /// zero on the bottom.
+    fn harmonic() -> elmer_solver::Model {
+        let mut m = model(PROCEDURE, &[]);
+        m.simulation.insert("Frequency", Value::real(50.0));
+        for mat in &mut m.materials {
+            mat.insert("Electric Conductivity", Value::real(1.0e4));
+        }
+        m.body_forces[0].insert("Current Density", Value::real(1.0e6));
+        m.boundary_conditions[0].insert("Potential re", Value::real(0.0));
+        m.boundary_conditions[0].insert("Potential im", Value::real(0.0));
+        m
+    }
+
+    /// `CalculateLumpedHarmonic`: the mean of `i omega A`, its area, the
+    /// inertia inside the rotor radius, and their sums over two partitions,
+    /// whose second one alone knows the rotor radius.
+    #[test]
+    fn harmonic_lumped_sums() {
+        let mut m = harmonic();
+        m.body_forces[0].insert("Calculate Potential", Value::Logical(true));
+        m.materials[0].insert("Density", Value::real(3.0));
+        m.bodies[0].insert("Calculate Inertial Moment", Value::Logical(true));
+        let (mesh, mut sim) = run(m).unwrap();
+        let v = sim.vars.get("potential").unwrap();
+        let omega = 100.0 * std::f64::consts::PI;
+        let mean = |k: usize| body1_integral(&mesh, |n| v.values[2 * v.slot(n).unwrap() + k]);
+        let (re, im) = (-omega * mean(1), omega * mean(0));
+        assert!(re != 0.0 && im != 0.0);
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        for ranks in [1.0, 2.0] {
+            if ranks > 1.0 {
+                with_ctx(&mesh, &mut sim, &Twin { max: 10.0 }, |ctx| solver.calculate_lumped(ctx)).unwrap();
+            }
+            let res = |k: &str| sim.model.simulation.real(k).unwrap();
+            close(res("res: area / bodyforce 1"), ranks, 1e-12);
+            close(res("res: potential re / bodyforce 1"), re, 1e-10);
+            close(res("res: potential im / bodyforce 1"), im, 1e-10);
+            if ranks > 1.0 {
+                close(res("res: inertial volume"), 2.0, 1e-12);
+                close(res("res: inertial moment"), 2.0 * 3.0 * 0.765_195_716, 1e-3);
+            } else {
+                assert!(sim.model.simulation.get("res: inertial volume").is_none());
+            }
+        }
+    }
+
+    /// The air gap torque of two equal halves is that of the whole: the sum
+    /// doubles and the area correction halves.
+    #[test]
+    fn harmonic_torque_over_the_partitions() {
+        let mut m = harmonic();
+        m.simulation.insert("Rotor Radius", Value::real(0.5));
+        m.simulation.insert("Rotor Air Gap Width", Value::real(0.3));
+        let (mesh, mut sim) = run(m).unwrap();
+        let torque = |sim: &elmer_solver::Simulation| sim.model.simulation.real("res: air gap torque").unwrap();
+        let want = torque(&sim);
+        assert!(want != 0.0);
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        with_ctx(&mesh, &mut sim, &Twin { max: 0.0 }, |ctx| solver.calculate_lumped(ctx)).unwrap();
+        close(torque(&sim), want, 1e-12);
+        // Four rotor periods, known to the other partition only.
+        let mut solver = MagnetoDynamics2DHarmonic::default();
+        with_ctx(&mesh, &mut sim, &Twin { max: 4.0 }, |ctx| {
+            ctx.sim.model.simulation.insert("Rotor Radius", Value::real(4.0));
+            ctx.sim.model.simulation.insert("Rotor Air Gap Width", Value::real(8.0));
+            solver.calculate_lumped(ctx)
+        })
+        .unwrap();
+        close(solver.ctorq, 2.0 * std::f64::consts::PI * 32.0 / 4.0 / 4.0, 1e-12);
+    }
+
+    /// `MagnetoDynamics2DHarmonic_Init0` and `_Init`: the defaults leave
+    /// given values alone.
+    #[test]
+    fn harmonic_init_defaults() {
+        let mut p = ParamMap::new();
+        p.insert("Variable", Value::Str("A".into()));
+        init_section(&mut p);
+        assert_eq!((p.integer("variable dofs"), p.logical("apply mortar bcs")), (Some(2), Some(true)));
+        let mut p = ParamMap::new();
+        p.insert("Apply Mortar BCs", Value::Logical(false));
+        init_section(&mut p);
+        assert_eq!(p.logical("apply mortar bcs"), Some(false));
+    }
 }
