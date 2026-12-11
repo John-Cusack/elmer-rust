@@ -268,3 +268,41 @@ fn unimplemented_options_are_refused() {
     let r = run(model(true, &[("Calculate Loads", Value::Logical(true))]));
     assert!(matches!(r, Err(SolverError::Unsupported(_))));
 }
+
+/// GetVoigtLoad (ElasticSolve.F90:2943): `Strain Load 1 = e0` alone is the
+/// initial strain of the free bar, so `ux = (s/E + e0) x` and the lateral
+/// strain stays `-nu s/E`.
+#[test]
+fn componentwise_strain_load_is_an_initial_strain() {
+    let mut m = model(true, &[]);
+    m.bodies[0].insert("Body Force", Value::Integer(vec![1]));
+    m.body_forces = vec![sec(&[("Strain Load 1", Value::real(0.01))])];
+    let (sim, mesh) = run(m).unwrap();
+    let u = sim.vars.get("displacement").unwrap();
+    for n in 0..mesh.n_nodes() as u32 {
+        let (k, x) = (u.slot(n).unwrap(), mesh.coord(n));
+        assert!((u.values[2 * k] - 0.06 * x[0]).abs() < 1e-12, "node {n}: {}", u.values[2 * k]);
+        assert!((u.values[2 * k + 1] + 0.015 * x[1]).abs() < 1e-12, "node {n}: {}", u.values[2 * k + 1]);
+    }
+}
+
+/// ElasticSolve.F90:1302-1327: the keyword is a body force's; without a
+/// `Reference Displacement` variable it is fatal, with one a non-negative
+/// value makes the solution the reference (:2693-2706).
+#[test]
+fn update_reference_displacement_is_read_from_the_body_force() {
+    let staged = |extra: &[(&str, Value)]| {
+        let mut m = model(true, extra);
+        m.bodies[0].insert("Body Force", Value::Integer(vec![1]));
+        m.body_forces = vec![sec(&[("Update Reference Displacement", Value::real(1.0))])];
+        run(m)
+    };
+    let e = staged(&[]).err().expect("fatal without the variable");
+    assert!(e.to_string().contains("Reference Displacement"), "{e}");
+    let var = [("Exported Variable 1", Value::Str("-dofs 2 Reference Displacement".into()))];
+    let (sim, mesh) = staged(&var).unwrap();
+    let (u, r) = (sim.vars.get("displacement").unwrap(), sim.vars.get("reference displacement").unwrap());
+    let (k, j) = (u.slot(8).unwrap(), r.slot(8).unwrap());
+    assert!((r.values[2 * j] - 0.05 * mesh.coord(8)[0]).abs() < 1e-12);
+    assert_eq!(r.values[2 * j + 1], u.values[2 * k + 1]);
+}

@@ -39,10 +39,20 @@ pub(crate) struct BeamInput {
 
 /// The optional arguments of `BeamStiffnessMatrix`.
 pub(crate) struct BeamOpts {
-    /// `CombineWithShell = .TRUE.` (with `ApplyRotation = .TRUE.`).
-    pub combine_with_shell: bool,
+    /// `CombineWithShell`: the beam is a section of ShellSolver's model.
+    pub combine_with_shell: Option<ShellSection>,
     /// `LargeDeflection`, with `LocalSol` the previous iterate.
     pub large_deflection: bool,
+}
+
+/// What `CombineWithShell = .TRUE.` needs (SolidMechanicsUtils.F90:386-487).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShellSection {
+    /// `Beam Axis Offset 2` and `Beam Axis Offset 3`, when either is given.
+    pub offset: Option<[f64; 2]>,
+    /// `RotationNeeded`: the shell's rotation-like dofs are the directional
+    /// derivatives (neither `Rotate DOFs` nor `Drilling DOFs`).
+    pub rotate: bool,
 }
 
 /// The element system of `BeamStiffnessMatrix` (`12 x 12`, row-major).
@@ -369,27 +379,49 @@ pub(crate) fn beam_stiffness(
         out
     });
 
-    if opts.combine_with_shell {
-        if mass.is_some() {
-            return Err(ShellError::Unsupported("beam sections with a mass matrix".into()));
+    if let Some(shell) = opts.combine_with_shell {
+        let mut apply = |r: &[f64]| {
+            rotate(&mut k, &mut fr, r, m);
+            if let Some(mm) = mass.as_mut() {
+                rotate(mm, &mut vec![0.0f64; m], r, m);
+            }
+        };
+        // The beam axis off the mid-surface: u = u_mid + theta x offset.
+        if let Some([offset2, offset3]) = shell.offset {
+            let mut r = vec![0.0f64; m * m];
+            for i in 0..n {
+                let i0 = i * DOFS;
+                for c in 0..DOFS {
+                    r[(i0 + c) * m + i0 + c] = 1.0;
+                }
+                r[i0 * m + i0 + 4] = offset3;
+                r[i0 * m + i0 + 5] = -offset2;
+            }
+            apply(&r);
         }
-        // CombineWithShell: the rotation DOFs of the shell (no offsets).
-        let mut r = vec![0.0f64; m * m];
-        for i in 0..n {
-            let i0 = i * DOFS;
-            r[i0 * m + i0] = 1.0;
-            r[(i0 + 1) * m + i0 + 1] = 1.0;
-            r[(i0 + 2) * m + i0 + 2] = 1.0;
-            r[(i0 + 3) * m + i0 + 4] = 1.0;
-            r[(i0 + 4) * m + i0 + 3] = -1.0;
-            r[(i0 + 5) * m + i0 + 5] = 1.0;
+        // The rotation variables that conform with the shell's moments.
+        if shell.rotate {
+            let mut r = vec![0.0f64; m * m];
+            for i in 0..n {
+                let i0 = i * DOFS;
+                r[i0 * m + i0] = 1.0;
+                r[(i0 + 1) * m + i0 + 1] = 1.0;
+                r[(i0 + 2) * m + i0 + 2] = 1.0;
+                r[(i0 + 3) * m + i0 + 4] = 1.0;
+                r[(i0 + 4) * m + i0 + 3] = -1.0;
+                r[(i0 + 5) * m + i0 + 5] = 1.0;
+            }
+            apply(&r);
         }
-        rotate(&mut k, &mut fr, &r, m);
         for p in 0..n {
             let i = p * DOFS + 2 + inp.moment_free_axis;
             for c in 0..m {
                 k[i * m + c] = 0.0;
                 k[c * m + i] = 0.0;
+                if let Some(mm) = mass.as_mut() {
+                    mm[i * m + c] = 0.0;
+                    mm[c * m + i] = 0.0;
+                }
             }
             k[i * m + i] = 1.0e1 * AEPS;
             fr[i] = 0.0;
@@ -470,7 +502,7 @@ mod tests {
     }
 
     const OPTS: BeamOpts = BeamOpts {
-        combine_with_shell: false,
+        combine_with_shell: None,
         large_deflection: false,
     };
 
@@ -531,6 +563,43 @@ mod tests {
         let total_theta: f64 = (3..6).map(block_sum).sum();
         // MOI + rho/E (E I2) + rho/E (E I3) = 2 rho (I2 + I3).
         assert!((total_theta - 2.0 * 5.0 * 0.5 * l).abs() < 1e-12, "{total_theta}");
+    }
+
+    /// A section of a shell along x with `e2 = y`, `e3 = z` (`Principal
+    /// Direction 2 = 0 1 0`): an axis offset `c` along the director moves
+    /// the axial displacement to `u1 + c theta2`, so the bending entry of
+    /// theta2 gains `EA/L c^2` and couples to u1 by `EA/L c`; the shell's
+    /// dofs 4 and 5 are `(-theta2, theta1)` with `RotationNeeded`.
+    #[test]
+    fn shell_section_offset_and_rotation() {
+        let (l, c) = (2.0, 0.5);
+        let mut inp = input(true);
+        inp.principal2 = Some([0.0, 1.0, 0.0]);
+        let run = |offset, rotate| {
+            let opts = BeamOpts { combine_with_shell: Some(ShellSection { offset, rotate }), large_deflection: false };
+            beam_stiffness([[0.0; 3], [l, 0.0, 0.0]], &inp, &gauss3(), &product_basis, &opts, &[]).unwrap()
+        };
+        let ea_l = 2.0 * 3.0 / l;
+        let plain = run(None, false);
+        let off = run(Some([0.25, c]), false);
+        let at = |m: &[f64], i: usize, j: usize| m[i * 12 + j];
+        assert!((at(&off.stiff, 0, 4) - at(&plain.stiff, 0, 4) - ea_l * c).abs() < 1e-13);
+        assert!((at(&off.stiff, 4, 4) - at(&plain.stiff, 4, 4) - ea_l * c * c).abs() < 1e-13);
+        // The translational mass is rho A L / 3 on the diagonal.
+        let (mp, mo) = (plain.mass.as_ref().unwrap(), off.mass.as_ref().unwrap());
+        let ral = 5.0 * 3.0 * l / 3.0;
+        assert!((at(mp, 0, 0) - ral).abs() < 1e-13);
+        assert!((at(mo, 4, 4) - at(mp, 4, 4) - ral * c * c).abs() < 1e-13);
+        let turned = run(None, true);
+        assert!((at(&turned.stiff, 3, 3) - at(&plain.stiff, 4, 4)).abs() < 1e-13);
+        assert!((at(&turned.stiff, 4, 4) - at(&plain.stiff, 3, 3)).abs() < 1e-13);
+        assert!((at(&turned.stiff, 2, 3) + at(&plain.stiff, 2, 4)).abs() < 1e-13);
+        // The moment-free axis (3) keeps a minimal stiffness and no mass.
+        for o in [&plain, &off, &turned] {
+            assert_eq!(at(&o.stiff, 5, 5), 10.0 * AEPS);
+            assert_eq!(at(&o.stiff, 5, 0), 0.0);
+            assert_eq!(at(o.mass.as_ref().unwrap(), 5, 5), 0.0);
+        }
     }
 
     /// Unequal moments of area need the principal directions.

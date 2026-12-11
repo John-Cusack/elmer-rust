@@ -103,7 +103,22 @@ pub(crate) fn block_solver(
                 schur: schur.as_ref(),
                 ..Default::default()
             };
-            elmer_block::block_solve(p, dofs, &sys.matrix, &sys.rhs[..n], x, &opts, log, comm)
+            // MainUtils.F90:4496, :4621: with the monolithic system scaled,
+            // `Linear System Scaling` is set false for the block solve (its
+            // inner solves do not scale again unless a namespace says so)
+            // and true after it.
+            let p_unscaled;
+            let p = if scaling.is_some() {
+                let mut q = p.clone();
+                q.insert("Linear System Scaling", Value::Logical(false));
+                p_unscaled = q;
+                &p_unscaled
+            } else {
+                p
+            };
+            // ElmerInner with the cluster multigrid for its blocks.
+            let inner = crate::cmg::elmer_inner(log, comm, opts.global_abort);
+            elmer_block::block_solve_with(p, dofs, &sys.matrix, &sys.rhs[..n], x, &opts, Box::new(inner), log, comm)
                 .map_err(crate::solver::block_error)
         };
         if let Some(rs) = scaling {

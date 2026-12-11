@@ -9,16 +9,23 @@
 //! `multigrid::Hierarchy` with `Kind::Algebraic`, a direct solve at the
 //! bottom).
 //!
-//! Refused: `Linear System Solver = Multigrid` with the algebraic method,
-//! the other coarsening modes, the complex, pseudo-geometric and
-//! compatible-relaxation variants, `MG Positive Connection Eliminate`,
-//! `MG Recompute Projector`, iterative lowest solves, smoothers other than
-//! `jacobi`, `sgs` and `bsgs`, and parallel runs.
+//! As the solver of a block (`Linear System Solver = Multigrid` under the
+//! block's namespace) `AMGSolve` runs through [`BlockHierarchy`], which keeps
+//! the Fortran's entry order: the coarse matrices' columns in the order met
+//! and both projections through `P = R^T` (`CRS_ProjectVector`).
+//!
+//! Refused: `Linear System Solver = Multigrid` with the algebraic method
+//! outside a block, the other coarsening modes, the complex,
+//! pseudo-geometric and compatible-relaxation variants, `MG Positive
+//! Connection Eliminate`, `MG Recompute Projector`, iterative lowest solves,
+//! smoothers other than `jacobi`, `sgs` and `bsgs`, and parallel runs.
 
-use elmer_core::{CsrMatrix, ParamMap, Params};
+use std::time::Instant;
+
+use elmer_core::{CsrMatrix, DirectSolver, Logger, ParamMap, Params};
 
 use crate::error::SolverError;
-use crate::multigrid::{CoarseSolve, Hierarchy, Kind, MgOptions};
+use crate::multigrid::{e_fmt, mg_smooth, smoothing_rounds, CoarseSolve, Hierarchy, Kind, MgOptions};
 
 /// The `MG*` keywords `AMGBonds` reads.
 #[derive(Clone, Debug)]
@@ -455,6 +462,9 @@ impl InterpOptions {
     }
 }
 
+/// `InterpolateF2C`'s default-real literal `0.99`.
+const NEARLY: f64 = 0.99f32 as f64;
+
 /// `InterpolateF2C`: the projector (fine nodes x coarse nodes, the
 /// determining component's rows) from the C/F split `cf` (1-based coarse
 /// indices, 0 for fine) and the rows `fixed` by Dirichlet elimination.
@@ -625,7 +635,7 @@ pub(crate) fn interpolate_f2c(a: &CsrMatrix<f64>, cf: &[i32], fixed: &[bool], co
                         }
                     } else {
                         let posbond = possum * pos[i].1 / (poscsum + pos[i].1);
-                        if posbond < refbond && pos[i].1 < 0.99 * pos[i - 1].1 {
+                        if posbond < refbond && pos[i].1 < NEARLY * pos[i - 1].1 {
                             break;
                         }
                     }
@@ -659,7 +669,7 @@ pub(crate) fn interpolate_f2c(a: &CsrMatrix<f64>, cf: &[i32], fixed: &[bool], co
                         }
                     } else {
                         let negbond = negsum * neg[i].1 / (negcsum + neg[i].1);
-                        if -negbond < refbond && neg[i].1 > 0.99 * neg[i - 1].1 {
+                        if -negbond < refbond && neg[i].1 > NEARLY * neg[i - 1].1 {
                             break;
                         }
                     }
@@ -703,9 +713,8 @@ fn bubble(v: &mut [(usize, f64)], swap: impl Fn(f64, f64) -> bool) {
 /// `CRS_ProjectMatrixCreate(A, P, R, B, DOFs)` with `P = R^T`: the coarse
 /// matrix `B = P A R` from the node projector `r` (fine nodes x coarse
 /// nodes, `ProjT`), `dofs` components per node; with several components
-/// the entries of `A` below `MG Matrix Create Epsilon` are skipped. The
-/// Fortran stores a row's columns in the order first met; they are sorted
-/// here (the sums are unchanged).
+/// the entries of `A` below `MG Matrix Create Epsilon` are skipped. A row's
+/// columns are in the order first met, not sorted.
 pub(crate) fn project_matrix_create(a: &CsrMatrix<f64>, r: &CsrMatrix<f64>, dofs: usize, epsilon: f64) -> CsrMatrix<f64> {
     // P = R^T, rows in increasing fine order (CRS_Transpose).
     let nc = r.ncols;
@@ -743,19 +752,28 @@ pub(crate) fn project_matrix_create(a: &CsrMatrix<f64>, r: &CsrMatrix<f64>, dofs
                     }
                 }
             }
-            let mut row: Vec<(usize, f64)> = cols.iter().copied().zip(vals).collect();
             for &c in &cols {
                 slot[c] = usize::MAX;
-            }
-            row.sort_by_key(|&(c, _)| c);
-            for (c, v) in row {
                 b.col_idx.push(c as u32);
-                b.values.push(v);
             }
+            b.values.extend(vals);
             b.row_ptr.push(b.values.len());
         }
     }
     b
+}
+
+/// `a` with the columns of each row in increasing order.
+fn sort_rows(a: &mut CsrMatrix<f64>) {
+    for i in 0..a.nrows {
+        let span = a.row_ptr[i]..a.row_ptr[i + 1];
+        let mut row: Vec<(u32, f64)> = span.clone().map(|k| (a.col_idx[k], a.values[k])).collect();
+        row.sort_by_key(|&(c, _)| c);
+        for (k, (c, v)) in span.zip(row) {
+            a.col_idx[k] = c;
+            a.values[k] = v;
+        }
+    }
 }
 
 /// The level hierarchy of `AMGSolve` (coarsest first): from the finest
@@ -776,7 +794,8 @@ pub(crate) fn build(a: &CsrMatrix<f64>, p: &ParamMap, dofs: usize, levels: usize
         }
         let (cf, _, fixed) = choose_coarse_nodes(&cur, p, dofs, level == levels)?;
         let proj = interpolate_f2c(&cur, &cf, &fixed, dofs, &InterpOptions::from_params(p, dofs));
-        let next = project_matrix_create(&cur, &proj, dofs, epsilon);
+        let mut next = project_matrix_create(&cur, &proj, dofs, epsilon);
+        sort_rows(&mut next);
         mats.push((cur, Some(expand(&proj, dofs))));
         cur = next;
         level -= 1;
@@ -881,7 +900,6 @@ impl elmer_core::Preconditioner<f64> for AmgPrecond {
         let mut b = r.to_vec();
         z.copy_from_slice(r);
         let coarse = |a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64]| -> Result<(), SolverError> {
-            use elmer_core::DirectSolver;
             let mut d = elmer_direct::FaerLu::<f64>::new();
             d.factor(a)?;
             let mut y = b.to_vec();
@@ -930,6 +948,223 @@ pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize, ndeg
     let mut h = build(a, p, dofs, levels, None)?;
     h.ndeg = ndeg;
     Ok(Box::new(AmgPrecond { h, opts }))
+}
+
+/// One level below a block's matrix: the projector `P` (coarse nodes x fine
+/// nodes, `Matrix1 % Ematrix`) and the coarse matrix (`Matrix1 % Parent`).
+pub(crate) struct BlockLevel {
+    p: CsrMatrix<f64>,
+    coarse: CsrMatrix<f64>,
+}
+
+/// The keywords of `AMGSolve` for a block beside those the coarsening and
+/// the interpolation read themselves.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockOptions {
+    /// `Solver % MultiGridTotal`.
+    pub total: usize,
+    pub mg: MgOptions,
+    /// `MG Lowest Linear Solver Limit` (20).
+    direct_limit: usize,
+    /// `MG Lowest Linear Solver Unsolve`: the lowest level is left unsolved.
+    unsolve: bool,
+    /// `MG Matrix Create Epsilon` (`SQRT(TINY)`).
+    epsilon: f64,
+}
+
+impl BlockOptions {
+    pub(crate) fn from_params(p: &ParamMap, dofs: usize) -> Result<Self, SolverError> {
+        for k in ["mg recompute projector", "mg coarse level save", "mg projector matrix save", "mg projected matrix save"] {
+            if p.logical(k) == Some(true) {
+                return Err(SolverError::Unsupported(format!("algebraic multigrid with {k}")));
+            }
+        }
+        let unsolve = p.logical("mg lowest linear solver unsolve") == Some(true);
+        if !unsolve {
+            if p.logical("mg lowest linear solver iterative") == Some(true) {
+                return Err(SolverError::Unsupported("algebraic multigrid with mg lowest linear solver iterative".into()));
+            }
+            crate::cmg::banded_lowest(p, "algebraic")?;
+        }
+        let (total, mg) = crate::cmg::cycle_options(p, dofs, "algebraic")?;
+        Ok(Self {
+            total,
+            mg,
+            direct_limit: p.integer("mg lowest linear solver limit").map_or(20, |k| k.max(0) as usize),
+            unsolve,
+            epsilon: p.real("mg matrix create epsilon").unwrap_or(f64::MIN_POSITIVE.sqrt()),
+        })
+    }
+}
+
+/// `CRS_Transpose`: the rows of `a`'s transpose, each in increasing column
+/// order.
+fn transpose(a: &CsrMatrix<f64>) -> CsrMatrix<f64> {
+    let mut row_ptr = vec![0usize; a.ncols + 1];
+    for &c in &a.col_idx {
+        row_ptr[c as usize + 1] += 1;
+    }
+    for i in 0..a.ncols {
+        row_ptr[i + 1] += row_ptr[i];
+    }
+    let mut at = row_ptr.clone();
+    let mut t = CsrMatrix { nrows: a.ncols, ncols: a.nrows, row_ptr, col_idx: vec![0; a.values.len()], values: vec![0.0; a.values.len()], diag: None };
+    for i in 0..a.nrows {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            let c = a.col_idx[k] as usize;
+            t.col_idx[at[c]] = i as u32;
+            t.values[at[c]] = a.values[k];
+            at[c] += 1;
+        }
+    }
+    t
+}
+
+/// `CRS_ProjectVector( PMatrix, u, v, DOFs, Trans )` (Multigrid.F90:4763).
+fn project_vector(p: &CsrMatrix<f64>, u: &[f64], v: &mut [f64], dofs: usize, trans: bool) {
+    v.fill(0.0);
+    for i in 0..p.nrows {
+        for k in p.row_ptr[i]..p.row_ptr[i + 1] {
+            let j = p.col_idx[k] as usize;
+            for c in 0..dofs {
+                if trans {
+                    v[dofs * j + c] += u[dofs * i + c] * p.values[k];
+                } else {
+                    v[dofs * i + c] += u[dofs * j + c] * p.values[k];
+                }
+            }
+        }
+    }
+}
+
+/// `AMGSolve`'s hierarchy creation for a block's matrix, finest first: a
+/// level gets a projector and a coarse matrix while it is above 1 and has at
+/// least `MG Lowest Linear Solver Limit` rows.
+pub(crate) fn build_block(a: &CsrMatrix<f64>, p: &ParamMap, dofs: usize, opts: &BlockOptions, log: &dyn Logger) -> Result<Vec<BlockLevel>, SolverError> {
+    let mut levels: Vec<BlockLevel> = Vec::new();
+    let mut level = opts.total;
+    loop {
+        let m = levels.last().map_or(a, |l| &l.coarse);
+        if level <= 1 || m.nrows < opts.direct_limit {
+            break;
+        }
+        let t0 = Instant::now();
+        log.info("AMGSolve", "------------------------------------------------", 4);
+        log.info("AMGSolve", &format!("Creating a new matrix and projector for level{level:>3}"), 4);
+        let (cf, cnods, fixed) = choose_coarse_nodes(m, p, dofs, level == opts.total)?;
+        if cnods == 0 {
+            return Err(SolverError::fatal("AMGSolve", "no coarse nodes were chosen"));
+        }
+        log.info("ChooseCoarseNodes", &format!("Coarse node ratio{:>8.3}", m.nrows as f64 / cnods as f64), 4);
+        let r = interpolate_f2c(m, &cf, &fixed, dofs, &InterpOptions::from_params(p, dofs));
+        log.info("InterpolateF2C", &format!("Projector matrix size{:>8}", r.nrows), 4);
+        let coarse = project_matrix_create(m, &r, dofs, opts.epsilon);
+        let factor = 1.0f32 * m.values.len() as f32 / coarse.values.len() as f32;
+        log.info("CRS_ProjectMatrixCreate", &format!("Coarse matrix reduction factor{factor:>10.3}"), 4);
+        log.info("AMGSolve", &format!("MG coarse matrix creation time: {:>8.2}", t0.elapsed().as_secs_f64()), 5);
+        levels.push(BlockLevel { p: transpose(&r), coarse });
+        level -= 1;
+    }
+    Ok(levels)
+}
+
+/// The hierarchy below a block's matrix and `AMGSolve` over it.
+pub(crate) struct BlockHierarchy<'h> {
+    pub top: &'h CsrMatrix<f64>,
+    pub levels: &'h [BlockLevel],
+    pub opts: &'h BlockOptions,
+    pub dofs: usize,
+}
+
+impl BlockHierarchy<'_> {
+    fn matrix(&self, depth: usize) -> &CsrMatrix<f64> {
+        if depth == 0 {
+            self.top
+        } else {
+            &self.levels[depth - 1].coarse
+        }
+    }
+
+    /// `AMGSolve` (Multigrid.F90:1484) at `level`, `depth` levels below the
+    /// finest. Returns the iterations and the last residual norm relative to
+    /// the right-hand side.
+    pub(crate) fn solve(&self, depth: usize, level: usize, x: &mut [f64], b: &[f64], log: &dyn Logger) -> Result<(usize, f64), SolverError> {
+        let opts = self.opts;
+        let t0 = Instant::now();
+        let a = self.matrix(depth);
+        if depth == self.levels.len() {
+            if opts.unsolve {
+                log.info("AMGSolve", "Leaving lowest level of AMG cycle unsolved", 12);
+            } else {
+                // DirectSolver -> BandSolver (`Linear System Direct Method`
+                // defaults to banded).
+                let mut d = elmer_direct::BandLu::<f64>::new();
+                d.factor(a)?;
+                x.copy_from_slice(b);
+                d.solve_in_place(x)?;
+            }
+            return Ok((0, 0.0));
+        }
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let mut rhs_norm = norm(b);
+        if rhs_norm < f64::MIN_POSITIVE.sqrt() {
+            log.info("AMGSolve", "Right-hand side is almost zero, not normalizing by it", 8);
+            rhs_norm = 1.0;
+        }
+        let (max_iter, tol) = if depth == 0 {
+            (opts.mg.max_iter, opts.mg.tolerance)
+        } else {
+            (opts.mg.level_max_iter, opts.mg.level_tolerance)
+        };
+        let mut r = vec![0.0; a.nrows];
+        let mut done = (0, 0.0);
+        for iter in 1..=max_iter {
+            let rel = self.sweep(depth, level, x, b, &mut r, log)? / rhs_norm;
+            log.info("AMGSolve", &format!("MG Residual at level: {level} iter: {iter} is:{}", e_fmt(rel, 20, 12, 3)), 5);
+            if rel.is_nan() || rel > 1.0e50 {
+                return Err(SolverError::fatal("AMGSolve", "We seem to have diverged"));
+            }
+            done = (iter, rel);
+            if rel < tol {
+                break;
+            }
+        }
+        if depth == 0 {
+            log.info("AMGSolve", &format!("MG iter time: {:>8.2}", t0.elapsed().as_secs_f64()), 5);
+        }
+        Ok(done)
+    }
+
+    /// `AMGSweep` (Multigrid.F90:1831): pre-smooth, restrict the residual,
+    /// improve the coarse correction `MG Sweeps` times from zero, prolong it
+    /// and add it to the solution, post-smooth. Returns the post-smoothed
+    /// residual norm.
+    fn sweep(&self, depth: usize, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], log: &dyn Logger) -> Result<f64, SolverError> {
+        let mg = &self.opts.mg;
+        let a = self.matrix(depth);
+        let lv = &self.levels[depth];
+        let inv_level = 1 + self.opts.total - level;
+        let sweeps = mg.sweeps.get(inv_level.min(mg.sweeps.len()).saturating_sub(1)).copied().unwrap_or(1);
+        let smooth = |x: &mut [f64], r: &mut [f64], pre: bool| {
+            let rounds = smoothing_rounds(mg, inv_level, pre);
+            if rounds == 0 {
+                log.info("MGSmooth", "Zero smoothing rounds given, doing nothing.", 4);
+            }
+            mg_smooth(a, None, self.dofs, rounds, &mg.smoother, x, b, r, &elmer_sparse::spmv)
+        };
+        smooth(x, r, true)?;
+        let mut r2 = vec![0.0; lv.coarse.nrows];
+        project_vector(&lv.p, r, &mut r2, self.dofs, false);
+        let mut x2 = vec![0.0; lv.coarse.nrows];
+        for _ in 0..sweeps {
+            self.solve(depth + 1, level - 1, &mut x2, &r2, log)?;
+        }
+        project_vector(&lv.p, &x2, r, self.dofs, true);
+        for (xi, ri) in x.iter_mut().zip(r.iter()) {
+            *xi += ri;
+        }
+        smooth(x, r, false)
+    }
 }
 
 #[cfg(test)]
@@ -1135,11 +1370,58 @@ mod tests {
         let a = grid(6, 1.0);
         let (cf, _, fixed) = choose_coarse_nodes(&a, &ParamMap::new(), 1, true).unwrap();
         let r = interpolate_f2c(&a, &cf, &fixed, 1, &InterpOptions::from_params(&ParamMap::new(), 1));
-        let b = project_matrix_create(&a, &r, 1, 0.0);
+        let mut b = project_matrix_create(&a, &r, 1, 0.0);
+        sort_rows(&mut b);
         let g = crate::multigrid::galerkin(&a, &r);
         assert_eq!((b.row_ptr.clone(), b.col_idx.clone()), (g.row_ptr.clone(), g.col_idx.clone()));
         for (x, y) in b.values.iter().zip(&g.values) {
             assert!((x - y).abs() < 1e-12 * x.abs().max(1.0));
+        }
+    }
+
+    /// CRS_ProjectMatrixCreate stores a row's columns in the order met, and
+    /// CRS_ProjectVector with `P = R^T` restricts and prolongs by it.
+    #[test]
+    fn projections_follow_the_transposed_projector() {
+        // Three fine nodes, two coarse ones; the middle row met 2 before 1.
+        let r = CsrMatrix { nrows: 3, ncols: 2, row_ptr: vec![0, 1, 3, 4], col_idx: vec![1, 1, 0, 0], values: vec![1.0, 0.25, 0.75, 1.0], diag: None };
+        let p = transpose(&r);
+        assert_eq!(p.row_ptr, vec![0, 2, 4]);
+        assert_eq!(p.col_idx, vec![1, 2, 0, 1]);
+        assert_eq!(p.values, vec![0.75, 1.0, 1.0, 0.25]);
+        let mut v = vec![9.0; 2];
+        project_vector(&p, &[1.0, 2.0, 3.0], &mut v, 1, false);
+        assert_eq!(v, vec![4.5, 1.5]);
+        let mut u = vec![9.0; 3];
+        project_vector(&p, &[2.0, 4.0], &mut u, 1, true);
+        assert_eq!(u, vec![4.0, 2.5, 2.0]);
+        let a = CsrMatrix { nrows: 3, ncols: 3, row_ptr: vec![0, 1, 2, 3], col_idx: vec![0, 1, 2], values: vec![1.0; 3], diag: None };
+        let b = project_matrix_create(&a, &r, 1, 0.0);
+        assert_eq!(b.col_idx, vec![1, 0, 1, 0]);
+        assert_eq!(b.values, vec![0.1875, 1.5625, 1.0625, 0.1875]);
+    }
+
+    /// A block's cycles converge with the lowest level solved; left unsolved
+    /// (`MG Lowest Linear Solver Unsolve`) they still reduce the residual.
+    #[test]
+    fn block_cycles_converge_and_may_leave_the_lowest_level_unsolved() {
+        let m = 12;
+        let a = grid(m, 1.0);
+        let b = vec![1.0; m * m];
+        for unsolve in [false, true] {
+            let mut p = ParamMap::new();
+            p.insert("Linear System Solver", elmer_core::Value::Str("multigrid".into()));
+            p.insert("Multigrid Levels", elmer_core::Value::Integer(vec![10]));
+            p.insert("MG Max Iterations", elmer_core::Value::Integer(vec![100]));
+            p.insert("Linear System Convergence Tolerance", elmer_core::Value::real(1.0e-8));
+            p.insert("MG Lowest Linear Solver Unsolve", elmer_core::Value::Logical(unsolve));
+            let opts = BlockOptions::from_params(&p, 1).unwrap();
+            let levels = build_block(&a, &p, 1, &opts, &elmer_core::NullLogger).unwrap();
+            assert!(levels.len() >= 2, "{} levels", levels.len());
+            let h = BlockHierarchy { top: &a, levels: &levels, opts: &opts, dofs: 1 };
+            let mut x = vec![0.0; m * m];
+            let (iters, rel) = h.solve(0, opts.total, &mut x, &b, &elmer_core::NullLogger).unwrap();
+            assert!(iters > 1 && rel < 1.0e-8, "unsolve {unsolve}: {iters} {rel}");
         }
     }
 }

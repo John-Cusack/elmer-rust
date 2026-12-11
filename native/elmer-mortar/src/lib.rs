@@ -76,9 +76,9 @@ pub use interface::{create_interface_meshes, create_interface_meshes_faces, map_
 pub use overlay::overlay_interface_meshes;
 pub use projector::{
     BcNodeValues, EdgeEnv, FaceEdgeBasis,
-    generate_mortar_projectors, generate_periodic_projectors, nodal_projector,
+    generate_mortar_projectors, generate_periodic_projectors, nodal_projector, PROJECTOR_CONST_KEYS, PROJECTOR_CREAL_KEYS,
     nodal_projector_discont, periodic_projector, save_request, GeneratedProjectors, Projector,
-    ProjectorEnv, SaveRequest,
+    ProjectorEnv, Repeat, SaveRequest,
 };
 pub use restriction::{collection_system, CollectionSystem, Restriction};
 pub use save::{save_constraint_matrix, save_projector};

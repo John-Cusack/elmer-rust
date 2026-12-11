@@ -8,7 +8,7 @@ use elmer_fe::{element_info, element_type, gauss_points_rel, LagrangeBasis, Metr
 use elmer_interp::{build_projector, Extras, InterpOptions, Locator};
 
 use crate::interface::InterfaceMesh;
-use crate::projector::Projector;
+use crate::projector::{post_rotational_projector, pre_rotational_projector, Projector, Repeat};
 use crate::MortarError;
 
 /// `List_AddToMatrixElement`: a new entry takes the value as is.
@@ -21,15 +21,18 @@ fn fe(e: elmer_fe::FeError) -> MortarError {
 }
 
 /// `WeightedProjector(BMesh2, BMesh1, ..., PeriodicScale)` without edge
-/// DOFs, repeating (rotational) meshes or axisymmetric weighting: row `i`
+/// DOFs or axisymmetric weighting: row `i`
 /// integrates `N_p (u_this - scale * u_target)` over the elements of `b1`
 /// with test function `N_p` of the `i`-th node of `b1` met, in element
 /// order. Target values come from interpolating `b2` at the Gauss points
-/// of `b1` (`MeshProjector`). `rel_order` is `Projector Relative
+/// of `b1` (`MeshProjector`), moved into `b2`'s sector when the structure
+/// repeats (InterpolateMeshToMesh.F90:1604-1624). `rel_order` is `Projector Relative
 /// Integration Order`.
+#[allow(clippy::too_many_arguments)]
 pub fn weighted_projector(
     b2: &InterfaceMesh,
     b1: &InterfaceMesh,
+    repeat: Repeat,
     opts: InterpOptions,
     coord_dim: usize,
     rel_order: i32,
@@ -84,15 +87,18 @@ pub fn weighted_projector(
     );
 
     // MeshProjector(BMesh2, Gauss points).
+    let mirror = pre_rotational_projector(&mut gauss, b2, repeat);
     let points = InterfaceMesh::points(gauss);
     let loc = Locator::new(b2, opts)?;
-    let gp = build_projector(
+    let mut gp = build_projector(
         &loc,
         &points,
         &LagrangeBasis::new(coord_dim),
         &Extras::default(),
         log,
     )?;
+
+    post_rotational_projector(&gp.rows, &mut gp.values, &mirror);
 
     // The list matrix: rows numbered as the nodes of b1 are met, columns
     // parent nodes.

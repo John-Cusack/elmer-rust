@@ -291,95 +291,132 @@ impl Hierarchy {
     /// residual `b - A x` is left in `r` and its norm returned.
     pub(crate) fn smooth(&self, level: usize, x: &mut [f64], b: &[f64], r: &mut [f64], opts: &MgOptions, pre: bool) -> Result<f64, SolverError> {
         let lv = &self.levels[level - 1];
-        let a = &lv.a;
-        let av = self.matvec(level);
-        let n = a.nrows;
         let inv_level = (1 + self.total()).saturating_sub(level).max(1);
-        let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
-        let rounds = if pre { pick(&opts.pre) } else { pick(&opts.post) };
-        let inv_diag: Vec<f64> = (0..n)
-            .map(|i| {
-                let d = (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i).map_or(0.0, |k| a.values[k]);
-                if d != 0.0 {
-                    1.0 / d
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        match opts.smoother.as_str() {
-            _ if rounds == 0 => {}
-            "jacobi" => {
-                for _ in 0..rounds {
-                    av.apply(x, r);
-                    for j in 0..n {
-                        r[j] = b[j] - r[j];
-                        x[j] += r[j] * inv_diag[j];
-                    }
-                }
-            }
-            "sgs" => {
-                let row = |x: &[f64], i: usize| (a.row_ptr[i]..a.row_ptr[i + 1]).map(|k| x[a.col_idx[k] as usize] * a.values[k]).sum::<f64>();
-                for _ in 0..rounds {
-                    for i in 0..n {
-                        r[i] = (b[i] - row(x, i)) * inv_diag[i];
-                        x[i] += r[i];
-                    }
-                    for i in (0..n).rev() {
-                        r[i] = (b[i] - row(x, i)) * inv_diag[i];
-                        x[i] += r[i];
-                    }
-                }
-            }
-            "bsgs" => {
-                // BSGS (Smoothers.F90:1054): a node's components together.
-                let d = self.dofs.max(1);
-                let rowsum = |x: &[f64], i: usize| (a.row_ptr[i]..a.row_ptr[i + 1]).map(|k| x[a.col_idx[k] as usize] * a.values[k]).sum::<f64>();
-                for _ in 0..rounds {
-                    for node in (0..n / d).chain((0..n / d).rev()) {
-                        let s: Vec<f64> = (0..d).map(|c| rowsum(x, node * d + c)).collect();
-                        for (c, sc) in s.iter().enumerate() {
-                            let id = node * d + c;
-                            r[id] = (b[id] - sc) * inv_diag[id];
-                            x[id] += r[id];
-                        }
-                    }
-                }
-            }
-            "bicgstab" => {
-                let m = lv.ilu.as_ref().ok_or_else(|| SolverError::fatal("MGSmooth", "no ILU factors for the BiCGStab smoother"))?;
-                residual(&av, x, b, r);
-                let ri = r.to_vec();
-                let (mut pr, mut v, mut t) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-                let (mut t1, mut t2, mut s) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-                let (mut omega, mut alpha, mut oldrho) = (1.0, 0.0, 1.0);
-                for _ in 0..rounds {
-                    let rho = dot(r, &ri);
-                    let beta = alpha * rho / (oldrho * omega);
-                    for j in 0..n {
-                        pr[j] = r[j] + beta * (pr[j] - omega * v[j]);
-                    }
-                    m.apply(&pr, &mut t1);
-                    av.apply(&t1, &mut v);
-                    alpha = rho / dot(&ri, &v);
-                    for j in 0..n {
-                        s[j] = r[j] - alpha * v[j];
-                    }
-                    m.apply(&s, &mut t2);
-                    av.apply(&t2, &mut t);
-                    omega = dot(&t, &s) / dot(&t, &t);
-                    oldrho = rho;
-                    for j in 0..n {
-                        r[j] = s[j] - omega * t[j];
-                        x[j] += alpha * t1[j] + omega * t2[j];
-                    }
-                }
-            }
-            other => return Err(SolverError::Unsupported(format!("MG Smoother = {other}"))),
-        }
-        residual(&av, x, b, r);
-        Ok(norm(r))
+        let rounds = smoothing_rounds(opts, inv_level, pre);
+        let av = self.matvec(level);
+        mg_smooth(&lv.a, lv.ilu.as_ref(), self.dofs, rounds, &opts.smoother, x, b, r, &|_, x, y| av.apply(x, y))
     }
+}
+
+/// A matrix-vector product `y = A x` for [`mg_smooth`].
+pub(crate) type Product<'a> = dyn Fn(&CsrMatrix<f64>, &[f64], &mut [f64]) + 'a;
+
+/// `MG Pre/Post Smoothing Iterations` at `inv_level` (Smoothers.F90:
+/// `Iters(MIN(InvLevel,SIZE(Iters)))`, 1 when not given).
+pub(crate) fn smoothing_rounds(opts: &MgOptions, inv_level: usize, pre: bool) -> usize {
+    let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
+    if pre {
+        pick(&opts.pre)
+    } else {
+        pick(&opts.post)
+    }
+}
+
+/// `MGSmooth` (Smoothers.F90:51) on the matrix `a` with `rounds` rounds of
+/// the `jacobi`, `sgs`, `bsgs` (`dofs` per node) or `bicgstab` (with the
+/// `ilu` factors) smoother; `MGmv` is `product`. The residual `b - A x` is
+/// left in `r` and its norm returned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mg_smooth(
+    a: &CsrMatrix<f64>,
+    ilu: Option<&Ilu<f64>>,
+    dofs: usize,
+    rounds: usize,
+    smoother: &str,
+    x: &mut [f64],
+    b: &[f64],
+    r: &mut [f64],
+    product: &Product<'_>,
+) -> Result<f64, SolverError> {
+    let residual = |x: &[f64], r: &mut [f64]| {
+        product(a, x, r);
+        for (ri, bi) in r.iter_mut().zip(b) {
+            *ri = bi - *ri;
+        }
+    };
+    let n = a.nrows;
+    let inv_diag: Vec<f64> = (0..n)
+        .map(|i| {
+            let d = (a.row_ptr[i]..a.row_ptr[i + 1]).find(|&k| a.col_idx[k] as usize == i).map_or(0.0, |k| a.values[k]);
+            if d != 0.0 {
+                1.0 / d
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    match smoother {
+        _ if rounds == 0 => {}
+        "jacobi" => {
+            for _ in 0..rounds {
+                product(a, x, r);
+                for j in 0..n {
+                    r[j] = b[j] - r[j];
+                    x[j] += r[j] * inv_diag[j];
+                }
+            }
+        }
+        "sgs" => {
+            let row = |x: &[f64], i: usize| (a.row_ptr[i]..a.row_ptr[i + 1]).map(|k| x[a.col_idx[k] as usize] * a.values[k]).sum::<f64>();
+            for _ in 0..rounds {
+                for i in 0..n {
+                    r[i] = (b[i] - row(x, i)) * inv_diag[i];
+                    x[i] += r[i];
+                }
+                for i in (0..n).rev() {
+                    r[i] = (b[i] - row(x, i)) * inv_diag[i];
+                    x[i] += r[i];
+                }
+            }
+        }
+        "bsgs" => {
+            // BSGS (Smoothers.F90:1054): a node's components together.
+            let d = dofs.max(1);
+            let rowsum = |x: &[f64], i: usize| (a.row_ptr[i]..a.row_ptr[i + 1]).map(|k| x[a.col_idx[k] as usize] * a.values[k]).sum::<f64>();
+            for _ in 0..rounds {
+                for node in (0..n / d).chain((0..n / d).rev()) {
+                    let s: Vec<f64> = (0..d).map(|c| rowsum(x, node * d + c)).collect();
+                    for (c, sc) in s.iter().enumerate() {
+                        let id = node * d + c;
+                        r[id] = (b[id] - sc) * inv_diag[id];
+                        x[id] += r[id];
+                    }
+                }
+            }
+        }
+        "bicgstab" => {
+            let m = ilu.ok_or_else(|| SolverError::fatal("MGSmooth", "no ILU factors for the BiCGStab smoother"))?;
+            residual(x, r);
+            let ri = r.to_vec();
+            let (mut pr, mut v, mut t) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let (mut t1, mut t2, mut s) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let (mut omega, mut alpha, mut oldrho) = (1.0, 0.0, 1.0);
+            for _ in 0..rounds {
+                let rho = dot(r, &ri);
+                let beta = alpha * rho / (oldrho * omega);
+                for j in 0..n {
+                    pr[j] = r[j] + beta * (pr[j] - omega * v[j]);
+                }
+                m.apply(&pr, &mut t1);
+                product(a, &t1, &mut v);
+                alpha = rho / dot(&ri, &v);
+                for j in 0..n {
+                    s[j] = r[j] - alpha * v[j];
+                }
+                m.apply(&s, &mut t2);
+                product(a, &t2, &mut t);
+                omega = dot(&t, &s) / dot(&t, &t);
+                oldrho = rho;
+                for j in 0..n {
+                    r[j] = s[j] - omega * t[j];
+                    x[j] += alpha * t1[j] + omega * t2[j];
+                }
+            }
+        }
+        other => return Err(SolverError::Unsupported(format!("MG Smoother = {other}"))),
+    }
+    residual(x, r);
+    Ok(norm(r))
 }
 
 /// Bulk elements of `mesh` on bodies where solver `id` is active.
