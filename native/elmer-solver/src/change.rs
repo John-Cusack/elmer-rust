@@ -3,7 +3,7 @@
 //! nonlinear (`NS`) and steady-state/coupled (`SS`) levels.
 //!
 //! Not ported yet (they return [`SolverError::Unsupported`] when asked
-//! for): soft-limiter-aware relaxation, a weight variable for
+//! for): a weight variable for
 //! `Set Average Solution`, and parallel residual measures. The convergence
 //! monitor file is not written.
 
@@ -41,6 +41,9 @@ pub struct ChangeEnv<'a> {
     /// owned by their element's partition, not by a node); used in place of
     /// `node_owned` when present.
     pub row_owned: Option<&'a [bool]>,
+    /// The dofs at a soft limit (`Var % LowerLimitActive` or `Var %
+    /// UpperLimitActive`), which the steady-state relaxation leaves alone.
+    pub limited: Option<Vec<bool>>,
     pub log: &'a dyn Logger,
     pub comm: &'a dyn Communicator,
 }
@@ -94,13 +97,11 @@ pub fn numerical_error(
     }
 }
 
-/// Whether each entry the consistent norm sees is owned here, given node
-/// ownership `owned`: entry `j` is matrix row `RowOf(j)`, the row itself or,
-/// after the `Norm Permutation` compaction, the `Perm` value it came from;
-/// a row belongs to the node whose `Perm` points at it (SolverBasics.F90:
-/// 3295, `NeighbourList(RowOf(j)) % Neighbours(1) == MyPE`).
-fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usize) -> Vec<bool> {
-    let dofs = spec.dofs.max(1);
+/// Whether each of the first `n` matrix rows is owned here, given node
+/// ownership `owned`: a row belongs to the node whose `Perm` points at it
+/// (`NeighbourList(row) % Neighbours(1) == MyPE`).
+fn node_rows(dofs: usize, perm: Option<&[u32]>, owned: &[bool], n: usize) -> Vec<bool> {
+    let dofs = dofs.max(1);
     let mut row_owned = vec![true; n];
     match perm {
         Some(perm) => {
@@ -119,13 +120,64 @@ fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usi
             }
         }
     }
+    row_owned
+}
+
+/// Whether each entry the consistent norm sees is owned here: entry `j` is
+/// matrix row `RowOf(j)`, the row itself or, after the `Norm Permutation`
+/// compaction, the `Perm` value it came from (SolverBasics.F90:3262-3290).
+fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, rows: Vec<bool>) -> Vec<bool> {
     match (spec.perm_start, perm) {
         (Some(start), Some(perm)) => perm[start - 1..]
             .iter()
             .filter(|&&p| p != NO_DOF)
-            .map(|&p| row_owned.get(p as usize).copied().unwrap_or(true))
+            .map(|&p| rows.get(p as usize).copied().unwrap_or(true))
             .collect(),
-        _ => row_owned,
+        _ => rows,
+    }
+}
+
+/// The row ownership of a partitioned run: `rows` given directly for the
+/// solver, else by its nodes; `None` in a serial run or without either.
+fn owned_rows_of(
+    dofs: usize,
+    perm: Option<&[u32]>,
+    rows: Option<&[bool]>,
+    nodes: Option<&[bool]>,
+    n: usize,
+    comm: &dyn Communicator,
+) -> Option<Vec<bool>> {
+    if comm.size() <= 1 {
+        return None;
+    }
+    match (rows, nodes) {
+        (Some(rows), _) => Some(rows.to_vec()),
+        (None, Some(nodes)) => Some(node_rows(dofs, perm, nodes, n)),
+        (None, None) => None,
+    }
+}
+
+/// `ComputeNorm(Solver, n, x)` (SolverBasics.F90:3164) of the solver
+/// variable `var` outside a `ComputeChange`, the consistent norm of a
+/// partitioned run included.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solver_norm(
+    p: &ParamMap,
+    var: &Variable,
+    n: usize,
+    n_nodes: usize,
+    row_owned: Option<&[bool]>,
+    node_owned: Option<&[bool]>,
+    comm: &dyn Communicator,
+    log: &dyn Logger,
+) -> f64 {
+    let spec = NormSpec::from_params(p, var.dofs);
+    let perm = var.perm.as_deref();
+    let (vals, m) = select_norm_entries(&spec, &var.values, n, perm, n_nodes, log);
+    let rows = if spec.consistent { owned_rows_of(var.dofs, perm, row_owned, node_owned, n, comm) } else { None };
+    match rows.map(|r| consistent_rows(&spec, perm, r)) {
+        Some(owned) => compute_norm_consistent(&spec, &vals, m, &|j| owned.get(j).copied().unwrap_or(true), comm),
+        None => compute_norm(&spec, &vals, m, comm),
     }
 }
 
@@ -133,14 +185,6 @@ fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usi
 /// (unless `Skip Advance Nonlinear iter`) and sets `var.conv.nonlin_iter`,
 /// as the Fortran does before reaching this point; see
 /// [`crate::Simulation::compute_change`].
-/// The norm a steady-state `ComputeChange` takes of `var` (its section's
-/// norm settings over all its values), without the change itself.
-pub(crate) fn steady_norm(p: &ParamMap, var: &Variable, n_nodes: usize, comm: &dyn Communicator, log: &dyn Logger) -> f64 {
-    let spec = NormSpec::from_params(p, var.dofs);
-    let (vals, m) = select_norm_entries(&spec, &var.values, var.values.len(), var.perm.as_deref(), n_nodes, log);
-    compute_norm(&spec, &vals, m, comm)
-}
-
 pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverState) -> Result<ChangeReport, SolverError> {
     let p = env.params;
     let skipped = || ChangeReport {
@@ -266,7 +310,8 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
             Some(d) if d.len() == n => d,
             _ => vec![0.0; n],
         };
-        aitken_relaxation(p, iter_no, &mut relaxation, st.aitken_relax, a, &var.values, &x0v, &dx, var.dofs, env.log);
+        let owned = owned_rows_of(var.dofs, var.perm.as_deref(), env.row_owned, env.node_owned, n, env.comm);
+        aitken_relaxation(p, iter_no, &mut relaxation, st.aitken_relax, a, &var.values, &x0v, &dx, var.dofs, owned.as_deref(), env.comm, env.log);
         st.aitken_relax = relaxation;
         for i in 0..n {
             dx[i] = var.values[i] - x0v[i];
@@ -307,8 +352,13 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
         poffset = (1.0 - relaxation) * dpsum / nsum;
     }
 
+    // LimitRelax (SolverBasics.F90:3639, 3833-3841, 3855-3859).
+    let limited = if env.steady { env.limited.as_deref() } else { None };
     let relax_now = |x: &mut [f64], x0: Option<&[f64]>| {
         for i in 0..n {
+            if limited.is_some_and(|l| l.get(i) == Some(&true)) {
+                continue;
+            }
             let a = x0.map_or(x[i], |v| v[i]);
             x[i] = (1.0 - relaxation) * a + relaxation * x[i];
         }
@@ -334,10 +384,11 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
     let prev_norm = if env.steady { var.conv.prev_norm } else { var.conv.norm };
 
     let spec = NormSpec::from_params(p, dofs);
-    let owned_rows = match (env.row_owned, env.node_owned) {
-        (Some(rows), _) if spec.consistent && env.comm.size() > 1 && spec.perm_start.is_none() => Some(rows.to_vec()),
-        (_, Some(owned)) if spec.consistent && env.comm.size() > 1 => Some(consistent_rows(&spec, var.perm.as_deref(), owned, n)),
-        _ => None,
+    let owned_rows = if spec.consistent {
+        owned_rows_of(dofs, var.perm.as_deref(), env.row_owned, env.node_owned, n, env.comm)
+            .map(|rows| consistent_rows(&spec, var.perm.as_deref(), rows))
+    } else {
+        None
     };
     let norm_of = |x: &[f64], n: usize| {
         let (vals, m) = select_norm_entries(&spec, x, n, var.perm.as_deref(), env.n_nodes, env.log);
@@ -563,8 +614,10 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
     })
 }
 
-/// `CalculateAitkenRelaxation` (contained in ComputeChange), serial: the
-/// owned permutation is the identity.
+/// `CalculateAitkenRelaxation` (contained in ComputeChange,
+/// SolverBasics.F90:4288-4385): the two sums over the rows owned here
+/// (`ParallelOwnedPerm`; all of them in a serial run), reduced over the
+/// partitions, so that every rank takes the same factor.
 #[allow(clippy::too_many_arguments)]
 fn aitken_relaxation(
     p: &ParamMap,
@@ -576,6 +629,8 @@ fn aitken_relaxation(
     x1: &[f64],
     dx: &[f64],
     dofs: usize,
+    owned: Option<&[bool]>,
+    comm: &dyn Communicator,
     log: &dyn Logger,
 ) {
     if iter <= 1 {
@@ -590,6 +645,9 @@ fn aitken_relaxation(
     let n = a.nrows.min(dx.len()).min(x0.len()).min(x1.len());
     let (mut aa, mut dd) = (0.0f64, 0.0f64);
     for i in 0..n {
+        if owned.is_some_and(|o| !o.get(i).copied().unwrap_or(true)) {
+            continue;
+        }
         if k > 0 && (i % dofs) as i32 + 1 != k {
             continue;
         }
@@ -597,6 +655,8 @@ fn aitken_relaxation(
         aa += dx[i] * ds;
         dd += ds * ds;
     }
+    let aa = reduce_sum(comm, aa);
+    let dd = reduce_sum(comm, dd);
     if dd < f64::MIN_POSITIVE {
         log.info(
             "CalculateAitkenRelaxation",
@@ -674,12 +734,74 @@ mod tests {
     fn consistent_rows_follow_the_perm() {
         let perm = [2, 0, NO_DOF, 1];
         let owned = [true, false, false, true];
-        let spec = NormSpec::l2(1);
-        assert_eq!(consistent_rows(&spec, Some(&perm), &owned, 3), vec![false, true, true]);
-        let two = NormSpec::l2(2);
-        assert_eq!(consistent_rows(&two, Some(&perm), &owned, 6), vec![false, false, true, true, true, true]);
-        assert_eq!(consistent_rows(&two, None, &owned, 4), vec![true, true, false, false]);
+        assert_eq!(node_rows(1, Some(&perm), &owned, 3), vec![false, true, true]);
+        assert_eq!(node_rows(2, Some(&perm), &owned, 6), vec![false, false, true, true, true, true]);
+        assert_eq!(node_rows(2, None, &owned, 4), vec![true, true, false, false]);
         let compacted = NormSpec { perm_start: Some(2), ..NormSpec::l2(1) };
-        assert_eq!(consistent_rows(&compacted, Some(&perm), &owned, 3), vec![false, true]);
+        let rows = node_rows(1, Some(&perm), &owned, 3);
+        assert_eq!(consistent_rows(&compacted, Some(&perm), rows.clone()), vec![false, true]);
+        assert_eq!(consistent_rows(&NormSpec::l2(1), Some(&perm), rows.clone()), rows);
+        // Rows given directly (an edge element solver) are compacted too.
+        assert_eq!(consistent_rows(&compacted, Some(&perm), vec![true, false, false]), vec![true, false]);
+    }
+
+    /// `Steady State Relaxation Factor` leaves the dofs at a soft limit at
+    /// their limits.
+    #[test]
+    fn steady_relaxation_skips_limited_dofs() {
+        let mut p = ParamMap::new();
+        p.insert("Steady State Relaxation Factor", elmer_core::Value::real(0.5));
+        let mut var = Variable::new("t", elmer_core::FieldKind::Nodal, 1, None, vec![4.0, 4.0]);
+        var.steady_values = Some(vec![2.0, 2.0]);
+        let sim = ParamMap::new();
+        let env = ChangeEnv {
+            params: &p,
+            simulation: &sim,
+            steady: true,
+            iter_no: 2,
+            nsize: None,
+            matrix: None,
+            rhs: None,
+            n_nodes: 2,
+            node_owned: None,
+            row_owned: None,
+            limited: Some(vec![false, true]),
+            log: &elmer_core::NullLogger,
+            comm: &elmer_core::SerialComm,
+        };
+        compute_change(&env, &mut var, &mut SolverState::default()).unwrap();
+        assert_eq!(var.values, vec![3.0, 4.0]);
+    }
+
+    /// Rank 0 of two; each sum reduced adds the other rank's next value.
+    struct Other(std::sync::atomic::AtomicUsize, [f64; 2]);
+    impl Communicator for Other {
+        fn rank(&self) -> usize {
+            0
+        }
+        fn size(&self) -> usize {
+            2
+        }
+        fn sum_f64(&self, buf: &mut [f64]) {
+            buf[0] += self.1[self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)];
+        }
+        fn max_f64(&self, _: &mut [f64]) {}
+        fn barrier(&self) {}
+    }
+
+    /// The Aitken factor of a partitioned run: a shared row this rank does
+    /// not own is left to its owner, and the sums include the other rank's.
+    #[test]
+    fn aitken_sums_owned_rows_over_ranks() {
+        let a = CsrMatrix { nrows: 2, ncols: 2, row_ptr: vec![0, 1, 2], col_idx: vec![0, 1], values: vec![1.0; 2], diag: None };
+        let p = ParamMap::new();
+        let (x, x0, dx) = ([3.0, 9.0], [1.0, 4.0], [4.0, 7.0]);
+        let mut serial = 1.0;
+        aitken_relaxation(&p, 2, &mut serial, 0.5, &a, &x, &x0, &dx, 1, None, &elmer_core::SerialComm, &elmer_core::NullLogger);
+        assert_eq!(serial, -0.5 * (4.0 * -2.0 + 7.0 * -2.0) / 8.0);
+        let mut r = 1.0;
+        let comm = Other(std::sync::atomic::AtomicUsize::new(0), [-14.0, 4.0]);
+        aitken_relaxation(&p, 2, &mut r, 0.5, &a, &x, &x0, &dx, 1, Some(&[true, false]), &comm, &elmer_core::NullLogger);
+        assert_eq!(r, serial);
     }
 }
