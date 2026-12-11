@@ -273,8 +273,11 @@ fn steady_coil_component_is_refused() {
 fn harmonic_keywords_unread_or_refused() {
     let run = |tweak: &dyn Fn(&mut Model)| {
         try_simulate("mgdyn_airgap_harmonic", "airgap.sif", 1, |m| {
-            let s = &mut m.solvers[0];
-            s.insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
+            // One-word component names, as in the test above.
+            m.solvers[0].insert("Variable", Value::Str("P[Pre:1 Pim:1]".into()));
+            for sec in m.boundary_conditions.iter_mut().chain(m.initial_conditions.iter_mut()) {
+                sec.0 = sec.0.iter().map(|(k, v)| (k.replace("p re", "pre").replace("p im", "pim"), v.clone())).collect();
+            }
             tweak(m);
         })
         .map(|(_, sim)| sim.vars.by_id(sim.slot(1).unwrap().variable.unwrap()).conv.norm)
