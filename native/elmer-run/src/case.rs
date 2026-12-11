@@ -1695,6 +1695,15 @@ pub fn whitney_init_sections(model: &mut Model) {
         elmer_physics_magneto::amsprec::init_section(p);
         elmer_physics_magneto::solver::whitney_init_section(p, &model.body_forces, &model.boundary_conditions, transient);
     }
+    // The Helmholtz projection's solvers.
+    elmer_physics_magneto::helmproj::init_model(model);
+}
+
+/// `CircuitsAndDynamics_init`, `CircuitsAndDynamicsHarmonic_init` and
+/// `CircuitsOutput_init`, which bind a circuit solver to the slots of its
+/// declared host; the serial and the partitioned run both apply it.
+pub fn circuits_init_sections(model: &mut Model, log: &dyn Logger) -> Result<(), SolverError> {
+    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)
 }
 
 /// The `_Init0` / `_Init` routines of the electromagnetic solvers on the
@@ -1741,13 +1750,6 @@ pub fn magneto_init_sections(model: &mut Model, dim: usize, log: &dyn Logger) ->
     vectorhelmholtz_init_sections(model);
     calcfields_init_sections(model, dim);
     Ok(())
-}
-
-/// `CircuitsAndDynamics_init`, `CircuitsAndDynamicsHarmonic_init` and
-/// `CircuitsOutput_init`, which bind a circuit solver to the slots of its
-/// declared host; the serial and the partitioned run both apply it.
-pub fn circuits_init_sections(model: &mut Model, log: &dyn Logger) -> Result<(), SolverError> {
-    elmer_physics_magneto::circuits::init_sections(&mut model.solvers, log)
 }
 
 /// `VectorHelmholtzSolver_Init0`/`_Init` and `VectorHelmholtzCalcFields_Init`

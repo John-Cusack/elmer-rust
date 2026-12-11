@@ -23,12 +23,17 @@
 //! dofs. `Linear System Solver = Block` gets to the same BlockSolveInt from
 //! SolveLinearSystem (SolveCore.F90:1663), on the scaled system.
 //!
+//! `Linear System Residual Mode` (SolveCore.F90:3177-3189) solves
+//! `A dx = b - A x0` from zero. ComputeChange, which adds `x0` back, is not
+//! called after a block solve, so the variable keeps `dx`.
+//!
 //! Refused: the other splittings (Hdiv, Re-Im, nodal, Cartesian,
 //! domain, `Block Complex System`), add matrices and constraint modes,
-//! constraints with a split matrix or more than one constraint matrix, a
-//! nested system of one block (no constraints), the tailored matrices other
-//! than the complex sums, `Block Monolithic`, the residual mode, eigen and
-//! `Harmonic Analysis` systems, and what `elmer-block` refuses.
+//! constraints with a split matrix or more than one constraint matrix, one
+//! block without `Block Nested System`, the tailored matrices other than the
+//! complex sums, `Block Monolithic`, the residual mode of a
+//! harmonic system or one the solver keeps itself, eigen and `Harmonic
+//! Analysis` systems, and what `elmer-block` refuses.
 
 use elmer_core::{CsrMatrix, ParamMap, Params};
 
@@ -51,7 +56,6 @@ enum Split {
 /// The section keywords this split refuses.
 fn check(p: &ParamMap) -> Result<(), SolverError> {
     for k in [
-        "linear system residual mode",
         "constraint modes analysis",
         "eliminate linear constraints",
         "harmonic analysis",
@@ -81,6 +85,14 @@ fn check(p: &ParamMap) -> Result<(), SolverError> {
         k.starts_with("prec matrix") && !(k.as_str() == "prec matrix complex coeff" || k.starts_with("prec matrix complex coeff "))
     }) {
         return Err(SolverError::Unsupported(format!("{k} with Linear System Block Mode")));
+    }
+    Ok(())
+}
+
+/// `Linear System Residual Mode` outside [`solve`].
+fn refuse_residual_mode(p: &ParamMap, what: &str) -> Result<(), SolverError> {
+    if p.logical("linear system residual mode") == Some(true) {
+        return Err(SolverError::Unsupported(format!("linear system residual mode of {what} with Linear System Block Mode")));
     }
     Ok(())
 }
@@ -129,6 +141,7 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     let (mesh, log, comm, slot) = (ctx.mesh, ctx.log, ctx.comm, ctx.slot);
     let id = ctx.sim.slots[slot].variable.expect("checked");
     let mut x = ctx.sim.vars.by_id(id).values.clone();
+    let residual_mode = ctx.params().logical("linear system residual mode") == Some(true);
     let lambda;
     {
         let sim = &*ctx.sim;
@@ -143,7 +156,15 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         let prec_values = sim.slots[slot].asm.prec.as_deref().filter(|v| v.len() == sys.matrix.values.len());
         let s = &sim.slots[slot];
         let cm = s.constraints.as_ref().or(s.own_constraints.as_ref());
-        lambda = split_solve(sim, slot, mesh, &sys.matrix, &sys.rhs[..n], prec_values, &mut x, log, comm, None, cm, None)?;
+        let res;
+        let mut b = &sys.rhs[..n];
+        if residual_mode {
+            log.info("SolveSystem", "Changing the equation to residual based mode", 10);
+            res = residual(&sys.matrix, b, &x[..n]);
+            b = &res;
+            x.fill(0.0);
+        }
+        lambda = split_solve(sim, slot, mesh, &sys.matrix, b, prec_values, &mut x, log, comm, None, cm, None)?;
     }
     let sim = &mut *ctx.sim;
     if let Some((values, perm)) = lambda {
@@ -151,7 +172,10 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     }
     let v = sim.vars.by_id_mut(id);
     let n = x.len();
-    v.values = x;
+    let x0 = std::mem::replace(&mut v.values, x);
+    if residual_mode {
+        v.nonlin_values = Some(x0);
+    }
     v.values_changed = true;
     mark_block_matrix(sim, slot);
     sim.slots[slot].lin_converged = true;
@@ -159,6 +183,16 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     sim.publish_live();
     sim.run_slave_solvers(slot, "Nonlinear Post Solvers", mesh, log, comm)?;
     Ok(sim.vars.by_id(id).conv.norm)
+}
+
+/// `LinearSystemResidual`: `b - A x`.
+fn residual(a: &CsrMatrix<f64>, b: &[f64], x: &[f64]) -> Vec<f64> {
+    let mut r = vec![0.0; b.len()];
+    elmer_core::LinearOperator::apply(a, x, &mut r);
+    for (ri, bi) in r.iter_mut().zip(b) {
+        *ri = bi - *ri;
+    }
+    r
 }
 
 /// BlockSolveInt allocated the solver's block matrix (`TotMatrix`).
@@ -174,6 +208,7 @@ pub(crate) fn mark_block_matrix(sim: &mut crate::sim::Simulation, slot: usize) {
 /// guess and gets the solution.
 pub(crate) fn solve_system(ctx: &SolverCtx<'_>, a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
     check_ctx(ctx)?;
+    refuse_residual_mode(ctx.params(), "a system the solver keeps itself")?;
     let s = &ctx.sim.slots[ctx.slot];
     if s.constraints.is_some() || s.own_constraints.is_some() {
         return Err(SolverError::Unsupported("constraints in a Linear System Block Mode system the solver keeps itself".into()));
@@ -253,6 +288,7 @@ pub(crate) fn solve_harmonic(
         return Err(SolverError::Unsupported("Linear System Block Mode in parallel".into()));
     }
     let p = &sim.slots[slot].params;
+    refuse_residual_mode(p, "a Harmonic Mode system")?;
     for k in ["block hcurl system", "block quadratic hcurl system", "block hor-ver system", "block scaling"] {
         if p.logical(k) == Some(true) {
             return Err(SolverError::Unsupported(format!("{k} of a Harmonic Mode system")));
@@ -480,9 +516,6 @@ fn split_solve(
         if p.0.keys().any(|k| k.starts_with("schur operator")) {
             return Err(SolverError::Unsupported("Schur Operator with constraints in Linear System Block Mode".into()));
         }
-    } else if matches!(split, Split::Whole) {
-        // NoVar = 1 with BlockDummy: BlockKrylovIter on one block.
-        return Err(SolverError::Unsupported("Linear System Block Mode of one block (Block Nested System without constraints)".into()));
     }
     let novar = match &split {
         Split::Index(_, k) => *k,
@@ -523,9 +556,15 @@ fn split_solve(
             let back = s.perm.clone();
             (s, back)
         }
-        Split::Whole => {
+        Split::Whole => 'whole: {
             log.info(CALLER, "Using the original matrix as the (1,1) block!", 10);
-            let cm = cm.expect("one block refused above");
+            let Some(cm) = cm else {
+                // NoVar = 1 with BlockDummy (BlockSolve.F90:5328): the outer
+                // BlockKrylovIter on the matrix itself.
+                let mut s = elmer_block::BlockSystem::from_blocks(1, vec![Some(a.clone())]).map_err(crate::solver::block_error)?;
+                s.set_ndeg(0, 0, dofs);
+                break 'whole (s, (0..n).collect());
+            };
             let coeff = p.real("block diag coeff").unwrap_or(1.0);
             let (c1, c1t, cprec, perm) = pick_constraint(cm, n, coeff)?;
             let m = c1.nrows;
@@ -941,7 +980,7 @@ struct OwnInner<'a> {
 }
 
 /// A [`SolverError`] of an inner solve as the block solve reports it.
-fn to_block_error(e: SolverError) -> elmer_block::BlockError {
+pub(crate) fn to_block_error(e: SolverError) -> elmer_block::BlockError {
     match e {
         SolverError::Fatal { caller, msg } => elmer_block::BlockError::Fatal { caller, msg },
         SolverError::Numerical { caller, msg } => elmer_block::BlockError::Numerical { caller, msg },
@@ -982,7 +1021,12 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
             return Ok(zero);
         }
         let nullify = p.logical("linear system nullify guess") == Some(true);
-        let ilu = elmer_core::normalize_key(p.string("linear system preconditioning").unwrap_or("none")).starts_with("ilu");
+        let pc = elmer_core::normalize_key(p.string("linear system preconditioning").unwrap_or("none"));
+        let ilu = pc.starts_with("ilu");
+        // `none` and `diagonal` leave nothing to keep (IterSolve.F90:1118
+        // factorizes for the ILU types only), so reuse means nothing there.
+        let iterative = p.string("linear system solver").is_some_and(|s| elmer_core::normalize_key(s) == "iterative");
+        let stateless = iterative && matches!(pc.as_str(), "none" | "diagonal");
         let env = crate::solver::BlockEnv {
             dofs: 1,
             ndeg: self.ndeg.get(block).copied().unwrap_or(0),
@@ -999,7 +1043,7 @@ impl elmer_block::InnerSolver for OwnInner<'_> {
         // The kept ILU stands for `Linear System Refactorize = False` (set
         // by every sweep, or given): the first solve computes it.
         let p_first;
-        let p = if ilu && crate::linsys::precond_reuse(p) {
+        let p = if (ilu || stateless) && crate::linsys::precond_reuse(p) {
             p_first = crate::linsys::without_precond_reuse(p);
             &p_first
         } else {
@@ -1149,6 +1193,17 @@ mod tests {
         assert_eq!(out[0].as_ref().unwrap().values, vec![3.0]);
         let out = prec_matrices(&ParamMap::default(), &sys, Some(&[3.0]), false, &elmer_core::NullLogger).unwrap();
         assert!(out[0].is_none());
+    }
+
+    #[test]
+    fn residual_mode_right_hand_side() {
+        let a = csr(2, 2, &[&[(0, 2.0), (1, 1.0)], &[(1, 4.0)]]);
+        assert_eq!(residual(&a, &[5.0, 6.0], &[1.0, 2.0]), vec![1.0, -2.0]);
+        assert_eq!(residual(&a, &[5.0, 6.0], &[0.0, 0.0]), vec![5.0, 6.0]);
+        let mut p = ParamMap::default();
+        assert!(refuse_residual_mode(&p, "x").is_ok());
+        p.insert("Linear System Residual Mode", elmer_core::Value::Logical(true));
+        assert!(check(&p).is_ok() && refuse_residual_mode(&p, "x").is_err());
     }
 
     #[test]

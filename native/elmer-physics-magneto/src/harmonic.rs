@@ -783,7 +783,14 @@ fn solve_complex(
         "diagonal" => Box::new(elmer_sparse::Ilu::diagonal(a)),
         p if p.starts_with("ilu") && p != "ilut" && sp.get("linear system ilu order").is_none() => {
             let level = p.as_bytes().get(3).map_or(0, |&c| i32::from(c) - i32::from(b'0'));
-            Box::new(elmer_sparse::Ilu::ilu_n(a, level.clamp(0, 9) as usize)?)
+            let level = level.clamp(0, 9) as usize;
+            // `Edge Basis`: the ILU of the identity, as there are no
+            // constraint rows here (IterSolve.F90:1136-1200).
+            if sp.logical("edge basis") == Some(true) {
+                Box::new(elmer_sparse::Ilu::ilu_n(&elmer_sparse::null_edges_matrix(a, 0), level)?)
+            } else {
+                Box::new(elmer_sparse::Ilu::ilu_n(a, level)?)
+            }
         }
         other => return Err(MagnetoError::unsupported(format!("complex preconditioner {other}"))),
     };
