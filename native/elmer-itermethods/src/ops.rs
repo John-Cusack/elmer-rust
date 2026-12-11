@@ -15,11 +15,10 @@ pub(crate) fn dot<T: IterScalar>(comm: &dyn Communicator, x: &[T], y: &[T]) -> T
     T::from_parts(buf[0], buf[1])
 }
 
-/// Euclidean norm (`dnrm2` / `dznrm2`; in parallel `SParNorm` / `SParCNorm`,
-/// the local sum then the global one). The squares of the real and the
-/// imaginary parts are added one after the other, as reference BLAS
-/// `dznrm2.f90` accumulates `amed`, not as `|z|^2` through a rounded modulus;
-/// its scaling only matters where a square over- or underflows.
+/// Euclidean norm (`dnrm2` / `dznrm2`): the square root of the sum of the
+/// squared components, each complex entry's real part then its imaginary
+/// one, as both the reference BLAS' mid-range accumulator and, in parallel,
+/// `SParNorm` / `SParCNorm` add them.
 pub(crate) fn nrm2<T: IterScalar>(comm: &dyn Communicator, x: &[T]) -> f64 {
     let mut s = 0.0;
     for v in x {
@@ -83,18 +82,22 @@ pub(crate) fn diverged(res: f64, max_tol: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::nrm2;
-    use elmer_core::SerialComm;
-    use num_complex::Complex64;
+    use super::*;
+    use num_complex::Complex64 as C;
 
-    /// `dznrm2`'s order `((re1^2 + im1^2) + re2^2) + im2^2`, bit for bit.
+    /// The complex norm adds the squared components; a sum of squared
+    /// moduli rounds differently for some lengths.
     #[test]
-    fn complex_norm_adds_the_parts_in_turn() {
-        let z = [Complex64::new(0.1, 0.7), Complex64::new(1.3, -0.3), Complex64::new(0.9, 1.0 / 3.0)];
-        let mut s = 0.0f64;
-        for p in z.iter().flat_map(|v| [v.re, v.im]) {
-            s += p * p;
+    fn the_complex_norm_sums_the_components() {
+        let comm = elmer_core::SerialComm;
+        let mut moduli_differ = false;
+        for n in 1..100 {
+            let z: Vec<C> = (1..=n).map(|k| C::new((k as f64).sin(), (k as f64).cos() * 0.3)).collect();
+            let v: Vec<f64> = z.iter().flat_map(|c| [c.re, c.im]).collect();
+            assert_eq!(nrm2(&comm, &z).to_bits(), nrm2(&comm, &v).to_bits());
+            let moduli = z.iter().fold(0.0, |s, c| s + c.norm() * c.norm()).sqrt();
+            moduli_differ |= nrm2(&comm, &z) != moduli;
         }
-        assert_eq!(nrm2(&SerialComm, &z).to_bits(), s.sqrt().to_bits());
+        assert!(moduli_differ);
     }
 }
