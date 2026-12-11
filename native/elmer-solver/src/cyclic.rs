@@ -77,6 +77,10 @@ impl Simulation {
         let parallel_slices = n_slices > 1;
         let parallel_time = n_times > 1;
         if parallel_time {
+            // CommunicateCyclicSolution's `Relax` (SolverBasics.F90:9820).
+            if params.get("parallel timestepping relaxation factor").is_some() && params.real("parallel timestepping relaxation factor") != Some(1.0) {
+                return Err(SolverError::Unsupported("Parallel Timestepping Relaxation Factor".into()));
+            }
             n_cycle /= n_times;
         }
         if n_cycle <= 0 {
