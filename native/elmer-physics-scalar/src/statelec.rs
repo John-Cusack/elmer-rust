@@ -93,6 +93,20 @@ pub struct StatElecBcAtNodes {
     pub electrode_potential: Option<Vec<f64>>,
     /// `Layer Charge Density`.
     pub layer_charge_density: Option<Vec<f64>>,
+    /// `Electric Infinity BC`; replaces the layer condition.
+    pub infinity: Option<StatElecInfinity>,
+}
+
+/// `Electric Infinity BC` of a boundary element (StatElecSolve.F90:950-962):
+/// the Robin condition `alpha = eps0 (x . n) / (x . x)`, `beta += alpha
+/// Farfield Potential`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatElecInfinity {
+    /// `Farfield Potential` at the nodes (zero when not given).
+    pub farfield: Option<Vec<f64>>,
+    /// `NormalVector(Element, Nodes, u, v, .TRUE.)` at each integration
+    /// point of the rule the element is integrated with.
+    pub normals: Vec<[f64; 3]>,
 }
 
 fn reset(out: &mut LocalSystem, n: usize) {
@@ -133,6 +147,7 @@ impl StatElecBcAtNodes {
             layer_thickness: f(&self.layer_thickness),
             electrode_potential: f(&self.electrode_potential),
             layer_charge_density: f(&self.layer_charge_density),
+            infinity: self.infinity.as_ref().map(|i| StatElecInfinity { farfield: f(&i.farfield), normals: i.normals.clone() }),
         }
     }
 }
@@ -384,8 +399,18 @@ fn boundary_with(
     if ips.is_empty() {
         return Err(ScalarError::NoQuadrature(etype.0));
     }
+    if let Some(inf) = &bc.infinity {
+        check_opt("farfield potential", n, &inf.farfield)?;
+        if inf.normals.len() != ips.len() {
+            return Err(ScalarError::Invalid(format!(
+                "{} normals for {} integration points",
+                inf.normals.len(),
+                ips.len()
+            )));
+        }
+    }
     let mut be = BasisEval::default();
-    for qp in ips {
+    for (t, qp) in ips.iter().enumerate() {
         basis
             .eval(etype, xyz, qp.uvw, &mut be)
             .map_err(ScalarError::Basis)?;
@@ -402,7 +427,18 @@ fn boundary_with(
         let mut alpha = 0.0;
         let mut beta = bc.electric_flux.as_deref().map_or(0.0, |f| interp(phi, f));
         let mut got_some = bc.electric_flux.is_some();
-        if let Some(eps_l) = &bc.layer_relative_permittivity {
+        if let Some(inf) = &bc.infinity {
+            // Robin type of condition for farfield potential (r*(u-u_0)).
+            got_some = true;
+            let coord: [f64; 3] = std::array::from_fn(|a| {
+                phi.iter().zip(xyz).fold(0.0, |s, (b, x)| s + x[a] * b)
+            });
+            let normal = inf.normals[t];
+            let ext = inf.farfield.as_deref().map_or(0.0, |f| interp(phi, f));
+            let dot = |a: &[f64; 3], b: &[f64; 3]| (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2];
+            alpha = cfg.eps0 * dot(&coord, &normal) / dot(&coord, &coord);
+            beta += alpha * ext;
+        } else if let Some(eps_l) = &bc.layer_relative_permittivity {
             got_some = true;
             let h = bc.layer_thickness.as_deref().ok_or_else(|| {
                 ScalarError::Invalid("Charge > Layer thickness < not given!".into())

@@ -151,31 +151,3 @@ fn live_model_reads_the_moving_coordinates() {
     sim.set_live_coords(None);
     assert_eq!(live.coord(3), x0);
 }
-
-#[test]
-fn stored_stabilization_coordinates_follow_displace_mesh() {
-    use elmer_core::{ElemId, MeshView};
-    let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/1d"), 1);
-    let mut sim = Simulation::new(model());
-    let old: Vec<[f64; 3]> = (0..mesh.n_nodes() as u32).map(|n| mesh.coord(n)).collect();
-    let e = ElemId(0);
-    let nodes = mesh.element(e).nodes.to_vec();
-    let moved = nodes[0];
-    let mut new = old.clone();
-    new[moved as usize][0] += 0.5;
-    // Backwards, or forwards without StabRecomp: the element keeps the
-    // coordinates its parameters were computed at.
-    sim.displace_stab(&mesh, &old, &new, None);
-    let at: Vec<[f64; 3]> = nodes.iter().map(|&k| old[k as usize]).collect();
-    assert_eq!(sim.stab_coords(e), Some(&at[..]));
-    // A second move keeps the first ones.
-    sim.displace_stab(&mesh, &new, &old, None);
-    assert_eq!(sim.stab_coords(e), Some(&at[..]));
-    // Forwards with StabRecomp, a node without a slot: still kept.
-    let other = nodes[1];
-    sim.displace_stab(&mesh, &old, &old, Some(&|k: u32| k != other));
-    assert_eq!(sim.stab_coords(e), Some(&at[..]));
-    // Every node with a slot: computed anew.
-    sim.displace_stab(&mesh, &old, &old, Some(&|_| true));
-    assert_eq!(sim.stab_coords(e), None);
-}

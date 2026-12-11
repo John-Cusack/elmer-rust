@@ -11,15 +11,19 @@
 //! [`init_section`] is `BestApproximationSolver_Init0`: the `Element` of
 //! the basis `EdgeElementStyle` picks. The Gauss rule is `GaussPoints(
 //! Element, PReferenceElement=Piola, EdgeBasisDegree=k)`: of degree 2 the p
-//! triangle's 6 points. Ported: second-order (`Quadratic Approximation`)
-//! Piola elements on triangles. Refused: the second kind, cubic and
-//! first-order elements, 3D, `Simplicial Mesh`.
+//! triangle's 6 points and the p tetrahedron's 11. Ported: second-order
+//! (`Quadratic Approximation`) Piola elements of the first kind on
+//! triangles, and of the second kind (`Second Kind Basis`, 30 DOFs) on
+//! tetrahedra, whose `{e}` conditions go through the mesh faces
+//! (`VectorElementEdgeDOFs` on each face edge, then `SolveLocalFaceDOFs`).
+//! Refused: cubic and first-order elements, the first kind in 3D or with
+//! `Simplicial Mesh`, the second kind in 2D.
 
 // Index loops mirror the Fortran's.
 #![allow(clippy::needless_range_loop)]
 
 use elmer_core::{BasisEval, ElemId, ElementBasis, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
-use elmer_fe_hp::edge::{edge_element_info, p_reference_nodal_basis};
+use elmer_fe_hp::edge::{edge_element_info, edge_element_info_second, edge_element_info_trace_second, p_reference_nodal_basis};
 use elmer_solver::{Solver, SolverCtx, SolverError};
 
 const CALLER: &str = "BestApproximationSolver";
@@ -58,6 +62,7 @@ struct BestApproximation;
 fn field(mode: i32, xq: f64, yq: f64) -> Result<([f64; 3], [f64; 3]), SolverError> {
     match mode {
         5 => Ok(([-xq * (yq * yq), yq * (xq * xq), 0.0], [0.0, 0.0, 4.0 * xq * yq])),
+        6 => Ok(([1.5 * (yq * yq), 0.5 * (xq * xq), 0.0], [0.0, 0.0, xq - 3.0 * yq])),
         m => Err(SolverError::Unsupported(format!("{CALLER}: Test Mode {m}"))),
     }
 }
@@ -70,19 +75,30 @@ struct Point {
     c: Vec<[f64; 3]>,
 }
 
+/// The integration points of element `e`: `GaussPoints(Element,
+/// PReferenceElement=.TRUE., EdgeBasisDegree=2)` (`EdgeElementGaussPoints`:
+/// the p triangle's 6 points, the p tetrahedron's 11) with `ElementInfo`'s
+/// edge basis of the first kind on triangles, of the second kind on
+/// tetrahedra.
 fn points(ctx: &SolverCtx<'_>, e: ElemId, nd: usize) -> Result<(Vec<Point>, Vec<[f64; 3]>), SolverError> {
     let el = ctx.mesh.element(e);
     let etype = el.etype;
-    if etype.0 != 303 {
-        return Err(SolverError::Unsupported(format!("{CALLER} on element type {}", etype.0)));
-    }
-    let rule = elmer_pdofs::quadrature::gauss_points_triangle_p(6).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+    let quad_err = |m: elmer_pdofs::Error| SolverError::fatal(CALLER, m.to_string());
+    let rule = match etype.0 {
+        303 => elmer_pdofs::quadrature::gauss_points_triangle_p(6).map_err(quad_err)?,
+        504 => elmer_pdofs::quadrature::gauss_points_tetra_p(11).map_err(quad_err)?,
+        c => return Err(SolverError::Unsupported(format!("{CALLER} on element type {c}"))),
+    };
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
     let gindex: Vec<i64> = el.nodes.iter().map(|&k| k as i64 + 1).collect();
     let mut out = Vec::with_capacity(rule.len());
     for t in 0..rule.len() {
         let uvw = [rule.u[t], rule.v[t], rule.w[t]];
-        let ev = edge_element_info(etype, &xyz, &gindex, uvw, 2, ctx.mesh.dim()).map_err(|m| SolverError::fatal(CALLER, m))?;
+        let ev = if etype.0 == 504 {
+            edge_element_info_second(etype, &xyz, &gindex, uvw, ctx.mesh.dim()).map_err(|m| SolverError::fatal(CALLER, m))?.0
+        } else {
+            edge_element_info(etype, &xyz, &gindex, uvw, 2, ctx.mesh.dim()).map_err(|m| SolverError::fatal(CALLER, m))?
+        };
         if ev.dofs != nd {
             return Err(SolverError::fatal(CALLER, format!("{} edge basis functions for {nd} element dofs", ev.dofs)));
         }
@@ -190,6 +206,212 @@ fn edge_dirichlet(ctx: &SolverCtx<'_>, name: &str) -> Result<Vec<(u32, f64)>, So
     Ok(fixed)
 }
 
+/// `NormalVector(Face, Nodes, u, v, .FALSE.)` (ElementGeometry.F90) of a
+/// linear triangle: the reference derivatives are constant, so the point
+/// does not enter; no orientation check.
+fn triangle_normal(x: &[[f64; 3]; 3]) -> [f64; 3] {
+    const DL: [[f64; 2]; 3] = [[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]];
+    let d = |a: usize, c: usize| sum((0..3).map(|i| DL[i][a] * x[i][c]));
+    let (dxdu, dydu, dzdu) = (d(0, 0), d(0, 1), d(0, 2));
+    let (dxdv, dydv, dzdv) = (d(1, 0), d(1, 1), d(1, 2));
+    let auu = dxdu * dxdu + dydu * dydu + dzdu * dzdu;
+    let auv = dxdu * dxdv + dydu * dydv + dzdu * dzdv;
+    let avv = dxdv * dxdv + dydv * dydv + dzdv * dzdv;
+    let det_a = 1.0 / (auu * avv - auv * auv).sqrt();
+    [(dydu * dzdv - dydv * dzdu) * det_a, (dxdv * dzdu - dxdu * dzdv) * det_a, (dxdu * dydv - dxdv * dydu) * det_a]
+}
+
+/// `CrossProduct(v1, v2)` (ElementBasis.F90:2869).
+fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], -a[0] * b[2] + a[2] * b[0], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// `SUM(a(1:3) * b(1:3))`.
+fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `DefaultDirichletBCs` for `<name> {e}` on the boundary triangles of
+/// tetrahedra with the degree-2 basis of the second kind
+/// (DefUtils.F90:6790-6905). The parent is `Left`, else `Right`;
+/// `PickActiveFace` gives the mesh face, whose `EdgeIndexes` follow its
+/// node order. For each face edge `VectorElementEdgeDOFs(BC, Edge, n,
+/// Parent, np, Name//' {e}', Work(i0+1:), EDOFs=3, SecondFamily=.TRUE.,
+/// BasisDegree=2)` (DefUtils.F90:7154) fixes the three edge DOFs; when the
+/// parent is active `SolveLocalFaceDOFs` (DefUtils.F90:7395) fixes the
+/// three face DOFs from the L2 fit of `VL x Normal` less the edge part.
+fn face_dirichlet(ctx: &SolverCtx<'_>, name: &str) -> Result<Vec<(u32, f64)>, SolverError> {
+    const EDGE_MAP: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
+    const EDOFS: usize = 3;
+    const FDOFS: usize = 3;
+    let prefix = format!("{name} {{e}}");
+    let condition = format!("{name} condition");
+    let nb = ctx.mesh.n_bulk();
+    let dofs = ctx.solver_dofs().ok_or_else(|| SolverError::fatal(CALLER, "no DofsBackend"))?;
+    let active: std::collections::HashSet<u32> = ctx.active_elements().map(|e| e.0).collect();
+    let boundary: Vec<ElemId> = ctx.boundary_elements().collect();
+    let fe_err = |m: elmer_fe::FeError| SolverError::fatal(CALLER, m.to_string());
+    let rule = elmer_fe::quadrature::gauss_points(ElementType(202), Some(3)).map_err(fe_err)?;
+    let frule = elmer_pdofs::quadrature::gauss_points_triangle_p(6).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+    let mut fixed = Vec::new();
+    let mut slots = Vec::new();
+    let mut ev = BasisEval::default();
+    for &e in &boundary {
+        let Some(bc) = ctx.bc_params(e) else { continue };
+        if !bc.0.keys().any(|k| k.starts_with(&prefix)) {
+            continue;
+        }
+        if let Some(c) = ctx.real_at_nodes(bc, &condition, e)? {
+            if c.iter().sum::<f64>() / c.len() as f64 > 0.0 {
+                continue;
+            }
+        }
+        let el = ctx.mesh.element(e);
+        if el.etype.0 != 303 {
+            return Err(SolverError::Unsupported(format!("{CALLER}: {{e}} conditions on element type {}", el.etype.0)));
+        }
+        let left = el.parents[0].filter(|p| (p.0 as usize) < nb);
+        let Some(parent) = left.or(el.parents[1].filter(|p| (p.0 as usize) < nb)) else {
+            continue;
+        };
+        let pel = ctx.mesh.element(parent);
+        if pel.etype.0 != 504 {
+            return Err(SolverError::Unsupported(format!("{CALLER}: {{e}} conditions on a parent of type {}", pel.etype.0)));
+        }
+        let pnodes = pel.nodes.to_vec();
+        let bnodes = el.nodes.to_vec();
+        let (Some((fnodes, fedges)), Some(pedges), Some(pfaces)) =
+            (dofs.boundary_face(e), dofs.element_edges(parent), dofs.element_faces(parent))
+        else {
+            return Err(SolverError::fatal(CALLER, "the mesh has no faces or edges"));
+        };
+        let face_active = active.contains(&parent.0);
+        // The condition at the boundary element's nodes, picked at `nodes`.
+        let mut vals = Vec::new();
+        for key in [prefix.clone(), format!("{prefix} 1"), format!("{prefix} 2"), format!("{prefix} 3")] {
+            vals.push(ctx.real_at_nodes(bc, &key, e)?.unwrap_or_else(|| vec![0.0; bnodes.len()]));
+        }
+        let pick = |key: usize, nodes: &[u32]| -> Result<Vec<f64>, SolverError> {
+            nodes
+                .iter()
+                .map(|nd| {
+                    let i = bnodes.iter().position(|b| b == nd).ok_or_else(|| SolverError::fatal(CALLER, "face node off the boundary element"))?;
+                    Ok(vals[key][i])
+                })
+                .collect()
+        };
+        ctx.element_slots(parent, &mut slots);
+        if slots.len() != 6 * EDOFS + 4 * FDOFS {
+            return Err(SolverError::fatal(CALLER, format!("{} dofs on a tetrahedron, 30 expected", slots.len())));
+        }
+        let mut work = [0.0f64; 3 * EDOFS + FDOFS];
+        for (l, &g) in fedges.iter().enumerate() {
+            let Some(pl) = pedges.iter().position(|&(k, _)| k == g) else {
+                return Err(SolverError::fatal(CALLER, "face edge not an edge of the parent"));
+            };
+            let enodes = pedges[pl].1;
+            if !(enodes.contains(&fnodes[l]) && enodes.contains(&fnodes[(l + 1) % 3])) {
+                return Err(SolverError::fatal(CALLER, "face EdgeIndexes out of the face's node order"));
+            }
+            // VectorElementEdgeDOFs
+            let mut jk = None;
+            for &[j, k] in &EDGE_MAP {
+                if pnodes[j] == enodes[0] && pnodes[k] == enodes[1] {
+                    jk = Some((j, k, 1.0));
+                    break;
+                } else if pnodes[j] == enodes[1] && pnodes[k] == enodes[0] {
+                    jk = Some((j, k, -1.0));
+                    break;
+                }
+            }
+            let (j, k, sgn) = jk.ok_or_else(|| SolverError::fatal(CALLER, "edge not in the parent's edge map"))?;
+            let load = pick(0, &enodes)?;
+            let vload = [pick(1, &enodes)?, pick(2, &enodes)?, pick(3, &enodes)?];
+            let (pj, pk) = (ctx.mesh.coord(pnodes[j]), ctx.mesh.coord(pnodes[k]));
+            let d = [pk[0] - pj[0], pk[1] - pj[1], pk[2] - pj[2]];
+            let len = ((d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]).sqrt();
+            let dir = d.map(|x| x / len);
+            let xyz = [ctx.mesh.coord(enodes[0]), ctx.mesh.coord(enodes[1])];
+            let mut integral = [0.0f64; EDOFS];
+            for t in 0..rule.u.len() {
+                elmer_fe::LagrangeBasis::new(3)
+                    .eval(ElementType(202), &xyz, [rule.u[t], 0.0, 0.0], &mut ev)
+                    .map_err(|m| SolverError::fatal("ElementInfo", m))?;
+                let s = rule.s[t] * ev.det_j;
+                let lv = sum((0..2).map(|i| load[i] * ev.basis[i]));
+                let vl: [f64; 3] = std::array::from_fn(|c| sum((0..2).map(|i| vload[c][i] * ev.basis[i])));
+                let f = lv + dot3(&vl, &dir);
+                let u = rule.u[t];
+                integral[0] += s * f;
+                let v = -3.0 * u;
+                integral[1] += sgn * s * f * v;
+                let v = 2.5 * (1.0 - 3.0 * (u * u));
+                integral[2] += s * f * v;
+            }
+            if pnodes[k] < pnodes[j] {
+                integral[0] = -integral[0];
+                integral[2] = -integral[2];
+            }
+            for (jj, val) in integral.iter().enumerate() {
+                work[EDOFS * l + jj] = *val;
+                let s = slots[EDOFS * pl + jj];
+                if s != NO_DOF {
+                    fixed.push((s, *val));
+                }
+            }
+        }
+        if !face_active {
+            continue;
+        }
+        // SolveLocalFaceDOFs on the mesh face.
+        let fx: [[f64; 3]; 3] = std::array::from_fn(|i| ctx.mesh.coord(fnodes[i]));
+        let gindex: Vec<i64> = fnodes.iter().map(|&k| k as i64 + 1).collect();
+        let vload = [pick(1, &fnodes)?, pick(2, &fnodes)?, pick(3, &fnodes)?];
+        let normal = triangle_normal(&fx);
+        let mut mass = [0.0f64; FDOFS * FDOFS];
+        let mut force = [0.0f64; FDOFS];
+        let ed = 3 * EDOFS;
+        for t in 0..frule.len() {
+            let uvw = [frule.u[t], frule.v[t], frule.w[t]];
+            let (fev, basis, _) =
+                edge_element_info_trace_second(ElementType(303), &fx, &gindex, uvw).map_err(|m| SolverError::fatal(CALLER, m))?;
+            let vl: [f64; 3] = std::array::from_fn(|c| sum((0..3).map(|i| vload[c][i] * basis[i])));
+            let s = frule.s[t] * fev.det;
+            let eb = &fev.edge;
+            let vxn = cross(&vl, &normal);
+            for i in 0..FDOFS {
+                for jj in 0..FDOFS {
+                    mass[i + jj * FDOFS] += dot3(&eb[ed + i], &eb[ed + jj]) * s;
+                }
+                force[i] += dot3(&vxn, &eb[ed + i]) * s;
+                for (jj, w) in work[..ed].iter().enumerate() {
+                    force[i] -= w * dot3(&eb[jj], &eb[ed + i]) * s;
+                }
+            }
+        }
+        // LUSolve(FDOFs, Mass, Force): LUDecomp, then the solve.
+        let mut pivot = [0usize; FDOFS];
+        elmer_fe::lu_decomp(&mut mass, FDOFS, &mut pivot).ok_or_else(|| SolverError::fatal("LUSolve", "LU-decomposition fails"))?;
+        elmer_fe::lu_solve_pivot(&mass, FDOFS, &mut force, &pivot);
+        let mut want = fnodes.clone();
+        want.sort_unstable();
+        let Some(f) = pfaces.iter().position(|(_, nodes)| {
+            let mut have = nodes.clone();
+            have.sort_unstable();
+            have == want
+        }) else {
+            return Err(SolverError::fatal(CALLER, "face not a face of the parent"));
+        };
+        for (jj, val) in force.iter().enumerate() {
+            let s = slots[6 * EDOFS + FDOFS * f + jj];
+            if s != NO_DOF {
+                fixed.push((s, *val));
+            }
+        }
+    }
+    Ok(fixed)
+}
+
 impl Solver for BestApproximation {
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, _transient: bool) -> Result<(), SolverError> {
         if ctx.solver_dofs().is_none() {
@@ -197,11 +419,16 @@ impl Solver for BestApproximation {
         }
         let p = ctx.params().clone();
         let (piola, second, k) = edge_style(&p);
-        if !piola || second || k != 2 {
-            return Err(SolverError::Unsupported(format!("{CALLER}: only second-order Piola elements of the first kind")));
+        if !piola || k != 2 {
+            return Err(SolverError::Unsupported(format!("{CALLER}: only second-order Piola elements")));
         }
-        if p.logical("simplicial mesh") == Some(true) || ctx.mesh.dim() != 2 {
-            return Err(SolverError::Unsupported(format!("{CALLER}: 3D or Simplicial Mesh")));
+        // `Simplicial Mesh` is EdgeElementStyle's GradientVersion, which the
+        // second kind of degree 2 does not use (ElemInfo.F90:5330, DefUtils.F90:7311).
+        if second && ctx.mesh.dim() != 3 {
+            return Err(SolverError::Unsupported(format!("{CALLER}: the second kind in 2D")));
+        }
+        if !second && (p.logical("simplicial mesh") == Some(true) || ctx.mesh.dim() != 2) {
+            return Err(SolverError::Unsupported(format!("{CALLER}: the first kind in 3D or with Simplicial Mesh")));
         }
         let error_estimation = p.logical("error computation").unwrap_or(true);
         let curl_norm = p.logical("compute curl error").unwrap_or(false);
@@ -248,6 +475,14 @@ impl Solver for BestApproximation {
                                 + mat_par * (0.0) * c[1] * dj * s
                                 + mat_par * (4.0 * xq * yq) * c[2] * dj * s
                         }
+                        6 => {
+                            force[pp]
+                                + (1.5 * (yq * yq)) * e[0] * dj * s
+                                + (0.5 * (xq * xq)) * e[1] * dj * s
+                                + mat_par * (0.0) * c[0] * dj * s
+                                + mat_par * (0.0) * c[1] * dj * s
+                                + mat_par * (xq - 3.0 * yq) * c[2] * dj * s
+                        }
                         m => return Err(SolverError::Unsupported(format!("{CALLER}: Test Mode {m}"))),
                     };
                 }
@@ -257,7 +492,7 @@ impl Solver for BestApproximation {
         }
         ctx.default_finish_bulk_assembly()?;
         ctx.default_finish_boundary_assembly()?;
-        let fixed = edge_dirichlet(ctx, &name)?;
+        let fixed = if dim == 3 { face_dirichlet(ctx, &name)? } else { edge_dirichlet(ctx, &name)? };
         ctx.default_dirichlet_after(&fixed)?;
         ctx.default_solve()?;
 

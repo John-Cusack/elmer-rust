@@ -67,7 +67,7 @@ pub struct DivergenceSolver;
 
 /// `GetScalarLocalSolution( x, name )`: the field at the element's nodes,
 /// zero where the field or its permutation entry is missing.
-fn local_component(ctx: &SolverCtx<'_>, name: &str, nodes: &[u32]) -> Vec<f64> {
+pub(crate) fn local_component(ctx: &SolverCtx<'_>, name: &str, nodes: &[u32]) -> Vec<f64> {
     let mut x = vec![0.0; nodes.len()];
     let Some(f) = ctx.component(name) else {
         return x;
@@ -217,7 +217,7 @@ impl Solver for DivergenceSolver {
 }
 
 /// `SUM( a(1:n) * b(1:n) )`, in order.
-fn sum_prod(a: &[f64], b: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn sum_prod(a: &[f64], b: impl Iterator<Item = f64>) -> f64 {
     let mut s = 0.0;
     for (x, y) in a.iter().zip(b) {
         s += x * y;
@@ -226,7 +226,7 @@ fn sum_prod(a: &[f64], b: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// `SUM( dBasisdx(1:n, i) * v(1:n) )`.
-fn sum_prod_d(db: &[[f64; 3]], i: usize, v: &[f64]) -> f64 {
+pub(crate) fn sum_prod_d(db: &[[f64; 3]], i: usize, v: &[f64]) -> f64 {
     let mut s = 0.0;
     for (d, x) in db.iter().zip(v) {
         s += d[i] * x;

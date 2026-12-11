@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Port of glibc's libmvec (sysdeps/x86_64/fpu/multiarch/svml_d_pow2_core_sse4.S,
-// svml_d_tanh2_core_sse4.S and svml_d_atan22_core_sse4.S, with their
-// __svml_dpow_data, __svml_dtanh_data and __svml_datan2_data tables, Intel
-// SVML), LGPL-2.1-or-later.
-//! glibc libmvec's two-lane `pow`, `tanh` and `atan2`, `_ZGVbN2vv_pow`,
-//! `_ZGVbN2v_tanh` and `_ZGVbN2vv_atan2`, as their SSE4.1 variants
-//! (`svml_d_pow2_core_sse4.S`, `svml_d_tanh2_core_sse4.S`,
-//! `svml_d_atan22_core_sse4.S`, Intel SVML) evaluate each lane, with their
+// svml_d_tanh2_core_sse4.S, svml_d_atan22_core_sse4.S and
+// svml_d_log2_core_sse4.S, with their __svml_dpow_data, __svml_dtanh_data,
+// __svml_datan2_data and __svml_dlog_data tables, Intel SVML),
+// LGPL-2.1-or-later.
+//! glibc libmvec's two-lane `pow`, `tanh`, `atan2` and `log`,
+//! `_ZGVbN2vv_pow`, `_ZGVbN2v_tanh`, `_ZGVbN2vv_atan2` and `_ZGVbN2v_log`,
+//! as their SSE4.1 variants (`svml_d_pow2_core_sse4.S`,
+//! `svml_d_tanh2_core_sse4.S`, `svml_d_atan22_core_sse4.S`,
+//! `svml_d_log2_core_sse4.S`, Intel SVML) evaluate each lane, with their
 //! tables.
 //!
 //! gfortran reaches them through `math-vector-fortran.h`, which declares
@@ -246,6 +248,51 @@ static ATAN2_POLY: [u64; 19] = [
     0x3fc9_9999_9997_ee34,
     0xbfd5_5555_5555_53c5,
 ];
+
+/// `log` over the points of a vectorized loop: each pair of points
+/// through [`svml_log`], a last odd point through scalar `log`.
+pub fn log_vec_loop(x: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    (0..n)
+        .map(|t| if t + 1 == n && n % 2 == 1 { x[t].ln() } else { svml_log(x[t]) })
+        .collect()
+}
+
+/// `rcpps(m)` rounded to the nearest integer (`roundpd $0`) for a single
+/// `m` in `[2^-10, 2^-9]`, from [`RCP_STEPS`].
+fn rcp_rounded(m: f32) -> f64 {
+    let b = m.to_bits();
+    // 2^-9 itself (a mantissa rounded up into the next binade) is past the
+    // last step.
+    let mant = if b >= 0x3b00_0000 { 0x0080_0000 } else { b & 0x007f_ffff };
+    f64::from(1024 - RCP_STEPS.partition_point(|&s| s <= mant) as u32)
+}
+
+/// One lane of `_ZGVbN2v_log` (`svml_d_log2_core_sse4.S`): `log(x)`. The
+/// mantissa `m` is put in `[2^-10, 2^-9)`, its single-precision `rcpps`
+/// rounded to an integer `R` (512 to 1024, the table step), `r = m*R - 1`
+/// (with `m` split for an exact product), and `log(x) = k*ln2 +
+/// (LOG_R_TAB[R] + (r + r^2*p(r)))` with `k` the exponent less 1022, or
+/// 1023 when `R > 724`; no FMA. A lane with `x` below the least normal
+/// number (zero and negative included), infinite or NaN takes the scalar
+/// `log`, as the routine's fallback does.
+pub fn svml_log(x: f64) -> f64 {
+    if !(f64::MIN_POSITIVE..=f64::MAX).contains(&x) {
+        return x.ln();
+    }
+    let bits = x.to_bits();
+    let m = d((bits & 0x000f_ffff_ffff_ffff) | 0x3f50_0000_0000_0000);
+    let rr = rcp_rounded(m as f32);
+    let m_hi = d(m.to_bits() & 0xffff_ffff_fc00_0000);
+    let m_lo = m - m_hi;
+    let r = (m_hi * rr - 1.0) + m_lo * rr;
+    let bias = if rr > 724.0 { 1023.0 } else { 1022.0 };
+    let k = (f64::from((bits >> 52) as i32) - bias) * d(0x3fe6_2e42_fefa_39ef);
+    let r2 = r * r;
+    let p = (d(0x3fd5_5555_5555_43c5) * r + d(0xbfdf_ffff_ffff_f81f)) + (d(0x3fc9_999c_acdb_4d0a) * r + d(0xbfd0_0001_4805_8ee1)) * r2;
+    let s = r + r2 * p;
+    k + (d(LOG_R_TAB[rr as usize - 512]) + s)
+}
 
 /// `log2(e) / (1 + j/1024)` to a short mantissa, for the mantissa's table
 /// point `j` (`__svml_dpow_data` + 0x2dc0).
@@ -1375,6 +1422,217 @@ static TANH_TAB: [[u64; 12]; 60] = [
     ],
 ];
 
+/// `_ZGVbN2v_log`'s table of `-log(R/512)` (`R <= 724`) and `-log(R/1024)`
+/// (`R > 724`) for the rounded reciprocals `R = 512..=1024`, from
+/// `__svml_dlog_data`.
+static LOG_R_TAB: [u64; 513] = [
+    0x8000000000000000, 0xbf5ff802a9ab10e6, 0xbf6ff00aa2b10bc0, 0xbf77ee11ebd82e94,
+    0xbf7fe02a6b106789, 0xbf83e7295d25a7d9, 0xbf87dc475f810a77, 0xbf8bcf712c74384c,
+    0xbf8fc0a8b0fc03e4, 0xbf91d7f7eb9eebe7, 0xbf93cea44346a575, 0xbf95c45a51b8d389,
+    0xbf97b91b07d5b11b, 0xbf99ace7551cc514, 0xbf9b9fc027af9198, 0xbf9d91a66c543cc4,
+    0xbf9f829b0e783300, 0xbfa0b94f7c196176, 0xbfa1b0d98923d980, 0xbfa2a7ec2214e873,
+    0xbfa39e87b9febd60, 0xbfa494acc34d911c, 0xbfa58a5bafc8e4d5, 0xbfa67f94f094bd98,
+    0xbfa77458f632dcfc, 0xbfa868a83083f6cf, 0xbfa95c830ec8e3eb, 0xbfaa4fe9ffa3d235,
+    0xbfab42dd711971bf, 0xbfac355dd0921f2d, 0xbfad276b8adb0b52, 0xbfae19070c276016,
+    0xbfaf0a30c01162a6, 0xbfaffae9119b9303, 0xbfb075983598e471, 0xbfb0ed839b5526fe,
+    0xbfb16536eea37ae1, 0xbfb1dcb263db1944, 0xbfb253f62f0a1417, 0xbfb2cb0283f5de1f,
+    0xbfb341d7961bd1d1, 0xbfb3b87598b1b6ee, 0xbfb42edcbea646f0, 0xbfb4a50d3aa1b040,
+    0xbfb51b073f06183f, 0xbfb590cafdf01c28, 0xbfb60658a93750c4, 0xbfb67bb0726ec0fc,
+    0xbfb6f0d28ae56b4c, 0xbfb765bf23a6be13, 0xbfb7da766d7b12cd, 0xbfb84ef898e8282a,
+    0xbfb8c345d6319b21, 0xbfb9375e55595ede, 0xbfb9ab42462033ad, 0xbfba1ef1d8061cd4,
+    0xbfba926d3a4ad563, 0xbfbb05b49bee43fe, 0xbfbb78c82bb0eda1, 0xbfbbeba818146765,
+    0xbfbc5e548f5bc743, 0xbfbcd0cdbf8c13e1, 0xbfbd4313d66cb35d, 0xbfbdb5270187d927,
+    0xbfbe27076e2af2e6, 0xbfbe98b549671467, 0xbfbf0a30c01162a6, 0xbfbf7b79fec37ddf,
+    0xbfbfec9131dbeabb, 0xbfc02ebb42bf3d4b, 0xbfc0671512ca596e, 0xbfc09f561ee719c3,
+    0xbfc0d77e7cd08e59, 0xbfc10f8e422539b1, 0xbfc14785846742ac, 0xbfc17f6458fca611,
+    0xbfc1b72ad52f67a0, 0xbfc1eed90e2dc2c3, 0xbfc2266f190a5acb, 0xbfc25ded0abc6ad2,
+    0xbfc29552f81ff523, 0xbfc2cca0f5f5f251, 0xbfc303d718e47fd3, 0xbfc33af575770e4f,
+    0xbfc371fc201e8f74, 0xbfc3a8eb2d31a376, 0xbfc3dfc2b0ecc62a, 0xbfc41682bf727bc0,
+    0xbfc44d2b6ccb7d1e, 0xbfc483bccce6e3dd, 0xbfc4ba36f39a55e5, 0xbfc4f099f4a230b2,
+    0xbfc526e5e3a1b438, 0xbfc55d1ad4232d6f, 0xbfc59338d9982086, 0xbfc5c940075972b9,
+    0xbfc5ff3070a793d4, 0xbfc6350a28aaa758, 0xbfc66acd4272ad51, 0xbfc6a079d0f7aad2,
+    0xbfc6d60fe719d21d, 0xbfc70b8f97a1aa75, 0xbfc740f8f54037a5, 0xbfc7764c128f2127,
+    0xbfc7ab890210d909, 0xbfc7e0afd630c274, 0xbfc815c0a14357eb, 0xbfc84abb75865139,
+    0xbfc87fa06520c911, 0xbfc8b46f8223625b, 0xbfc8e928de886d41, 0xbfc91dcc8c340bde,
+    0xbfc9525a9cf456b4, 0xbfc986d3228180ca, 0xbfc9bb362e7dfb83, 0xbfc9ef83d2769a34,
+    0xbfca23bc1fe2b563, 0xbfca57df28244dcd, 0xbfca8becfc882f19, 0xbfcabfe5ae46124c,
+    0xbfcaf3c94e80bff3, 0xbfcb2797ee46320c, 0xbfcb5b519e8fb5a4, 0xbfcb8ef670420c3b,
+    0xbfcbc286742d8cd6, 0xbfcbf601bb0e44e2, 0xbfcc2968558c18c1, 0xbfcc5cba543ae425,
+    0xbfcc8ff7c79a9a22, 0xbfccc320c0176502, 0xbfccf6354e09c5dc, 0xbfcd293581b6b3e7,
+    0xbfcd5c216b4fbb91, 0xbfcd8ef91af31d5e, 0xbfcdc1bca0abec7d, 0xbfcdf46c0c722d2f,
+    0xbfce27076e2af2e6, 0xbfce598ed5a87e2f, 0xbfce8c0252aa5a60, 0xbfcebe61f4dd7b0b,
+    0xbfcef0adcbdc5936, 0xbfcf22e5e72f105d, 0xbfcf550a564b7b37, 0xbfcf871b28955045,
+    0xbfcfb9186d5e3e2b, 0xbfcfeb0233e607cc, 0xbfd00e6c45ad501d, 0xbfd0274dc16c232f,
+    0xbfd0402594b4d041, 0xbfd058f3c703ebc6, 0xbfd071b85fcd590d, 0xbfd08a73667c57af,
+    0xbfd0a324e27390e3, 0xbfd0bbccdb0d24bd, 0xbfd0d46b579ab74b, 0xbfd0ed005f657da4,
+    0xbfd1058bf9ae4ad5, 0xbfd11e0e2dad9cb7, 0xbfd136870293a8b0, 0xbfd14ef67f88685a,
+    0xbfd1675cababa60e, 0xbfd17fb98e15095d, 0xbfd1980d2dd4236f, 0xbfd1b05791f07b49,
+    0xbfd1c898c16999fb, 0xbfd1e0d0c33716be, 0xbfd1f8ff9e48a2f3, 0xbfd211255986160c,
+    0xbfd22941fbcf7966, 0xbfd241558bfd1404, 0xbfd2596010df763a, 0xbfd27161913f853d,
+    0xbfd2895a13de86a3, 0xbfd2a1499f762bc9, 0xbfd2b9303ab89d25, 0xbfd2d10dec508583,
+    0xbfd2e8e2bae11d31, 0xbfd300aead06350c, 0xbfd31871c9544185, 0xbfd3302c16586588,
+    0xbfd347dd9a987d55, 0xbfd35f865c93293e, 0xbfd3772662bfd85b, 0xbfd38ebdb38ed321,
+    0xbfd3a64c556945ea, 0xbfd3bdd24eb14b6a, 0xbfd3d54fa5c1f710, 0xbfd3ecc460ef5f50,
+    0xbfd404308686a7e4, 0xbfd41b941cce0bee, 0xbfd432ef2a04e814, 0xbfd44a41b463c47c,
+    0xbfd4618bc21c5ec2, 0xbfd478cd5959b3d9, 0xbfd49006804009d1, 0xbfd4a7373cecf997,
+    0xbfd4be5f957778a1, 0xbfd4d57f8fefe27f, 0xbfd4ec973260026a, 0xbfd503a682cb1cb3,
+    0xbfd51aad872df82d, 0xbfd531ac457ee77e, 0xbfd548a2c3add263, 0xbfd55f9107a43ee2,
+    0xbfd5767717455a6c, 0xbfd58d54f86e02f2, 0xbfd5a42ab0f4cfe2, 0xbfd5baf846aa1b19,
+    0xbfd5d1bdbf5809ca, 0xbfd5e87b20c2954a, 0xbfd5ff3070a793d4, 0xbfd615ddb4bec13c,
+    0xbfd62c82f2b9c795, 0x3fd61965cdb02c1f, 0x3fd602d08af091ec, 0x3fd5ec433d5c35ae,
+    0x3fd5d5bddf595f30, 0x3fd5bf406b543db2, 0x3fd5a8cadbbedfa1, 0x3fd5925d2b112a59,
+    0x3fd57bf753c8d1fb, 0x3fd565995069514c, 0x3fd54f431b7be1a9, 0x3fd538f4af8f72fe,
+    0x3fd522ae0738a3d8, 0x3fd50c6f1d11b97c, 0x3fd4f637ebba9810, 0x3fd4e0086dd8baca,
+    0x3fd4c9e09e172c3c, 0x3fd4b3c077267e9a, 0x3fd49da7f3bcc41f, 0x3fd487970e958770,
+    0x3fd4718dc271c41b, 0x3fd45b8c0a17df13, 0x3fd44591e0539f49, 0x3fd42f9f3ff62642,
+    0x3fd419b423d5e8c7, 0x3fd403d086cea79c, 0x3fd3edf463c1683e, 0x3fd3d81fb5946dba,
+    0x3fd3c25277333184, 0x3fd3ac8ca38e5c5f, 0x3fd396ce359bbf54, 0x3fd3811728564cb2,
+    0x3fd36b6776be1117, 0x3fd355bf1bd82c8b, 0x3fd3401e12aecba1, 0x3fd32a84565120a8,
+    0x3fd314f1e1d35ce4, 0x3fd2ff66b04ea9d4, 0x3fd2e9e2bce12286, 0x3fd2d46602adccee,
+    0x3fd2bef07cdc9354, 0x3fd2a982269a3dbf, 0x3fd2941afb186b7c, 0x3fd27ebaf58d8c9d,
+    0x3fd269621134db92, 0x3fd25410494e56c7, 0x3fd23ec5991eba49, 0x3fd22981fbef797b,
+    0x3fd214456d0eb8d4, 0x3fd1ff0fe7cf47a7, 0x3fd1e9e1678899f4, 0x3fd1d4b9e796c245,
+    0x3fd1bf99635a6b95, 0x3fd1aa7fd638d33f, 0x3fd1956d3b9bc2fa, 0x3fd180618ef18adf,
+    0x3fd16b5ccbacfb73, 0x3fd1565eed455fc3, 0x3fd14167ef367783, 0x3fd12c77cd00713b,
+    0x3fd1178e8227e47c, 0x3fd102ac0a35cc1c, 0x3fd0edd060b78081, 0x3fd0d8fb813eb1ef,
+    0x3fd0c42d676162e3, 0x3fd0af660eb9e279, 0x3fd09aa572e6c6d4, 0x3fd085eb8f8ae797,
+    0x3fd07138604d5862, 0x3fd05c8be0d9635a, 0x3fd047e60cde83b8, 0x3fd03346e0106062,
+    0x3fd01eae5626c691, 0x3fd00a1c6adda473, 0x3fcfeb2233ea07cd, 0x3fcfc218be620a5e,
+    0x3fcf991c6cb3b379, 0x3fcf702d36777df0, 0x3fcf474b134df229, 0x3fcf1e75fadf9bde,
+    0x3fcef5ade4dcffe6, 0x3fceccf2c8fe920a, 0x3fcea4449f04aaf5, 0x3fce7ba35eb77e2a,
+    0x3fce530effe71012, 0x3fce2a877a6b2c12, 0x3fce020cc6235ab5, 0x3fcdd99edaf6d7e9,
+    0x3fcdb13db0d48940, 0x3fcd88e93fb2f450, 0x3fcd60a17f903515, 0x3fcd38666871f465,
+    0x3fcd1037f2655e7b, 0x3fcce816157f1988, 0x3fccc000c9db3c52, 0x3fcc97f8079d44ec,
+    0x3fcc6ffbc6f00f71, 0x3fcc480c0005ccd1, 0x3fcc2028ab17f9b4, 0x3fcbf851c067555f,
+    0x3fcbd087383bd8ad, 0x3fcba8c90ae4ad19, 0x3fcb811730b823d2, 0x3fcb5971a213acdb,
+    0x3fcb31d8575bce3d, 0x3fcb0a4b48fc1b46, 0x3fcae2ca6f672bd4, 0x3fcabb55c31693ad,
+    0x3fca93ed3c8ad9e3, 0x3fca6c90d44b704e, 0x3fca454082e6ab05, 0x3fca1dfc40f1b7f1,
+    0x3fc9f6c407089664, 0x3fc9cf97cdce0ec3, 0x3fc9a8778debaa38, 0x3fc981634011aa75,
+    0x3fc95a5adcf7017f, 0x3fc9335e5d594989, 0x3fc90c6db9fcbcd9, 0x3fc8e588ebac2dbf,
+    0x3fc8beafeb38fe8c, 0x3fc897e2b17b19a5, 0x3fc871213750e994, 0x3fc84a6b759f512f,
+    0x3fc823c16551a3c2, 0x3fc7fd22ff599d4f, 0x3fc7d6903caf5ad0, 0x3fc7b0091651528c,
+    0x3fc7898d85444c73, 0x3fc7631d82935a86, 0x3fc73cb9074fd14d, 0x3fc716600c914054,
+    0x3fc6f0128b756abc, 0x3fc6c9d07d203fc7, 0x3fc6a399dabbd383, 0x3fc67d6e9d785771,
+    0x3fc6574ebe8c133a, 0x3fc6313a37335d76, 0x3fc60b3100b09476, 0x3fc5e533144c1719,
+    0x3fc5bf406b543db2, 0x3fc59958ff1d52f1, 0x3fc5737cc9018cdd, 0x3fc54dabc26105d2,
+    0x3fc527e5e4a1b58d, 0x3fc5022b292f6a45, 0x3fc4dc7b897bc1c8, 0x3fc4b6d6fefe22a4,
+    0x3fc4913d8333b561, 0x3fc46baf0f9f5db7, 0x3fc4462b9dc9b3dc, 0x3fc420b32740fdd4,
+    0x3fc3fb45a59928cc, 0x3fc3d5e3126bc27f, 0x3fc3b08b6757f2a9, 0x3fc38b3e9e027479,
+    0x3fc365fcb0159016, 0x3fc340c59741142e, 0x3fc31b994d3a4f85, 0x3fc2f677cbbc0a96,
+    0x3fc2d1610c86813a, 0x3fc2ac55095f5c59, 0x3fc28753bc11aba5, 0x3fc2625d1e6ddf57,
+    0x3fc23d712a49c202, 0x3fc2188fd9807263, 0x3fc1f3b925f25d41, 0x3fc1ceed09853752,
+    0x3fc1aa2b7e23f72a, 0x3fc185747dbecf34, 0x3fc160c8024b27b1, 0x3fc13c2605c398c3,
+    0x3fc1178e8227e47c, 0x3fc0f301717cf0fb, 0x3fc0ce7ecdccc28d, 0x3fc0aa06912675d5,
+    0x3fc08598b59e3a07, 0x3fc06135354d4b18, 0x3fc03cdc0a51ec0d, 0x3fc0188d2ecf6140,
+    0x3fbfe89139dbd566, 0x3fbfa01c9db57ce2, 0x3fbf57bc7d9005db, 0x3fbf0f70cdd992e3,
+    0x3fbec739830a1120, 0x3fbe7f1691a32d3e, 0x3fbe3707ee30487b, 0x3fbdef0d8d466db9,
+    0x3fbda727638446a2, 0x3fbd5f55659210e2, 0x3fbd179788219364, 0x3fbccfedbfee13a8,
+    0x3fbc885801bc4b23, 0x3fbc40d6425a5cb1, 0x3fbbf968769fca11, 0x3fbbb20e936d6974,
+    0x3fbb6ac88dad5b1c, 0x3fbb23965a52ff00, 0x3fbadc77ee5aea8c, 0x3fba956d3ecade63,
+    0x3fba4e7640b1bc38, 0x3fba0792e9277cac, 0x3fb9c0c32d4d2548, 0x3fb97a07024cbe74,
+    0x3fb9335e5d594989, 0x3fb8ecc933aeb6e8, 0x3fb8a6477a91dc29, 0x3fb85fd927506a48,
+    0x3fb8197e2f40e3f0, 0x3fb7d33687c293c9, 0x3fb78d02263d82d3, 0x3fb746e100226ed9,
+    0x3fb700d30aeac0e1, 0x3fb6bad83c1883b6, 0x3fb674f089365a7a, 0x3fb62f1be7d77743,
+    0x3fb5e95a4d9791cb, 0x3fb5a3abb01ade25, 0x3fb55e10050e0384, 0x3fb518874226130a,
+    0x3fb4d3115d207eac, 0x3fb48dae4bc31018, 0x3fb4485e03dbdfad, 0x3fb403207b414b7f,
+    0x3fb3bdf5a7d1ee64, 0x3fb378dd7f749714, 0x3fb333d7f8183f4b, 0x3fb2eee507b40301,
+    0x3fb2aa04a44717a5, 0x3fb26536c3d8c369, 0x3fb2207b5c78549e, 0x3fb1dbd2643d190b,
+    0x3fb1973bd1465567, 0x3fb152b799bb3cc9, 0x3fb10e45b3cae831, 0x3fb0c9e615ac4e17,
+    0x3fb08598b59e3a07, 0x3fb0415d89e74444, 0x3faffa6911ab9301, 0x3faf723b517fc523,
+    0x3faeea31c006b87c, 0x3fae624c4a0b5e1b, 0x3fadda8adc67ee4e, 0x3fad52ed6405d86f,
+    0x3faccb73cdddb2cc, 0x3fac441e06f72a9e, 0x3fabbcebfc68f420, 0x3fab35dd9b58baad,
+    0x3faaaef2d0fb10fc, 0x3faa282b8a936171, 0x3fa9a187b573de7c, 0x3fa91b073efd7314,
+    0x3fa894aa149fb343, 0x3fa80e7023d8ccc4, 0x3fa788595a3577ba, 0x3fa70265a550e777,
+    0x3fa67c94f2d4bb58, 0x3fa5f6e73078efb8, 0x3fa5715c4c03ceef, 0x3fa4ebf43349e26f,
+    0x3fa466aed42de3ea, 0x3fa3e18c1ca0ae92, 0x3fa35c8bfaa1306b, 0x3fa2d7ae5c3c5bae,
+    0x3fa252f32f8d183f, 0x3fa1ce5a62bc353a, 0x3fa149e3e4005a8d, 0x3fa0c58fa19dfaaa,
+    0x3fa0415d89e74444, 0x3f9f7a9b16782856, 0x3f9e72bf2813ce51, 0x3f9d6b2725979802,
+    0x3f9c63d2ec14aaf2, 0x3f9b5cc258b718e6, 0x3f9a55f548c5c43f, 0x3f994f6b99a24475,
+    0x3f98492528c8cabf, 0x3f974321d3d006d3, 0x3f963d6178690bd6, 0x3f9537e3f45f3565,
+    0x3f9432a925980cc1, 0x3f932db0ea132e22, 0x3f9228fb1fea2e28, 0x3f912487a5507f70,
+    0x3f90205658935847, 0x3f8e38ce3033310c, 0x3f8c317384c75f06, 0x3f8a2a9c6c170462,
+    0x3f882448a388a2aa, 0x3f861e77e8b53fc6, 0x3f841929f96832f0, 0x3f82145e939ef1e9,
+    0x3f8010157588de71, 0x3f7c189cbb0e27fb, 0x3f78121214586b54, 0x3f740c8a747878e2,
+    0x3f70080559588b35, 0x3f680904828985c0, 0x3f60040155d5889e, 0x3f50020055655889,
+    0x0000000000000000,
+];
+
+/// The 23-bit mantissas of a single-precision `m` in `[2^-10, 2^-9)` at
+/// which `R`, `rcpps(m)` rounded to an integer, drops by one, from 1024 at
+/// the bottom of the binade to 512 at `2^-9`. `rcpps` is the CPU's own
+/// approximation, not an IEEE operation, and vendors differ (278 of these
+/// 512 steps sit elsewhere on Intel Alder Lake). These are AMD Zen 3's,
+/// measured over every such `m` on the oracle host (Ryzen 9 5950X) that
+/// produced the golden results: golden's runs through the vectorized `log`
+/// (BatteryDischarge's ElectrolytePot) depend on them. Being data, they give
+/// the same rounding on any CPU.
+static RCP_STEPS: [u32; 512] = [
+    4096, 12288, 22528, 28672, 36864, 45056, 55296, 61440,
+    71680, 77824, 88064, 96256, 104448, 110592, 120832, 129024,
+    139264, 145408, 155648, 163840, 172032, 180224, 190464, 196608,
+    206848, 212992, 223232, 231424, 241664, 247808, 258048, 266240,
+    276480, 284672, 292864, 301056, 311296, 319488, 327680, 335872,
+    346112, 354304, 364544, 372736, 382976, 389120, 401408, 407552,
+    417792, 425984, 436224, 444416, 454656, 462848, 473088, 481280,
+    489472, 499712, 507904, 516096, 526336, 534528, 546816, 555008,
+    563200, 573440, 583680, 589824, 602112, 610304, 620544, 628736,
+    641024, 649216, 659456, 667648, 677888, 686080, 698368, 706560,
+    716800, 724992, 737280, 745472, 755712, 763904, 776192, 784384,
+    794624, 802816, 815104, 823296, 833536, 841728, 854016, 862208,
+    874496, 882688, 894976, 903168, 913408, 923648, 933888, 942080,
+    954368, 962560, 974848, 983040, 995328, 1003520, 1013760, 1026048,
+    1036288, 1044480, 1056768, 1067008, 1079296, 1085440, 1099776, 1107968,
+    1118208, 1128448, 1140736, 1148928, 1161216, 1171456, 1183744, 1193984,
+    1206272, 1212416, 1226752, 1234944, 1247232, 1257472, 1269760, 1277952,
+    1292288, 1300480, 1312768, 1323008, 1335296, 1343488, 1357824, 1366016,
+    1380352, 1390592, 1402880, 1411072, 1423360, 1433600, 1445888, 1456128,
+    1468416, 1478656, 1492992, 1501184, 1515520, 1525760, 1538048, 1548288,
+    1560576, 1570816, 1583104, 1593344, 1605632, 1617920, 1630208, 1638400,
+    1652736, 1662976, 1677312, 1687552, 1701888, 1710080, 1724416, 1734656,
+    1748992, 1759232, 1771520, 1781760, 1796096, 1806336, 1820672, 1830912,
+    1845248, 1855488, 1867776, 1880064, 1892352, 1904640, 1918976, 1929216,
+    1943552, 1953792, 1968128, 1978368, 1992704, 2004992, 2017280, 2029568,
+    2043904, 2054144, 2070528, 2080768, 2095104, 2105344, 2119680, 2129920,
+    2146304, 2158592, 2172928, 2183168, 2197504, 2209792, 2224128, 2236416,
+    2250752, 2260992, 2277376, 2289664, 2304000, 2314240, 2330624, 2342912,
+    2357248, 2369536, 2383872, 2396160, 2410496, 2422784, 2437120, 2449408,
+    2465792, 2476032, 2492416, 2504704, 2519040, 2533376, 2547712, 2560000,
+    2574336, 2586624, 2605056, 2617344, 2631680, 2646016, 2660352, 2674688,
+    2689024, 2701312, 2717696, 2729984, 2746368, 2758656, 2777088, 2789376,
+    2805760, 2818048, 2834432, 2846720, 2863104, 2875392, 2891776, 2906112,
+    2922496, 2936832, 2953216, 2965504, 2983936, 2996224, 3012608, 3024896,
+    3041280, 3055616, 3072000, 3086336, 3104768, 3119104, 3135488, 3147776,
+    3166208, 3178496, 3196928, 3211264, 3229696, 3244032, 3260416, 3274752,
+    3291136, 3305472, 3323904, 3338240, 3356672, 3371008, 3387392, 3401728,
+    3420160, 3434496, 3452928, 3467264, 3485696, 3500032, 3518464, 3532800,
+    3551232, 3565568, 3586048, 3600384, 3618816, 3633152, 3651584, 3665920,
+    3686400, 3700736, 3721216, 3735552, 3753984, 3768320, 3788800, 3803136,
+    3823616, 3837952, 3858432, 3872768, 3893248, 3907584, 3928064, 3942400,
+    3962880, 3979264, 3999744, 4016128, 4034560, 4050944, 4071424, 4087808,
+    4106240, 4122624, 4145152, 4159488, 4179968, 4196352, 4218880, 4235264,
+    4255744, 4270080, 4290560, 4306944, 4329472, 4347904, 4368384, 4384768,
+    4405248, 4421632, 4442112, 4460544, 4483072, 4499456, 4519936, 4536320,
+    4558848, 4577280, 4599808, 4616192, 4636672, 4655104, 4677632, 4696064,
+    4716544, 4734976, 4757504, 4773888, 4796416, 4814848, 4837376, 4857856,
+    4880384, 4898816, 4921344, 4937728, 4960256, 4978688, 5003264, 5021696,
+    5044224, 5064704, 5087232, 5105664, 5130240, 5150720, 5173248, 5189632,
+    5216256, 5232640, 5259264, 5277696, 5302272, 5322752, 5345280, 5365760,
+    5390336, 5408768, 5433344, 5453824, 5480448, 5498880, 5523456, 5541888,
+    5568512, 5588992, 5613568, 5634048, 5660672, 5679104, 5705728, 5726208,
+    5752832, 5773312, 5799936, 5820416, 5847040, 5867520, 5896192, 5916672,
+    5943296, 5963776, 5990400, 6010880, 6037504, 6060032, 6086656, 6107136,
+    6135808, 6158336, 6184960, 6207488, 6234112, 6256640, 6283264, 6305792,
+    6334464, 6356992, 6387712, 6406144, 6436864, 6459392, 6488064, 6510592,
+    6541312, 6559744, 6590464, 6612992, 6641664, 6666240, 6699008, 6721536,
+    6750208, 6772736, 6803456, 6825984, 6858752, 6881280, 6912000, 6934528,
+    6967296, 6989824, 7022592, 7045120, 7075840, 7102464, 7131136, 7157760,
+    7190528, 7215104, 7245824, 7268352, 7301120, 7327744, 7358464, 7385088,
+    7417856, 7442432, 7475200, 7501824, 7534592, 7563264, 7596032, 7620608,
+    7653376, 7680000, 7716864, 7741440, 7774208, 7802880, 7835648, 7862272,
+    7897088, 7923712, 7960576, 7985152, 8022016, 8050688, 8083456, 8112128,
+    8148992, 8177664, 8210432, 8239104, 8275968, 8304640, 8341504, 8370176,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,5 +1773,53 @@ mod tests {
         assert_eq!(bits(4), [vector, vector, vector, vector, scalar, scalar, scalar]);
         // A triangle's three corners never reach the 4-wide vector loop.
         assert!(atan2_vec_loop(&y[..3], &x[..3], 4).iter().all(|v| v.to_bits() == scalar));
+    }
+
+    /// Cases where libmvec's `_ZGVbN2v_log` (glibc 2.39, SSE4.1, on an
+    /// Intel CPU) and the scalar `log` round apart, the expected bits taken
+    /// from the former (which `svml_log` matched on 4e6 sampled arguments
+    /// with Intel's steps); these arguments sit where Zen 3's agree.
+    #[test]
+    fn log_rounds_as_libmvec() {
+        let cases: [(u64, u64); 8] = [
+            (0x70fe55be95a18d13, 0x408100896c3f8e6c),
+            (0x5f09e5c90a990b56, 0x40758f9c82604799),
+            (0x3f25f271027abfa8, 0xc02163c5fde7be82),
+            (0x40926cce935b91f7, 0x401c4a55d138e72a),
+            (0x40920061a3f4666f, 0x401c32858edeb246),
+            (0x409375af06705c89, 0x401c82484716f5ee),
+            (0x3fef66b049cdc80b, 0xbf935873adca9778),
+            (0x3ff0735372eeb4ff, 0x3f9c6edd8f62d0b2),
+        ];
+        for (x, want) in cases {
+            assert_eq!(svml_log(h(x)).to_bits(), want, "log {:e}", h(x));
+            assert_ne!(h(x).ln().to_bits(), want);
+        }
+    }
+
+    /// BatteryDischarge's Ce node 1206.04...: Zen 3's `rcpps` puts `R` at
+    /// 870 (Intel Alder Lake's gives 869.25 for `1/869.44`, so 869, and a
+    /// result one ulp lower), and golden's Phie source balance needs 870.
+    #[test]
+    fn log_rcp_step_as_zen3() {
+        let x = h(0x4092_d829_8fa8_659c);
+        assert_eq!(rcp_rounded(f32::from_bits(0x3a96_c14c)), 870.0);
+        assert_eq!(svml_log(x).to_bits(), 0x401c_6161_60d4_6b45);
+    }
+
+    /// Lanes the routine hands to the scalar `log`, and the exact points.
+    #[test]
+    fn log_special_lanes_are_scalar() {
+        for x in [0.0, -0.0, -1.0, 5.0e-324, f64::INFINITY, f64::NAN] {
+            let (a, b) = (svml_log(x), x.ln());
+            assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "log {x:e}");
+        }
+        assert_eq!(svml_log(1.0), 0.0);
+        // The last odd point of a loop goes through the scalar `log`.
+        let x = [h(0x40926cce935b91f7); 3];
+        let v = log_vec_loop(&x);
+        assert_eq!(v[0].to_bits(), 0x401c4a55d138e72a);
+        assert_eq!(v[1].to_bits(), 0x401c4a55d138e72a);
+        assert_eq!(v[2].to_bits(), x[2].ln().to_bits());
     }
 }

@@ -42,6 +42,8 @@ pub(crate) struct Particles {
     pub status: Vec<i32>,
     pub element: Vec<usize>,
     pub face: Vec<usize>,
+    /// `Particles % Group` (0 without groups).
+    pub group: Vec<i32>,
     pub local_min: V3,
     pub local_max: V3,
     pub global_min: V3,
@@ -77,6 +79,7 @@ impl Particles {
         self.status = vec![PARTICLE_ALLOCATED; n];
         self.element = vec![0; n];
         self.face = vec![0; n];
+        self.group = vec![0; n];
     }
 
     /// `AllocateParticles` growing to `n` particles: the existing ones keep
@@ -89,6 +92,7 @@ impl Particles {
         self.status.resize(n, PARTICLE_ALLOCATED);
         self.element.resize(n, 0);
         self.face.resize(n, 0);
+        self.group.resize(n, 0);
         for v in &mut self.vars {
             v.values.resize(n, 0.0);
         }
@@ -123,6 +127,7 @@ impl Particles {
         pack!(self.status, PARTICLE_ALLOCATED);
         pack!(self.face, 0);
         pack!(self.element, 0);
+        pack!(self.group, 0);
         for v in &mut self.vars {
             pack!(v.values, 0.0);
         }

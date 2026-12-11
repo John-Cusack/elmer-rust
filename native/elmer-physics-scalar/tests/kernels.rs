@@ -108,6 +108,7 @@ fn stat_elec_layer_boundary_gives_robin_terms() {
         layer_thickness: Some(vec![0.5; 2]),
         electrode_potential: Some(vec![3.0; 2]),
         layer_charge_density: Some(vec![8.0; 2]),
+        infinity: None,
     };
     let mut cfg = StatElecConfig::new(2);
     cfg.eps0 = 2.0;
@@ -142,6 +143,45 @@ fn stat_elec_layer_boundary_gives_robin_terms() {
         &mut out
     )
     .is_err());
+}
+
+#[test]
+fn stat_elec_infinity_boundary_is_robin_to_the_farfield() {
+    // The edge x = 2, -1 < y < 1, normal (1, 0, 0): alpha = eps0 x.n / x.x
+    // at each point, beta = alpha Ext, so with a constant Ext the load is
+    // the row sums of the matrix times Ext; the layer is ignored.
+    use elmer_core::Quadrature;
+    let xyz = vec![[2.0, -1.0, 0.0], [2.0, 1.0, 0.0]];
+    let mut cfg = StatElecConfig::new(2);
+    cfg.eps0 = 2.0;
+    let nips = TestQuadrature.gauss_points(ElementType(202), cfg.quad_points).len();
+    let bc = StatElecBcAtNodes {
+        layer_relative_permittivity: Some(vec![2.0; 2]),
+        layer_thickness: Some(vec![0.5; 2]),
+        infinity: Some(StatElecInfinity { farfield: Some(vec![3.0; 2]), normals: vec![[1.0, 0.0, 0.0]; nips] }),
+        ..Default::default()
+    };
+    let mut out = LocalSystem::zeros(0);
+    stat_elec_boundary_local(&TestBasis, &TestQuadrature, ElementType(202), &xyz, &bc, &cfg, &mut out).unwrap();
+    assert!(out.stiff[0] > 0.0 && out.stiff[1] > 0.0);
+    for p in 0..2 {
+        close(out.force[p], 3.0 * (out.stiff[2 * p] + out.stiff[2 * p + 1]), 1e-13);
+    }
+    // Without Ext the condition is homogeneous.
+    let bc0 = StatElecBcAtNodes {
+        infinity: Some(StatElecInfinity { farfield: None, normals: vec![[1.0, 0.0, 0.0]; nips] }),
+        ..Default::default()
+    };
+    let mut out0 = LocalSystem::zeros(0);
+    stat_elec_boundary_local(&TestBasis, &TestQuadrature, ElementType(202), &xyz, &bc0, &cfg, &mut out0).unwrap();
+    assert_eq!(out0.stiff, out.stiff);
+    assert!(out0.force.iter().all(|&f| f == 0.0));
+    // A normal for each integration point.
+    let short = StatElecBcAtNodes {
+        infinity: Some(StatElecInfinity { farfield: None, normals: Vec::new() }),
+        ..Default::default()
+    };
+    assert!(stat_elec_boundary_local(&TestBasis, &TestQuadrature, ElementType(202), &xyz, &short, &cfg, &mut out0).is_err());
 }
 
 #[test]

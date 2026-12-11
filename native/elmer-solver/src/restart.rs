@@ -23,11 +23,15 @@
 //! lacks is created (`Restart Create Variables`, true by default): zero
 //! values of the file's field size and an empty permutation of its
 //! permutation size, which the loading fills from the file's (`NewPerm`).
+//! A one-value global without a permutation is created as a global.
+//!
+//! A solver with `Transient Restart` reads its history columns from the
+//! `<name> PrevValues<k>` variables and goes on at full time order.
 //!
 //! Refused: creating a variable of several components, without a
-//! permutation, or with a `[...]` component list; `Restart File Cycle`,
-//! `Transient Restart`, integration-point variables, `Restart File Number`
-//! and `Meshes To Restart`.
+//! permutation, or with a `[...]` component list; integration-point
+//! variables, `Restart File Number` and `Meshes To
+//! Restart`.
 
 use std::path::Path;
 
@@ -110,7 +114,7 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
         if k < 0 {
             return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
         }
-        let path = restart_path(sim, m, base.join(file.trim()), &p, par)?;
+        let path = restart_path(sim, m, base.join(cycle_file(&base, file.trim(), &p, log)?), &p, par)?;
         let rf = match &path {
             Some(path) => {
                 let rf = read_result(path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
@@ -134,10 +138,7 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
     }
     let simp = sim.model.simulation.clone();
     if let Some(file) = simp.string("restart file").filter(|_| !done[0]) {
-        // `Restart File Cycle` names the file by the writer's `_last_nc`
-        // index: refused here, before the named file is read, as
-        // `load_restart` would.
-        for key in ["restart file number", "restart file cycle", "meshes to restart"] {
+        for key in ["restart file number", "meshes to restart"] {
             if simp.get(key).is_some() {
                 return Err(SolverError::Unsupported(format!("Simulation: {key}")));
             }
@@ -146,7 +147,7 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
         if k < 0 {
             return Err(SolverError::fatal("Restart", "Restart Position must not be negative"));
         }
-        if let Some(path) = restart_path(sim, 0, dir.join(file.trim()), &simp, par)? {
+        if let Some(path) = restart_path(sim, 0, dir.join(cycle_file(dir, file.trim(), &simp, log)?), &simp, par)? {
             let rf = read_result(&path).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", path.display())))?;
             log.info(LOAD, &format!("Reading data from file: {}", path.display()), 4);
             load_restart(sim, &rf, k, &simp, log)?;
@@ -166,16 +167,39 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
     Ok(())
 }
 
+/// `Restart File Cycle = j` (LoadRestartFile, ModelDescription.F90:4385-4405):
+/// the cyclic file `j` of `Output File Cycle`, the one `<file>_last_nc`
+/// records for `j = 0`, whose index goes after the first `.` and six more
+/// characters of the name (`.result`). `file` itself without the keyword.
+fn cycle_file(dir: &Path, file: &str, res: &ParamMap, log: &dyn Logger) -> Result<String, SolverError> {
+    let Some(mut j) = res.integer("restart file cycle") else { return Ok(file.to_string()) };
+    if j == 0 {
+        let last = dir.join(format!("{file}_last_nc"));
+        let text = std::fs::read_to_string(&last).map_err(|e| SolverError::fatal(LOAD, format!("{}: {e}", last.display())))?;
+        j = text
+            .lines()
+            .nth(2)
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| SolverError::fatal(LOAD, format!("{}: no saved file cycle", last.display())))?;
+        log.info(LOAD, &format!("Using latest saved data for restart: {}", crate::fortran_fmt::i2s(i64::from(j))), 6);
+    }
+    let at = file.find('.').map_or(0, |i| i + 1) + 6;
+    if at > file.len() || !file.is_char_boundary(at) {
+        return Err(SolverError::Unsupported(format!(
+            "Restart File Cycle of {file}: no seven-character extension after its first '.'"
+        )));
+    }
+    Ok(format!("{}_{}nc{}", &file[..at], crate::fortran_fmt::i2s(i64::from(j)), &file[at..]))
+}
+
 /// `LoadRestartFile(…, TimeCount = k, Mesh)` of a parsed file, with the
 /// restart keywords of `res` (the Simulation section): the `k`-th stored
 /// step, the last one for `k = 0` or, with a warning, past the end.
 pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMap, log: &dyn Logger) -> Result<(), SolverError> {
-    if res.get("restart file cycle").is_some() {
-        return Err(SolverError::Unsupported("LoadRestartFile: Restart File Cycle".into()));
-    }
-    if sim.slots.iter().any(|s| s.params.logical("transient restart") == Some(true)) {
-        return Err(SolverError::Unsupported("LoadRestartFile: Transient Restart".into()));
-    }
+    // `Transient Restart`: the `<name> PrevValues<k>` variables are the
+    // history columns themselves in Elmer; here they start from them.
+    sim.sync_prev_value_variables();
     let ignore_time = res.logical("restart time ignore") == Some(true);
     // `Restart Variable 1, 2, ...` up to the first missing one.
     let mut listed: Vec<(String, Option<String>)> = Vec::new();
@@ -275,10 +299,18 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
         }
         log.info(LOAD, &format!("Reading time sequence: {}", elmer_saveio::fortran::fortran_es(step.time, 12, 3)), 4);
         log.info(LOAD, &format!("Reading variables on timestep: {}", step.timestep), 4);
+        let mut loaded: Vec<crate::variable::VarId> = Vec::new();
         for rec in &step.vars {
             let Some(Some(new)) = scalar_target.get(&rec.name) else { continue };
             load_one(sim, rf, ix, &rec.name, new, &rec.perm, created.contains(new))?;
+            if let Some(h) = sim.vars.resolve(new) {
+                loaded.push(match h {
+                    VarHandle::Primary(id) => id,
+                    VarHandle::Component { parent, .. } => parent,
+                });
+            }
         }
+        transient_restart(sim, &loaded, log);
     } else if k != 0 {
         log.warn(LOAD, "Did not find data at the requested point");
     }
@@ -291,12 +323,49 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
     Ok(())
 }
 
+/// ModelDescription.F90:4997-5003: a loaded variable of a solver with
+/// `Transient Restart` sets `Solver % DoneTime = Solver % Order`, so the
+/// time stepping goes on at full order; the loaded `<name> PrevValues<k>`
+/// are the history columns.
+fn transient_restart(sim: &mut Simulation, loaded: &[crate::variable::VarId], log: &dyn Logger) {
+    for ix in 0..sim.slots.len() {
+        let slot = &sim.slots[ix];
+        if slot.params.logical("transient restart") != Some(true) {
+            continue;
+        }
+        let Some(id) = slot.variable else { continue };
+        if !loaded.iter().any(|v| *v == id || slot.prev_mirrors.contains(v)) {
+            continue;
+        }
+        let mirrors = slot.prev_mirrors.clone();
+        let name = sim.vars.by_id(id).name.clone();
+        log.info(LOAD, &format!("Assuming variable to have transient initialization: {}", name.to_lowercase()), 6);
+        let slot = &mut sim.slots[ix];
+        slot.done_time = slot.order;
+        for (k, m) in mirrors.into_iter().enumerate() {
+            let col = sim.vars.by_id(m).values.clone();
+            if let Some(dst) = sim.vars.by_id_mut(id).prev_values.get_mut(k) {
+                if dst.len() == col.len() {
+                    *dst = col;
+                }
+            }
+        }
+    }
+}
+
 /// `ALLOCATE( Var )` and `VariableAdd` of a file variable the mesh lacks
 /// (ModelDescription.F90:4746-4818): `Values(FieldSize) = 0` and, with a
 /// permutation, `Perm(PermSize) = 0`, under the file's name (`FullName`,
 /// or `Target Variable i`). Only one-component fields with a permutation
-/// are ported.
+/// and one-value globals are ported.
 fn create_variable(sim: &mut Simulation, h: &elmer_saveio::result::VarHeader, base: &str, new: &str, log: &dyn Logger) -> Result<(), SolverError> {
+    // ModelDescription.F90:4817-4819: without a permutation `VariableAdd(
+    // FullName, DOFs, Values)`; of one value that is a global.
+    if h.dofs == 1 && h.perm_size == 0 && h.field_size == 1 && !h.name.contains('[') {
+        log.info(LOAD, &format!("Creating variable: {new}"), 6);
+        sim.vars.add(Variable::new(new, FieldKind::Global, 1, None, vec![0.0]))?;
+        return Ok(());
+    }
     if h.dofs != 1 || h.perm_size == 0 || h.name.contains('[') || base.starts_with("flow solution") {
         return Err(SolverError::Unsupported(format!(
             "LoadRestartFile: creating variable {new} ({} components, permutation size {})",
@@ -461,5 +530,50 @@ mod tests {
         rf2.header.vars[0].dofs = 2;
         let mut sim = Simulation::new(Model::default());
         assert!(matches!(load_restart(&mut sim, &rf2, 0, &ParamMap::default(), &NullLogger), Err(SolverError::Unsupported(_))));
+    }
+
+    /// A one-value field without a permutation (`globaltest 1` of a
+    /// `-global` vector) is created as a global and loaded.
+    #[test]
+    fn a_global_without_permutation_is_created() {
+        let mut h = header("globaltest 1", 0);
+        h.field_size = 1;
+        let rf = ResultFile {
+            header: ResultHeader { format: ResultFormat::Ascii, started_at: String::new(), vars: vec![h], n_nodes: 2 },
+            steps: vec![StepRecord {
+                saved_count: 1,
+                timestep: 1,
+                time: 1.0,
+                vars: vec![VarRecord { name: "globaltest 1".into(), perm: PermRecord::Null, values: vec![7.0] }],
+            }],
+        };
+        let mut sim = Simulation::new(Model::default());
+        load_restart(&mut sim, &rf, 0, &ParamMap::default(), &NullLogger).unwrap();
+        let v = sim.vars.get("globaltest 1").unwrap();
+        assert_eq!((v.kind, v.values.clone()), (FieldKind::Global, vec![7.0]));
+    }
+
+    /// `Restart File Cycle = j` names the `_<j>nc` file after the
+    /// seven-character extension; `j = 0` takes the index `_last_nc`
+    /// records.
+    #[test]
+    fn restart_file_cycle_names_the_cyclic_file() {
+        let dir = std::env::temp_dir().join(format!("elmer-restart-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.result_last_nc"), "!File created at: x\n!Last Saved File Cycle:\n3\n").unwrap();
+        let cycle = |j: Option<i32>, file: &str| {
+            let mut res = ParamMap::default();
+            if let Some(j) = j {
+                res.insert("Restart File Cycle", Value::Integer(vec![j]));
+            }
+            cycle_file(&dir, file, &res, &NullLogger)
+        };
+        assert_eq!(cycle(None, "init.result").unwrap(), "init.result");
+        assert_eq!(cycle(Some(2), "init.result").unwrap(), "init.result_2nc");
+        assert_eq!(cycle(Some(0), "init.result").unwrap(), "init.result_3nc");
+        assert_eq!(cycle(Some(1), "a.result.gz").unwrap(), "a.result_1nc.gz");
+        assert!(matches!(cycle(Some(1), "a.res"), Err(SolverError::Unsupported(_))));
+        assert!(cycle(Some(0), "none.result").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

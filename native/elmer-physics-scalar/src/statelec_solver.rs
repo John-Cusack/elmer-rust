@@ -18,7 +18,7 @@ use crate::post::{self, Derived, PostField, PostSpec};
 use crate::potential::{Coefficient, PostConfig, PotentialPostLocal};
 use crate::statelec::{
     stat_elec_boundary_local, stat_elec_boundary_local_with, stat_elec_bulk_local, stat_elec_bulk_local_piezo,
-    stat_elec_bulk_local_with, PiezoAtNodes, StatElecAtNodes, StatElecBcAtNodes, StatElecConfig, PHYSICAL_EPS0,
+    stat_elec_bulk_local_with, PiezoAtNodes, StatElecAtNodes, StatElecBcAtNodes, StatElecConfig, StatElecInfinity, PHYSICAL_EPS0,
 };
 use crate::{STAT_ELEC_PROCEDURE, STAT_ELEC_VEC_PROCEDURE};
 
@@ -168,10 +168,18 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         }
     }
     for bc in &model.boundary_conditions {
-        if flag(bc, "electric infinity bc") || bc.get("infinity bc").is_some() {
+        // StatElecSolver_init (StatElecSolve.F90:233).
+        if bc.get("infinity bc").is_some() {
+            return Err(SolverError::fatal(
+                "StatElecSolver_init",
+                "Use \"Electric Infinity BC\" instead of \"Infinity BC\"",
+            ));
+        }
+        // CheckNormalDirection's `OutBody` is not set by this port.
+        if flag(bc, "electric infinity bc") && bc.get("normal target body").is_some() {
             return Err(unsupported(
-                "Boundary Condition \"Electric Infinity BC\"",
-                "needs NormalVector(Element, Nodes, u, v, check orientation), which the element basis lacks",
+                "Boundary Condition \"Electric Infinity BC\" with \"Normal Target Body\"",
+                "the normal is turned away from the parent with the larger body id",
             ));
         }
     }
@@ -387,6 +395,8 @@ impl Solver for StatElecSolver {
                 }
                 ctx.default_update(&self.local, e)?;
             }
+            // StatElecSolve.F90:459.
+            ctx.default_finish_bulk_assembly()?;
 
             for &e in &bnd {
                 ctx.element_dofs(e, &mut dofs);
@@ -405,7 +415,17 @@ impl Solver for StatElecSolver {
                         let p = p_element(d, e, true)?;
                         let xyz: Vec<[f64; 3]> =
                             p.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-                        let bc = bc.reordered(el.nodes, &p.nodes);
+                        let mut bc = bc.reordered(el.nodes, &p.nodes);
+                        if let Some(inf) = &mut bc.infinity {
+                            // NormalVector on the p element's own node order.
+                            if p.nodes.as_slice() != el.nodes {
+                                return Err(unsupported(
+                                    "Boundary Condition \"Electric Infinity BC\" on a reordered p boundary element",
+                                    "NormalVector would take the parent's edge order",
+                                ));
+                            }
+                            inf.normals = infinity_normals(ctx, e, &p.rule)?;
+                        }
                         stat_elec_boundary_local_with(
                             &*p.basis,
                             &p.rule,
@@ -420,6 +440,11 @@ impl Solver for StatElecSolver {
                     None => {
                         let xyz: Vec<[f64; 3]> =
                             el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+                        let mut bc = bc;
+                        if let Some(inf) = &mut bc.infinity {
+                            let ips = self.quad.gauss_points(el.etype, cfg.quad_points);
+                            inf.normals = infinity_normals(ctx, e, &ips)?;
+                        }
                         stat_elec_boundary_local(
                             &*self.basis,
                             &*self.quad,
@@ -643,6 +668,23 @@ fn bc_inputs(ctx: &SolverCtx<'_>, e: ElemId) -> Result<Option<StatElecBcAtNodes>
         layer_thickness: real_at_nodes(ctx, p, "Layer Thickness", e)?,
         electrode_potential: real_at_nodes(ctx, p, "Electrode Potential", e)?,
         layer_charge_density: real_at_nodes(ctx, p, "Layer Charge Density", e)?,
+        infinity: match p {
+            Some(bp) if flag(bp, "electric infinity bc") => Some(StatElecInfinity {
+                farfield: real_at_nodes(ctx, p, "Farfield Potential", e)?,
+                normals: Vec::new(),
+            }),
+            _ => None,
+        },
     };
-    Ok((bc.electric_flux.is_some() || bc.layer_relative_permittivity.is_some()).then_some(bc))
+    Ok((bc.electric_flux.is_some() || bc.layer_relative_permittivity.is_some() || bc.infinity.is_some())
+        .then_some(bc))
+}
+
+/// `NormalVector(Element, Nodes, IP % u(t), IP % v(t), .TRUE.)`
+/// (ElementGeometry.F90:634) at each point of `ips`, the normal turned away
+/// from the parent by `CheckNormalDirection`.
+fn infinity_normals(ctx: &SolverCtx<'_>, e: ElemId, ips: &[elmer_core::QuadPoint]) -> Result<Vec<[f64; 3]>, SolverError> {
+    ips.iter()
+        .map(|qp| elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, [qp.uvw[0], qp.uvw[1]]))
+        .collect()
 }
