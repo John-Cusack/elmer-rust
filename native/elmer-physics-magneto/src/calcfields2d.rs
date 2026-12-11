@@ -859,41 +859,48 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
             (Some(mt), false) => crate::reluct::nodal_tensor(ctx, mt, e, CALLER)?,
             _ => None,
         };
-        let nu = match (&material, mfs.any()) {
-            _ if has_function || hbc.is_some() || tensor.is_some() => Some(0.0),
-            (Some(mt), true) => Some(crate::material::reluctivity(mt, ctx.constants())?),
-            (None, true) => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
+        let needs_nu = mfs.any() || nf.any() || mperm.any();
+        let nu_nodes = match &material {
+            _ if has_function || hbc.is_some() || tensor.is_some() => vec![0.0; n],
+            None if needs_nu => return Err(SolverError::fatal(CALLER, format!("element {} has no material", e.0))),
             // Only the field energy needs it: without one the energy is
             // not known (and a SaveScalars of it is refused below).
-            (Some(mt), false) => crate::material::reluctivity(mt, ctx.constants()).ok(),
-            (None, false) => None,
+            m => match m.as_ref().map(|mt| scalar_reluctivity(ctx, mt, e, n)) {
+                Some(Ok(v)) => v,
+                Some(Err(err)) if needs_nu => return Err(err),
+                _ => {
+                    energy_known = false;
+                    vec![0.0; n]
+                }
+            },
         };
-        if nu.is_none() {
-            energy_known = false;
-        }
-        let nu_nodes = vec![nu.unwrap_or(0.0); n];
         // `AIMAG(Nu)` of a complex target: `Reluctivity im`, constant over
         // the element (GetReluctivityTensorC, Utils.F90:296).
         let nu_im_el = match &material {
-            Some(mt) if !real && !has_function && hbc.is_none() => {
+            Some(mt)
+                if !real && !has_function && hbc.is_none() && (mt.get("reluctivity im").is_some() || mt.get("relative reluctivity im").is_some()) =>
+            {
                 crate::material::complex_reluctivity(mt, ctx.constants())?.map(|(_, im)| im).filter(|im| im.iter().flatten().any(|v| *v != 0.0))
             }
             _ => None,
         };
-        // GetComplexVector('Magnetization'): the body force's, else the
-        // material's; the real part enters H.
-        let mut magnetization: Option<[Vec<f64>; 3]> = None;
+        // GetComplexVector('Magnetization') (DefUtils.F90:1749): the body
+        // force's, else the material's; real and imaginary parts.
+        let mut magnetization: Option<[[Vec<f64>; 3]; 2]> = None;
         if mfs.any() {
             for src in [&body_force, &material].into_iter().flatten() {
                 let found = (1..=3).any(|c| {
                     src.get(&format!("magnetization {c}")).is_some() || src.get(&format!("magnetization im {c}")).is_some()
                 });
                 if found {
-                    magnetization = Some([
-                        scalar_at_nodes(ctx, src, "magnetization 1", e, n)?,
-                        scalar_at_nodes(ctx, src, "magnetization 2", e, n)?,
-                        scalar_at_nodes(ctx, src, "magnetization 3", e, n)?,
-                    ]);
+                    let part = |im: &str| -> Result<[Vec<f64>; 3], SolverError> {
+                        Ok([
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 1"), e, n)?,
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 2"), e, n)?,
+                            scalar_at_nodes(ctx, src, &format!("magnetization{im} 3"), e, n)?,
+                        ])
+                    };
+                    magnetization = Some([part("")?, part(" im")?]);
                     break;
                 }
             }
@@ -1164,7 +1171,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                 }
                 if mfs.any() {
                     // MATMUL(REAL(Nu), B) - MATMUL(AIMAG(Nu), B_im) - REAL(MG_ip),
-                    // and the imaginary part, with MG_im = 0.
+                    // and the imaginary part, less AIMAG(MG_ip).
                     let nmv = |re: bool, x: &[f64; 3], c: usize| {
                         let mut v = 0.0;
                         for (l, xl) in x[..fdim].iter().enumerate() {
@@ -1173,22 +1180,22 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
                         v
                     };
                     // MG_ip = SUM(Magnetization(l, 1:n) * Basis(1:n)).
-                    let mg: [f64; 3] = match &magnetization {
-                        Some(m) => std::array::from_fn(|l| dot(&m[l], basis)),
-                        None => [0.0; 3],
+                    let mg: [[f64; 3]; 2] = match &magnetization {
+                        Some(m) => std::array::from_fn(|c| std::array::from_fn(|l| dot(&m[c][l], basis))),
+                        None => [[0.0; 3]; 2],
                     };
                     for c in 0..fdim {
                         let h = if real {
-                            nmv(true, &b[0], c) - mg[c]
+                            nmv(true, &b[0], c) - mg[0][c]
                         } else {
-                            nmv(true, &b[0], c) - nmv(false, &b[1], c) - mg[c]
+                            nmv(true, &b[0], c) - nmv(false, &b[1], c) - mg[0][c]
                         };
                         force[k + c][p] += s * h * basis[p];
                     }
                     k += fdim;
                     if !real {
                         for c in 0..fdim {
-                            let h = nmv(false, &b[0], c) + nmv(true, &b[1], c) - 0.0;
+                            let h = nmv(false, &b[0], c) + nmv(true, &b[1], c) - mg[1][c];
                             force[k + c][p] += s * h * basis[p];
                         }
                         k += fdim;
@@ -1353,20 +1360,21 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     // own `B` (CalcFields.F90:1718), after Newton's perturbed calls.
     ctx.apply_assignments()?;
     let surf_power = if vdofs == 2 && ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
-        if dim == 3 {
-            // FORCE(:,jh_k): the Joule heating column after the fields
-            // before it.
-            let mut jh_col = 0;
-            for f in [&mfd, &mfs, &vp, &ef, &cd, &mperm] {
-                if f.any() {
-                    jh_col += f.m;
-                }
+        // FORCE(:,jh_k): the Joule heating column after the fields before it.
+        let mut jh_col = 0;
+        for f in [&mfd, &mfs, &vp, &ef, &cd, &mperm] {
+            if f.any() {
+                jh_col += f.m;
             }
-            let jh_load = if nodal_fields && jh.any() { gforce.get_mut(jh_col) } else { None };
+        }
+        let jh_load = if nodal_fields && jh.any() { gforce.get_mut(jh_col) } else { None };
+        if dim == 3 {
             let last = Stale { wbase: &last_wbase, element: elems.last().copied() };
             Some(layer_surface_3d(ctx, pvar, omega, harm_power, lagrange.as_deref(), last, jh.nodal.is_some(), jh_load)?)
         } else {
-            Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi)?)
+            // `FORCE` is only filled for the nodal `Joule Heating`.
+            let jh_load = jh_load.filter(|_| jh.nodal.is_some());
+            Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi, jh_load)?)
         }
     } else {
         None
@@ -1383,6 +1391,8 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         energy[0] = reduce(energy[0]);
         energy[1] = reduce(energy[1]);
         energy[2] = reduce(energy[2]);
+        // The same report on every rank.
+        energy_known = reduce(if energy_known { 0.0 } else { 1.0 }) == 0.0;
         if loss_estimation {
             for l in &mut body_loss[1..] {
                 *l = reduce(*l);
@@ -1532,6 +1542,9 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     }
     if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin line crossection area").is_some()) {
         thin_line_power(ctx, pvar, &edge, vdofs)?;
+    }
+    if ctx.sim.model.boundary_conditions.iter().any(|b| b.get("thin sheet thickness").is_some()) {
+        thin_sheet_power(ctx, pvar, &edge, vdofs, harm_power)?;
     }
     if norm_index > 0 {
         ctx.info(CALLER, &format!("Reverting norm to: {save_norm}"), 4);
@@ -2884,6 +2897,129 @@ fn thin_line_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Op
     Ok(())
 }
 
+/// The real part of the scalar `R_Z(1:n)` of `GetReluctivity` (CalcFields.F90:
+/// 1333-1349): `GetReluctivityTensorC` (Utils.F90:296), with `Reluctivity
+/// im` alone a zero real part, else `GetReluctivityC` (:212) from the
+/// permeability; every keyword taken at the nodes.
+fn scalar_reluctivity(ctx: &SolverCtx<'_>, mt: &ParamMap, e: ElemId, n: usize) -> Result<Vec<f64>, SolverError> {
+    let mu0 = ctx.constants().real("permeability of vacuum").unwrap_or(crate::material::PI * 4.0e-7);
+    if let Some(nu) = ctx.real_at_nodes(mt, "reluctivity", e)? {
+        return Ok(nu);
+    }
+    if let Some(r) = ctx.real_at_nodes(mt, "relative reluctivity", e)? {
+        let nu_vacuum = 1.0 / mu0;
+        return Ok(r.iter().map(|r| nu_vacuum * r).collect());
+    }
+    if mt.get("reluctivity im").is_some() || mt.get("relative reluctivity im").is_some() {
+        return Ok(vec![0.0; n]);
+    }
+    if let Some(mur) = ctx.real_at_nodes(mt, "relative permeability", e)? {
+        return Ok(mur.iter().map(|mur| 1.0 / (mu0 * mur)).collect());
+    }
+    if let Some(mu) = ctx.real_at_nodes(mt, "permeability", e)? {
+        return Ok(mu.iter().map(|mu| 1.0 / mu).collect());
+    }
+    Err(SolverError::fatal("GetReluctivityC", "Give > Relative Permeability < or > Reluctivity <  for material!"))
+}
+
+/// One face of [`thin_sheet_power`]: `v` the nodal scalar potential of each
+/// component; without `HarmPowerCoeff`.
+fn sheet_face_power(etype: elmer_core::ElementType, xyz: &[[f64; 3]], gindex: &[i64], v: &[Vec<f64>], thickness: f64, cond: f64) -> Result<f64, SolverError> {
+    let fatal = |m: String| SolverError::fatal(CALLER, m);
+    let rule = elmer_fe::quadrature::gauss_points(etype, None).map_err(|e| fatal(e.to_string()))?;
+    let mut total = 0.0;
+    for j in 0..rule.len() {
+        let (ev, basis, db) = elmer_fe_hp::edge::edge_element_info_nodal(etype, xyz, gindex, [rule.u[j], rule.v[j], rule.w[j]], 1, 3).map_err(fatal)?;
+        let at = |c: f64| basis.iter().fold(0.0, |a, b| a + b * c);
+        let s = ev.det * rule.s[j];
+        let mut e2 = 0.0;
+        for vc in v {
+            for k in 0..3 {
+                let g = vc.iter().zip(&db).fold(0.0, |a, (x, d)| a + x * d[k]);
+                e2 += at(cond) * g * g;
+            }
+        }
+        total += at(thickness) * e2 * s;
+    }
+    Ok(total)
+}
+
+/// The thin sheets' Joule power (CalcFields.F90:3073-3176): over the mesh
+/// face of each boundary element of a BC with `Thin Sheet Thickness`,
+/// `thickness * C * SUM(E**2) * s` (both parts times `HarmPowerCoeff` for a
+/// harmonic target), with `Thin Sheet Electric Conductivity` one when not
+/// given. The total goes to `res: Thin sheet current power`.
+///
+/// As for the thin lines, `nd` and `np` are this solver's, so `E = -grad V`
+/// without the `dA/dt` part. `GaussPoints(Element)` is the standard rule
+/// while `EdgeElementInfo` takes the p-reference element: the weights of a
+/// triangle then sum to its area over `2 sqrt(3)`, kept as Elmer has it.
+fn thin_sheet_power(ctx: &mut SolverCtx<'_>, pvar: elmer_solver::VarId, edge: &Option<EdgeTarget>, vdofs: usize, harm_power: f64) -> Result<(), SolverError> {
+    if flip_active(ctx, pvar) {
+        return Err(unsupported("'Thin Sheet Thickness' with antiperiodic conforming dofs"));
+    }
+    let Some(edge) = edge else {
+        return Err(unsupported("'Thin Sheet Thickness' with a nodal target"));
+    };
+    if ctx.solver_dofs().is_some() {
+        return Err(unsupported("'Thin Sheet Thickness' with a CalcFields 'Element' definition"));
+    }
+    let target = ctx.sim.slots.iter().position(|s| s.variable == Some(pvar)).and_then(|ix| ctx.sim.slot_dofs(ix));
+    let own = ctx.sim.slots.iter().find(|s| s.id == ctx.solver_id()).and_then(|s| s.perm.clone());
+    let pv = ctx.sim.vars.by_id(pvar);
+    let mut total = 0.0;
+    let mut slots = Vec::new();
+    let nb = ctx.mesh.n_bulk();
+    for i in nb..nb + ctx.mesh.n_boundary() {
+        let b = ElemId(i as u32);
+        let Some(bc) = ctx.bc_params(b) else { continue };
+        let Some(thickness) = ctx.creal(bc, "thin sheet thickness")? else { continue };
+        let cond = ctx.creal(bc, "thin sheet electric conductivity")?.unwrap_or(1.0);
+        let el = ctx.mesh.element(b);
+        match el.etype.0 {
+            101 => continue,
+            303 | 404 => {}
+            t => return Err(unsupported(format!("'Thin Sheet Thickness' on boundary elements of type {t}"))),
+        }
+        // ActiveBoundaryElement(Face): the nodes of this solver.
+        if own.as_ref().is_some_and(|p| el.nodes.iter().any(|&k| p.get(k as usize).is_none_or(|&s| s == NO_DOF))) {
+            continue;
+        }
+        // `SOL(1:vDOFs,1:np)`: the nodal V, first in the target's layout.
+        let n = el.nodes.len();
+        match (&target, edge) {
+            (Some(d), _) => d.element_slots(b, &mut slots),
+            (None, EdgeTarget::Whitney(_, lay)) if lay.with_v => {
+                slots.clear();
+                slots.extend(el.nodes.iter().map(|&k| lay.node_slot[k as usize]));
+                slots.resize(2 * n, 0);
+            }
+            (None, _) => slots.clear(),
+        }
+        if slots.len() < 2 * n {
+            return Err(unsupported("'Thin Sheet Thickness' with a target without the nodal scalar potential"));
+        }
+        if slots[..n].contains(&NO_DOF) {
+            continue;
+        }
+        let v: Vec<Vec<f64>> = (0..vdofs).map(|c| slots[..n].iter().map(|&s| pv.values[vdofs * s as usize + c]).collect()).collect();
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let gindex: Vec<i64> = el.nodes.iter().map(|&k| ctx.node_gid(k) as i64).collect();
+        total += if vdofs == 1 { 1.0 } else { harm_power } * sheet_face_power(el.etype, &xyz, &gindex, &v, thickness, cond)?;
+    }
+    // `ParallelReduction(Power) / NoSlices`.
+    if ctx.comm.size() > 1 {
+        let slices = ctx.simulation_params().integer("number of slices").unwrap_or(1).max(1) as f64;
+        let mut x = [total];
+        ctx.comm.sum_f64(&mut x);
+        total = x[0] / slices;
+    }
+    let msg = format!(" Thin sheet current power (the Joule effect): {}", elmer_sparse::save::list_f64(total));
+    ctx.info(CALLER, msg.trim_end(), 4);
+    elmer_solver::results::add_result(&mut ctx.sim.model.simulation, "res: Thin sheet current power", total);
+    Ok(())
+}
+
 /// CalcFields' `mu0` (`SAVE :: mu0 = 1.2566370614359173e-6_dp`, :626).
 const MU0_CALCFIELDS: f64 = 1.2566370614359173e-6;
 
@@ -3112,8 +3248,19 @@ fn layer_surface_3d(
 /// REAL(1/Zs) * |E|^2` over each boundary element, with `E_z = omega
 /// (A_im, -A_re)` plus `omega` times the boundary's Lagrange multipliers
 /// when it has a `Flux Integral BC`, `Zs = (1+i)/(sigma delta)` and the
-/// skin depth `delta = SQRT(2/(sigma omega 4 pi 1e-7 mu_r))`.
-fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &ParamMap, omega: f64, harm_power: f64, axi: bool) -> Result<f64, SolverError> {
+/// skin depth `delta = SQRT(2/(sigma omega 4 pi 1e-7 mu_r))`. The point's
+/// power times `Basis(p)` goes to `jh_load`, the nodal Joule heating
+/// column, at the boundary nodes (:2390, :2408-2413). Refused: a BC with a
+/// `Component` (the 3D massive coil's E).
+fn layer_surface_power(
+    ctx: &SolverCtx<'_>,
+    pvar: elmer_solver::VarId,
+    psp: &ParamMap,
+    omega: f64,
+    harm_power: f64,
+    axi: bool,
+    mut jh_load: Option<&mut Vec<f64>>,
+) -> Result<f64, SolverError> {
     if flip_active(ctx, pvar) {
         return Err(unsupported("layer conductivity with antiperiodic conforming dofs"));
     }
@@ -3129,9 +3276,9 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
     if flux_bcs > 1 || (flux_bcs == 1 && other_constraints) {
         return Err(unsupported("surface current power with several constraint blocks (MortarBCs rowoffset)"));
     }
-    let lname = elmer_core::normalize_key(&format!("lagrange multiplier {}", psp.string("equation").unwrap_or("")));
-    let lagrange = ctx.sim.vars.get(&lname).map(|v| v.values.to_vec());
+    let lagrange = ctx.sim.vars.get(&crate::circuits::lagrange_multiplier_name(psp)).map(|v| v.values.to_vec());
     let pv = ctx.sim.vars.by_id(pvar);
+    let mut own = Vec::new();
     let mut total = 0.0;
     let mut status = MetricStatus::default();
     let nb = ctx.mesh.n_bulk();
@@ -3143,7 +3290,11 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
         let slots: Option<Vec<usize>> = el.nodes.iter().map(|&k| pv.slot(k)).collect();
         let Some(slots) = slots else { continue };
         let Some(c_ip) = ctx.creal(bc, "layer electric conductivity")? else { continue };
+        if bc.integer("component").is_some() {
+            return Err(unsupported("a 2D 'Layer Electric Conductivity' boundary with a circuit 'Component'"));
+        }
         let mu_r = ctx.creal(bc, "layer relative permeability")?.unwrap_or(1.0);
+        ctx.element_slots(e, &mut own);
         let mut lm = [0.0f64; 2];
         if let Some(l) = &lagrange {
             if logical(bc, "flux integral bc") == Some(true) {
@@ -3155,7 +3306,8 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
         let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let sol: [Vec<f64>; 2] = std::array::from_fn(|c| slots.iter().map(|&s| pv.values[2 * s + c]).collect());
         let def = elmer_fe::element_type(etype.0).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
-        let rule = elmer_fe::quadrature::gauss_points(etype, None).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+        // EdgeElementGaussPoints(2): two points, whatever the element's order.
+        let rule = elmer_fe::quadrature::gauss_points_1d(2).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
         for t in 0..rule.len() {
             let mut be = BasisEval::default();
             elmer_fe::info::element_info(def, &xyz, [rule.u[t], rule.v[t], rule.w[t]], 2, &mut status, &mut be)
@@ -3186,7 +3338,15 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
             // SUM(E(1,:)**2) + SUM(E(2,:)**2), the x and y parts zero.
             let e1sq = (0.0 + 0.0) + e1 * e1;
             let e2sq = (0.0 + 0.0) + e2 * e2;
-            total += harm_power * inv_zs * (e1sq + e2sq) * s;
+            let coeff = harm_power * inv_zs * (e1sq + e2sq) * s;
+            total += coeff;
+            if let Some(g) = jh_load.as_deref_mut() {
+                for (&r, bp) in own.iter().zip(b) {
+                    if r != NO_DOF {
+                        g[r as usize] += bp * coeff;
+                    }
+                }
+            }
         }
     }
     Ok(total)
@@ -3208,6 +3368,20 @@ mod tests {
         for (xi, want) in x.iter().zip([1.0, 2.0, 3.0]) {
             assert!((xi - want).abs() < 1e-13, "{x:?}");
         }
+    }
+
+    #[test]
+    fn a_thin_sheet_face_has_the_reference_weights_of_elmer() {
+        // V = 2 x + 3 y + 5 z on faces of the plane z = 0: |E_t|^2 = 13.
+        let v = |p: &[[f64; 3]]| vec![p.iter().map(|x| 2.0 * x[0] + 3.0 * x[1] + 5.0 * x[2]).collect::<Vec<f64>>()];
+        let tri = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.5, 3.0, 0.0]];
+        let p = sheet_face_power(elmer_core::ElementType(303), &tri, &[1, 2, 3], &v(&tri), 0.5, 4.0).unwrap();
+        let want = 0.5 * 4.0 * 13.0 * 3.0 / (2.0 * 3.0f64.sqrt());
+        assert!((p - want).abs() < 1e-12 * want, "{p} {want}");
+        let quad = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.5, 3.0, 0.0], [0.0, 2.0, 0.0]];
+        let p = sheet_face_power(elmer_core::ElementType(404), &quad, &[1, 2, 3, 4], &v(&quad), 0.5, 4.0).unwrap();
+        let want = 0.5 * 4.0 * 13.0 * 5.5;
+        assert!((p - want).abs() < 1e-12 * want, "{p} {want}");
     }
 
     #[test]

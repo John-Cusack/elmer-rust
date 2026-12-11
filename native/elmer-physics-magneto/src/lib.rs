@@ -32,6 +32,7 @@
 
 pub mod amsprec;
 pub mod avharmonic;
+pub(crate) mod avdirichlet;
 pub mod bsolver;
 pub mod calcfields;
 pub mod calcfields2d;
@@ -63,6 +64,8 @@ pub(crate) mod reluct;
 pub mod solver;
 pub mod statmag;
 pub mod steady;
+#[cfg(test)]
+mod test2d;
 pub mod topology;
 pub mod zlapack;
 pub mod vectorhelmholtz;
