@@ -400,6 +400,9 @@ fn scheme_from_params() {
     assert_eq!(s(&nm, &none, 1), Scheme::NewmarkBeta(0.3));
     let mut sim = ParamMap::new();
     sim.insert("Newmark Beta", Value::real(0.6));
+    // Without a `Timestepping Method` AddEquationBasics sets Implicit Euler.
+    assert_eq!(s(&none, &sim, 1), Scheme::NewmarkBeta(1.0));
+    sim.insert("Timestepping Method", Value::Str("Newmark".into()));
     assert_eq!(s(&none, &sim, 1), Scheme::NewmarkBeta(0.6));
     assert_eq!(s(&method("generalized-alpha"), &none, 2), Scheme::GeneralizedAlpha { rho_inf: 0.75 });
     let mut ba = method("bossak");

@@ -336,6 +336,16 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
 fn transient_restart(sim: &mut Simulation, loaded: &[crate::variable::VarId], log: &dyn Logger) {
     for ix in 0..sim.slots.len() {
         let slot = &sim.slots[ix];
+        // A loaded `<name> Velocity` or `<name> Acceleration` of a second-
+        // order solver is its history column.
+        for (m, k) in slot.derivative_mirrors.clone() {
+            let Some(id) = sim.slots[ix].variable.filter(|_| loaded.contains(&m)) else { continue };
+            let col = sim.vars.by_id(m).values.clone();
+            if let Some(dst) = sim.vars.by_id_mut(id).prev_values.get_mut(k) {
+                *dst = col;
+            }
+        }
+        let slot = &sim.slots[ix];
         if slot.params.logical("transient restart") != Some(true) {
             continue;
         }

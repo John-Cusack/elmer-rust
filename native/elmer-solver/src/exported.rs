@@ -838,15 +838,16 @@ impl Simulation {
                         let e = ElemId(t as u32);
                         let el = mesh.element(e);
                         let mut section: Option<&ParamMap> = None;
-                        if t < nb {
-                            if let Some(bf) = m
-                                .body_of_tag(el.tag)
-                                .and_then(|bd| m.bodies[bd - 1].integer("body force"))
-                                .filter(|&k| k >= 1 && parts.get(k as usize - 1) == Some(&true))
-                            {
-                                section = Some(&m.body_forces[bf as usize - 1]);
-                            }
-                        } else if let Some(bc) = m.bc_of_tag(el.tag).filter(|&i| parts_bc[i - 1]) {
+                        // A boundary element whose condition has a `Body Id`
+                        // is asked for its body's force first
+                        // (SolverBasics.F90:6731-6747).
+                        let body = if t < nb { m.body_of_tag(el.tag) } else { m.boundary_body(el.tag) };
+                        if let Some(bf) = body
+                            .and_then(|bd| m.bodies[bd - 1].integer("body force"))
+                            .filter(|&k| k >= 1 && parts.get(k as usize - 1) == Some(&true))
+                        {
+                            section = Some(&m.body_forces[bf as usize - 1]);
+                        } else if let Some(bc) = (t >= nb).then(|| m.bc_of_tag(el.tag)).flatten().filter(|&i| parts_bc[i - 1]) {
                             section = Some(&m.boundary_conditions[bc - 1]);
                         }
                         let Some(section) = section else { continue };
