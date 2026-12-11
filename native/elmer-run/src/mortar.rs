@@ -49,7 +49,7 @@ fn is_lagrange(bc: &dyn Params, names: &[String]) -> bool {
 /// projector and scale for all its components (BoundaryConditionUtils.F90:
 /// 2262).
 fn lagrange_slave_scale(bc: &dyn Params, names: &[String]) -> Result<f64, SolverError> {
-    for n in names.iter().rev().filter(|n| periodic_active(bc, n)) {
+    if let Some(n) = names.iter().rev().find(|n| periodic_active(bc, n)) {
         return match periodic_scale(bc, n) {
             Some(s) => Ok(-s),
             None => Err(SolverError::fatal("ListGetConstReal", format!("Constant cannot depend on variables: periodic bc scale {n}"))),
