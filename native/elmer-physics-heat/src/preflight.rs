@@ -47,20 +47,9 @@ const fn flag(key: &'static str, reason: &'static str) -> Rule {
     }
 }
 
-const EQUATION: &[Rule] = &[
-    present("Phase Change Model", "phase change is not implemented"),
-    present(
-        "Check Latent Heat Release",
-        "latent heat substepping is not implemented",
-    ),
-];
-
 const MATERIAL: &[Rule] = &[
-    present("Phase Change Model", "phase change is not implemented"),
     present("Draw Velocity", "draw velocity is not implemented"),
     present("Effective Heat Capacity", "phase change is not implemented"),
-    present("Enthalpy", "phase change is not implemented"),
-    present("Specific Enthalpy", "phase change is not implemented"),
     flag("Heat Conductivity At IP", AT_IP),
     flag("Density At IP", AT_IP),
     flag("Heat Capacity At IP", AT_IP),
@@ -121,6 +110,37 @@ fn check_phase_change_bc(bc: &dyn Params) -> Result<(), HeatError> {
         });
     }
     Ok(())
+}
+
+/// `Phase Change Model` of an equation or material: HeatSolver's `Spatial
+/// 2` (PhaseChangeElementSetup, HeatSolve.F90:1588) and `None`. `Spatial 1`
+/// and `Temporal` are not ported, nor is the legacy assembly's phase change
+/// (its `Check Latent Heat Release` too).
+fn check_phase_change_model(p: &dyn Params, section: &'static str, legacy: bool) -> Result<(), HeatError> {
+    let refuse = |reason| {
+        Err(HeatError::Unsupported {
+            section,
+            keyword: "Phase Change Model".into(),
+            reason,
+        })
+    };
+    if legacy && section == "equation" && p.get("Check Latent Heat Release").is_some() {
+        return Err(HeatError::Unsupported {
+            section,
+            keyword: "Check Latent Heat Release".into(),
+            reason: "the legacy assembly's latent heat check is not implemented",
+        });
+    }
+    match p.get("Phase Change Model") {
+        None => Ok(()),
+        Some(Value::Str(s)) => match elmer_core::normalize_key(s).as_str() {
+            "none" => Ok(()),
+            _ if legacy => refuse("the legacy assembly's phase change is not implemented"),
+            "spatial 2" => Ok(()),
+            _ => refuse("only Spatial 2 is implemented"),
+        },
+        Some(_) => refuse("not a string"),
+    }
 }
 
 /// `Radiation`: `Idealized` is the Newton-linearised grey radiation to a given
@@ -211,7 +231,7 @@ pub fn check_supported(sections: &HeatSections<'_>) -> Result<(), HeatError> {
         }
     }
     if let Some(e) = sections.equation {
-        scan(e, "equation", EQUATION)?;
+        check_phase_change_model(e, "equation", legacy)?;
         if let Some(c) = e.string("Convection") {
             match c.to_ascii_lowercase().as_str() {
                 "none" => {}
@@ -237,6 +257,7 @@ pub fn check_supported(sections: &HeatSections<'_>) -> Result<(), HeatError> {
     }
     if let Some(m) = sections.material {
         scan(m, "material", MATERIAL)?;
+        check_phase_change_model(m, "material", legacy)?;
     }
     if let Some(b) = sections.body_force {
         scan(b, "body force", BODY_FORCE)?;

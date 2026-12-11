@@ -138,9 +138,6 @@ pub(crate) struct PmgPrecond {
     cmats: Vec<Option<CsrMatrix<C>>>,
     /// `MG Smoother Relaxation Factor`, indexed by `InvLevel`.
     relax: Vec<f64>,
-    /// `A % ndeg` of the top matrix; the lower levels come from
-    /// `AllocateMatrix`, which have none.
-    ndeg: usize,
 }
 
 /// The complex smoothers of `MGSmooth`.
@@ -166,9 +163,10 @@ pub(crate) fn preconditioner(
     p: &ParamMap,
     a: &CsrMatrix<f64>,
     degree: &[u32],
+    ndeg: usize,
     direct: Box<dyn DirectSolver<f64> + Send>,
 ) -> Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> {
-    Ok(Box::new(build(p, a, degree, direct)?))
+    Ok(Box::new(build(p, a, degree, ndeg, direct)?))
 }
 
 /// The `MG*` keywords `PMGSolve` (Multigrid.F90:1253-1290) and `MGSmooth`
@@ -322,8 +320,8 @@ pub fn coarse_level(a: &CsrMatrix<f64>, degree: &[u32], pat: u32) -> (Vec<u32>, 
     (ep, m)
 }
 
-/// [`PmgPrecond`] for the top matrix `a`.
-fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], mut direct: Box<dyn DirectSolver<f64> + Send>) -> Result<PmgPrecond, SolverError> {
+/// [`PmgPrecond`] for the top matrix `a` of `A % ndeg = ndeg`.
+fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], ndeg: usize, mut direct: Box<dyn DirectSolver<f64> + Send>) -> Result<PmgPrecond, SolverError> {
     let s = settings(p)?;
     let n = a.nrows;
     if degree.len() != n {
@@ -344,8 +342,12 @@ fn build(p: &ParamMap, a: &CsrMatrix<f64>, degree: &[u32], mut direct: Box<dyn D
         .iter()
         .map(|m| if s.complex { crate::linsys::to_complex(m).map(Some) } else { Ok(None) })
         .collect::<Result<Vec<_>, _>>()?;
-    let h = Hierarchy::new(mats.into_iter().map(|m| (m, None)).collect(), None)?;
-    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts: s.opts, cmats, relax: s.relax, ndeg: 0 })
+    let mut h = Hierarchy::new(mats.into_iter().map(|m| (m, None)).collect(), None)?;
+    h.ndeg = ndeg;
+    // MultigridPrec passes the variable's dofs on to MGSmooth
+    // (MGPrec.F90:75, Multigrid.F90:1854), the block of its BSGS.
+    h.dofs = ndeg.max(1);
+    Ok(PmgPrecond { h, eperm, lowest: Mutex::new(direct), opts: s.opts, cmats, relax: s.relax })
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -369,7 +371,7 @@ impl PmgPrecond {
             return Ok(());
         }
         let mut r = vec![0.0; n];
-        a.apply(x, &mut r);
+        self.h.matvec(level).apply(x, &mut r);
         for (ri, bi) in r.iter_mut().zip(b) {
             *ri = bi - *ri;
         }
@@ -446,7 +448,6 @@ impl PmgPrecond {
         let Some(ac) = self.cmats[level - 1].as_ref() else {
             return self.h.smooth(level, x, b, r, &self.opts, pre);
         };
-        let a = &self.h.levels[level - 1].a;
         let inv_level = (1 + self.total()).saturating_sub(level).max(1);
         let pick = |v: &[usize]| v.get(inv_level.min(v.len()).saturating_sub(1)).copied().unwrap_or(1);
         let rounds = if pre { pick(&self.opts.pre) } else { pick(&self.opts.post) };
@@ -463,9 +464,7 @@ impl PmgPrecond {
                 }
             }
         }
-        // MGmv: CRS_MatrixVectorMultiply, whose partial sums follow `ndeg`.
-        let ndeg = if level == self.total() { self.ndeg } else { 0 };
-        crate::matvec::crs_matrix_vector_multiply(a, ndeg, x, r);
+        self.h.matvec(level).apply(x, r);
         for (ri, bi) in r.iter_mut().zip(b) {
             *ri = bi - *ri;
         }
@@ -580,11 +579,11 @@ pub(crate) struct PmgComplex(PmgPrecond);
 pub(crate) fn complex_preconditioner(
     p: &ParamMap,
     a: &CsrMatrix<f64>,
-    ndeg: usize,
     degree: &[u32],
+    ndeg: usize,
     direct: Box<dyn DirectSolver<f64> + Send>,
 ) -> Result<PmgComplex, SolverError> {
-    Ok(PmgComplex(PmgPrecond { ndeg, ..build(p, a, degree, direct)? }))
+    Ok(PmgComplex(build(p, a, degree, ndeg, direct)?))
 }
 
 impl elmer_core::Preconditioner<C> for PmgComplex {
@@ -642,7 +641,7 @@ mod tests {
     #[test]
     fn levels_keep_the_low_degree_rows_in_order() {
         let a = laplace(4);
-        let pmg = build(&params(2, None), &a, &[1, 2, 1, 2], Box::new(elmer_direct::FaerLu::<f64>::new())).expect("pmg");
+        let pmg = build(&params(2, None), &a, &[1, 2, 1, 2], 1, Box::new(elmer_direct::FaerLu::<f64>::new())).expect("pmg");
         assert_eq!(pmg.eperm[0], vec![0, NO_DOF, 1, NO_DOF]);
         // Rows and columns 0 and 2 of the Laplacian: only the diagonals.
         assert_eq!(pmg.h.levels[0].a.values, vec![2.0, 2.0]);
@@ -653,7 +652,7 @@ mod tests {
     fn the_cycle_reduces_the_residual() {
         let a = laplace(7);
         let degree = [1, 3, 2, 4, 1, 2, 4];
-        let pmg = build(&params(3, Some(vec![1, 2, 4])), &a, &degree, Box::new(elmer_direct::FaerLu::<f64>::new())).expect("pmg");
+        let pmg = build(&params(3, Some(vec![1, 2, 4])), &a, &degree, 1, Box::new(elmer_direct::FaerLu::<f64>::new())).expect("pmg");
         let b = [1.0; 7];
         let mut x = vec![0.0; 7];
         pmg.solve(3, &mut x, &b, &elmer_core::NullLogger).expect("solve");

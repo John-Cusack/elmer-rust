@@ -42,6 +42,7 @@ pub mod benchmark_shell;
 pub mod block_lin_elast;
 pub mod bentonite;
 pub mod blowers;
+pub mod calculate_fraction;
 pub mod catenary;
 pub mod compute_error;
 pub mod count_solver;
@@ -50,8 +51,11 @@ pub mod sun_angle;
 pub mod p2nd_derivatives;
 pub mod mesh_colour;
 pub mod curved_bndry_pfem;
+pub mod cylinder_normal;
+pub mod difference;
 pub mod density_fun;
 pub mod edge_element_test;
+pub mod edge_element_solve;
 pub mod edge_fe_interpolation;
 pub mod face_fe_interpolation;
 pub mod four_heaters;
@@ -79,9 +83,11 @@ pub mod stokes_pfem;
 pub mod stokes_proj;
 pub mod tangent_force;
 pub mod time_integrate;
+pub mod time_profile;
 pub mod travelling_heater;
 pub mod tresca;
 pub mod udf;
+pub mod zirka_udfs;
 
 use elmer_expr::FieldLookup;
 use elmer_solver::LiveModel;
@@ -119,6 +125,12 @@ pub trait ModelView: FieldLookup + Send + Sync {
     /// `ListAddConstReal(Model % Simulation, key, value)`: queued for the
     /// simulation to add ([`elmer_solver::LiveModel::add_result`]).
     fn add_result(&self, _key: &str, _value: f64) {}
+
+    /// `Model % Solver`, the section `ListGetSolverParams()` reads: its
+    /// 1-based solver id, `None` when unset.
+    fn current_solver(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The simulation's own view, kept current by `elmer-solver`.
@@ -141,6 +153,10 @@ impl ModelView for LiveModel {
 
     fn add_result(&self, key: &str, value: f64) {
         LiveModel::add_result(self, key, value);
+    }
+
+    fn current_solver(&self) -> Option<usize> {
+        LiveModel::current_solver(self)
     }
 }
 

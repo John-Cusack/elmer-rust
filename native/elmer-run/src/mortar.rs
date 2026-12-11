@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use elmer_core::{CsrMatrix, NullLogger, ParamMap, Params};
 use elmer_mortar::{
-    generate_constraint_matrix, generate_mortar_projectors, periodic_active, periodic_projector, periodic_scale,
+    generate_constraint_matrix, generate_mortar_projectors, periodic_active, periodic_projector, periodic_scale, projector_section,
     ConstraintTarget, Projector, ProjectorEnv,
 };
 use elmer_solver::{ConstraintMatrix, Solver, SolverCtx, SolverError};
@@ -56,28 +56,6 @@ fn lagrange_slave_scale(bc: &dyn Params, names: &[String]) -> Result<f64, Solver
         };
     }
     Ok(1.0)
-}
-
-/// `section` with the keywords the projector routines read with
-/// `ListGetCReal` evaluated now, so that e.g. `Mesh Rotate 3` or
-/// `Rotational Projector Angle Offset` may depend on time
-/// (MortarUtils.F90:7336-7338). A `ListGetConstReal` keyword takes a MATC or
-/// procedure value without arguments; one with arguments is left as it is,
-/// and refused where it is used.
-fn evaluated(ctx: &SolverCtx<'_>, section: &ParamMap) -> Result<ParamMap, SolverError> {
-    let mut out = section.clone();
-    for (keys, constant) in [(&elmer_mortar::PROJECTOR_CREAL_KEYS[..], false), (&elmer_mortar::PROJECTOR_CONST_KEYS[..], true)] {
-        for &k in keys {
-            let Some(elmer_core::Value::Dependent(d)) = section.get(k) else { continue };
-            if constant && !d.variables.is_empty() {
-                continue;
-            }
-            if let Some(x) = ctx.creal(section, k)? {
-                out.insert(k, elmer_core::Value::real(x));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Puts each slot whose section has `Apply Mortar BCs`, or a `Periodic
@@ -230,10 +208,10 @@ impl MortarSolver {
         let weights = ctx.periodic_jump_weights()?;
         let ctx = &*ctx;
         let model = &ctx.sim.model;
-        let bc_values_now = model.boundary_conditions.iter().map(|b| evaluated(ctx, b)).collect::<Result<Vec<_>, _>>()?;
-        let bcs: Vec<&dyn Params> = bc_values_now.iter().map(|b| b as &dyn Params).collect();
-        let simulation = evaluated(ctx, &model.simulation)?;
-        let solver_now = evaluated(ctx, ctx.params())?;
+        // The projector keywords at this activation's time.
+        let resolved = model.boundary_conditions.iter().map(|b| projector_section(ctx, b)).collect::<Result<Vec<_>, _>>()?;
+        let (simulation, solver) = (projector_section(ctx, &model.simulation)?, projector_section(ctx, ctx.params())?);
+        let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
         let bc_of = |tag: i32| model.bc_of_tag(tag);
         // A solver with edge dofs: the mesh's faces and edges for the
         // projectors (`Mesh % Faces`, `DoEdges`).
@@ -286,8 +264,8 @@ impl MortarSolver {
             mesh: ctx.mesh,
             bcs: &bcs,
             bc_of: &bc_of,
-            simulation: &simulation,
-            solver: Some(&solver_now),
+            simulation: &*simulation,
+            solver: Some(&*solver),
             coord_dim: self.coord_dim,
             log: &NullLogger,
             discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),

@@ -914,8 +914,8 @@ impl elmer_core::Preconditioner<f64> for AmgPrecond {
 }
 
 /// The algebraic multigrid preconditioner of `a` with `dofs` components
-/// per node.
-pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize) -> Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> {
+/// per node and `A % ndeg = ndeg`.
+pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize, ndeg: usize) -> Result<Box<dyn elmer_core::Preconditioner<f64> + Send>, SolverError> {
     let levels = p
         .integer("mg levels")
         .or_else(|| p.integer("multigrid levels"))
@@ -945,7 +945,8 @@ pub(crate) fn preconditioner(p: &ParamMap, a: &CsrMatrix<f64>, dofs: usize) -> R
         post: ints("mg post smoothing iterations").unwrap_or_else(|| vec![1]),
         smoother,
     };
-    let h = build(a, p, dofs, levels, None)?;
+    let mut h = build(a, p, dofs, levels, None)?;
+    h.ndeg = ndeg;
     Ok(Box::new(AmgPrecond { h, opts }))
 }
 
@@ -1149,7 +1150,7 @@ impl BlockHierarchy<'_> {
             if rounds == 0 {
                 log.info("MGSmooth", "Zero smoothing rounds given, doing nothing.", 4);
             }
-            mg_smooth(a, None, self.dofs, rounds, &mg.smoother, x, b, r, elmer_sparse::spmv)
+            mg_smooth(a, None, self.dofs, rounds, &mg.smoother, x, b, r, &elmer_sparse::spmv)
         };
         smooth(x, r, true)?;
         let mut r2 = vec![0.0; lv.coarse.nrows];

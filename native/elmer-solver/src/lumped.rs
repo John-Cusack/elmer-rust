@@ -6,13 +6,20 @@
 
 use std::collections::BTreeMap;
 
-use elmer_core::{CsrMatrix, ElemId, ParamMap, Params};
+use elmer_core::{Communicator, CsrMatrix, ElemId, ParamMap, Params};
 
 use crate::error::SolverError;
 use crate::fortran_fmt::{es, i2s};
 use crate::solver::SolverCtx;
 
 const CALLER: &str = "SetDirichletBoundaries";
+
+/// The highest rank with `have`; `None` without any. Collective.
+fn highest_rank_with(comm: &dyn Communicator, have: bool) -> Option<usize> {
+    let mut k = [if have { comm.rank() as f64 } else { -1.0 }];
+    comm.max_f64(&mut k);
+    (k[0] >= 0.0).then_some(k[0] as usize)
+}
 
 impl SolverCtx<'_> {
     /// The sections of the boundary conditions and then the body forces,
@@ -52,6 +59,10 @@ impl SolverCtx<'_> {
     /// `<name> Single Node`: for each boundary condition and body force
     /// giving it, the first node (in element order) with a dof, fixed to the
     /// value, for variable `id`. Returns `(node, value)` in section order.
+    /// In a partitioned run only nodes that no other partition holds count,
+    /// and the highest rank that has one fixes it, the others nothing
+    /// (BoundaryConditionUtils.F90:891-925). Collective where a section
+    /// gives the keyword.
     pub(crate) fn single_nodes(&self, id: crate::VarId, name: &str) -> Result<Vec<(u32, f64)>, SolverError> {
         let key = format!("{name} single node");
         let mut out = Vec::new();
@@ -60,19 +71,32 @@ impl SolverCtx<'_> {
             return Ok(out);
         }
         let v = self.sim.vars.by_id(id);
+        // The number of partitions that hold each node.
+        let mut holders = Vec::new();
+        if self.comm.size() > 1 {
+            if self.sim.backends.nodes.is_none() {
+                return Err(SolverError::Unsupported(format!("> {name} Single Node < in parallel without the shared nodes")));
+            }
+            holders = vec![1.0; self.mesh.n_nodes()];
+            self.nodes_sum(&mut holders)?;
+        }
         for (i, (s, _)) in sections.iter().enumerate() {
             let Some(val) = self.creal(s, &key)? else { continue };
             let mut node = None;
             'elems: for e in self.elements_of(i + 1) {
                 for &k in self.mesh.element(e).nodes {
-                    if v.slot(k).is_some() {
+                    if v.slot(k).is_some() && holders.get(k as usize).is_none_or(|&h| h < 1.5) {
                         node = Some(k);
                         break 'elems;
                     }
                 }
             }
-            match node {
-                None => self.warn(CALLER, &format!("Could not find node to set: {name} Single Node")),
+            let setter = highest_rank_with(self.comm, node.is_some());
+            match node.filter(|_| setter == Some(self.comm.rank())) {
+                None if setter.is_none() => {
+                    self.warn(CALLER, &format!("Could not find node to set: {name} Single Node"))
+                }
+                None => {}
                 Some(k) => {
                     self.info(CALLER, &format!("Fixing single node {}", i2s(k as i64 + 1)), 8);
                     out.push((k, val));
@@ -122,6 +146,10 @@ impl SolverCtx<'_> {
             .any(|(base, _)| sections.iter().any(|(s, _)| lumped_as(s, base, false) || lumped_as(s, base, true)))
         {
             return Ok(());
+        }
+        // The supernode's row would take the other partitions' rows too.
+        if self.comm.size() > 1 {
+            return Err(SolverError::Unsupported(format!("> {name} Constant < or > {name} Profile < in parallel")));
         }
         let node_slot = |k: u32| self.sim.vars.by_id(id).slot(k);
         let Some(sys) = self.sim.slots[ix].system.as_ref() else {
@@ -310,4 +338,36 @@ fn to_csr(rows: Vec<BTreeMap<u32, f64>>) -> CsrMatrix<f64> {
     }
     a.diag = diag.into_iter().collect();
     a
+}
+
+#[cfg(test)]
+mod single_node_tests {
+    use super::*;
+
+    /// Rank 1 of 3, the other ranks' greatest value given.
+    struct Others(f64);
+
+    impl Communicator for Others {
+        fn rank(&self) -> usize {
+            1
+        }
+        fn size(&self) -> usize {
+            3
+        }
+        fn sum_f64(&self, _buf: &mut [f64]) {}
+        fn max_f64(&self, buf: &mut [f64]) {
+            buf[0] = buf[0].max(self.0);
+        }
+        fn barrier(&self) {}
+    }
+
+    #[test]
+    fn one_rank_fixes_the_single_node() {
+        assert_eq!(highest_rank_with(&elmer_core::SerialComm, true), Some(0));
+        assert_eq!(highest_rank_with(&elmer_core::SerialComm, false), None);
+        assert_eq!(highest_rank_with(&Others(0.0), true), Some(1));
+        assert_eq!(highest_rank_with(&Others(2.0), true), Some(2));
+        assert_eq!(highest_rank_with(&Others(0.0), false), Some(0));
+        assert_eq!(highest_rank_with(&Others(-1.0), false), None);
+    }
 }

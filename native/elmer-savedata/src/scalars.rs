@@ -1207,7 +1207,7 @@ pub(crate) fn split_output_path(
 /// `ClosestElementInMesh` (MeshBasics.F90:6871): the first bulk element
 /// holding `c`, else the one closest in local coordinates when it passes
 /// a looser test; `None` on a rank where it is elsewhere. Collective.
-fn closest_element_in_mesh(ctx: &SolverCtx<'_>, c: [f64; 3]) -> Result<Option<ElemId>, SolverError> {
+pub(crate) fn closest_element_in_mesh(ctx: &SolverCtx<'_>, c: [f64; 3]) -> Result<Option<ElemId>, SolverError> {
     let dim = ctx.mesh.dim();
     let probe = |e: ElemId, tol: PointTol| -> Result<elmer_interp::geom::Probe, SolverError> {
         let el = ctx.mesh.element(e);

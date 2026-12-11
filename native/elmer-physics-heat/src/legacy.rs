@@ -246,7 +246,8 @@ impl HeatSolver {
                 let n = xyz.len();
                 let mat = bulk_inputs(ctx, e, n, true, None)?;
                 bulk_cfg.stabilization = if supg && mat.convection_velocity.is_some() {
-                    let (m_k, h_k) = elmer_fe::stab_param(el.etype, &ctx.stab_xyz(e), dim, long_edge)
+                    let st = ctx.stab_element(e, dim);
+                    let (m_k, h_k) = elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge)
                         .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
                     Stabilization::Supg { h_k, m_k }
                 } else {

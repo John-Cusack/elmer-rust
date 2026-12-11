@@ -15,6 +15,64 @@ use crate::MortarError;
 
 const CALLER: &str = "PeriodicProjector";
 
+/// The scalar keywords the projectors read with `ListGetCReal` (and the
+/// scalings with `ListGetConstReal`) in MortarUtils.F90, so a boundary, or
+/// the Simulation and solver sections some of them fall back to, may give
+/// them by MATC, `Variable Time` and so on.
+pub const PROJECTOR_REALS: [&str; 22] = [
+    "rotational projector angle offset",
+    "mesh rotate 3",
+    "cylinder center x",
+    "cylinder center y",
+    "cylinder center z",
+    "cylinder normal x",
+    "cylinder normal y",
+    "cylinder normal z",
+    "axial projector center x",
+    "axial projector center y",
+    "axial projector center z",
+    "axial projector normal x",
+    "axial projector normal y",
+    "axial projector normal z",
+    "projector max distance",
+    "max search normal",
+    "nitsche penalty",
+    "nitsche conductivity",
+    "mortar bc scaling",
+    "projector node multiplier",
+    "projector edge multiplier",
+    "projector multiplier",
+];
+
+/// `section` with its [`PROJECTOR_REALS`] evaluated at the current time and
+/// field values, for the projectors made while a solver runs.
+pub fn projector_section<'p>(
+    ctx: &elmer_solver::SolverCtx<'_>,
+    section: &'p elmer_core::ParamMap,
+) -> Result<std::borrow::Cow<'p, elmer_core::ParamMap>, elmer_solver::SolverError> {
+    let b = &ctx.sim.backends;
+    elmer_solver::expr::resolve_creals(section, &PROJECTOR_REALS, &ctx.fields(), b.matc.as_deref(), &b.udfs)
+}
+
+/// `section` with its [`PROJECTOR_REALS`] evaluated without variables, for
+/// the projectors made once when the mesh is loaded. One that depends on a
+/// variable is refused.
+pub fn constant_projector_section<'p>(
+    section: &'p elmer_core::ParamMap,
+    matc: &dyn elmer_solver::elmer_expr::MatcEngine,
+) -> Result<std::borrow::Cow<'p, elmer_core::ParamMap>, elmer_solver::SolverError> {
+    let mut out = std::borrow::Cow::Borrowed(section);
+    for k in PROJECTOR_REALS {
+        if let Some(v @ elmer_core::Value::Dependent(_)) = section.get(k) {
+            let x = elmer_solver::expr::eval_const(v, Some(matc)).map_err(|e| {
+                elmer_solver::SolverError::Unsupported(format!("{k} of a projector made when the mesh is loaded: {e}"))
+            })?;
+            out.to_mut().insert(k, elmer_core::Value::real(x));
+        }
+    }
+    Ok(out)
+}
+
 /// A boundary projector (`Model % BCs(i) % PMatrix`, or a solver's
 /// `MortarBCs(i) % Projector`): row `i` belongs to parent node
 /// `inv_perm[i]` of this boundary and holds parent mesh nodes in
@@ -281,38 +339,6 @@ pub fn nodal_projector(
     })
 }
 
-
-/// The keywords of a boundary condition (`Projector Max Distance` of the
-/// Simulation and solver sections too) the projector routines read with
-/// `ListGetCReal`, so that they may depend on time: the caller evaluates
-/// them before building a projector; one left unevaluated is refused where
-/// it is used.
-pub const PROJECTOR_CREAL_KEYS: [&str; 18] = [
-    "rotational projector angle offset",
-    "mesh rotate 3",
-    "cylinder center x",
-    "cylinder center y",
-    "cylinder center z",
-    "cylinder normal x",
-    "cylinder normal y",
-    "cylinder normal z",
-    "axial projector center x",
-    "axial projector center y",
-    "axial projector center z",
-    "axial projector normal x",
-    "axial projector normal y",
-    "axial projector normal z",
-    "projector max distance",
-    "max search normal",
-    "nitsche penalty",
-    "nitsche conductivity",
-];
-
-/// The keywords read with `ListGetConstReal`: a value that depends on
-/// variables is fatal.
-pub const PROJECTOR_CONST_KEYS: [&str; 4] =
-    ["mortar bc scaling", "projector multiplier", "projector edge multiplier", "projector node multiplier"];
-
 /// Refuses a keyword of `bc` that decides the projector but holds a value
 /// [`Params::real`] does not see, which would otherwise be taken as absent.
 fn refuse_unevaluated(env: &ProjectorEnv<'_>, bc: &dyn Params, rotational: bool, axial: bool) -> Result<(), MortarError> {
@@ -326,12 +352,15 @@ fn refuse_unevaluated(env: &ProjectorEnv<'_>, bc: &dyn Params, rotational: bool,
             true
         }
     };
-    for k in PROJECTOR_CREAL_KEYS.iter().filter(|k| used(k)) {
+    // The scalings, last in the list, are read with `ListGetConstReal`: a
+    // value that depends on variables is fatal.
+    let (creals, scalings) = PROJECTOR_REALS.split_at(18);
+    for k in creals.iter().filter(|k| used(k)) {
         if dependent(bc, k) || *k == "projector max distance" && dependent(env.simulation, k) {
             return Err(MortarError::Unsupported(format!("a non-constant {k} of a projector made outside a solver's activation")));
         }
     }
-    for k in PROJECTOR_CONST_KEYS {
+    for &k in scalings {
         if dependent(bc, k) || k != "mortar bc scaling" && dependent(env.simulation, k) {
             let args = [bc.get(k), env.simulation.get(k)].into_iter().flatten().any(|v| match v {
                 elmer_core::Value::Dependent(d) => !d.variables.is_empty(),
@@ -883,6 +912,33 @@ mod tests {
                 assert_eq!(p.row(i).count(), 2);
             }
         }
+    }
+
+    /// A projector keyword given by MATC is evaluated; one that depends on
+    /// a variable is refused where the projector is made once.
+    #[test]
+    fn projector_keywords_are_evaluated_or_refused() {
+        struct Two;
+        impl elmer_solver::elmer_expr::MatcEngine for Two {
+            fn eval(&self, _expr: &str, _args: &[f64]) -> Result<Vec<f64>, String> {
+                Ok(vec![2.0])
+            }
+        }
+        let dep = |variables: Vec<String>| {
+            elmer_core::Value::Dependent(elmer_core::Dependent {
+                variables,
+                kind: elmer_core::DependentKind::Matc("1+1".into()),
+                rows: 1,
+                cols: 1,
+            })
+        };
+        let key = "rotational projector angle offset";
+        let mut bc = elmer_core::ParamMap::new();
+        bc.insert(key, dep(Vec::new()));
+        assert_eq!(constant_projector_section(&bc, &Two).unwrap().real(key), Some(2.0));
+        bc.insert(key, dep(vec!["time".into()]));
+        let e = constant_projector_section(&bc, &Two).unwrap_err();
+        assert!(matches!(&e, elmer_solver::SolverError::Unsupported(m) if m.contains(key)), "{e:?}");
     }
 
     #[test]

@@ -207,7 +207,7 @@ impl Solver for LevelSetSolver {
                     };
                     ([v1, v2, v3], flux)
                 };
-                let (_, hk) = stab_param(etype, &xyz, ctx.mesh.dim(), long_edge).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+                let (_, hk) = { let st = ctx.stab_element(e, ctx.mesh.dim()); stab_param(st.etype, &st.xyz, st.cdim, long_edge) }.map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
                 let nodal = LevelSetNodal { surf: &surf, flux: &flux, velo: [&velo[0], &velo[1], &velo[2]] };
                 level_set_local(&basis, &quad, etype, &xyz, dim, &nodal, hk, dt, &mut local)
                     .map_err(|m| SolverError::fatal("ElementInfo", m))?;
