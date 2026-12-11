@@ -16,7 +16,7 @@ use elmer_core::{
 };
 use elmer_dist::{
     dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
-    KeptPrecond, Scaling,
+    KeptPrecond,
 };
 use elmer_krylov::Huti;
 use elmer_itermethods::IterMethodsConfig;
@@ -60,14 +60,33 @@ pub fn dist_options(p: &ParamMap) -> Result<DistSolveOptions, SolverError> {
     }
     // ScaleLinearSystem (MatrixScaling.F90:84-108): `Linear System Row
     // Equilibration` before the scaling method.
-    opts.row_equilibration = scaling_of(p) && p.logical("linear system row equilibration") == Some(true);
+    opts.row_equilibration = scaling_of(p) && row_equilibration_of(p);
     // The row sums of the assembled matrix instead of the partitions' own
     // parts (MatrixScaling.F90:542-551).
     if opts.row_equilibration && p.logical("row equilibration use m-v") == Some(true) {
         return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
     }
-    opts.scaling = opts.row_equilibration || (scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal"));
+    // IterSolve.F90:1126-1133 relaxes the diagonal for the factorization.
+    if p.real("linear system ilu factor").is_some_and(|f| f > f64::EPSILON) && !matches!(opts.precond, DistPrecond::None | DistPrecond::Diagonal) {
+        return Err(SolverError::Unsupported("Linear System ILU Factor in parallel".into()));
+    }
+    let diagonal = match p.string("linear system scaling method").map(normalize_key).as_deref() {
+        None | Some("diagonal") => true,
+        Some(m) if scaling_of(p) && !opts.row_equilibration && m != "none" => {
+            return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel")));
+        }
+        _ => false,
+    };
+    opts.scaling = opts.row_equilibration || (scaling_of(p) && diagonal);
     Ok(opts)
+}
+
+/// Whether `ScaleLinearSystem` picks the row equilibration
+/// (MatrixScaling.F90:84-98): `Linear System Row Equilibration`, else the
+/// scaling method `row equilibration` or `rowsum`.
+pub(crate) fn row_equilibration_of(p: &ParamMap) -> bool {
+    p.logical("linear system row equilibration") == Some(true)
+        || matches!(p.string("linear system scaling method").map(normalize_key).as_deref(), Some("row equilibration" | "rowsum"))
 }
 
 pub(crate) fn dist_err(e: DistError) -> SolverError {
@@ -219,22 +238,26 @@ impl AssemblyBackend for ParAssembly {
             return Ok(());
         }
 
-        let scaled = params.logical("linear system dirichlet scaling").unwrap_or_else(|| scaling_of(params));
-        let method = params.string("linear system scaling method").map(normalize_key).unwrap_or_else(|| "diagonal".into());
-        let diag_scaled = scaled
-            && match method.as_str() {
-                "diagonal" => true,
-                "none" => false,
-                m => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel"))),
-            };
         // ScaleLinearSystem(ApplyScaling=.FALSE.) before any row changes.
         // Its complex branch once `A % COMPLEX` is set (MatrixScaling.F90:
         // 138-182; elmer_solver::assembly::MATRIX_COMPLEX).
+        let scaled = params.logical("linear system dirichlet scaling").unwrap_or_else(|| scaling_of(params));
         let complex = params.logical(elmer_solver::assembly::MATRIX_COMPLEX) == Some(true);
-        let s = match (diag_scaled, complex) {
-            (false, _) => None,
-            (true, false) => Some(summed_diagonal_scaling(ex, &layout, a)),
-            (true, true) => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
+        let row_sum = scaled && row_equilibration_of(params);
+        let s = if !scaled {
+            None
+        } else if row_sum {
+            if params.logical("row equilibration use m-v") == Some(true) {
+                return Err(SolverError::Unsupported("Row Equilibration Use M-V in parallel".into()));
+            }
+            Some(if complex { summed_complex_row_scaling(ex, &layout, a)? } else { summed_row_scaling(ex, &layout, a) })
+        } else {
+            match params.string("linear system scaling method").map(normalize_key).as_deref() {
+                None | Some("diagonal") if complex => Some(summed_complex_diagonal_scaling(ex, &layout, a)?),
+                None | Some("diagonal") => Some(summed_diagonal_scaling(ex, &layout, a)),
+                Some("none") => None,
+                Some(m) => return Err(SolverError::Unsupported(format!("Linear System Scaling Method = {m} in parallel"))),
+            }
         };
 
         let mode = elmer_assembly::DirichletMode {
@@ -243,14 +266,16 @@ impl AssemblyBackend for ParAssembly {
         };
         elmer_assembly::apply_dirichlet(a, rhs, &all, mode)?;
         if let Some(d) = s {
-            // The rows are now e_k with rhs v_k; scale them by 1/d_k^2.
+            // The rows are now e_k with rhs v_k; scale them by 1/d_k^2, or by
+            // 1/d_k, the absolute row sum, with row equilibration
+            // (BoundaryConditionUtils.F90:3364-3376).
             for &(row, _) in &all {
                 let k = row as usize;
                 let mut dk = d[k];
                 if dk.abs() <= f64::MIN_POSITIVE {
                     dk = 1.0;
                 }
-                let s = 1.0 / (dk * dk);
+                let s = if row_sum { 1.0 / d[k] } else { 1.0 / (dk * dk) };
                 for v in &mut a.values[a.row_ptr[k]..a.row_ptr[k + 1]] {
                     *v *= s;
                 }
@@ -286,6 +311,42 @@ pub(crate) fn summed_diagonal_scaling(ex: &dyn Exchange, layout: &DofLayout, a: 
         layout.sum_shared(ex, &mut d);
     }
     d.iter().map(|&di| if di.abs() > tiny { 1.0 / di.abs().sqrt() } else { 1.0 }).collect()
+}
+
+/// `RowEquilibration(ApplyScaling=.FALSE.)` of a rank's piece
+/// (MatrixScaling.F90:552-601): the inverse of each row's absolute sum over
+/// the local values, summed over the ranks holding the row
+/// (`ParallelSUMVector`); 1 for a sum not above `TINY`. Collective.
+pub(crate) fn summed_row_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Vec<f64> {
+    let mut d: Vec<f64> =
+        (0..a.nrows).map(|i| a.values[a.row_ptr[i]..a.row_ptr[i + 1]].iter().fold(0.0, |s, v| s + v.abs())).collect();
+    layout.sum_shared(ex, &mut d);
+    d.iter().map(|&di| if di > f64::MIN_POSITIVE { 1.0 / di } else { 1.0 }).collect()
+}
+
+/// [`summed_row_scaling`] of a matrix with `A % COMPLEX` set
+/// (MatrixScaling.F90:527-539, 584-592): the moduli of the odd row's pairs,
+/// for both rows of a pair. Collective; every rank refuses when one does.
+pub(crate) fn summed_complex_row_scaling(ex: &dyn Exchange, layout: &DofLayout, a: &CsrMatrix<f64>) -> Result<Vec<f64>, SolverError> {
+    let n = a.nrows;
+    let pairs = n.is_multiple_of(2) && (0..n).step_by(2).all(|i| (a.row_ptr[i + 1] - a.row_ptr[i]).is_multiple_of(2));
+    let mut bad = [if pairs { 0.0 } else { 1.0 }];
+    ex.max_f64(&mut bad);
+    if bad[0] != 0.0 {
+        return Err(SolverError::Unsupported("complex row equilibration of a matrix whose rows are not made of pairs".into()));
+    }
+    let mut d = vec![0.0; n];
+    for i in (0..n).step_by(2) {
+        let sum = a.values[a.row_ptr[i]..a.row_ptr[i + 1]].as_chunks::<2>().0.iter().fold(0.0, |s, p| s + p[0].hypot(p[1]));
+        d[i] = sum;
+        d[i + 1] = sum;
+    }
+    layout.sum_shared(ex, &mut d);
+    for i in (0..n).step_by(2) {
+        d[i] = if d[i] > f64::MIN_POSITIVE { 1.0 / d[i] } else { 1.0 };
+        d[i + 1] = d[i];
+    }
+    Ok(d)
 }
 
 /// The complex branch of `ScaleLinearSystem`'s diagonal factors
@@ -363,13 +424,12 @@ impl DistIterative {
     fn new(p: &ParamMap, a: &CsrMatrix<f64>) -> Result<Self, SolverError> {
         let opts = dist_options(p)?;
         let itermethod = if ITERMETHODS.contains(&method_of(p).as_str()) {
+            refuse_backward_error(p)?;
             Some(IterMethodsConfig::from_params(p)?)
         } else {
             None
         };
-        // IterSolve.F90:1108: `No Precondition Recompute` (and friends) keep
-        // the matrix's preconditioner from its earlier solve.
-        let reuse = elmer_solver::linsys::precond_reuse(p);
+        let reuse = IluReuse::of(p, &opts.precond);
         let collection = p.logical(elmer_solver::linsys::COLLECTION_KEY) == Some(true);
         Ok(DistIterative { opts, itermethod, a: a.clone(), reuse, collection, diag: None })
     }
@@ -386,14 +446,64 @@ impl DistIterative {
     }
 }
 
+/// GCR and IDR(s) take a backward error as their stop criterion
+/// (IterSolve.F90:889-923, IterativeMethods.F90:1315, 1643); the distributed
+/// ones stop on `||r|| / ||b||` only. `RealBiCGStabl` never calls `stopcfun`,
+/// and the HUTI methods have the componentwise one (`elmer-dist`).
+fn refuse_backward_error(p: &ParamMap) -> Result<(), SolverError> {
+    let method = method_of(p);
+    if method == "bicgstabl" {
+        return Ok(());
+    }
+    for kind in ["Componentwise", "Normwise"] {
+        if p.logical(&normalize_key(&format!("Linear System {kind} Backward Error"))) == Some(true) {
+            return Err(SolverError::Unsupported(format!("Linear System {kind} Backward Error with {method} in parallel")));
+        }
+    }
+    Ok(())
+}
+
+/// Which solves of a matrix apply the ILU an earlier one left
+/// (IterSolve.F90:1108-1118).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IluReuse {
+    /// `No Precondition Recompute` or `Linear System Refactorize = False`.
+    Always,
+    /// All but every `n`-th (`Linear System Precondition Recompute`, 1 when
+    /// not given; `MOD(A % SolveCount, n) == 0` factorizes).
+    Between(usize),
+}
+
+impl IluReuse {
+    /// Only an ILU is kept: the diagonal preconditioner reads the current
+    /// matrix at every application (`CRS_DiagPrecondition`).
+    fn of(p: &ParamMap, precond: &DistPrecond) -> Self {
+        if matches!(precond, DistPrecond::None | DistPrecond::Diagonal) {
+            return IluReuse::Between(1);
+        }
+        if p.logical("no precondition recompute") == Some(true) || p.logical("linear system refactorize") == Some(false) {
+            return IluReuse::Always;
+        }
+        IluReuse::Between(p.integer("linear system precondition recompute").map_or(1, |n| n.max(1) as usize))
+    }
+
+    /// For the solve after `solves` earlier ones of the matrix.
+    fn applies(self, solves: usize) -> bool {
+        match self {
+            IluReuse::Always => true,
+            IluReuse::Between(n) => !solves.is_multiple_of(n),
+        }
+    }
+}
+
 /// One distributed solve of the matrix it was built from: HUTI through
 /// `elmer_dist::dist_solve_kept`, or an IterativeMethods.F90 method.
 struct DistIterative {
     opts: DistSolveOptions,
     itermethod: Option<IterMethodsConfig>,
     a: CsrMatrix<f64>,
-    /// Solve with the preconditioner kept from the matrix's earlier solve.
-    reuse: bool,
+    /// When a solve applies the ILU kept from an earlier one.
+    reuse: IluReuse,
     /// The matrix is a collection matrix, which has no `ndeg`.
     collection: bool,
     /// The diagonal and rhs scaling the solve applied, for
@@ -422,51 +532,42 @@ impl IterativeSolver<f64> for DistIterative {
         let layout = ctx.layout_of(&self.a).map_err(to_linalg)?;
         let mut opts = self.opts.clone();
         opts.ndeg = self.ndeg(&ctx);
+        let reuse = self.reuse.applies(ctx.solve_count(&self.a));
+        // A zero rhs never gets to IterSolver (SolveCore.F90:1514-1520).
+        let mut bb = [b.iter().map(|v| v * v).sum::<f64>()];
+        ctx.ex.sum_f64(&mut bb);
+        if bb[0].sqrt() > f64::MIN_POSITIVE {
+            ctx.count_solve(&self.a);
+        }
         // SolveCore.F90:1644-1647: with nothing shared, IterSolver runs on
         // each rank's own system.
         if ctx.nothing_shared(&self.a) {
             let mut kept = ctx.take_kept(&self.a);
-            let r = unshared_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, self.itermethod.as_ref(), &mut kept, self.reuse);
+            let r = unshared_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, self.itermethod.as_ref(), &mut kept, reuse);
             ctx.put_kept(&self.a, kept);
             let (stats, diag) = r?;
             self.diag = diag;
-            // IterSolve.F90:1652-1659 on whichever rank did not converge:
-            // its Fatal ends the run on every rank.
-            let failed = self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged);
-            let mut any = [if failed { 1.0 } else { 0.0 }];
-            ctx.ex.max_f64(&mut any);
-            if any[0] != 0.0 {
-                let detail = if failed {
-                    format!("failed convergence tolerances after {} iterations", stats.iterations)
-                } else {
-                    "failed convergence tolerances on another rank".to_string()
-                };
-                return Err(LinalgError::Breakdown { method: "IterSolve", detail });
-            }
             return Ok(stats);
         }
         let stats = match &self.itermethod {
             None => {
                 let mut kept = ctx.take_kept(&self.a);
-                let r = dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, self.reuse);
+                let r = dist_solve_kept(&*ctx.ex, &layout, &self.a, b, x, &opts, None, &mut kept, reuse);
                 ctx.put_kept(&self.a, kept);
                 let (stats, diag) = r.map_err(to_linalg)?;
                 self.diag = diag;
                 stats
             }
             Some(cfg) => {
-                let (stats, diag) = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?;
+                let mut kept = ctx.take_kept(&self.a);
+                let r = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg, &mut kept, reuse);
+                ctx.put_kept(&self.a, kept);
+                let (stats, diag) = r?;
                 self.diag = diag;
                 stats
             }
         };
-        // IterSolve.F90:1652-1659.
-        if self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
-            return Err(LinalgError::Breakdown {
-                method: "IterSolve",
-                detail: format!("failed convergence tolerances after {} iterations", stats.iterations),
-            });
-        }
+        // What a status other than converged means is `lin_converged`'s.
         Ok(stats)
     }
 
@@ -493,8 +594,11 @@ impl IterativeSolver<f64> for DistIterative {
 /// `dist_solve` with an IterativeMethods.F90 method in place of HUTI: the
 /// zero-rhs shortcut, `ScaleLinearSystem` with the summed diagonal and rhs
 /// scaling, the split matrix and block-local preconditioner, the method on
-/// owned dofs, then back-scaling and the ghost update. Returns the scaling it
-/// applied, as `dist_solve_kept` does. Collective.
+/// owned dofs, then back-scaling and the ghost update. The preconditioner
+/// stays in `kept`; with `reuse` the one already there is applied
+/// (IterSolve.F90:1108-1118). Also returns the scaling for the round trip,
+/// as `dist_solve_kept`. Collective.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn itermethod_solve(
     ex: &dyn Exchange,
     layout: &DofLayout,
@@ -503,7 +607,9 @@ pub(crate) fn itermethod_solve(
     x: &mut [f64],
     opts: &DistSolveOptions,
     cfg: &IterMethodsConfig,
-) -> Result<(SolveStats, Option<Scaling>), LinalgError> {
+    kept: &mut KeptPrecond,
+    reuse: bool,
+) -> Result<(SolveStats, Option<elmer_dist::solve::Scaling>), LinalgError> {
     let n = layout.n_local();
     if b.len() != n || x.len() != n || a.nrows != n {
         return Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)));
@@ -529,15 +635,19 @@ pub(crate) fn itermethod_solve(
     let m = DistCsr::from_local(ex, layout, &a).map_err(to_linalg)?.with_ndeg(opts.ndeg);
     let b_own = layout.sum_to_owned(ex, &b);
     let mut x_own = layout.gather_owned(x);
-    let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
-        DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
-        DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
-        DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(&opts.ilu_matrix(layout, m.inside()), *k))?),
-        DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
-    };
+    if !(reuse && kept.is_some()) {
+        let prec: Box<dyn Preconditioner<f64>> = match &opts.precond {
+            DistPrecond::None => Box::new(elmer_core::IdentityPrecond),
+            DistPrecond::Diagonal => Box::new(Ilu::diagonal(m.inside())),
+            DistPrecond::Ilu(k) => Box::new(agreed(ex, Ilu::ilu_n(&opts.ilu_matrix(layout, m.inside()), *k))?),
+            DistPrecond::Ilut(tol) => Box::new(agreed(ex, Ilu::ilut(m.inside(), *tol))?),
+        };
+        *kept = Some(prec);
+    }
+    let prec = kept.as_deref().expect("set above");
     let mut solver = cfg.build_real(m.inside())?;
     let comm: &dyn elmer_core::Communicator = ex;
-    let stats = solver.solve(&m.operator(ex), prec.as_ref(), &b_own, &mut x_own, comm)?;
+    let stats = solver.solve(&m.operator(ex), prec, &b_own, &mut x_own, comm)?;
     layout.owned_to_local(ex, &x_own, x);
     // ReverseRowEquilibration leaves x as it is.
     if !opts.row_equilibration {
@@ -774,6 +884,20 @@ mod tests {
         assert_eq!(DistIterative::new(&p, &a).expect("collection").ndeg(&ctx), 0);
     }
 
+    #[test]
+    fn backward_error_is_refused_for_parallel_gcr_and_idrs() {
+        for (method, refused) in [("gcr", true), ("idrs", true), ("bicgstabl", false)] {
+            for key in ["Linear System Componentwise Backward Error", "Linear System Normwise Backward Error"] {
+                let mut p = ParamMap::new();
+                p.insert("Linear System Iterative Method", Value::Str(method.into()));
+                p.insert(key, Value::Logical(false));
+                assert!(refuse_backward_error(&p).is_ok());
+                p.insert(key, Value::Logical(true));
+                assert_eq!(refuse_backward_error(&p).is_err(), refused, "{method} {key}");
+            }
+        }
+    }
+
     /// Rank `r`'s own system: a banded matrix of `n = 12 + 7 r` rows whose
     /// coupling grows with the rank, so the ranks need different numbers
     /// of iterations.
@@ -809,6 +933,109 @@ mod tests {
         p.insert("Linear System Max Iterations", Value::Integer(vec![200]));
         p.insert("Linear System Residual Output", Value::Integer(vec![0]));
         p
+    }
+
+    /// Row equilibration's Dirichlet diagonal of a shared row is the sum of
+    /// both ranks' absolute row sums (MatrixScaling.F90:552-601); the complex
+    /// one sums the moduli of the pairs.
+    #[test]
+    fn row_scaling_sums_shared_rows() {
+        let got = elmer_dist::ThreadComm::run(2, |c| {
+            let r = c.rank();
+            // Two complex unknowns each, the last of rank 0 the first of rank 1.
+            let first = if r == 0 { 0 } else { 2 };
+            let owner = if r == 0 { vec![0; 4] } else { vec![0, 0, 1, 1] };
+            let layout = DofLayout::new(c, (first..first + 4u64).collect(), owner).unwrap();
+            let f = (r + 1) as f64;
+            let t: Vec<_> = (0..4usize).flat_map(|i| (0..4u32).map(move |j| (i, j, if j % 2 == 0 { 3.0 * f } else { -4.0 * f }))).collect();
+            let a = elmer_sparse::from_triplets(4, 4, t);
+            (summed_row_scaling(c, &layout, &a), summed_complex_row_scaling(c, &layout, &a).unwrap())
+        });
+        assert_eq!(got[0].0, [1.0 / 14.0, 1.0 / 14.0, 1.0 / 42.0, 1.0 / 42.0]);
+        assert_eq!(got[1].0, [1.0 / 42.0, 1.0 / 42.0, 1.0 / 28.0, 1.0 / 28.0]);
+        assert_eq!(got[0].1, [0.1, 0.1, 1.0 / 30.0, 1.0 / 30.0]);
+        assert_eq!(got[1].1, [1.0 / 30.0, 1.0 / 30.0, 0.05, 0.05]);
+    }
+
+    /// `rowsum` selects the row equilibration of the solve too, and a method
+    /// the parallel solve lacks is refused instead of solving unscaled.
+    #[test]
+    fn scaling_methods_of_a_parallel_solve() {
+        let mut p = params("bicgstab");
+        prepare_slot(&mut p);
+        assert!(!dist_options(&p).unwrap().row_equilibration);
+        p.insert("Linear System Scaling Method", Value::Str("rowsum".into()));
+        assert!(dist_options(&p).unwrap().row_equilibration);
+        p.insert("Linear System Scaling Method", Value::Str("constant".into()));
+        assert!(dist_options(&p).is_err());
+        p.insert("Linear System Scaling Method", Value::Str("none".into()));
+        assert!(!dist_options(&p).unwrap().scaling);
+    }
+
+    /// `No Precondition Recompute` in a distributed BiCGStab(l): the second
+    /// solve applies the ILU of the first one's matrix (IterSolve.F90:1108),
+    /// and the scaling comes back for the round trip of matrix and rhs.
+    #[test]
+    fn itermethod_solve_keeps_the_preconditioner() {
+        let p = params("bicgstabl");
+        let opts = dist_options(&p).unwrap();
+        let cfg = IterMethodsConfig::from_params(&p).unwrap();
+        elmer_dist::ThreadComm::run(2, |c| {
+            let r = c.rank();
+            let (a, b) = rank_system(r);
+            let n = a.nrows;
+            let first = if r == 0 { 0 } else { 12 };
+            let layout = DofLayout::new(c, (first..first + n as u64).collect(), vec![r; n]).unwrap();
+            let mut a2 = a.clone();
+            a2.diag.clone().unwrap().iter().enumerate().for_each(|(i, &k)| a2.values[k] *= 1.0 + 0.5 * (i % 3) as f64);
+            let solve = |a: &CsrMatrix<f64>, kept: &mut KeptPrecond, reuse: bool| {
+                let mut x = vec![0.0; n];
+                let (stats, diag) = itermethod_solve(c, &layout, a, &b, &mut x, &opts, &cfg, kept, reuse).unwrap();
+                assert_eq!(stats.status, SolveStatus::Converged);
+                assert!(diag.is_some_and(|(d, _)| d.len() == n));
+                x
+            };
+            let mut kept = None;
+            solve(&a, &mut kept, false);
+            let applied = |k: &KeptPrecond| {
+                let mut z = vec![0.0; n];
+                k.as_ref().unwrap().apply(&b, &mut z);
+                z
+            };
+            let first_ilu = applied(&kept);
+            solve(&a2, &mut kept, true);
+            assert_eq!(applied(&kept), first_ilu);
+            solve(&a2, &mut kept, false);
+            assert_ne!(applied(&kept), first_ilu);
+        });
+    }
+
+    /// `Linear System Precondition Recompute = 3` factorizes at solves 0, 3,
+    /// 6, ... instead of keeping the first ILU for ever.
+    #[test]
+    fn kept_ilu_is_recomputed_every_nth_solve() {
+        let factorized = |p: &ParamMap, pc: DistPrecond| {
+            let r = IluReuse::of(p, &pc);
+            (0..7).filter(|&k| !r.applies(k)).collect::<Vec<_>>()
+        };
+        let mut p = ParamMap::new();
+        assert_eq!(factorized(&p, DistPrecond::Ilu(0)), [0, 1, 2, 3, 4, 5, 6]);
+        p.insert("Linear System Precondition Recompute", Value::Integer(vec![3]));
+        assert_eq!(factorized(&p, DistPrecond::Ilu(0)), [0, 3, 6]);
+        assert_eq!(factorized(&p, DistPrecond::Diagonal), [0, 1, 2, 3, 4, 5, 6]);
+        p.insert("Linear System Refactorize", Value::Logical(false));
+        assert!(factorized(&p, DistPrecond::Ilut(0.0)).is_empty());
+    }
+
+    #[test]
+    fn ilu_factor_is_refused() {
+        let mut p = params("bicgstabl");
+        p.insert("Linear System ILU Factor", Value::real(0.0));
+        assert!(dist_options(&p).is_ok());
+        p.insert("Linear System ILU Factor", Value::real(0.1));
+        assert!(matches!(dist_options(&p), Err(SolverError::Unsupported(_))));
+        p.insert("Linear System Preconditioning", Value::Str("none".into()));
+        assert!(dist_options(&p).is_ok());
     }
 
     /// With no dof shared, each rank runs the serial IterSolver on its own

@@ -231,6 +231,9 @@ fn steady_single_node_body_force_and_release() {
     let fixed = solve_steady(&case, 1).unwrap();
     let slots = face_edge_slots(&case, &fixed.edges, fixed.n_nodal, 2);
     case.bcs[1].as_mut().unwrap().insert("release P {e}", Value::Logical(true));
+    // This solve stops at its iteration limit, which ends a run by default
+    // (IterSolve.F90:1640-1665).
+    case.solvers[0].as_mut().unwrap().insert("Linear System Abort Not Converged", Value::Logical(false));
     let free = solve_steady(&case, 1).unwrap();
     let max = |v: &[f64]| slots.iter().fold(0.0f64, |m, &s| m.max(v[s].abs()));
     assert!(max(&fixed.values) < 1e-4 * max(&free.values), "{} {}", max(&fixed.values), max(&free.values));

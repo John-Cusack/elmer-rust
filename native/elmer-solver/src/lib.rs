@@ -52,6 +52,7 @@ mod limiter;
 mod linesearch;
 pub use control::lu_solve;
 pub mod coupled;
+pub mod edge_style;
 pub mod error;
 mod exported;
 mod fct;
@@ -63,6 +64,7 @@ pub use exported::{dg_edges, dg_interfaces, ip_to_dg_in_element, parse_elemental
 mod global_time;
 pub mod expr;
 pub mod fortran_fmt;
+pub mod lin_status;
 pub mod linsys;
 pub mod live;
 mod loads;

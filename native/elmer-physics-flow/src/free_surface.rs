@@ -375,7 +375,9 @@ fn poisson_solve(
             // IterSolver's CRS_MatrixVectorProd (FreeSurface.F90:926,
             // IterSolve.F90:1325) of a matrix CreateMatrix( ..., 1, ... )
             // made (:845).
-            solver.solve(&elmer_solver::ElmerMatvec::new(&a, 1), &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
+            let stats = solver.solve(&elmer_solver::ElmerMatvec::new(&a, 1), &*m, &b, sol, ctx.comm).map_err(SolverError::from)?;
+            // IterSolve.F90:1640-1665: ends the run at the iteration limit.
+            elmer_solver::lin_status::lin_converged(&stats.status, &p, ctx.simulation_params(), ctx.log, ctx.comm)?;
         }
         LinearSolverChoice::Direct(_) => return Err(SolverError::fatal("PoissonSolve", "CGS selected a direct solver")),
     }

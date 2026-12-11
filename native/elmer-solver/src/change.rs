@@ -3,7 +3,7 @@
 //! nonlinear (`NS`) and steady-state/coupled (`SS`) levels.
 //!
 //! Not ported yet (they return [`SolverError::Unsupported`] when asked
-//! for): soft-limiter-aware relaxation, a weight variable for
+//! for): a weight variable for
 //! `Set Average Solution`, and parallel residual measures. The convergence
 //! monitor file is not written.
 
@@ -97,13 +97,11 @@ pub fn numerical_error(
     }
 }
 
-/// Whether each entry the consistent norm sees is owned here, given node
-/// ownership `owned`: entry `j` is matrix row `RowOf(j)`, the row itself or,
-/// after the `Norm Permutation` compaction, the `Perm` value it came from;
-/// a row belongs to the node whose `Perm` points at it (SolverBasics.F90:
-/// 3295, `NeighbourList(RowOf(j)) % Neighbours(1) == MyPE`).
-fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usize) -> Vec<bool> {
-    let dofs = spec.dofs.max(1);
+/// Whether each of the first `n` matrix rows is owned here, given node
+/// ownership `owned`: a row belongs to the node whose `Perm` points at it
+/// (`NeighbourList(row) % Neighbours(1) == MyPE`).
+fn node_rows(dofs: usize, perm: Option<&[u32]>, owned: &[bool], n: usize) -> Vec<bool> {
+    let dofs = dofs.max(1);
     let mut row_owned = vec![true; n];
     match perm {
         Some(perm) => {
@@ -122,13 +120,64 @@ fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usi
             }
         }
     }
+    row_owned
+}
+
+/// Whether each entry the consistent norm sees is owned here: entry `j` is
+/// matrix row `RowOf(j)`, the row itself or, after the `Norm Permutation`
+/// compaction, the `Perm` value it came from (SolverBasics.F90:3262-3290).
+fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, rows: Vec<bool>) -> Vec<bool> {
     match (spec.perm_start, perm) {
         (Some(start), Some(perm)) => perm[start - 1..]
             .iter()
             .filter(|&&p| p != NO_DOF)
-            .map(|&p| row_owned.get(p as usize).copied().unwrap_or(true))
+            .map(|&p| rows.get(p as usize).copied().unwrap_or(true))
             .collect(),
-        _ => row_owned,
+        _ => rows,
+    }
+}
+
+/// The row ownership of a partitioned run: `rows` given directly for the
+/// solver, else by its nodes; `None` in a serial run or without either.
+fn owned_rows_of(
+    dofs: usize,
+    perm: Option<&[u32]>,
+    rows: Option<&[bool]>,
+    nodes: Option<&[bool]>,
+    n: usize,
+    comm: &dyn Communicator,
+) -> Option<Vec<bool>> {
+    if comm.size() <= 1 {
+        return None;
+    }
+    match (rows, nodes) {
+        (Some(rows), _) => Some(rows.to_vec()),
+        (None, Some(nodes)) => Some(node_rows(dofs, perm, nodes, n)),
+        (None, None) => None,
+    }
+}
+
+/// `ComputeNorm(Solver, n, x)` (SolverBasics.F90:3164) of the solver
+/// variable `var` outside a `ComputeChange`, the consistent norm of a
+/// partitioned run included.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solver_norm(
+    p: &ParamMap,
+    var: &Variable,
+    n: usize,
+    n_nodes: usize,
+    row_owned: Option<&[bool]>,
+    node_owned: Option<&[bool]>,
+    comm: &dyn Communicator,
+    log: &dyn Logger,
+) -> f64 {
+    let spec = NormSpec::from_params(p, var.dofs);
+    let perm = var.perm.as_deref();
+    let (vals, m) = select_norm_entries(&spec, &var.values, n, perm, n_nodes, log);
+    let rows = if spec.consistent { owned_rows_of(var.dofs, perm, row_owned, node_owned, n, comm) } else { None };
+    match rows.map(|r| consistent_rows(&spec, perm, r)) {
+        Some(owned) => compute_norm_consistent(&spec, &vals, m, &|j| owned.get(j).copied().unwrap_or(true), comm),
+        None => compute_norm(&spec, &vals, m, comm),
     }
 }
 
@@ -136,14 +185,6 @@ fn consistent_rows(spec: &NormSpec, perm: Option<&[u32]>, owned: &[bool], n: usi
 /// (unless `Skip Advance Nonlinear iter`) and sets `var.conv.nonlin_iter`,
 /// as the Fortran does before reaching this point; see
 /// [`crate::Simulation::compute_change`].
-/// The norm a steady-state `ComputeChange` takes of `var` (its section's
-/// norm settings over all its values), without the change itself.
-pub(crate) fn steady_norm(p: &ParamMap, var: &Variable, n_nodes: usize, comm: &dyn Communicator, log: &dyn Logger) -> f64 {
-    let spec = NormSpec::from_params(p, var.dofs);
-    let (vals, m) = select_norm_entries(&spec, &var.values, var.values.len(), var.perm.as_deref(), n_nodes, log);
-    compute_norm(&spec, &vals, m, comm)
-}
-
 pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverState) -> Result<ChangeReport, SolverError> {
     let p = env.params;
     let skipped = || ChangeReport {
@@ -267,7 +308,7 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
         let owned = if env.comm.size() > 1 {
             match (env.row_owned, env.node_owned) {
                 (Some(r), _) => Some(r.to_vec()),
-                (_, Some(o)) => Some(consistent_rows(&NormSpec { perm_start: None, ..NormSpec::from_params(p, var.dofs) }, var.perm.as_deref(), o, n)),
+                (_, Some(o)) => Some(node_rows(var.dofs, var.perm.as_deref(), o, n)),
                 _ => return Err(SolverError::Unsupported("Aitken Relaxation in parallel without the dofs' owners".into())),
             }
         } else {
@@ -352,10 +393,11 @@ pub fn compute_change(env: &ChangeEnv<'_>, var: &mut Variable, st: &mut SolverSt
     let prev_norm = if env.steady { var.conv.prev_norm } else { var.conv.norm };
 
     let spec = NormSpec::from_params(p, dofs);
-    let owned_rows = match (env.row_owned, env.node_owned) {
-        (Some(rows), _) if spec.consistent && env.comm.size() > 1 && spec.perm_start.is_none() => Some(rows.to_vec()),
-        (_, Some(owned)) if spec.consistent && env.comm.size() > 1 => Some(consistent_rows(&spec, var.perm.as_deref(), owned, n)),
-        _ => None,
+    let owned_rows = if spec.consistent {
+        owned_rows_of(dofs, var.perm.as_deref(), env.row_owned, env.node_owned, n, env.comm)
+            .map(|rows| consistent_rows(&spec, var.perm.as_deref(), rows))
+    } else {
+        None
     };
     let norm_of = |x: &[f64], n: usize| {
         let (vals, m) = select_norm_entries(&spec, x, n, var.perm.as_deref(), env.n_nodes, env.log);
@@ -826,12 +868,14 @@ mod tests {
     fn consistent_rows_follow_the_perm() {
         let perm = [2, 0, NO_DOF, 1];
         let owned = [true, false, false, true];
-        let spec = NormSpec::l2(1);
-        assert_eq!(consistent_rows(&spec, Some(&perm), &owned, 3), vec![false, true, true]);
-        let two = NormSpec::l2(2);
-        assert_eq!(consistent_rows(&two, Some(&perm), &owned, 6), vec![false, false, true, true, true, true]);
-        assert_eq!(consistent_rows(&two, None, &owned, 4), vec![true, true, false, false]);
+        assert_eq!(node_rows(1, Some(&perm), &owned, 3), vec![false, true, true]);
+        assert_eq!(node_rows(2, Some(&perm), &owned, 6), vec![false, false, true, true, true, true]);
+        assert_eq!(node_rows(2, None, &owned, 4), vec![true, true, false, false]);
         let compacted = NormSpec { perm_start: Some(2), ..NormSpec::l2(1) };
-        assert_eq!(consistent_rows(&compacted, Some(&perm), &owned, 3), vec![false, true]);
+        let rows = node_rows(1, Some(&perm), &owned, 3);
+        assert_eq!(consistent_rows(&compacted, Some(&perm), rows.clone()), vec![false, true]);
+        assert_eq!(consistent_rows(&NormSpec::l2(1), Some(&perm), rows.clone()), rows);
+        // Rows given directly (an edge element solver) are compacted too.
+        assert_eq!(consistent_rows(&compacted, Some(&perm), vec![true, false, false]), vec![true, false]);
     }
 }

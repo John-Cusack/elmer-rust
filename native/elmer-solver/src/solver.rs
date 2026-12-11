@@ -4571,7 +4571,8 @@ pub(crate) fn solve_linear(
         let Some(solve) = linear.complex_parallel() else {
             return Err(SolverError::Unsupported("a complex linear system in parallel".into()));
         };
-        return solve(p, matrix, block.prec_values, block.ndeg, block.p_degrees, b, x, nullify, log);
+        let status = solve(p, matrix, block.prec_values, block.ndeg, block.p_degrees, b, x, nullify, log)?;
+        return crate::lin_status::lin_converged(&status, p, block.simulation, log, comm);
     }
     if complex {
         log.info("SolveLinearSystem", "Assuming complex valued linear system", 6);
@@ -4656,7 +4657,7 @@ pub(crate) fn solve_linear(
             };
             let m = crate::pmg::complex_preconditioner(p, &ar, degrees, block.ndeg, direct)?;
             let op = product.of(&ac);
-            crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
+            crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|s| s.status)
         } else if crate::vanka::wanted(p) {
             // SolveCore.F90:1593: VankaCreate on the scaled matrix (its
             // `PrecValues` when present), then IterSolver with VankaPrec.
@@ -4668,9 +4669,9 @@ pub(crate) fn solve_linear(
                 .ok_or_else(|| SolverError::Unsupported("the Vanka preconditioner without the solver's elements".into()))?;
             let tot = crate::vanka::real_values(matrix, prec_c.as_ref().unwrap_or(&ac));
             let precond = crate::vanka::VankaComplex { ilu: crate::vanka::create(p, &tot, blocks)?, ndeg: block.ndeg };
-            crate::linsys::solve_complex_iterative_with(p, &product.of(&ac), &precond, &bc, &mut xc, log, comm).map(|_| true)
+            crate::linsys::solve_complex_iterative_with(p, &product.of(&ac), &precond, &bc, &mut xc, log, comm).map(|s| s.status)
         } else {
-            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm).map(|_| true)
+            crate::linsys::solve_complex_prec(p, &ac, prec_c.as_ref(), product, &bc, &mut xc, log, comm)
         };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
@@ -4686,7 +4687,7 @@ pub(crate) fn solve_linear(
             x[2 * k] = z.re;
             x[2 * k + 1] = z.im;
         }
-        r
+        crate::lin_status::lin_converged(&r?, p, block.simulation, log, comm)
     } else {
         // SolveCore.F90:1263-1268, 1540 and MatrixScaling.F90 method choice.
         let scaling = if scale {
@@ -4836,18 +4837,12 @@ pub(crate) fn solve_linear(
                         }
                         let guard = c.borrow();
                         let m = guard.as_ref().expect("kept above");
-                        return solver
-                            .solve(&a, &**m, b, x, comm)
-                            .map(|s| matches!(s.status, elmer_core::SolveStatus::Converged))
-                            .map_err(SolverError::from);
+                        return solver.solve(&a, &**m, b, x, comm).map(|s| s.status).map_err(SolverError::from);
                     }
-                    solver
-                        .solve(&a, &*m, b, x, comm)
-                        .map(|s| matches!(s.status, elmer_core::SolveStatus::Converged))
-                        .map_err(SolverError::from)
+                    solver.solve(&a, &*m, b, x, comm).map(|s| s.status).map_err(SolverError::from)
                 });
                 solver.after_solve(matrix, b);
-                r
+                r.and_then(|s| crate::lin_status::lin_converged(&s, p, block.simulation, log, comm))
             }
             }
         };
@@ -4900,7 +4895,7 @@ fn mprgp(
             &format!("MPRGP finished: iters={}", crate::fortran_fmt::i2s(stats.iterations as i64)),
             10,
         );
-        Ok(matches!(stats.status, elmer_core::SolveStatus::Converged))
+        crate::lin_status::lin_converged(&stats.status, p, block.simulation, log, comm)
     })();
     if let Some(rs) = scaling {
         rs.unscale(matrix, Some(b), Some(x));

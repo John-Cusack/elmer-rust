@@ -113,7 +113,7 @@ pub(crate) fn solve(
         let mut solver = crate::linsys::complex_method(p, log)?;
         let op = crate::matvec::ElmerComplexMatvec::new(&ac);
         match solver.solve_mut(&op, &mut prec, &bc, &mut xc, comm) {
-            Ok(_) => Ok(true),
+            Ok(s) => Ok(s.status),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
         }
     };
@@ -124,7 +124,7 @@ pub(crate) fn solve(
         x[2 * k] = z.re;
         x[2 * k + 1] = z.im;
     }
-    r
+    crate::lin_status::lin_converged(&r?, p, &sim.model.simulation, log, comm)
 }
 
 /// The real half of [`solve`]: the section's Krylov method on the scaled
@@ -174,14 +174,14 @@ fn solve_real(
         let mut prec = SlavePrec::new(sim, master, None, a, scaling.as_ref(), mesh, log, comm)?;
         let op = crate::matvec::ElmerMatvec::new(a, dofs);
         match solver.solve_mut(&op, &mut prec, &b, x, comm) {
-            Ok(s) => Ok(matches!(s.status, elmer_core::SolveStatus::Converged)),
+            Ok(s) => Ok(s.status),
             Err(e) => Err(prec.err.take().unwrap_or(SolverError::Linalg(e))),
         }
     })();
     if let Some(rs) = scaling {
         rs.unscale(a, Some(&mut b[..]), Some(x));
     }
-    r
+    crate::lin_status::lin_converged(&r?, p, &sim.model.simulation, log, comm)
 }
 
 /// Whether the system is scaled: SlavePrec's `ScaleRHS` and

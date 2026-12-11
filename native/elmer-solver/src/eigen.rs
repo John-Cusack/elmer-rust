@@ -784,7 +784,8 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
         let mut q = p.clone();
         q.insert("Linear System Scaling", elmer_core::Value::Logical(false));
         let mut inner = |b: &[Complex64], x: &mut [Complex64]| -> Result<(), SolverError> {
-            crate::linsys::solve_complex_elmer_product(&q, &a, b, x, log, comm)
+            let status = crate::linsys::solve_complex_elmer_product(&q, &a, b, x, log, comm)?;
+            crate::lin_status::lin_converged(&status, &q, &sim.model.simulation, log, comm).map(|_| ())
         };
         if cfg.shift != 0.0 {
             return Err(unsupported("a shifted complex eigen system (Eigen System Shift)"));
@@ -926,10 +927,10 @@ pub(crate) fn solve(ctx: &mut SolverCtx<'_>) -> Result<f64, SolverError> {
     sys.mass = Some(mass);
 
     // Norm = ComputeNorm(Solver, n, x) of the unchanged solution vector.
+    let owned = slot.owned_rows.clone();
+    let var = sim.vars.by_id(id);
+    let norm = crate::change::solver_norm(&p, var, n.min(var.values.len()), mesh.n_nodes(), owned.as_deref(), sim.node_owned(), comm, log);
     let var = sim.vars.by_id_mut(id);
-    let spec = crate::norm::NormSpec::from_params(&p, var.dofs);
-    let (vals, m) = crate::norm::select_norm_entries(&spec, &var.values, n.min(var.values.len()), var.perm.as_deref(), mesh.n_nodes(), log);
-    let norm = crate::norm::compute_norm(&spec, &vals, m, comm);
     var.conv.norm = norm;
     var.eigen_values = result.values;
     var.eigen_vectors = result.vectors;

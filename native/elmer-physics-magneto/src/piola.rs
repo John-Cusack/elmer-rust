@@ -1018,6 +1018,20 @@ fn released_edges(
     Ok(out)
 }
 
+/// Whether `DefaultDirichletBCs` skips the `{e}` values of `bc` on boundary
+/// element `b`: `Cond = SUM(GetReal(BC, GetVarName(Solver % Variable)//'
+/// Condition'))/n`, `IF(Cond>0) CYCLE` (DefUtils.F90:6759-6760). The name is
+/// the whole variable's, also for a component's values.
+pub(crate) fn edge_bc_skipped(ctx: &SolverCtx<'_>, bc: &ParamMap, b: ElemId) -> Result<bool, SolverError> {
+    let Some(var) = ctx.variable_name() else { return Ok(false) };
+    let cond = ctx.real_at_nodes(bc, &format!("{} condition", var.to_ascii_lowercase()), b)?;
+    Ok(cond.is_some_and(|c| skips(&c)))
+}
+
+fn skips(cond: &[f64]) -> bool {
+    cond.iter().sum::<f64>() > 0.0
+}
+
 /// The DOFs past the nodal ones of the passive elements of `active`, with
 /// the variable's values, which they keep (BoundaryConditionUtils.F90:
 /// 994-1030). `PassPerm` spares only nodes, so an edge shared with an
@@ -1079,7 +1093,7 @@ pub(crate) fn edge_dirichlet(
         // `SUM(GetReal(BC, GetVarName(Solver % Variable)//' Condition'))/n > 0`
         // skips the element (DefUtils.F90:6759-6760).
         if let Some(c) = ctx.real_at_nodes(bc, &cond, b)? {
-            if c.iter().sum::<f64>() > 0.0 {
+            if skips(&c) {
                 continue;
             }
         }
@@ -1515,6 +1529,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, transient: bool, kept: &mut Option<Constan
     if sp.logical("second kind basis") == Some(true) {
         return Err(unsupported("the second-kind basis"));
     }
+    elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
     let degree = degree(&sp);
     check(ctx, &sp)?;
     if !ctx.sim.model.components.is_empty() {
@@ -1852,5 +1867,13 @@ mod tests {
             }
         }
         assert!(creating_face(605, 0).is_none());
+    }
+
+    /// DefUtils.F90:6759-6760: only a positive mean skips the BC.
+    #[test]
+    fn a_positive_condition_skips_the_edge_values() {
+        assert!(skips(&[1.0, -0.5, 0.0]));
+        assert!(!skips(&[-1.0, 0.5, 0.0]));
+        assert!(!skips(&[0.0; 3]));
     }
 }

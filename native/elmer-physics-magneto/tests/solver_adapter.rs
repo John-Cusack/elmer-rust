@@ -275,6 +275,9 @@ fn a_thin_sheet_reports_its_current_power() {
 
 /// `InductionHeating3` with CalcFields and a skin layer on its boundary.
 fn layer_model(m: &mut Model) {
+    // Without the Dirichlet values the linear solve diverges, which ends a run
+    // by default (IterSolve.F90:1640-1665).
+    m.simulation.insert("Global Abort Not Converged", Value::Logical(false));
     m.solvers[0].0.remove("variable");
     m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
     m.boundary_conditions[0].0.clear();

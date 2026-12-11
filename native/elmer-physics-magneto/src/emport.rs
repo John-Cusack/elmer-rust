@@ -679,6 +679,7 @@ impl Solver for EmPort {
         // The first-order Piola basis, and the second-order one (`Quadratic
         // Approximation`, `n:1 e:2 -tri b:2`) on 6-node triangles without
         // the potential.
+        elmer_solver::edge_style::check_edge_style(&sp, false, CALLER)?;
         let quadratic = sp.logical("quadratic approximation") == Some(true);
         if sp.logical("second kind basis") == Some(true) || (!quadratic && sp.logical("use piola transform") != Some(true)) {
             return Err(unsupported("other than the first- or second-order Piola basis of the first kind"));
@@ -723,8 +724,7 @@ impl Solver for EmPort {
         let eps0 = c.real("permittivity of vacuum").unwrap_or(8.854187817e-12);
         // GetActiveElement with `EFamily > 4` cycled.
         let active: Vec<ElemId> = ctx.active_elements().filter(|&e| ctx.mesh.element(e).etype.0 / 100 <= 4).collect();
-        let first = *active.first().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?.ok_or_else(|| SolverError::fatal(CALLER, "Angular frequency required"))?;
+        let omega = crate::vectorhelmholtz::angular_frequency(ctx, None)?.ok_or_else(|| SolverError::fatal(CALLER, "Angular frequency required"))?;
 
         // `Variable Output = False` (EMPortSolver_Init0).
         if sp.logical("variable output") == Some(false) {
@@ -966,7 +966,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {
@@ -1056,7 +1056,7 @@ impl EmPort {
             let key = format!("{comp} {{e}}");
             for &b in &boundary {
                 let Some(bc) = ctx.bc_params(b) else { continue };
-                if !has_prefix(bc, &key) {
+                if !has_prefix(bc, &key) || crate::piola::edge_bc_skipped(ctx, bc, b)? {
                     continue;
                 }
                 for (k, _) in bc.0.iter().filter(|(k, _)| k.starts_with(&key)) {

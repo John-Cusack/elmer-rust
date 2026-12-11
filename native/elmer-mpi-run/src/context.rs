@@ -30,6 +30,8 @@ struct Registered {
     /// The preconditioner of its last distributed solve (the split inside
     /// matrix's `ILUValues`), for `No Precondition Recompute`.
     kept: elmer_dist::KeptPrecond,
+    /// Its iterative solves so far (the inside matrix's `SolveCount`).
+    solves: usize,
     /// Rows on mesh nodes shared with another partition (`COUNT( Matrix %
     /// ParallelInfo % GInterface )` of a nodal matrix); `None` for rows
     /// given by [`RankContext::register_rows`].
@@ -136,6 +138,7 @@ impl RankContext {
             dirichlet: Vec::new(),
             feti: Vec::new(),
             kept: None,
+            solves: 0,
             interface: Some(interface),
             ginterface: Some(ginterface),
         });
@@ -167,7 +170,7 @@ impl RankContext {
         // The dofs the matrix was created with stay.
         let dofs = m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(1, |r| r.dofs);
         m.retain(|r| r.row_ptr != a.row_ptr || r.col_idx != a.col_idx);
-        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), feti: Vec::new(), kept: None, interface, ginterface: None });
+        m.push(Registered { row_ptr: a.row_ptr.clone(), col_idx: a.col_idx.clone(), gid, owner, layout: None, dofs, dirichlet: Vec::new(), feti: Vec::new(), kept: None, solves: 0, interface, ginterface: None });
     }
 
     /// Records `GInterface` of every row of a registered matrix (an edge
@@ -271,6 +274,20 @@ impl RankContext {
         let mut m = self.matrices.borrow_mut();
         if let Some(r) = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
             r.kept = p;
+        }
+    }
+
+    /// The iterative solves of a registered matrix so far (`A % SolveCount`).
+    pub fn solve_count(&self, a: &CsrMatrix<f64>) -> usize {
+        let m = self.matrices.borrow();
+        m.iter().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx).map_or(0, |r| r.solves)
+    }
+
+    /// One more iterative solve of a registered matrix.
+    pub fn count_solve(&self, a: &CsrMatrix<f64>) {
+        let mut m = self.matrices.borrow_mut();
+        if let Some(r) = m.iter_mut().find(|r| r.row_ptr == a.row_ptr && r.col_idx == a.col_idx) {
+            r.solves += 1;
         }
     }
 

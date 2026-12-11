@@ -28,7 +28,7 @@ use elmer_solver::elmer_eigen::{ArpackWhich, Complex64, EigenConfig, EigenResult
 use elmer_solver::{ParEigenBackend, SolverError};
 
 use crate::backend::{
-    dist_err, dist_options, itermethod_solve, method_of, scaling_of, summed_diagonal_scaling,
+    dist_err, dist_options, itermethod_solve, method_of, row_equilibration_of, scaling_of, summed_diagonal_scaling,
     ITERMETHODS,
 };
 use crate::context::RankContext;
@@ -99,6 +99,12 @@ impl ParEigenBackend for ParEigen {
         }
         // ScaleLinearSystem(Solver, A): K and MassValues by the diagonal
         // summed over the holders.
+        if scaling_of(params)
+            && (row_equilibration_of(params)
+                || params.string("linear system scaling method").is_some_and(|m| elmer_core::normalize_key(m) != "diagonal"))
+        {
+            return Err(SolverError::Unsupported("Eigen Analysis in parallel with a scaling other than the diagonal one".into()));
+        }
         let d = scaling_of(params).then(|| summed_diagonal_scaling(ex, &layout, k));
         if let Some(d) = &d {
             for m in [&mut *k, &mut *mass] {
@@ -232,7 +238,7 @@ fn arpack_eigen_solve(
                         let stats = match &itermethod {
                             None => dist_solve(ex, layout, kk, &b, &mut x, &opts, None)
                                 .map_err(dist_err)?,
-                            Some(c) => itermethod_solve(ex, layout, kk, &b, &mut x, &opts, c)?.0,
+                            Some(c) => itermethod_solve(ex, layout, kk, &b, &mut x, &opts, c, &mut None, false)?.0,
                         };
                         if opts.huti.abort_not_converged
                             && matches!(

@@ -774,7 +774,7 @@ pub(crate) fn solve_complex_prec(
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
-) -> Result<(), SolverError> {
+) -> Result<elmer_core::SolveStatus, SolverError> {
     solve_complex_op(p, a, prec, product, b, x, log, comm)
 }
 
@@ -788,7 +788,7 @@ pub(crate) fn solve_complex_elmer_product(
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
-) -> Result<(), SolverError> {
+) -> Result<elmer_core::SolveStatus, SolverError> {
     solve_complex_op(p, a, None, ComplexProduct::BlockView, b, x, log, comm)
 }
 
@@ -802,7 +802,7 @@ fn solve_complex_op(
     x: &mut [Complex64],
     log: &dyn elmer_core::Logger,
     comm: &dyn Communicator,
-) -> Result<(), SolverError> {
+) -> Result<elmer_core::SolveStatus, SolverError> {
     let kind = p.string("linear system solver").map(normalize_key).ok_or_else(|| {
         SolverError::fatal("SolveLinearSystem", "Give \"Linear System Solver\", e.g. \"iterative\" or \"direct\"")
     })?;
@@ -821,7 +821,7 @@ fn solve_complex_op(
                 for (k, xk) in x.iter_mut().enumerate() {
                     *xk = Complex64::new(y[2 * k], y[2 * k + 1]);
                 }
-                return Ok(());
+                return Ok(elmer_core::SolveStatus::Converged);
             }
             let mut d: Box<dyn DirectSolver<Complex64>> =
                 match kind_for_method(method)? {
@@ -835,14 +835,14 @@ fn solve_complex_op(
             let mut y = b.to_vec();
             d.solve_in_place(&mut y)?;
             x.copy_from_slice(&y);
-            Ok(())
+            Ok(elmer_core::SolveStatus::Converged)
         }
         "iterative" => {
             // CircuitPrecCreate reads the matrix values, not PrecValues.
             if prec.is_some() && p.integer(CIRCUIT_DOFS_KEY).is_some_and(|c| c > 0) {
                 return Err(SolverError::Unsupported("the Circuit preconditioner with Linear System Preconditioning values".into()));
             }
-            solve_complex_iterative(p, &product.of(a), prec.unwrap_or(a), b, x, log, comm).map(|_| ())
+            solve_complex_iterative(p, &product.of(a), prec.unwrap_or(a), b, x, log, comm).map(|s| s.status)
         }
         other => Err(SolverError::Unsupported(format!("Linear System Solver = {other}"))),
     }

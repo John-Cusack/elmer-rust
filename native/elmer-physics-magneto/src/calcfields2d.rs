@@ -703,6 +703,7 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
         if logical(&psp, "second kind basis") == Some(true) {
             return Err(unsupported("an edge-element target with 'second kind basis'"));
         }
+        elmer_solver::edge_style::check_edge_style(&psp, false, CALLER)?;
         let piola = crate::piola::is_piola(&psp);
         let bf_potential = match logical(&sp, "impose body force potential") {
             Some(b) => b,
