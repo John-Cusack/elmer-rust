@@ -172,6 +172,21 @@ fn maxwell_here(ctx: &SolverCtx<'_>, mat: &ParamMap) -> bool {
     }
 }
 
+/// `PStabCoeff` when `PStab` (ElasticSolve.F90:1482-1534): asked for by
+/// `Pressure Stabilization` or, as `GetStabilizeFlag` (DefUtils.F90:1444-1464)
+/// reads them, by `Stabilization Method` over `Stabilize`. The coefficient
+/// defaults to 17 as soon as some material is a Maxwell one, else to 1.
+fn pressure_stabilization(p: &ParamMap, any_maxwell: bool) -> Option<f64> {
+    let stabilize = match p.string("stabilization method").map(elmer_core::normalize_key).as_deref() {
+        Some("stabilized") => true,
+        Some("bubbles" | "none") => false,
+        _ => flag(Some(p), "stabilize"),
+    };
+    (flag(Some(p), "pressure stabilization") || stabilize).then(|| {
+        p.real("pressure stabilization coefficient").unwrap_or(if any_maxwell { 17.0 } else { 1.0 })
+    })
+}
+
 /// Model-wide refusals, from the solver section.
 fn check_solver_params(p: &ParamMap) -> Result<(), SolverError> {
     for (key, what) in [
@@ -1661,12 +1676,8 @@ impl Solver for ElasticSolver {
                         ip: d.ip.as_ref(),
                         geometric: geometric_active.then_some(stability),
                         incompressible: model.incompressible,
-                        pstab: flag(Some(ctx.params()), "pressure stabilization").then(|| {
-                            (
-                                ctx.params().real("pressure stabilization coefficient").unwrap_or(1.0),
-                                crate::diameter::element_diameter(el.etype, &xyz),
-                            )
-                        }),
+                        pstab: pressure_stabilization(ctx.params(), any_maxwell)
+                            .map(|coeff| (coeff, crate::diameter::element_diameter(el.etype, &xyz))),
                         maxwell: maxwell_lag.as_ref().map(|(lo, hi, _)| crate::bulk::Maxwell {
                             viscosity: d.maxwell.as_deref().expect("Maxwell element"),
                             dt,
@@ -2173,4 +2184,32 @@ fn displace_mesh(ctx: &mut SolverCtx<'_>, sgn: f64, dim: usize) -> Result<(), So
     let coords: Vec<[f64; 3]> = (0..ctx.mesh.n_nodes() as u32).map(|i| ctx.mesh.coord(i)).collect();
     elmer_physics_elastic::motion::displace_mesh(&coords, f.values, sgn, &perm[..n], f.dofs, dim);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_stabilization_keywords_and_default_coefficient() {
+        let map = |kv: &[(&str, Value)]| {
+            let mut p = ParamMap::default();
+            for (k, v) in kv {
+                p.insert(k, v.clone());
+            }
+            p
+        };
+        let on = Value::Logical(true);
+        let method = |s: &str| Value::Str(s.into());
+        assert_eq!(pressure_stabilization(&map(&[]), true), None);
+        let p = map(&[("Pressure Stabilization", on.clone())]);
+        assert_eq!(pressure_stabilization(&p, false), Some(1.0));
+        assert_eq!(pressure_stabilization(&p, true), Some(17.0));
+        let p = map(&[("Stabilize", on.clone()), ("Pressure Stabilization Coefficient", Value::real(3.0))]);
+        assert_eq!(pressure_stabilization(&p, true), Some(3.0));
+        let p = map(&[("Stabilization Method", method("Stabilized"))]);
+        assert_eq!(pressure_stabilization(&p, false), Some(1.0));
+        let p = map(&[("Stabilize", on), ("Stabilization Method", method("bubbles"))]);
+        assert_eq!(pressure_stabilization(&p, false), None);
+    }
 }

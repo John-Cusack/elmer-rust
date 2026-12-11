@@ -52,6 +52,26 @@ pub fn factory(_params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
     Ok(Box::new(MagnetoDynamics2DHarmonic::default()))
 }
 
+/// Whether `params` runs `MagnetoDynamics2DHarmonic`.
+pub fn is_section(params: &ParamMap) -> bool {
+    elmer_solver::solver::procedure_of(params)
+        .is_some_and(|(l, e)| l.eq_ignore_ascii_case(PROCEDURE.0) && e.eq_ignore_ascii_case(PROCEDURE.1))
+}
+
+/// What `MagnetoDynamics2DHarmonic_Init0` and `_Init` (MagnetoDynamics2D.F90:
+/// 1674-1715) give the section before the mesh and the variables are made:
+/// `Variable Dofs = 2` for a `Variable` without its own components, and
+/// `Apply Mortar BCs = True` unless given. The default variable and `Linear
+/// System Complex` come from [`Solver::init`].
+pub fn init_section(p: &mut ParamMap) {
+    if p.string("variable").is_some_and(|v| !v.contains('[')) {
+        p.insert("Variable Dofs", Value::Integer(vec![2]));
+    }
+    if p.get("apply mortar bcs").is_none() {
+        p.insert("Apply Mortar BCs", Value::Logical(true));
+    }
+}
+
 #[derive(Default)]
 pub struct MagnetoDynamics2DHarmonic {
     /// `CalculateLumpedHarmonic`'s `SAVE`d state: `Visited`, the elements
@@ -101,6 +121,96 @@ fn check_supported(ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
         }
     }
     Ok(())
+}
+
+/// What `CalculateLumpedTransient` and `CalculateLumpedHarmonic` take the
+/// air gap torque over: `R Inner`/`R Outer` of a body (`ListGetCRealAnyBody`),
+/// or the elements at the Simulation's `Rotor Radius`.
+pub(crate) struct TorqueRange {
+    inner: f64,
+    outer: f64,
+    /// `rmean` and `rdiff`.
+    pub(crate) mean: f64,
+    pub(crate) width: f64,
+    have_range: bool,
+}
+
+/// The torque's range, `None` without a torque (MagnetoDynamics2D.F90:
+/// 492-504, 1937-1956). `Rotor Radius` is reduced by its maximum
+/// (`ParallelReduction(rmean, 2)`), since a rotational projector sets it only
+/// on the partitions that have a part of the interface; the transient
+/// routine has no such reduction, and its partitions would disagree on the
+/// sums that follow.
+pub(crate) fn torque_range(ctx: &SolverCtx<'_>, caller: &str) -> Result<Option<TorqueRange>, SolverError> {
+    let any_body = |k: &str| -> Result<Option<f64>, SolverError> {
+        for b in &ctx.sim.model.bodies {
+            if let Some(v) = ctx.creal(b, k)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    };
+    if let Some(inner) = any_body("r inner")? {
+        let outer = any_body("r outer")?
+            .ok_or_else(|| SolverError::fatal(caller, "Requested property > r outer < not found in any body"))?;
+        return Ok(Some(TorqueRange { inner, outer, mean: (inner + outer) / 2.0, width: outer - inner, have_range: true }));
+    }
+    let own = ctx.creal(ctx.simulation_params(), "rotor radius")?;
+    let mut r = [own.unwrap_or(0.0)];
+    ctx.comm.max_f64(&mut r);
+    if own.is_none() && r[0] <= f64::EPSILON {
+        return Ok(None);
+    }
+    let mean = r[0];
+    let width = ctx.creal(ctx.simulation_params(), "rotor air gap width")?.unwrap_or(1.0e-3 * mean);
+    Ok(Some(TorqueRange { inner: 0.0, outer: 0.0, mean, width, have_range: false }))
+}
+
+/// `Rotor Periods`, the largest of the partitions' (`ParallelReduction(i,
+/// 2)`, MagnetoDynamics2D.F90:749-750, 2171-2172).
+pub(crate) fn rotor_periods(ctx: &SolverCtx<'_>) -> i32 {
+    let mut p = [f64::from(ctx.sim.model.simulation.integer("rotor periods").unwrap_or(0))];
+    ctx.comm.max_f64(&mut p);
+    p[0] as i32
+}
+
+impl TorqueRange {
+    /// `TorqueElem` of an element with these nodes: its centre within the
+    /// range (Arkkio), or any node at the rotor radius.
+    pub(crate) fn takes(&self, xyz: &[[f64; 3]]) -> bool {
+        if self.have_range {
+            let n = xyz.len() as f64;
+            let x = xyz.iter().map(|c| c[0]).sum::<f64>() / n;
+            let y = xyz.iter().map(|c| c[1]).sum::<f64>() / n;
+            let r = (x * x + y * y).sqrt();
+            r >= self.inner && r <= self.outer
+        } else {
+            xyz.iter().any(|c| ((c[0] * c[0] + c[1] * c[1]).sqrt() - self.mean).abs() < self.width / 2.0)
+        }
+    }
+}
+
+/// `GetLocalSolution` (DefUtils.F90:588): component `k` of `var` at the
+/// element's nodes, of the previous step `back` (`tStep = -back`; the current
+/// values where that many are not kept), a flipped node's value negated while
+/// the variable's solver has `PeriodicFlipActive`.
+pub(crate) fn local_solution(ctx: &SolverCtx<'_>, var: elmer_solver::VarId, e: ElemId, k: usize, back: usize) -> Vec<f64> {
+    let v = ctx.sim.vars.by_id(var);
+    let values = match back {
+        0 => &v.values,
+        b => v.prev_values.get(b - 1).unwrap_or(&v.values),
+    };
+    let flip = ctx.sim.slots.iter().position(|s| s.variable == Some(var)).is_some_and(|ix| ctx.sim.slot_flip_active(ix));
+    let map = if flip { ctx.sim.backends.conforming.as_ref() } else { None };
+    ctx.mesh
+        .element(e)
+        .nodes
+        .iter()
+        .map(|&n| {
+            let x = v.slot(n).map_or(0.0, |s| values[s * v.dofs + k]);
+            if map.is_some_and(|m| m.flipped(n)) { -x } else { x }
+        })
+        .collect()
 }
 
 /// `LocalMatrix`'s coil branch (MagnetoDynamics2D.F90:2279-2332): whether
@@ -760,8 +870,8 @@ impl Solver for MagnetoDynamics2DHarmonic {
 }
 
 impl MagnetoDynamics2DHarmonic {
-    /// `CalculateLumpedHarmonic()` (MagnetoDynamics2D.F90:1906-2224),
-    /// serially (a complex system is refused in parallel): per body force
+    /// `CalculateLumpedHarmonic()` (MagnetoDynamics2D.F90:1906-2224), its
+    /// sums over the partitions: per body force
     /// with `Calculate Potential` its area and mean `i omega A`, the air gap
     /// torque (`R Inner`/`R Outer` of a body, or the Simulation's `Rotor
     /// Radius`, which a rotational projector sets) of the time-averaged
@@ -776,21 +886,9 @@ impl MagnetoDynamics2DHarmonic {
         if m.simulation.integer("number of times").unwrap_or(0) > 1 {
             return Err(unsupported("'Number Of Times' (ParallelSlicesComm)"));
         }
-        let any_body = |k: &str| m.bodies.iter().find_map(|b| b.real(k));
-        let (rinner, router, rmean, rdiff, have_range, calc_torque) = match any_body("r inner") {
-            Some(ri) => {
-                let ro = any_body("r outer")
-                    .ok_or_else(|| SolverError::fatal(CALLER, "Requested property > r outer < not found in any body"))?;
-                (ri, ro, (ri + ro) / 2.0, ro - ri, true, true)
-            }
-            None => match m.simulation.real("rotor radius") {
-                Some(rm) => {
-                    let rd = m.simulation.real("rotor air gap width").unwrap_or(1.0e-3 * rm);
-                    (0.0, 0.0, rm, rd, false, true)
-                }
-                None => (0.0, 0.0, 0.0, 0.0, false, false),
-            },
-        };
+        let range = torque_range(ctx, CALLER)?;
+        let calc_torque = range.is_some();
+        let (rmean, rdiff) = range.as_ref().map_or((0.0, 0.0), |r| (r.mean, r.width));
         let calc_pot = m.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true));
         let calc_inert = calc_torque && !self.visited;
         if !(calc_torque || calc_pot || calc_inert) {
@@ -802,22 +900,8 @@ impl MagnetoDynamics2DHarmonic {
         let xyz_of = |ctx: &SolverCtx<'_>, e: ElemId| -> Vec<[f64; 3]> {
             ctx.mesh.element(e).nodes.iter().map(|&k| ctx.mesh.coord(k)).collect()
         };
-        if !self.visited && calc_torque {
-            let mut sel = vec![false; elems.len()];
-            for (i, &e) in elems.iter().enumerate() {
-                let xyz = xyz_of(ctx, e);
-                let n = xyz.len() as f64;
-                if have_range {
-                    // The element centre within the range (Arkkio).
-                    let x = xyz.iter().map(|c| c[0]).sum::<f64>() / n;
-                    let y = xyz.iter().map(|c| c[1]).sum::<f64>() / n;
-                    let r = (x * x + y * y).sqrt();
-                    sel[i] = r >= rinner && r <= router;
-                } else {
-                    // Any node at the rotor radius.
-                    sel[i] = xyz.iter().any(|c| ((c[0] * c[0] + c[1] * c[1]).sqrt() - rmean).abs() < rdiff / 2.0);
-                }
-            }
+        if let Some(range) = range.as_ref().filter(|_| !self.visited) {
+            let sel: Vec<bool> = elems.iter().map(|&e| range.takes(&xyz_of(ctx, e))).collect();
             let count = sel.iter().filter(|&&b| b).count();
             ctx.info(CALLER, &format!("Number of elements to compute torque: {count}"), 4);
             self.torque_elem = sel;
@@ -826,11 +910,9 @@ impl MagnetoDynamics2DHarmonic {
         let (mut ia, mut imoment) = (0.0f64, 0.0f64);
         let mut a = vec![0.0f64; nbf];
         let mut u = vec![Complex64::new(0.0, 0.0); nbf];
-        let pot = {
-            let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
-            let perm = f.perm.ok_or_else(|| SolverError::fatal(CALLER, "the solver variable has no permutation"))?.to_vec();
-            (perm, f.values.to_vec())
-        };
+        let pvar = ctx.sim.slots[slot_index(ctx)]
+            .variable
+            .ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
         let im = Complex64::new(0.0, 1.0);
         for (i, &e) in elems.iter().enumerate() {
             let el = ctx.mesh.element(e);
@@ -860,14 +942,8 @@ impl MagnetoDynamics2DHarmonic {
             let xyz = xyz_of(ctx, e);
             let n = xyz.len();
             // POTC = POT(1,:) + im POT(2,:) by GetLocalSolution.
-            let potc: Vec<Complex64> = el
-                .nodes
-                .iter()
-                .map(|&k| match pot.0.get(k as usize).filter(|&&s| s != NO_DOF) {
-                    Some(&s) => Complex64::new(pot.1[2 * s as usize], pot.1[2 * s as usize + 1]),
-                    None => Complex64::new(0.0, 0.0),
-                })
-                .collect();
+            let (re, imv) = (local_solution(ctx, pvar, e, 0, 0), local_solution(ctx, pvar, e, 1, 0));
+            let potc: Vec<Complex64> = re.iter().zip(&imv).map(|(&a, &b)| Complex64::new(a, b)).collect();
             let omega = if bfid.is_some() { angular_frequency(ctx, e)? } else { 0.0 };
             for pt in points(el.etype, &xyz, false)? {
                 let weight = pt.s_detj;
@@ -897,6 +973,19 @@ impl MagnetoDynamics2DHarmonic {
                 }
             }
         }
+        // ParallelReduction of each sum (MagnetoDynamics2D.F90:2131-2132,
+        // 2160, 2199, 2208-2209).
+        if ctx.comm.size() > 1 {
+            let mut t = [torq, torq_area, ia, imoment];
+            ctx.comm.sum_f64(&mut t);
+            [torq, torq_area, ia, imoment] = t;
+            ctx.comm.sum_f64(&mut a);
+            let mut parts: Vec<f64> = u.iter().flat_map(|z| [z.re, z.im]).collect();
+            ctx.comm.sum_f64(&mut parts);
+            for (z, p) in u.iter_mut().zip(parts.as_chunks::<2>().0) {
+                *z = Complex64::new(p[0], p[1]);
+            }
+        }
         if calc_pot {
             for i in 0..nbf {
                 if a[i] > 0.0 {
@@ -917,7 +1006,7 @@ impl MagnetoDynamics2DHarmonic {
                 if torq_area > f64::EPSILON {
                     ctorq = 2.0 * PI * rmean * rdiff / torq_area;
                     ctx.info(CALLER, &format!("Air gap correction initial:{ctorq:8.4}"), 4);
-                    let periods = ctx.sim.model.simulation.integer("rotor periods").unwrap_or(0);
+                    let periods = rotor_periods(ctx);
                     if periods > 1 {
                         ctx.info(CALLER, &format!("Air gap correction rotor periods: {periods}"), 4);
                         ctorq /= periods as f64;

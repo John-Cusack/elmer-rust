@@ -499,6 +499,11 @@ fn save_w(ctx: &mut SolverCtx<'_>, varname: &str, elems: &[ElemId], dim: usize) 
         }
         info.push((e, coil.coil_type));
     }
+    // `ParallelReduction` of both (WPotentialSolver.F90:640-642).
+    if ctx.comm.size() > 1 {
+        ctx.comm.sum_f64(&mut coeff);
+        ctx.comm.sum_f64(&mut volume);
+    }
     let wnorm: Vec<f64> = coeff.iter().zip(&volume).map(|(c, v)| if *v != 0.0 { c / v } else { 0.0 }).collect();
     ctx.info("GetWnormsForBodies", "W norm computed in components.", 9);
     dg_solver_perm(ctx, pot, elems)?;

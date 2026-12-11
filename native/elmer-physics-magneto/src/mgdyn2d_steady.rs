@@ -32,15 +32,13 @@
 //! `Potential`). Refused: H-B curves, reluctivity functions without `Handle
 //! Assembly`, London equations in a steady-state run, velocities, coils in
 //! a steady-state run, handle assembly in a transient run or with other
-//! integration rules (`GaussPointsAdapt`), mortar BCs,
-//! `Magnetic Flux Density` BCs, torque control and the lumped quantities of
-//! `CalculateLumpedTransient` (`R Inner`, `Rotor Radius`, `Calculate
-//! Potential`).
+//! integration rules (`GaussPointsAdapt`),
+//! `Magnetic Flux Density` BCs and torque control.
 
 use elmer_core::{ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
-use crate::mgdyn2d::{interp, points, reluctivity};
+use crate::mgdyn2d::{interp, local_solution, points, reluctivity, rotor_periods, torque_range};
 
 const CALLER: &str = "MagnetoDynamics2D";
 
@@ -148,9 +146,6 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
             }
         }
     }
-    if m.bodies.iter().any(|b| b.logical("calculate inertial moment") == Some(true)) {
-        return Err(unsupported("'Calculate Inertial Moment' (CalculateLumpedTransient)"));
-    }
     if m.simulation.get("number of times").is_some() || m.simulation.get("number of slices").is_some() {
         return Err(unsupported("slices or times (CalculateLumpedTransient)"));
     }
@@ -165,9 +160,6 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
                 }
             }
         }
-        if m.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true)) {
-            return Err(unsupported("'Calculate Potential' in a transient run (CalculateLumpedTransient)"));
-        }
     }
     for bc in &m.boundary_conditions {
         if has_prefix(bc, "magnetic flux density") {
@@ -177,31 +169,29 @@ fn check_supported(ctx: &SolverCtx<'_>, transient: bool) -> Result<(), SolverErr
     Ok(())
 }
 
+/// `dPot` of `CalculateLumpedTransient` (MagnetoDynamics2D.F90:594-601): the
+/// rate of the nodal potential from the last step, or from the last two for
+/// a solver of time order 2 or more from the third step on.
+fn potential_rate(pot: &[f64], prev: &[f64], prev2: Option<&[f64]>, dt: f64) -> Vec<f64> {
+    match prev2 {
+        None => pot.iter().zip(prev).map(|(p, q)| (p - q) / dt).collect(),
+        Some(prev2) => (0..pot.len()).map(|i| ((1.5 * pot[i] - 2.0 * prev[i]) + 0.5 * prev2[i]) / dt).collect(),
+    }
+}
+
 impl MagnetoDynamics2DSteady {
-    /// `CalculateLumpedTransient()` (MagnetoDynamics2D.F90:456), steady
-    /// state: the area and mean `dA/dt` (zero) of each body force with
-    /// `Calculate Potential`, the air gap torque (`R Inner`/`R Outer` of a
-    /// body, or `Rotor Radius`) and, on the first call with a torque, the
-    /// (zero) inertial volume and moment; stored as `res:` values of the
-    /// simulation.
-    fn calculate_lumped(&mut self, ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
+    /// `CalculateLumpedTransient()` (MagnetoDynamics2D.F90:456): the area
+    /// and mean `dA/dt` of each body force with `Calculate Potential` (zero
+    /// in steady state), the air gap torque (`R Inner`/`R Outer` of a body,
+    /// or `Rotor Radius`) and, on the first call with a torque, the inertial
+    /// volume and moment of the bodies with `Calculate Inertial Moment`
+    /// inside the rotor radius; stored as `res:` values of the simulation.
+    fn calculate_lumped(&mut self, ctx: &mut SolverCtx<'_>, dt: f64, transient: bool) -> Result<(), SolverError> {
         ctx.info(CALLER, "Calculating lumped parameters", 8);
         let m = &ctx.sim.model;
-        let any_body = |k: &str| m.bodies.iter().find_map(|b| b.real(k));
-        let (rinner, router, rmean, rdiff, have_range, calc_torque) = match any_body("r inner") {
-            Some(ri) => {
-                let ro = any_body("r outer")
-                    .ok_or_else(|| SolverError::fatal(CALLER, "Requested property > r outer < not found in any body"))?;
-                (ri, ro, (ri + ro) / 2.0, ro - ri, true, true)
-            }
-            None => match m.simulation.real("rotor radius") {
-                Some(rm) => {
-                    let rd = m.simulation.real("rotor air gap width").unwrap_or(1.0e-3 * rm);
-                    (0.0, 0.0, rm, rd, false, true)
-                }
-                None => (0.0, 0.0, 0.0, 0.0, false, false),
-            },
-        };
+        let range = torque_range(ctx, CALLER)?;
+        let calc_torque = range.is_some();
+        let (rmean, rdiff) = range.as_ref().map_or((0.0, 0.0), |r| (r.mean, r.width));
         let calc_pot = m.body_forces.iter().any(|b| b.logical("calculate potential") == Some(true));
         let calc_inert = calc_torque && !self.visited;
         if !(calc_torque || calc_pot || calc_inert) {
@@ -213,31 +203,18 @@ impl MagnetoDynamics2DSteady {
         let xyz_of = |ctx: &SolverCtx<'_>, e: ElemId| -> Vec<[f64; 3]> {
             ctx.mesh.element(e).nodes.iter().map(|&k| ctx.mesh.coord(k)).collect()
         };
-        if !self.visited && calc_torque {
-            let mut sel = vec![false; elems.len()];
-            for (i, &e) in elems.iter().enumerate() {
-                let xyz = xyz_of(ctx, e);
-                let n = xyz.len() as f64;
-                if have_range {
-                    let x = xyz.iter().map(|c| c[0]).sum::<f64>() / n;
-                    let y = xyz.iter().map(|c| c[1]).sum::<f64>() / n;
-                    let r = (x * x + y * y).sqrt();
-                    sel[i] = r >= rinner && r <= router;
-                } else {
-                    sel[i] = xyz.iter().any(|c| ((c[0] * c[0] + c[1] * c[1]).sqrt() - rmean).abs() < rdiff / 2.0);
-                }
-            }
+        if let Some(range) = range.as_ref().filter(|_| !self.visited) {
+            let sel: Vec<bool> = elems.iter().map(|&e| range.takes(&xyz_of(ctx, e))).collect();
             let count = sel.iter().filter(|&&b| b).count();
             ctx.info(CALLER, &format!("Number of elements to compute torque: {count}"), 4);
             self.torque_elem = sel;
         }
         let (mut torq, mut torq_area) = (0.0f64, 0.0f64);
         let (mut a, mut u) = (vec![0.0f64; nbf], vec![0.0f64; nbf]);
-        let pot = {
-            let f = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
-            let perm = f.perm.ok_or_else(|| SolverError::fatal(CALLER, "the solver variable has no permutation"))?.to_vec();
-            (perm, f.values.to_vec())
-        };
+        let (mut ia, mut imoment) = (0.0f64, 0.0f64);
+        let slot = &ctx.sim.slots[slot_index(ctx)];
+        let pvar = slot.variable.ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
+        let bdf2 = slot.order >= 2 && ctx.scalar("timestep").unwrap_or(1.0) > 2.0;
         for (i, &e) in elems.iter().enumerate() {
             let el = ctx.mesh.element(e);
             let mut bfid = None;
@@ -250,14 +227,30 @@ impl MagnetoDynamics2DSteady {
                     }
                 }
             }
+            let mut density = None;
+            if calc_inert {
+                let bp = ctx.body_params(e);
+                if bp.as_ref().and_then(|b| b.body.logical("calculate inertial moment")) == Some(true) {
+                    density = Some(match bp.as_ref().and_then(|b| b.material) {
+                        Some(mat) => ctx.real_at_nodes(mat, "density", e)?.unwrap_or_else(|| vec![0.0; el.nodes.len()]),
+                        None => vec![0.0; el.nodes.len()],
+                    });
+                }
+            }
             let this_torque = calc_torque && self.torque_elem.get(i).copied().unwrap_or(false);
-            if bfid.is_none() && !this_torque {
+            if bfid.is_none() && !this_torque && density.is_none() {
                 continue;
             }
             let xyz = xyz_of(ctx, e);
             let n = xyz.len();
-            let sol: Vec<f64> =
-                el.nodes.iter().map(|&k| pot.0.get(k as usize).filter(|&&s| s != NO_DOF).map_or(0.0, |&s| pot.1[s as usize])).collect();
+            let sol = local_solution(ctx, pvar, e, 0, 0);
+            let dpot = if bfid.is_some() && transient {
+                let prev = local_solution(ctx, pvar, e, 0, 1);
+                let prev2 = bdf2.then(|| local_solution(ctx, pvar, e, 0, 2));
+                potential_rate(&sol, &prev, prev2.as_deref(), dt)
+            } else {
+                vec![0.0; n]
+            };
             for pt in points(el.etype, &xyz, false)? {
                 let weight = pt.s_detj;
                 let basis = &pt.basis[..n];
@@ -265,9 +258,8 @@ impl MagnetoDynamics2DSteady {
                 let y: f64 = (0..n).map(|k| xyz[k][1] * basis[k]).sum();
                 let r = (x * x + y * y).sqrt();
                 if let Some(b) = bfid {
-                    // dPot = (POT - pPOT)/dt: zero in steady state.
                     a[b] += weight;
-                    u[b] += weight * (0..n).map(|k| 0.0 * basis[k]).sum::<f64>();
+                    u[b] += weight * (0..n).map(|k| dpot[k] * basis[k]).sum::<f64>();
                 }
                 if this_torque {
                     let wtorq = weight * r / (std::f64::consts::PI * 4.0e-7 * rdiff);
@@ -278,14 +270,21 @@ impl MagnetoDynamics2DSteady {
                     torq += wtorq * br * bp;
                     torq_area += weight;
                 }
+                if let Some(density) = density.as_ref().filter(|_| r < rmean) {
+                    let rho: f64 = (0..n).map(|k| density[k] * basis[k]).sum();
+                    if rho > f64::EPSILON {
+                        ia += weight;
+                        imoment += weight * r * rho;
+                    }
+                }
             }
         }
         // ParallelReduction of each sum (MagnetoDynamics2D.F90:718-719, 739,
-        // 776).
+        // 776, 786-787).
         if ctx.comm.size() > 1 {
-            let mut t = [torq, torq_area];
+            let mut t = [torq, torq_area, ia, imoment];
             ctx.comm.sum_f64(&mut t);
-            [torq, torq_area] = t;
+            [torq, torq_area, ia, imoment] = t;
             ctx.comm.sum_f64(&mut a);
             ctx.comm.sum_f64(&mut u);
         }
@@ -306,7 +305,7 @@ impl MagnetoDynamics2DSteady {
                 if torq_area > f64::EPSILON {
                     ctorq = 2.0 * std::f64::consts::PI * rmean * rdiff / torq_area;
                     ctx.info(CALLER, &format!("Air gap correction initial:{ctorq:8.4}"), 4);
-                    let periods = ctx.sim.model.simulation.integer("rotor periods").unwrap_or(0);
+                    let periods = rotor_periods(ctx);
                     if periods > 1 {
                         ctx.info(CALLER, &format!("Air gap correction rotor periods: {periods}"), 4);
                         ctorq /= periods as f64;
@@ -321,8 +320,8 @@ impl MagnetoDynamics2DSteady {
         }
         if calc_inert {
             let sim = &mut ctx.sim.model.simulation;
-            elmer_solver::results::add_result(sim, "res: inertial volume", 0.0);
-            elmer_solver::results::add_result(sim, "res: inertial moment", 0.0);
+            elmer_solver::results::add_result(sim, "res: inertial volume", ia);
+            elmer_solver::results::add_result(sim, "res: inertial moment", imoment);
         }
         self.visited = true;
         Ok(())
@@ -606,7 +605,7 @@ impl Solver for MagnetoDynamics2DSteady {
                     let bp = ctx.body_params(e).ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no body", e.0)))?;
                     let material = bp.material.ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no material", e.0)))?;
                     let pot = match (crate::reluct::has_function(material), pvar) {
-                        (true, Some(v)) => Some(crate::zirka::local_solution(ctx, v, e)),
+                        (true, Some(v)) => Some(local_solution(ctx, v, e, 0, 0)),
                         _ => None,
                     };
                     let ls = local_matrix_handles(ctx, e, material, bp.body_force, mu0, pot.as_deref(), newton.then_some(newton_eps))?;
@@ -633,7 +632,7 @@ impl Solver for MagnetoDynamics2DSteady {
                 // A Zirka element: POT and its curves, instead of
                 // GetReluctivity.
                 let zirka_pot = match (crate::zirka::is_zirka(material), pvar) {
-                    (true, Some(v)) => Some(crate::zirka::local_solution(ctx, v, e)),
+                    (true, Some(v)) => Some(local_solution(ctx, v, e, 0, 0)),
                     (true, None) => return Err(SolverError::fatal(CALLER, "the solver has no variable")),
                     (false, _) => None,
                 };
@@ -870,7 +869,7 @@ impl Solver for MagnetoDynamics2DSteady {
         }
         // MagnetoDynamics2D.F90:359-363.
         if !axi {
-            self.calculate_lumped(ctx)?;
+            self.calculate_lumped(ctx, dt, transient)?;
         }
         if has_zirka {
             if let Some(v) = pvar {

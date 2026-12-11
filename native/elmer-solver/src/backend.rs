@@ -510,7 +510,7 @@ pub type IterativeFactory = fn(&ParamMap) -> Result<Box<dyn IterativeSolver<f64>
 /// An iterative method built from the assembled matrix (Jacobi, Richardson,
 /// SGS read its entries).
 pub type IterativeMatrixFactory =
-    fn(&ParamMap, &CsrMatrix<f64>) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError>;
+    fn(&ParamMap, &CsrMatrix<f64>, usize) -> Result<Box<dyn IterativeSolver<f64> + Send>, SolverError>;
 pub type DirectFactory = fn(&ParamMap) -> Result<Box<dyn DirectSolver<f64> + Send>, SolverError>;
 pub type PrecondFactory =
     fn(&ParamMap, &CsrMatrix<f64>) -> Result<Box<dyn Preconditioner<f64> + Send>, SolverError>;
@@ -632,13 +632,26 @@ impl LinearSolverRegistry {
         matrix: &CsrMatrix<f64>,
         log: &dyn elmer_core::Logger,
     ) -> Result<LinearSolverChoice, SolverError> {
-        self.select_impl(params, Some(matrix), log)
+        self.select_for_ndeg(params, matrix, 1, log)
+    }
+
+    /// [`select_for`](Self::select_for) a matrix of `A % ndeg = ndeg`,
+    /// which orders the sums of the products a method takes by itself (the
+    /// backward errors of BackwardError.F90).
+    pub fn select_for_ndeg(
+        &self,
+        params: &ParamMap,
+        matrix: &CsrMatrix<f64>,
+        ndeg: usize,
+        log: &dyn elmer_core::Logger,
+    ) -> Result<LinearSolverChoice, SolverError> {
+        self.select_impl(params, Some((matrix, ndeg)), log)
     }
 
     fn select_impl(
         &self,
         params: &ParamMap,
-        matrix: Option<&CsrMatrix<f64>>,
+        matrix: Option<(&CsrMatrix<f64>, usize)>,
         log: &dyn elmer_core::Logger,
     ) -> Result<LinearSolverChoice, SolverError> {
         use elmer_core::Params;
@@ -663,7 +676,7 @@ impl LinearSolverRegistry {
                     .map(normalize_key)
                     .unwrap_or_else(|| "bicgstab".into());
                 let with_matrix = match (matrix, self.iterative_matrix.get(&m)) {
-                    (Some(a), Some(f)) => Some(f(params, a)?),
+                    (Some((a, ndeg)), Some(f)) => Some(f(params, a, ndeg)?),
                     _ => None,
                 };
                 let f = self

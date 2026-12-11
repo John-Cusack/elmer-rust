@@ -1022,7 +1022,7 @@ fn add_local_face_terms(ctx: &mut SolverCtx<'_>, axi: bool) -> Result<(), Solver
 
 /// `GetParentUVW`: the parent's reference coordinates at a point of the
 /// edge `face` whose basis values there are `fb`.
-fn parent_uvw(face: &[u32], parent: &[u32], def: &elmer_fe::ElementTypeDef, fb: &[f64]) -> Result<[f64; 3], SolverError> {
+pub(crate) fn parent_uvw(face: &[u32], parent: &[u32], def: &elmer_fe::ElementTypeDef, fb: &[f64]) -> Result<[f64; 3], SolverError> {
     let mut uvw = [0.0; 3];
     for (i, f) in face.iter().enumerate() {
         let j = parent
