@@ -339,6 +339,17 @@ pub(crate) fn complex_solve(
             circuit_p = q;
             &circuit_p
         }
+        // The `Edge Basis` ILU (IterSolve.F90:1136-1200) keeps the rows of
+        // `InsideMatrix % ExtraDOFs`: this partition's own extra rows.
+        None if p.logical("edge basis") == Some(true) && p.integer(elmer_solver::linsys::EXTRA_DOFS_KEY).is_some_and(|e| e > 0) => {
+            let extra = p.integer(elmer_solver::linsys::EXTRA_DOFS_KEY).map_or(0, |e| e.max(0) as usize);
+            let nm = a.nrows.saturating_sub(extra);
+            let k = layout.owned().iter().filter(|&&i| i as usize >= nm).count();
+            let mut q = p.clone();
+            q.insert(elmer_solver::linsys::EXTRA_DOFS_KEY, Value::Integer(vec![k as i32]));
+            circuit_p = q;
+            &circuit_p
+        }
         None => p,
     };
     let b_own = pair_up(&layout.sum_to_owned(ex, &bsc));

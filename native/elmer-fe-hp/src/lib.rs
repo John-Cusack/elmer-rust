@@ -7,6 +7,7 @@
 
 pub mod brick;
 pub mod edge;
+pub mod edge_second_linear;
 pub mod face;
 pub mod legendre;
 pub mod line;

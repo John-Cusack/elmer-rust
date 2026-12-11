@@ -161,11 +161,17 @@ const OWN_SPLIT_KEYS: &[&str] = &[
     "block nested system",
     "block split complex",
     "linear system complex",
+    "linear system residual mode",
 ];
 
-fn refuse_unported(p: &ParamMap, slaves: bool, own: bool) -> Result<(), BlockError> {
+fn refuse_unported(p: &ParamMap, slaves: bool, own: bool, complex: bool) -> Result<(), BlockError> {
     for (k, what) in UNPORTED_LOGICALS {
         if own && OWN_SPLIT_KEYS.contains(k) {
+            continue;
+        }
+        // The caller gave each block's `A % COMPLEX`; its inner solver
+        // takes complex blocks.
+        if complex && *k == "linear system complex" {
             continue;
         }
         if p.logical(k) == Some(true) {
@@ -279,8 +285,10 @@ pub fn block_solve_system<'a>(
     if params.logical("block monolithic") == Some(true) {
         return Err(BlockError::fatal("BlockSolveInt", "a monolithic block system goes through block_monolithic_system"));
     }
-    if sys.nblocks() < 2 {
-        // BlockSolver hands a single block to DefaultSolve under `outer:`.
+    if sys.nblocks() < 2 && !opts.own {
+        // BlockSolver hands a single block to DefaultSolve under `outer:`;
+        // a solver's own matrix comes here as one block only with `Block
+        // Nested System`, whose BlockKrylovIter runs (BlockSolve.F90:5328).
         return Err(BlockError::Unsupported("a block linear system of one block".into()));
     }
     if b.len() < sys.size() || x.len() < sys.size() {
@@ -372,7 +380,7 @@ fn check_supported(params: &ParamMap, opts: &BlockOptions, comm: &dyn Communicat
     if comm.size() > 1 {
         return Err(BlockError::Unsupported("parallel block linear systems".into()));
     }
-    refuse_unported(params, opts.sections.is_some(), opts.own)?;
+    refuse_unported(params, opts.sections.is_some(), opts.own, opts.complex.is_some())?;
     if opts.own && (opts.sections.is_some() || opts.schur.is_some()) {
         return Err(BlockError::fatal(
             "BlockSolveInt",

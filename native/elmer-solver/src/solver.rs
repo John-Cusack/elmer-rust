@@ -1120,6 +1120,8 @@ impl<'a> SolverCtx<'a> {
         self.sim.run_slave_solvers(self.slot, "Nonlinear Pre Solvers", mesh, log, comm)?;
         self.sim.publish_live();
         self.sim.slots[self.slot].asm = Default::default();
+        // ChangeToHarmonicSystem( Solver, .TRUE. ) (DefUtils.F90:3907).
+        self.sim.slots[self.slot].harmonic = None;
         // MakeListMatrix's elements: the halo ones too.
         let graph = self.sim.halo_elements().is_some().then(|| self.sim.active_with_halo(&self.sim.slots[self.slot], mesh));
         let sim = &mut *self.sim;
@@ -2966,6 +2968,39 @@ impl<'a> SolverCtx<'a> {
         Ok(())
     }
 
+    /// `DefaultDirichletBCs` once more with `A % PrecValues` in place of
+    /// `A % Values`, after [`default_dirichlet`](Self::default_dirichlet): the same constrained dofs,
+    /// their rows cleared and the diagonal scaled from the preconditioning
+    /// values (EnforceDirichletConditions, BoundaryConditionUtils.F90:3269).
+    /// It sets the right-hand side again too, with that scale, which a zero
+    /// value does not show. Nothing without a preconditioning matrix.
+    pub fn default_dirichlet_prec(&mut self) -> Result<(), SolverError> {
+        let sim = &mut *self.sim;
+        let slot = &sim.slots[self.slot];
+        if slot.asm.prec.is_none() || slot.asm.constrained.is_empty() {
+            return Ok(());
+        }
+        if !self.dirichlet_values_with_rows()?.1.is_empty() {
+            return Err(SolverError::Unsupported("periodic or other dependent rows with a preconditioning matrix".into()));
+        }
+        let sim = &mut *self.sim;
+        let backend = sim
+            .backends
+            .assembly
+            .as_ref()
+            .ok_or_else(|| SolverError::NotWired("assembly backend (elmer-assembly)".into()))?;
+        let slot = &mut sim.slots[self.slot];
+        let (Some(sys), Some(prec)) = (slot.system.as_mut(), slot.asm.prec.as_mut()) else { return Ok(()) };
+        if prec.len() != sys.matrix.values.len() {
+            return Err(SolverError::fatal("DefaultDirichletBCs", "the preconditioning matrix has another size"));
+        }
+        let dp = crate::assembly::with_matrix_complex(&slot.params, slot.matrix_complex);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        let done = backend.try_apply_dirichlet_rows_bulk(&mut sys.matrix, &mut sys.rhs, (None, None), &[], &slot.asm.constrained, &dp);
+        std::mem::swap(&mut sys.matrix.values, prec);
+        done
+    }
+
     /// `DefaultDirichletBCs` with the dof values a solver gathered itself:
     /// applies `fixed` to the system and records them as the constrained
     /// dofs (`A % ConstrainedDOF`), as [`default_dirichlet`](Self::default_dirichlet)
@@ -3150,6 +3185,13 @@ impl<'a> SolverCtx<'a> {
             ));
         }
         if self.params().logical("linear system solver disabled") == Some(true) {
+            // ChangeToHarmonicSystem (DefUtils.F90:4535) comes first.
+            if self.params().logical("harmonic mode") == Some(true)
+                && self.params().logical("harmonic mode real") != Some(true)
+                && self.params().logical("eigen analysis") != Some(true)
+            {
+                crate::harmonic::harmonic_mode_disabled(self)?;
+            }
             self.info("DefaultSolve", "Solver disabled, exiting early!", 10);
             return Ok(self.convergence().map_or(0.0, |c| c.norm));
         }
@@ -3730,10 +3772,30 @@ impl<'a> SolverCtx<'a> {
         if eliminate && ca.is_some() {
             return Err(SolverError::Unsupported("Before Linsolve = EliminateDirichlet with linear constraints".into()));
         }
-        if keep_ilu && (ca.is_some() || eliminate || block_plan.is_some() || mg.is_some()) {
+        // A solve that only leaves its ILU (`refill`) has none of these limits.
+        if keep_ilu && kept_ilu.is_some() && (eliminate || block_plan.is_some() || mg.is_some()) {
             return Err(SolverError::Unsupported(
-                "a kept ILU (Linear System Refactorize = False) with linear constraints, EliminateDirichlet, a block or multigrid solve".into(),
+                "a kept ILU (Linear System Refactorize = False) with EliminateDirichlet, a block or multigrid solve".into(),
             ));
+        }
+        // SolveCore.F90:5632-5662: without `Linear System Refactorize` the
+        // collection matrix keeps its structure, and with it its ILU.
+        if let (Some(_), Some(a)) = (&kept_ilu, &ca) {
+            let params = &slot.params;
+            if keep_ilu
+                && (params.logical("linear system refactorize") != Some(false)
+                    || params.logical("eliminate linear constraints") == Some(true)
+                    || residual_mode
+                    || add_nrows > 0)
+            {
+                return Err(SolverError::Unsupported(
+                    "a kept ILU with linear constraints that are eliminated, in residual mode, of an AddMatrix or refactorized".into(),
+                ));
+            }
+            let size = (a.nrows, a.values.len());
+            if slot.kept_ilu_size.replace(size).is_some_and(|s| s != size) && keep_ilu {
+                return Err(SolverError::Unsupported("a kept ILU with linear constraints whose matrix changes its structure".into()));
+            }
         }
         if anderson.is_some() && (ca.is_some() || eliminate) {
             return Err(SolverError::Unsupported("Nonlinear System Acceleration with linear constraints or EliminateDirichlet".into()));
@@ -3753,7 +3815,7 @@ impl<'a> SolverCtx<'a> {
                 multigrid: mg.as_deref(),
                 p_degrees: None,
                 alias: None,
-                precond: None,
+                precond: kept_ilu.as_ref(),
                 prec_values: None,
                 limits: None,
                 vanka: None,
@@ -4464,7 +4526,7 @@ pub(crate) fn solve_linear(
                 LinearSolverChoice::Direct(d) => d,
                 _ => return Err(SolverError::fatal("PMGSolve", "the lowest level is not a direct solver")),
             };
-            let m = crate::pmg::complex_preconditioner(p, &ar, degrees, direct)?;
+            let m = crate::pmg::complex_preconditioner(p, &ar, block.ndeg, degrees, direct)?;
             let op = crate::matvec::ElmerComplexMatvec(&ac);
             crate::linsys::solve_complex_iterative_with(p, &op, &m, &bc, &mut xc, log, comm).map(|_| true)
         } else if crate::vanka::wanted(p) {
@@ -4489,6 +4551,13 @@ pub(crate) fn solve_linear(
         };
         if let Some(rs) = scaling {
             rs.unscale(&mut ac, Some(&mut bc[..]), Some(&mut xc[..]));
+            // Elmer scales and back-scales `A % Values` and `b` themselves:
+            // their rounding stays for the next use of the matrix.
+            rs.round_trip_interleaved(matrix);
+            for (k, z) in bc.iter().enumerate() {
+                b[2 * k] = z.re;
+                b[2 * k + 1] = z.im;
+            }
         }
         for (k, z) in xc.iter().enumerate() {
             x[2 * k] = z.re;

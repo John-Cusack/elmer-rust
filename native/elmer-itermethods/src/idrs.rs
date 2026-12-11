@@ -173,7 +173,7 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
                         for j in k..i {
                             gamma[i] = gamma[i] - mmat[i][j] * gamma[j];
                         }
-                        gamma[i] = gamma[i] / mmat[i][i];
+                        gamma[i] = gamma[i].fortran_div(mmat[i][i]);
                         axmy(gamma[i], &g[i], &mut v);
                     }
                     pcond(mm, &v, &mut t);
@@ -198,7 +198,7 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
                     for j in 0..i {
                         alpha[i] = alpha[i] - mmat[i][j] * alpha[j];
                     }
-                    alpha[i] = alpha[i] / mmat[i][i];
+                    alpha[i] = alpha[i].fortran_div(mmat[i][i]);
                     let (glo, ghi) = g.split_at_mut(k);
                     axmy(alpha[i], &glo[i], &mut ghi[0]);
                     let (ulo, uhi) = u.split_at_mut(k);
@@ -218,7 +218,7 @@ impl<T: IterScalar> IterativeSolver<T> for Idrs<T> {
                 }
 
                 // Make r orthogonal to p_1..p_k; update solution and residual.
-                beta[k] = f[k] / mmat[k][k];
+                beta[k] = f[k].fortran_div(mmat[k][k]);
                 axmy(beta[k], &g[k], &mut r);
                 axpy(beta[k], &u[k], x);
                 for q in k + 1..s {
