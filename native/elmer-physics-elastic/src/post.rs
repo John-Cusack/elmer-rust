@@ -752,7 +752,7 @@ impl Projector {
         let mut params = if ctx.times_visited() <= 1 {
             elmer_solver::linsys::without_precond_reuse(&section)
         } else {
-            section
+            section.clone()
         };
         // In a partitioned run the projector's `PSolver % Matrix` is a
         // nodal matrix of the solver's mesh (`CreateMatrix`, Stress.F90:2458)
@@ -770,9 +770,10 @@ impl Projector {
         // preconditioner is the fallback of CRS_LUSolve, taken afresh from the
         // matrix at every solve. Only while no visit could have factored it:
         // the first, or every visit of an eigen analysis.
-        let no_recompute = ctx.params().logical("no precondition recompute") == Some(true);
-        let iterative = ctx
-            .params()
+        // Read, as every keyword of the component solves, under `stress:`
+        // (ListSetNameSpace, Stress.F90:2413).
+        let no_recompute = section.logical("no precondition recompute") == Some(true);
+        let iterative = section
             .string("linear system solver")
             .is_some_and(|m| elmer_core::normalize_key(m) == "iterative");
         if no_recompute && iterative {
@@ -782,7 +783,7 @@ impl Projector {
                     "NodalProjectorSolve: No Precondition Recompute on a later visit".into(),
                 ));
             }
-            params = elmer_solver::linsys::without_precond_reuse(ctx.params());
+            params = elmer_solver::linsys::without_precond_reuse(&section);
             let name = elmer_core::normalize_key(params.string("linear system preconditioning").unwrap_or("none"));
             if name.starts_with("ilu") {
                 params.insert(elmer_solver::linsys::UNFACTORED_LU_KEY, elmer_core::Value::Logical(true));
