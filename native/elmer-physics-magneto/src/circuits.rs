@@ -259,11 +259,13 @@ fn csymmetry(ctx: &SolverCtx<'_>) -> Result<bool, SolverError> {
 }
 
 /// `GetCircuitModelDepth` (CircuitUtils.F90:515): `Circuit Model Depth`,
-/// else 1 (2 pi in axial symmetry). The parallel slice division does not
-/// arise in a serial run.
+/// else 1 (2 pi in axial symmetry). A given depth is divided by `Number of
+/// Slices` when the solver is parallel (`Solver % Parallel`, a partitioned
+/// run): every partition then holds its own slice.
 pub(crate) fn circuit_model_depth(ctx: &SolverCtx<'_>) -> Result<f64, SolverError> {
     if let Some(d) = ctx.creal(ctx.simulation_params(), "circuit model depth")? {
-        return Ok(d);
+        let slices = ctx.simulation_params().integer("number of slices").unwrap_or(0);
+        return Ok(if slices > 1 && ctx.comm.size() > 1 { d / f64::from(slices) } else { d });
     }
     Ok(if csymmetry(ctx)? { 2.0 * std::f64::consts::PI } else { 1.0 })
 }
@@ -3305,6 +3307,31 @@ mod tests {
             p.insert(k, v.clone());
         }
         p
+    }
+
+    /// `GetCircuitModelDepth`: only a given depth, and only a parallel
+    /// solver's, is shared by the slices.
+    #[test]
+    fn the_model_depth_is_shared_by_the_slices() {
+        use crate::test2d::{model, run, with_ctx, Twin};
+        let depth = |given: bool, parallel: bool| {
+            let mut m = model(crate::statmag::PROCEDURE, &[("Variable", Value::Str("A".into()))]);
+            m.simulation.insert("Number of Slices", Value::Integer(vec![4]));
+            m.boundary_conditions[0].insert("A", Value::real(0.0));
+            if given {
+                m.simulation.insert("Circuit Model Depth", Value::real(0.2));
+            }
+            let (mesh, mut sim) = run(m).unwrap();
+            let get = |ctx: &mut SolverCtx<'_>| circuit_model_depth(ctx).unwrap();
+            if parallel {
+                with_ctx(&mesh, &mut sim, &Twin { max: 0.0 }, get)
+            } else {
+                with_ctx(&mesh, &mut sim, &elmer_core::SerialComm, get)
+            }
+        };
+        assert_eq!(depth(true, false), 0.2);
+        assert_eq!(depth(true, true), 0.2 / 4.0);
+        assert_eq!(depth(false, true), 1.0);
     }
 
     /// The harmonic circuit solver's `_init` defaults, and the binding of
