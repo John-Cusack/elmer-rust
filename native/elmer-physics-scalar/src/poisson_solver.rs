@@ -10,10 +10,12 @@
 //!
 //! A case that ships its own `Poisson.f90` loads that one instead (Load.c
 //! searches the case directory first); `elmer-fixtures` ports those per
-//! case. Refused: elements with more dofs than nodes (p, bubbles: the
+//! case. On p elements (`Element = p:N`) the basis is the scalar
+//! `ElementInfo`'s and the source is interpolated by the nodal functions
+//! alone; their bubbles are global dofs. Refused: local bubbles (the
 //! `CondensateP` path).
 
-use elmer_core::{normalize_key, BasisEval, ElemId, LocalSystem, ParamMap, Params, NO_DOF};
+use elmer_core::{BasisEval, ElemId, ElementBasis, LocalSystem, ParamMap, Params, QuadPoint, NO_DOF};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
 
 /// `Procedure = "Poisson" "PoissonSolver"`.
@@ -24,13 +26,6 @@ pub fn register(registry: &mut SolverRegistry) {
 }
 
 fn factory(params: &ParamMap) -> Result<Box<dyn Solver>, SolverError> {
-    if let Some(e) = params.string("element") {
-        if normalize_key(e) != "n:1" {
-            return Err(SolverError::Unsupported(format!(
-                "Poisson PoissonSolver: Element = {e} (only the nodal n:1 path is ported)"
-            )));
-        }
-    }
     if params.logical("bubbles") == Some(true) {
         return Err(SolverError::Unsupported("Poisson PoissonSolver: Bubbles (CondensateP)".into()));
     }
@@ -57,17 +52,39 @@ impl Solver for PoissonSolver {
         let mut ev = BasisEval::default();
         let mut slots = Vec::new();
         for e in active {
-            ctx.element_slots(e, &mut slots);
-            let el = ctx.mesh.element(e);
-            let (etype, n) = (el.etype, el.nodes.len());
-            if slots.len() != n {
+            // The p basis and rule of a solver with p dofs, else the nodal
+            // ones; `nd` dofs on `n` nodes.
+            let etype = ctx.mesh.element(e).etype;
+            let p_basis;
+            let (basis, rule, nodes): (&dyn ElementBasis, Vec<QuadPoint>, Vec<u32>) = match ctx.solver_dofs() {
+                Some(d) => {
+                    if d.local_bubbles(e) > 0 {
+                        return Err(SolverError::Unsupported("Poisson PoissonSolver: local bubbles (CondensateP)".into()));
+                    }
+                    d.element_slots(e, &mut slots);
+                    p_basis = d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?;
+                    let rule = d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?;
+                    (&*p_basis, rule, d.element_nodes(e))
+                }
+                None => {
+                    ctx.element_slots(e, &mut slots);
+                    let fe = ctx
+                        .sim
+                        .backends
+                        .fe
+                        .as_ref()
+                        .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
+                    (&*fe.basis, fe.quadrature.gauss_points(etype, None), ctx.mesh.element(e).nodes.to_vec())
+                }
+            };
+            let (n, nd) = (nodes.len(), slots.len());
+            if nd < n {
                 return Err(SolverError::Unsupported(format!(
-                    "Poisson PoissonSolver: element {} with {} dofs on {n} nodes",
-                    e.0,
-                    slots.len()
+                    "Poisson PoissonSolver: element {} with {nd} dofs on {n} nodes",
+                    e.0
                 )));
             }
-            let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+            let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
             // LOAD = 0; Load(1:n) = GetReal(BodyForce, 'Source', Found)
             let load = match ctx.body_params(e).and_then(|b| b.body_force) {
                 Some(bf) => ctx.real_at_nodes(bf, "source", e)?.unwrap_or_else(|| vec![0.0; n]),
@@ -75,21 +92,21 @@ impl Solver for PoissonSolver {
             };
             // LocalMatrix: STIFF += s*DetJ * MATMUL(dBasisdx, TRANSPOSE(dBasisdx)),
             // FORCE += s*DetJ * LoadAtIP * Basis.
-            let mut local = LocalSystem::zeros(n);
-            let fe = ctx
-                .sim
-                .backends
-                .fe
-                .as_ref()
-                .ok_or_else(|| SolverError::NotWired("basis and quadrature (elmer-fe)".into()))?;
-            for qp in fe.quadrature.gauss_points(etype, None) {
-                fe.basis.eval(etype, &xyz, qp.uvw, &mut ev).map_err(|m| SolverError::fatal("ElementInfo", m))?;
+            let mut local = LocalSystem::zeros(nd);
+            for qp in rule {
+                basis.eval(etype, &xyz, qp.uvw, &mut ev).map_err(|m| SolverError::fatal("ElementInfo", m))?;
+                if ev.basis.len() < nd {
+                    return Err(SolverError::fatal(
+                        "PoissonSolver",
+                        format!("element {} has {} basis functions, {nd} dofs", e.0, ev.basis.len()),
+                    ));
+                }
                 let load_at_ip = ev.basis[..n].iter().zip(&load).fold(0.0, |s, (b, l)| s + b * l);
                 let w = qp.weight * ev.det_j;
                 let g = &ev.dbasis_dx;
-                for p in 0..n {
-                    for q in 0..n {
-                        local.stiff[p * n + q] += w * (g[p][0] * g[q][0] + g[p][1] * g[q][1] + g[p][2] * g[q][2]);
+                for p in 0..nd {
+                    for q in 0..nd {
+                        local.stiff[p * nd + q] += w * (g[p][0] * g[q][0] + g[p][1] * g[q][1] + g[p][2] * g[q][2]);
                     }
                     local.force[p] += w * load_at_ip * ev.basis[p];
                 }
@@ -100,6 +117,9 @@ impl Solver for PoissonSolver {
         // The boundary loop: the electrode load of the variable `w`; the
         // zero matrix and force of any other variable add nothing.
         if ctx.variable_name() == Some("w") {
+            if ctx.solver_dofs().is_some() {
+                return Err(SolverError::Unsupported("Poisson PoissonSolver: the electrode load of w on p elements".into()));
+            }
             let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
             for e in bnd {
                 // ActiveBoundaryElement; point elements are skipped.
@@ -154,13 +174,13 @@ mod tests {
     use super::*;
     use elmer_core::Value;
 
-    /// Only the nodal path is ported.
+    /// `CondensateP` is not ported; p elements are.
     #[test]
-    fn p_elements_and_bubbles_are_refused() {
+    fn bubbles_are_refused() {
         let mut p = ParamMap::default();
         assert!(factory(&p).is_ok());
         p.insert("Element", Value::Str("p:2".into()));
-        assert!(factory(&p).is_err());
+        assert!(factory(&p).is_ok());
         let mut p = ParamMap::default();
         p.insert("Bubbles", Value::Logical(true));
         assert!(factory(&p).is_err());
