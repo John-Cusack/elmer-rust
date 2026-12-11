@@ -223,10 +223,10 @@ pub(crate) fn generate(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
     if p.logical("apply integral bcs") != Some(true) {
         return Ok(());
     }
-    for k in ["apply mortar bcs", "apply contact bcs"] {
-        if p.logical(k) == Some(true) {
-            return Err(SolverError::Unsupported(format!("{k} (mortar projectors)")));
-        }
+    // `Apply Mortar BCs` alone makes no projector (ProjectorUtils.F90:83);
+    // a boundary that has one is refused below.
+    if p.logical("apply contact bcs") == Some(true) {
+        return Err(SolverError::Unsupported("apply contact bcs (mortar projectors)".into()));
     }
     for k in ["mortar bc master solver", "mortar diag", "lumped diag"] {
         if p.get(k).is_some() {

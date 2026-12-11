@@ -3,7 +3,7 @@
 //! [`SolverCtx`] the way AdvectionDiffusion.F90:67 does.
 
 use elmer_core::{
-    normalize_key, ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF,
+    normalize_key, BasisEval, ElemId, ElementType, LocalSystem, ParamMap, Params, Value, NO_DOF,
 };
 use elmer_fe::{stab_param, ElmerQuadrature, LagrangeBasis};
 use elmer_solver::backend::TimeTerms;
@@ -298,21 +298,23 @@ impl Solver for AdvDiffSolver {
             // `AbsoluteMass` keeps the value of the last body visited, which
             // the boundary loop reads.
             let mut absolute_mass = false;
+            let mut scaled = false;
             for &e in &elems {
                 let el = ctx.mesh.element(e);
                 let nodes: Vec<u32> = el.nodes.to_vec();
                 let etype = el.etype;
                 let xyz: Vec<[f64; 3]> = nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
                 let n = xyz.len();
-                let (nodal, abs, convective) =
+                let (nodal, abs, convective, sc) =
                     self.element_nodal(ctx, e, &comp, &nodes, n, &constants)?;
                 absolute_mass = abs;
+                scaled = sc;
 
                 let stabilization = match method {
                     Method::Galerkin => Stabilization::None,
                     Method::Bubbles => Stabilization::Bubbles,
                     Method::Stabilized => {
-                        let (m_k, h_k) = stab_param(etype, &xyz, dim, false)
+                        let (m_k, h_k) = { let st = ctx.stab_element(e, dim); stab_param(st.etype, &st.xyz, st.cdim, false) }
                             .map_err(|e| SolverError::fatal(CALLER, e.to_string()))?;
                         Stabilization::Supg { h_k, m_k }
                     }
@@ -322,6 +324,13 @@ impl Solver for AdvDiffSolver {
 
                 if transient {
                     if self.local.n > n {
+                        // Default1stOrderTime would hand the bubble-sized
+                        // mass matrix to DefaultUpdateMass.
+                        if ctx.params().logical("use global mass matrix") == Some(true) {
+                            return Err(SolverError::Unsupported(
+                                "AdvectionDiffusion: Use Global Mass Matrix (or Linear System FCT) with bubbles".into(),
+                            ));
+                        }
                         bubble_first_order_time(ctx, &mut self.local, e, dt)?;
                     } else {
                         ctx.default_first_order_time(&mut self.local, e, dt)?;
@@ -344,6 +353,12 @@ impl Solver for AdvDiffSolver {
                 }
             }
 
+            ctx.default_finish_bulk_assembly()?;
+            if scaled {
+                ctx.info(CALLER, "Mixed bulk-boundary assembly", 4);
+                mixed_assembly(ctx, &fe, &comp, transient, &mut self.local)?;
+            }
+
             for &e in &bnd {
                 ctx.element_dofs(e, &mut dofs);
                 if dofs.contains(&NO_DOF) {
@@ -360,7 +375,7 @@ impl Solver for AdvDiffSolver {
                     alpha = a;
                     s_ext = real_at_nodes(ctx, bc, "External Concentration", e)?
                         .unwrap_or_else(|| vec![0.0; n]);
-                    if !absolute_mass {
+                    if !absolute_mass || scaled {
                         if !error_written {
                             ctx.warn(
                                 CALLER,
@@ -372,6 +387,14 @@ impl Solver for AdvDiffSolver {
                         alpha = vec![0.0; n];
                         s_ext = vec![0.0; n];
                     }
+                }
+                // AdvectionDiffusion.F90:1023-1035 divides by the maximum
+                // solubility of `Material`, the section last read by the
+                // loops before (not this boundary's).
+                if scaled && bc.is_some_and(|b| b.logical("Physical Units") == Some(true)) {
+                    return Err(SolverError::Unsupported(
+                        "a boundary flux in Physical Units with Mass To Max Solubility".into(),
+                    ));
                 }
                 let flux = real_at_nodes(ctx, bc, &format!("{comp} Flux"), e)?;
                 let load: Vec<f64> = (0..n)
@@ -465,7 +488,7 @@ impl AdvDiffSolver {
         nodes: &[u32],
         n: usize,
         constants: &ParamMap,
-    ) -> Result<(AdvDiffNodal, bool, bool), SolverError> {
+    ) -> Result<(AdvDiffNodal, bool, bool, bool), SolverError> {
         const CALLER: &str = "AdvectionDiffusion";
         let bp = ctx
             .body_params(e)
@@ -479,7 +502,11 @@ impl AdvDiffSolver {
             .or_else(|| eq.string("Convection"))
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let absolute = matches!(concentration_units(eq).as_deref(), Some("absolute mass"));
+        // AdvectionDiffusion.F90:349-359: `mass to max solubility` is
+        // absolute mass scaled to the maximum solubility.
+        let units = concentration_units(eq);
+        let scaled = units.as_deref() == Some("mass to max solubility");
+        let absolute = scaled || units.as_deref() == Some("absolute mass");
         let convective = flag == "constant" || flag == "computed";
 
         // Temperature: the field named by the material, else `Temperature`
@@ -625,12 +652,34 @@ impl AdvDiffSolver {
                 .collect();
             (density.clone(), c2)
         };
-        let c0 = if absolute { vec![1.0; n] } else { density };
+        let mut c0 = if absolute { vec![1.0; n] } else { density };
+        // AdvectionDiffusion.F90:690-700: C0 (the Soret carrier) scaled by
+        // the maximum solubility.
+        if scaled {
+            let Some(max_sol) = const_real(mat, &format!("{comp} Maximum Solubility"))? else {
+                return Err(SolverError::fatal(
+                    CALLER,
+                    format!("Maximum solubility not defined in body : {}", bp.body_id),
+                ));
+            };
+            for c in &mut c0 {
+                *c /= max_sol;
+            }
+        }
 
         let mut load = vec![0.0; n];
         if let Some(bf) = bp.body_force {
+            // AdvectionDiffusion.F90:718-734: a source in `Physical Units`
+            // is divided by the maximum solubility.
+            let ratio = if scaled && bf.logical("Physical Units") == Some(true) {
+                const_real(mat, &format!("{comp} Maximum Solubility"))?.ok_or_else(|| {
+                    SolverError::fatal(CALLER, format!("Maximum solubility not defined in body : {}", bp.body_id))
+                })?
+            } else {
+                1.0
+            };
             if let Some(l) = real_at_nodes(ctx, Some(bf), &format!("{comp} Diffusion Source"), e)? {
-                load = l;
+                load = l.iter().map(|x| x / ratio).collect();
             }
         }
 
@@ -647,6 +696,159 @@ impl AdvDiffSolver {
             ne_const,
             potential,
         };
-        Ok((nodal, absolute, convective))
+        Ok((nodal, absolute, convective, scaled))
     }
+}
+
+/// `ListGetConstReal`: a constant real keyword (an integer is promoted).
+fn const_real(p: &ParamMap, key: &str) -> Result<Option<f64>, SolverError> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Value::Real { data, .. }) if data.len() == 1 => Ok(Some(data[0])),
+        Some(Value::Integer(v)) if v.len() == 1 => Ok(Some(v[0] as f64)),
+        Some(_) => Err(SolverError::Unsupported(format!("\"{key}\" that is not a constant real"))),
+    }
+}
+
+/// The mixed bulk-boundary assembly of `Concentration Units = Mass To Max
+/// Solubility` (AdvectionDiffusion.F90:793-951): on each boundary element
+/// whose condition has `<name> Solubility Change Boundary`, the jump
+/// condition `c_1/c_2 = beta` becomes DiffuseConvectiveBBoundary's flux
+/// term at the dofs of the parent off the `Normal Target Body`.
+fn mixed_assembly(
+    ctx: &mut SolverCtx<'_>,
+    fe: &Fe<'_>,
+    comp: &str,
+    transient: bool,
+    local: &mut LocalSystem,
+) -> Result<(), SolverError> {
+    const CALLER: &str = "AdvectionDiffusion";
+    // In a steady state run LocalForce still holds the last bulk element's
+    // force when UpdateGlobalEquations adds it at the parent's dofs.
+    if !transient {
+        return Err(SolverError::Unsupported(
+            "Mass To Max Solubility in a steady state run (the mixed assembly adds the last bulk element's LocalForce)"
+                .into(),
+        ));
+    }
+    let nb = ctx.mesh.n_bulk();
+    let model_body = |ctx: &SolverCtx<'_>, p: Option<ElemId>| -> usize {
+        p.and_then(|p| ctx.body_params(p)).map_or(0, |b| b.body_id)
+    };
+    let mut dofs = Vec::new();
+    for t in nb..nb + ctx.mesh.n_boundary() {
+        let e = ElemId(t as u32);
+        let Some(bc) = ctx.bc_params(e) else { continue };
+        if bc.logical(&format!("{comp} Solubility Change Boundary")) != Some(true) {
+            continue;
+        }
+        let el = ctx.mesh.element(e);
+        let [left, right] = el.parents;
+        let (lbody, rbody) = (model_body(ctx, left), model_body(ctx, right));
+        // `Normal Target Body`, else the body NormalVector turns the normal
+        // into (AdvectionDiffusion.F90:840-859): OutBody = lbody against
+        // the element's own OutBody (0), at the first node.
+        let target = bc.integer("Normal Target Body").filter(|&b| b > 0).map(|b| b as usize);
+        let body_id = match target {
+            Some(b) => b,
+            None => {
+                let uv = match el.etype.0 {
+                    202 => [-1.0, 0.0],
+                    303 => [0.0, 0.0],
+                    404 => [-1.0, -1.0],
+                    c => return Err(SolverError::Unsupported(format!("Solubility Change Boundary on element type {c}"))),
+                };
+                let nrm = elmer_solver::boundary_normal_out_body(ctx.mesh, &ctx.sim.model, e, uv, lbody)?;
+                let nrm2 = elmer_solver::boundary_normal(ctx.mesh, &ctx.sim.model, e, uv)?;
+                if nrm[0] * nrm2[0] + nrm[1] * nrm2[1] + nrm[2] * nrm2[2] < 0.0 {
+                    rbody
+                } else {
+                    lbody
+                }
+            }
+        };
+        let material = |ctx: &SolverCtx<'_>, b: usize| -> Option<ParamMap> {
+            ctx.sim.model.body_params(b).and_then(|p| p.material.cloned())
+        };
+        let Some(mat) = material(ctx, body_id) else {
+            return Err(SolverError::fatal(CALLER, format!("No material for body {body_id}")));
+        };
+        let key = format!("{comp} Maximum Solubility");
+        let Some(target_sol) = const_real(&mat, &key)? else {
+            return Err(SolverError::fatal(CALLER, format!("No maximum solubility defined for body : {body_id}")));
+        };
+        let (other, parent) = if lbody == body_id { (rbody, right) } else { (lbody, left) };
+        let Some(parent) = parent else {
+            return Err(SolverError::fatal(CALLER, "Solubility Change Boundary without a parent on the other side"));
+        };
+        let Some(mat) = material(ctx, other) else {
+            return Err(SolverError::fatal(CALLER, format!("No material for body {other}")));
+        };
+        let Some(other_sol) = const_real(&mat, &key)? else {
+            return Err(SolverError::fatal(CALLER, format!("No maximum solubility defined for body : {other}")));
+        };
+        let ratio = other_sol / target_sol - 1.0;
+        let n = el.nodes.len();
+        let diff = diffusivity(ctx, &mat, &format!("{comp} Diffusivity"), e, n)?;
+
+        // DiffuseConvectiveBBoundary (AdvectionDiffusion.F90:1538-1661).
+        let etype = el.etype;
+        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let pel = ctx.mesh.element(parent);
+        let pn = pel.nodes.len();
+        let pxyz: Vec<[f64; 3]> = pel.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
+        let pdef = elmer_fe::element_type(pel.etype.0).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+        let mut pidx = Vec::with_capacity(n);
+        for &k in el.nodes {
+            let Some(j) = pel.nodes.iter().position(|&m| m == k) else {
+                return Err(SolverError::fatal(CALLER, "boundary node not in its parent"));
+            };
+            pidx.push(j);
+        }
+        let out_body = target.unwrap_or(0);
+        local.n = pn;
+        local.stiff.clear();
+        local.stiff.resize(pn * pn, 0.0);
+        local.force.clear();
+        local.force.resize(pn, 0.0);
+        local.mass = None;
+        local.damp = None;
+        let mut be = BasisEval::default();
+        let mut pbe = BasisEval::default();
+        for qp in &fe.quad.gauss_points(etype, None) {
+            fe.basis.eval(etype, &xyz, qp.uvw, &mut be).map_err(|m| SolverError::fatal(CALLER, m))?;
+            let s = be.det_j * qp.weight;
+            let normal =
+                elmer_solver::boundary_normal_out_body(ctx.mesh, &ctx.sim.model, e, [qp.uvw[0], qp.uvw[1]], out_body)?;
+            let basis = &be.basis[..n];
+            let at = |c: &[f64]| (0..n).fold(0.0, |a, i| a + basis[i] * c[pidx[i]]);
+            let uvw = [at(&pdef.node_u), at(&pdef.node_v), at(&pdef.node_w)];
+            fe.basis.eval(pel.etype, &pxyz, uvw, &mut pbe).map_err(|m| SolverError::fatal(CALLER, m))?;
+            let mut d = [[0.0; 3]; 3];
+            for (i, row) in d.iter_mut().enumerate() {
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x = (0..n).fold(0.0, |a, k| a + diff[k][i][j] * basis[k]);
+                }
+            }
+            for q in 0..pn {
+                let g = pbe.dbasis_dx[q];
+                let flux: [f64; 3] = std::array::from_fn(|j| d[j][0] * g[0] + d[j][1] * g[1] + d[j][2] * g[2]);
+                let fn_ = flux[0] * normal[0] + flux[1] * normal[1] + flux[2] * normal[2];
+                for i in 0..n {
+                    local.stiff[pidx[i] * pn + q] += ratio * s * basis[i] * fn_;
+                }
+            }
+        }
+        // Add1stOrderTime with a zero mass leaves the stiffness and the
+        // (zero) force as they are; UpdateGlobalEquations at the parent's
+        // dofs.
+        ctx.element_dofs(parent, &mut dofs);
+        if dofs.contains(&NO_DOF) {
+            return Err(SolverError::Unsupported(
+                "Solubility Change Boundary whose parent has nodes outside the solver".into(),
+            ));
+        }
+        ctx.update_global_equations(local, &dofs)?;
+    }
+    Ok(())
 }

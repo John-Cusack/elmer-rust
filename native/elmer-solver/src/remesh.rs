@@ -221,6 +221,12 @@ impl Simulation {
         comm: &dyn Communicator,
     ) -> Result<(), SolverError> {
         self.check_swappable(interpolate, comm)?;
+        // MeshStabParams( NewMesh ) (MainUtils.F90:544).
+        let stab = self.mesh_stab_params(0, new)?;
+        match self.stab.first_mut() {
+            Some(s) => *s = stab,
+            None => self.stab.push(stab),
+        }
         let projector = if interpolate {
             let opts = InterpOptions::from_params(&self.model.simulation, None);
             let loc = Locator::new(old, opts)

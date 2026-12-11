@@ -664,6 +664,32 @@ fn read_directors(path: &str) -> Result<HashMap<u32, V3>, SolverError> {
     Ok(out)
 }
 
+/// `ReadSurfaceDirector` with `UseFieldVariable` (ShellSolver.F90:962-969,
+/// 1036-1040): the nodal directors are the field `Director`'s values at the
+/// nodes it has (taken as they are, not normalised).
+fn field_directors(ctx: &SolverCtx<'_>) -> Result<HashMap<u32, V3>, SolverError> {
+    ctx.info("ReadSurfaceDirector", "Using the field Director to define the mid-surface normal", 4);
+    let v = ctx.sim.vars.get("director").ok_or_else(|| SolverError::fatal("ReadSurfaceDirector", "no Director"))?;
+    if v.dofs != 3 {
+        return Err(SolverError::fatal("ReadSurfaceDirector", "The director field should have three components"));
+    }
+    let perm = v
+        .perm
+        .as_deref()
+        .ok_or_else(|| SolverError::fatal("ReadSurfaceDirector", "The director solution is not associated"))?;
+    let mut out = HashMap::new();
+    for (node, &j) in perm.iter().enumerate() {
+        if j == elmer_core::NO_DOF {
+            continue;
+        }
+        let j = 3 * j as usize;
+        if let Some(d) = v.values.get(j..j + 3) {
+            out.insert(node as u32, [d[0], d[1], d[2]]);
+        }
+    }
+    Ok(out)
+}
+
 /// The geometry of one background element.
 struct ElementGeometry {
     frame: Frame,
@@ -1153,9 +1179,6 @@ impl Solver for ShellSolver {
         if p.integer("variable dofs").unwrap_or(6) != 6 {
             return Err(unsupported("Variable DOFs other than 6"));
         }
-        if ctx.sim.vars.get("director").is_some() {
-            return Err(unsupported("a Director field"));
-        }
         let simtype = ctx
             .simulation_params()
             .string("simulation type")
@@ -1288,9 +1311,18 @@ impl Solver for ShellSolver {
         }
         // SKIP_BLENDING: no directors and no reparametrization.
         let skip = pv && flag(&p, "skip surface reconstruction");
-        let directors = match p.string("mesh director file") {
-            Some(f) if !skip => Some(read_directors(f)?),
-            _ => None,
+        // ReadSurfaceDirector: the field `Director` of the mesh when there is
+        // one (`VariableGet( Mesh % Variables, 'Director', .TRUE. )`), else
+        // `mesh.director`.
+        let directors = if skip {
+            None
+        } else if ctx.sim.vars.get("director").is_some() {
+            Some(field_directors(ctx)?)
+        } else {
+            match p.string("mesh director file") {
+                Some(f) => Some(read_directors(f)?),
+                None => None,
+            }
         };
         let geometry = if skip {
             HashMap::new()

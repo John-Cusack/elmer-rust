@@ -618,10 +618,6 @@ fn unsupported_advdiff_cases_are_refused_at_setup() {
     let mesh = SimMesh::new(read_elmer_mesh(&data("adv_diff2"), 2));
 
     let mut m = adv_diff2_model(Method::Bubbles, true);
-    m.equations[0].insert("Concentration Units", st("Mass To Max Solubility"));
-    assert!(setup_error(m, &mesh).contains("Concentration Units"));
-
-    let mut m = adv_diff2_model(Method::Bubbles, true);
     m.materials[0].insert("Compressibility Model", st("Perfect Gas 1"));
     assert!(setup_error(m, &mesh).contains("Compressibility Model"));
 
@@ -629,10 +625,6 @@ fn unsupported_advdiff_cases_are_refused_at_setup() {
     m.simulation
         .insert("Coordinate System", st("Axi Symmetric"));
     assert!(setup_error(m, &mesh).contains("Coordinate System"));
-
-    let mut m = adv_diff2_model(Method::Bubbles, true);
-    m.boundary_conditions[1].insert("Poison Solubility Change Boundary", Value::Logical(true));
-    assert!(setup_error(m, &mesh).contains("Solubility Change Boundary"));
 
     // Elmer's own fatal errors.
     let mut m = adv_diff2_model(Method::Supg, true);

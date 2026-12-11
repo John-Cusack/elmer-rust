@@ -48,6 +48,11 @@ pub fn heat_bulk_local(
             "the per-point kernel has no Joule heat".into(),
         ));
     }
+    if mat.phase_change.is_some() {
+        return Err(HeatError::Invalid(
+            "the per-point kernel has no phase change (PhaseChangeCL)".into(),
+        ));
+    }
     if !(1..=3).contains(&cfg.dim) {
         return Err(HeatError::Invalid(format!("dim {} not in 1..=3", cfg.dim)));
     }
@@ -371,6 +376,14 @@ pub(crate) fn check_nodal_inputs(n: usize, mat: &HeatMaterialAtNodes) -> Result<
     }
     if let Some(v) = &mat.mesh_velocity {
         check_len("mesh velocity", n, v.len())?;
+    }
+    match &mat.phase_change {
+        Some(crate::material::PhaseChange::Gradient { temperature, enthalpy }) => {
+            check_len("phase change temperature", n, temperature.len())?;
+            check_len("enthalpy", n, enthalpy.len())?;
+        }
+        Some(crate::material::PhaseChange::Fallback { cp }) => check_len("phase change heat capacity", n, cp.len())?,
+        None => {}
     }
     match &mat.joule_heat {
         None => {}

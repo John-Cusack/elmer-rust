@@ -84,3 +84,26 @@ fn boundary_values_start_the_transient() {
 fn initialize_dirichlet_conditions_false_keeps_the_initial_condition() {
     check(Some(false), include_str!("data/initdir_off_stdout.txt"));
 }
+
+/// `Temperature Condition` (SetElementValues, BoundaryConditionUtils.F90:
+/// 1736-1760): a node whose condition is negative keeps no Dirichlet value.
+#[test]
+fn a_negative_condition_leaves_the_node_free() {
+    let run = |cond: f64| {
+        let mut m = model(Some(false));
+        m.boundary_conditions[1].insert("Temperature Condition", r(cond));
+        let mesh = support::mesh::FileMesh::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/1d"), 1);
+        let mut reg = SolverRegistry::new();
+        reg.register("HeatSolve", "HeatSolver", heat);
+        let mut sim = Simulation::new(m);
+        let log = Capture::default();
+        sim.setup(&mesh, &reg, &log, &SerialComm).unwrap();
+        sim.run(&mesh, &log, &SerialComm).unwrap();
+        sim.vars.get("temperature").unwrap().values.clone()
+    };
+    let near = |v: &[f64], x: f64| v.iter().any(|y| (y - x).abs() < 1e-12);
+    let fixed = run(1.0);
+    assert!(near(&fixed, 3.0) && near(&fixed, 1.0));
+    let free = run(-1.0);
+    assert!(free.iter().all(|&y| y < 1.0 + 1e-12) && near(&free, 1.0));
+}

@@ -255,6 +255,9 @@ pub fn move_boundary(
         })?;
         m(&coords);
     }
+    // FreeSurface.F90:770-782: StabParam of every bulk element at the
+    // moved nodes.
+    ctx.stab_after_free_surface();
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 //! Fokkema's zbistbl. One generic body; the places where the two Fortran
 //! routines differ are branches on `T::IS_COMPLEX`.
 
+use crate::output;
 use crate::config::{IterMethodsConfig, PseudoComplex, RobustConfig};
 use crate::ops::{axpy, check_dims, diverged, dot, nrm2, pcond, residual};
 use crate::scalar::IterScalar;
@@ -67,6 +68,7 @@ impl<T: IterScalar> IterativeSolver<T> for BiCgStabL<T> {
         self.history.0.clear();
         self.messages.clear();
         let cplx = T::IS_COMPLEX;
+        let output_every = output::interval(cfg.output_interval, comm);
         let n = b.len();
         let tol = cfg.tolerance;
         let max_tol = cfg.divergence_limit;
@@ -132,7 +134,7 @@ impl<T: IterScalar> IterativeSolver<T> for BiCgStabL<T> {
         w[xp].copy_from_slice(x);
         x.fill(T::zero());
 
-        let mut rnrm: f64;
+        let mut rnrm = rnrm0;
         let mut mxnrmx = rnrm0;
         let mut mxnrmr = rnrm0;
         let mut alpha = T::zero();
@@ -143,6 +145,7 @@ impl<T: IterScalar> IterativeSolver<T> for BiCgStabL<T> {
         let robust: Option<RobustConfig> = if cplx { None } else { cfg.robust };
         let mut best_norm = f64::MAX.sqrt();
         let mut bad_count = 0usize;
+        let mut best_iter = 0usize;
         let mut best_x = vec![T::zero(); if robust.is_some() { n } else { 0 }];
 
         let mut halted: Option<String> = None;
@@ -370,10 +373,24 @@ impl<T: IterScalar> IterativeSolver<T> for BiCgStabL<T> {
 
             errorind = rnrm / bnrm;
             self.history.push(errorind);
+            // IterativeMethods.F90:1113-1116 (complex :2962-2965).
+            if output::due(rd, output_every) {
+                if cplx {
+                    output::emit(&format!("{}{}", output::format_i(rd, 8), output::format_e(errorind, 11, 4)));
+                } else {
+                    output::emit(&format!(
+                        "{}{}{}",
+                        output::format_i(rd, 8),
+                        output::format_e(rnrm, 11, 4),
+                        output::format_e(errorind, 11, 4)
+                    ));
+                }
+            }
 
             if let Some(rb) = robust {
                 if rd >= rb.start_iteration {
                     if errorind < rb.step_size * best_norm {
+                        best_iter = rd;
                         best_norm = errorind;
                         best_x.copy_from_slice(x);
                         bad_count = 0;
@@ -400,6 +417,32 @@ impl<T: IterScalar> IterativeSolver<T> for BiCgStabL<T> {
             }
             if best_norm < errorind {
                 x.copy_from_slice(&best_x);
+            }
+        }
+        // IterativeMethods.F90:1148-1157 (complex :2971-2974, only after an
+        // early exit).
+        if output_every != usize::MAX {
+            let rounds = rounds_done.min(cfg.max_iterations);
+            if cplx {
+                if early_exit {
+                    output::emit(&format!("{}{}", output::format_i(rounds_done, 8), output::format_e(errorind, 11, 4)));
+                }
+            } else if robust.is_some() {
+                output::emit(&format!(
+                    "BiCGStabl robust: {}{}{}{}{}",
+                    output::format_i(rounds, 8),
+                    output::format_e(best_norm, 11, 4),
+                    output::format_i(best_iter, 8),
+                    output::format_e(rnrm, 11, 4),
+                    output::format_e(errorind, 11, 4)
+                ));
+            } else {
+                output::emit(&format!(
+                    "BiCGStabl: {}{}{}",
+                    output::format_i(rounds, 8),
+                    output::format_e(rnrm, 11, 4),
+                    output::format_e(errorind, 11, 4)
+                ));
             }
         }
 

@@ -67,10 +67,21 @@ fn refuses_radiation_and_phase_change() {
         "Radiation"
     );
 
+    // Spatial 2 is HeatSolver's; Spatial 1, Temporal and the legacy
+    // assembly's phase change are not.
     let mut m = ParamMap::new();
     m.insert("phase  change MODEL", Value::Str("Spatial 2".into()));
+    check_supported(&sections(&s, None, Some(&m), vec![])).unwrap();
+    m.insert("phase  change MODEL", Value::Str("Spatial 1".into()));
     assert_eq!(
         keyword(check_supported(&sections(&s, None, Some(&m), vec![])).unwrap_err()),
+        "Phase Change Model"
+    );
+    let mut legacy = solver();
+    legacy.insert("Legacy Assembly", Value::Logical(true));
+    m.insert("phase  change MODEL", Value::Str("Spatial 2".into()));
+    assert_eq!(
+        keyword(check_supported(&sections(&legacy, None, Some(&m), vec![])).unwrap_err()),
         "Phase Change Model"
     );
 }

@@ -44,9 +44,6 @@ fn unsupported(model: &Model) -> Option<String> {
             return Some(k.into());
         }
     }
-    if sim.integer("output file cycle").is_some_and(|c| c > 0) {
-        return Some("output file cycle".into());
-    }
     if sim.get("output variable 1").is_some() {
         return Some("output variable list".into());
     }
@@ -75,15 +72,36 @@ pub fn writer(model: &Model, mesh_dir: &std::path::Path, rank: usize, ranks: usi
         log.warn(CALLER, &format!("Output File {name} is not written: {why}"));
         return None;
     }
-    let name = if ranks > 1 { format!("{name}.{rank}") } else { name.to_string() };
+    let suffix = if ranks > 1 { format!(".{rank}") } else { String::new() };
+    // `Output File Cycle` (SaveResult, ModelDescription.F90:3859-3896):
+    // save `k` starts `<file>_<MOD(k, cycle) + 1>nc` afresh, and rank 0
+    // records that index in `<file>_last_nc`.
+    let cycle = model.simulation.integer("output file cycle").filter(|&c| c > 0).unwrap_or(0);
     Some(ResultWriter {
-        path: mesh_dir.join(name),
+        path: mesh_dir.join(format!("{name}{suffix}")),
         save_global: model.simulation.logical("output global variables") == Some(true),
         binary: model.simulation.logical("binary output") == Some(true),
         save_coordinates: model.simulation.logical("output coordinates") == Some(true),
         rank,
         saves_done: 0,
+        cycle: (cycle > 0).then(|| FileCycle {
+            cycle,
+            base: mesh_dir.join(name),
+            rank_suffix: suffix,
+            last_nc: (rank == 0).then(|| mesh_dir.join(format!("{name}_last_nc"))),
+        }),
     })
+}
+
+/// The cyclic files of `Output File Cycle`.
+struct FileCycle {
+    cycle: i32,
+    /// `<mesh directory>/<Output File>`, before `_<k>nc` and the rank.
+    base: PathBuf,
+    /// `.<rank>` in parallel.
+    rank_suffix: String,
+    /// `<file>_last_nc`, written by rank 0.
+    last_nc: Option<PathBuf>,
 }
 
 /// [`SaveCurrent`] writing one rank's `Output File`.
@@ -98,6 +116,7 @@ pub struct ResultWriter {
     /// with the globals when the case has no such variable.
     rank: usize,
     saves_done: i32,
+    cycle: Option<FileCycle>,
 }
 
 /// One entry of Elmer's variable list as `SaveResult` sees it.
@@ -171,7 +190,10 @@ fn variable_entries<'a>(sim: &'a Simulation, over: &[(VarId, &'a [f64])]) -> Vec
             // default `<name> k` ones may or may not have been declared, and
             // stay out.
             let comps = sim.vars.component_names(id);
-            let declared = comps.iter().enumerate().any(|(k, c)| *c != format!("{name} {}", k + 1));
+            // A `VarSuffix` variable (`<name> PrevValues<k>` of Transient
+            // Restart) has `<component> <suffix>` components and a plain
+            // header name.
+            let declared = !v.secondary && comps.iter().enumerate().any(|(k, c)| *c != format!("{name} {}", k + 1));
             let header_name = match h {
                 VarHandle::Primary(_) if dofs > 1 && declared => format!("{name}[{}]", component_spec(&comps)),
                 _ => name.clone(),
@@ -250,10 +272,10 @@ impl ResultWriter {
     }
 
     /// `InitializeFile` and the header part; returns the `.pos` header.
-    fn header(&self, list: &[Entry<'_>], n_nodes: usize) -> (Vec<u8>, Vec<u8>) {
+    fn header(&self, list: &[Entry<'_>], n_nodes: usize, date: &str) -> (Vec<u8>, Vec<u8>) {
         let marker = if cfg!(target_endian = "little") { 'L' } else { 'B' };
         let mut out = if self.binary { format!(" BINARY 3.{marker}\n") } else { " ASCII 3\n".to_string() };
-        out.push_str(&format!("!File started at: {}\n", elmer_cli::version::format_date(std::time::SystemTime::now())));
+        out.push_str(&format!("!File started at: {date}\n"));
         out.push_str(" Degrees of freedom: \n");
         let mut dofs = 0i32;
         let mut pos_names = Vec::new();
@@ -347,14 +369,28 @@ impl ResultWriter {
     /// each was allocated for it, so `SaveResult` starts its file afresh,
     /// `<mesh directory><suffix>/<Output File>` beside the run's own: the
     /// header for the mesh's nodes and one save of its fields, each with
-    /// the identity Perm of `VariableAddVector`.
+    /// the identity Perm of `VariableAddVector`. A mesh with a name of its
+    /// own saves to `<name>/<Output File>` of the working directory
+    /// (ElmerSolver.F90 `SaveCurrent`: `Mesh % Name // '/' // OutputFile`);
+    /// when it is empty its fields have the one value and the zero Perm
+    /// entry of IsosurfaceSolver's dummy variables (Isosurface.F90:1130-1139).
     fn save_extra_meshes(&self, sim: &Simulation, step: i32, log: &dyn Logger) -> Result<(), SolverError> {
         let (Some(dir), Some(file)) = (self.path.parent(), self.path.file_name()) else { return Ok(()) };
         let Some(base) = dir.file_name().and_then(|n| n.to_str()) else { return Ok(()) };
         for m in &sim.extra_meshes {
-            let path = dir.with_file_name(format!("{base}{}", m.suffix)).join(file);
-            let mut w = ResultWriter { path, save_global: false, binary: self.binary, save_coordinates: false, rank: self.rank, saves_done: 0 };
-            let perms: Vec<Arc<[u32]>> = m.fields.iter().map(|_| (0..m.n_nodes as u32).collect()).collect();
+            let path = match &m.name {
+                Some(name) => PathBuf::from(name).join(file),
+                None => dir.with_file_name(format!("{base}{}", m.suffix)).join(file),
+            };
+            if self.cycle.is_some() {
+                return Err(SolverError::Unsupported("Output File Cycle with the meshes a solver adds".into()));
+            }
+            let mut w = ResultWriter { path, save_global: false, binary: self.binary, save_coordinates: false, rank: self.rank, saves_done: 0, cycle: None };
+            let perms: Vec<Arc<[u32]>> = m
+                .fields
+                .iter()
+                .map(|_| if m.name.is_some() && m.n_nodes == 0 { Arc::from([NO_DOF]) } else { (0..m.n_nodes as u32).collect() })
+                .collect();
             let list: Vec<Entry<'_>> = m
                 .fields
                 .iter()
@@ -398,13 +434,22 @@ impl ResultWriter {
 
     /// Writes one save point of `list` (the header first on a fresh file).
     fn write_list(&mut self, sim: &Simulation, list: &[Entry<'_>], n_nodes: usize, step: i32, log: &dyn Logger) -> Result<(), SolverError> {
-        let io = |e: std::io::Error| SolverError::fatal(CALLER, format!("{}: {e}", self.path.display()));
-        let pos_path = PathBuf::from(format!("{}.pos", self.path.display()));
-        let (mut data, mut pos, base) = if self.saves_done == 0 {
-            let (d, p) = self.header(list, n_nodes);
+        // A cyclic file is always started afresh (`InitFile`).
+        let (path, fresh, file_ind) = match &self.cycle {
+            Some(c) => {
+                let ind = self.saves_done.rem_euclid(c.cycle) + 1;
+                (PathBuf::from(format!("{}_{ind}nc{}", c.base.display(), c.rank_suffix)), true, ind)
+            }
+            None => (self.path.clone(), self.saves_done == 0, 0),
+        };
+        let io = |e: std::io::Error| SolverError::fatal(CALLER, format!("{}: {e}", path.display()));
+        let pos_path = PathBuf::from(format!("{}.pos", path.display()));
+        let date = elmer_cli::version::format_date(std::time::SystemTime::now());
+        let (mut data, mut pos, base) = if fresh {
+            let (d, p) = self.header(list, n_nodes, &date);
             (d, p, 0usize)
         } else {
-            let len = std::fs::metadata(&self.path).map_err(io)?.len() as usize;
+            let len = std::fs::metadata(&path).map_err(io)?.len() as usize;
             (Vec::new(), Vec::new(), len)
         };
         if self.binary {
@@ -419,15 +464,19 @@ impl ResultWriter {
                 OpenOptions::new().append(true).open(p)
             }
         };
-        let fresh = self.saves_done == 0;
         if fresh {
-            if let Some(d) = self.path.parent() {
+            if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d).map_err(io)?;
             }
         }
-        open(&self.path, fresh).and_then(|mut f| f.write_all(&data)).map_err(io)?;
+        open(&path, fresh).and_then(|mut f| f.write_all(&data)).map_err(io)?;
         if self.binary {
             open(&pos_path, fresh).and_then(|mut f| f.write_all(&pos)).map_err(io)?;
+        }
+        // ModelDescription.F90:4117-4132.
+        if let Some(last) = self.cycle.as_ref().and_then(|c| c.last_nc.as_ref()) {
+            let text = format!("!File created at: {date}\n!Last Saved File Cycle:\n{file_ind}\n");
+            std::fs::write(last, text).map_err(|e| SolverError::fatal(CALLER, format!("{}: {e}", last.display())))?;
         }
         self.saves_done += 1;
         log.info(CALLER, "Done writing results file", 5);
@@ -591,6 +640,38 @@ mod tests {
         want.extend_from_slice(&((nul + 1) as i64).to_le_bytes());
         want.extend_from_slice(&((nul + 1 + 22) as i64).to_le_bytes());
         assert_eq!(pos, want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Output File Cycle = 2`: save `k` starts `<file>_<k mod 2 + 1>nc`
+    /// afresh (one `Time:` block, `saved_count` still counting), and
+    /// `<file>_last_nc` records the index last written.
+    #[test]
+    fn output_file_cycle_rewrites_the_cyclic_files() {
+        let dir = std::env::temp_dir().join(format!("elmer-run-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut model = Model::default();
+        model.simulation.insert("Output File", Value::Str("c.result".into()));
+        model.simulation.insert("Output File Cycle", Value::Integer(vec![2]));
+        let mut sim = Simulation::new(model);
+        let perm: Arc<[u32]> = Arc::from(vec![0u32]);
+        sim.vars.add(Variable::new("Temperature", FieldKind::Nodal, 1, Some(perm), vec![0.0])).unwrap();
+        let mesh = elmer_mesh_levels::Mesh { dim: 2, coords: vec![[0.0; 3]; 1], elements: Vec::new(), n_bulk: 0 };
+        let mut w = writer(&sim.model, &dir, 0, 1, &NullLogger).unwrap();
+        for step in 1..=3 {
+            sim.vars.set_scalar("timestep", f64::from(step));
+            sim.vars.by_id_mut(sim.vars.id("temperature").unwrap()).values[0] = f64::from(step);
+            w.save(&sim, &mesh, &NullLogger).unwrap();
+        }
+        assert!(!dir.join("c.result").exists());
+        let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let first = text("c.result_1nc");
+        assert!(first.starts_with(" ASCII 3\n"));
+        assert_eq!(first.matches("Time:").count(), 1);
+        assert!(first.contains("Time:       3      3"), "{first}");
+        assert!(text("c.result_2nc").contains("Time:       2      2"));
+        let last = text("c.result_last_nc");
+        assert_eq!(last.lines().skip(1).collect::<Vec<_>>(), ["!Last Saved File Cycle:", "1"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

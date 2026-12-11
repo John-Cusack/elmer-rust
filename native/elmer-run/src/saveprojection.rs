@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use elmer_core::{FieldKind, NullLogger, ParamMap, Params, Value, NO_DOF};
-use elmer_mortar::{generate_mortar_projectors, Projector, ProjectorEnv};
+use elmer_mortar::{generate_mortar_projectors, projector_section, Projector, ProjectorEnv};
 use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry, Variable};
 
 const CALLER: &str = "SaveProjection";
@@ -81,14 +81,16 @@ impl Solver for SaveProjection {
         // The solver's linear projectors (made when it was set up) and
         // GenerateProjectors(Model, Solver, Nonlinear = .TRUE.)'s.
         let projectors: Vec<Option<Projector>> = {
-            let bcs: Vec<&dyn Params> = model.boundary_conditions.iter().map(|b| b as &dyn Params).collect();
+            let resolved = model.boundary_conditions.iter().map(|b| projector_section(ctx, b)).collect::<Result<Vec<_>, _>>()?;
+            let (simulation, solver) = (projector_section(ctx, &model.simulation)?, projector_section(ctx, ctx.params())?);
+            let bcs: Vec<&dyn Params> = resolved.iter().map(|b| &**b as &dyn Params).collect();
             let bc_of = |tag: i32| model.bc_of_tag(tag);
             let env = ProjectorEnv {
                 mesh: ctx.mesh,
                 bcs: &bcs,
                 bc_of: &bc_of,
-                simulation: &model.simulation,
-                solver: Some(ctx.params()),
+                simulation: &*simulation,
+                solver: Some(&*solver),
                 coord_dim: self.coord_dim,
                 log: &NullLogger,
                 discont_perm: self.discont_perm.as_deref().map(Vec::as_slice),

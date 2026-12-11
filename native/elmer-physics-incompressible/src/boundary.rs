@@ -32,6 +32,11 @@ pub struct IncompressibleBoundaryInput<'a> {
     /// `Coordinate System = Axi Symmetric`: the measure is r ds
     /// ([`incompressible_boundary_local_with`] only).
     pub axisymmetric: bool,
+    /// `Normal-Tangential Velocity` (or `Normal-Tangential <var>`): the
+    /// slip coefficients and loads are given in the normal and tangent
+    /// directions of the integration point's outward normal, assembled in
+    /// Cartesian components for the framework's n-t rotation.
+    pub normal_tangential: bool,
 }
 
 fn convert(e: FlowError) -> IncompressibleError {
@@ -50,7 +55,7 @@ pub fn incompressible_boundary_local(
     inp: &IncompressibleBoundaryInput<'_>,
     out: &mut LocalSystem,
 ) -> Result<(), IncompressibleError> {
-    if inp.axisymmetric {
+    if inp.axisymmetric || inp.normal_tangential {
         let points = quad.gauss_points(inp.etype, inp.np);
         return incompressible_boundary_local_with(basis, &points, inp.xyz.len(), inp, out);
     }
@@ -73,9 +78,9 @@ pub fn incompressible_boundary_local(
 
 /// [`incompressible_boundary_local`] for `nd >= n` basis functions (a p
 /// boundary element: its nodes, then its edge and face functions) on the
-/// given rule: `LocalBoundaryMatrix(Element, n, nd)` without normal-
-/// tangential conditions. The loads and slip are interpolated with the
-/// nodal functions. `out` is resized to `nd * (dim + 1)`.
+/// given rule: `LocalBoundaryMatrix(Element, n, nd)`. The loads and slip are
+/// interpolated with the nodal functions. `out` is resized to
+/// `nd * (dim + 1)`.
 pub fn incompressible_boundary_local_with(
     basis: &dyn ElementBasis,
     points: &[QuadPoint],
@@ -128,10 +133,13 @@ pub fn incompressible_boundary_local_sums(
     *out = LocalSystem::zeros(m);
     let has_normal_force = inp.ext_pressure.iter().any(|&p| p != 0.0);
     let has_slip = inp.slip.iter().any(|s| s.iter().any(|&x| x != 0.0));
-    let parent_center = match (has_normal_force, inp.parent_center) {
+    let has_force = has_normal_force || inp.traction.iter().any(|t| t.iter().any(|&x| x != 0.0));
+    let nt = inp.normal_tangential;
+    let parent_center = match (has_normal_force || nt, inp.parent_center) {
         (true, None) => {
             return Err(IncompressibleError::Unsupported(
-                "a normal force on a boundary element with no parent (normal orientation)".into(),
+                "a normal force or normal-tangential slip on a boundary element with no parent (normal orientation)"
+                    .into(),
             ))
         }
         (_, pc) => pc,
@@ -154,6 +162,52 @@ pub fn incompressible_boundary_local_sums(
         for (i, f) in force.iter_mut().enumerate().take(dim) {
             *f = (0..n).map(|k| inp.traction[k][i] * phi[k]).sum();
         }
+        if nt {
+            // IncompressibleNS.F90:2085-2215: NormalVector( Element, Nodes,
+            // u, v, .TRUE. ) at the point (no `Normal Vector` variable, which
+            // the caller refuses); the pressure is the normal component of
+            // the traction, and (Normal, Tangent, Tangent2) weight the slip
+            // and the loads.
+            let pc = parent_center.expect("checked above");
+            let normal = outward_normal(inp.etype, inp.xyz, qp.uvw, pc).map_err(convert)?;
+            if has_normal_force {
+                force[0] += (0..n).map(|k| inp.ext_pressure[k] * phi[k]).sum::<f64>();
+            }
+            let (t1, t2) = if dim == 2 {
+                ([normal[1], -normal[0], 0.0], [0.0; 3])
+            } else {
+                elmer_solver::tangent_directions(normal)
+            };
+            let dirs = [normal, t1, t2];
+            if has_slip {
+                for (i, vect) in dirs.iter().enumerate().take(dim) {
+                    let slip: f64 = (0..n).map(|k| inp.slip[k][i] * phi[k]).sum();
+                    for p in 0..nd {
+                        for q in 0..nd {
+                            for j in 0..dim {
+                                for k in 0..dim {
+                                    out.stiff[(p * c + j) * m + q * c + k] +=
+                                        s * slip * phi[q] * phi[p] * vect[j] * vect[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(sm) = sums.as_deref_mut() {
+                slip_sums(sm, inp, phi, qp.weight, n, dim);
+            }
+            if has_force {
+                for (i, vect) in dirs.iter().enumerate().take(dim) {
+                    for q in 0..nd {
+                        for j in 0..dim {
+                            out.force[q * c + j] += s * phi[q] * force[i] * vect[j];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(pc) = parent_center.filter(|_| has_normal_force) {
             let normal = outward_normal(inp.etype, inp.xyz, qp.uvw, pc).map_err(convert)?;
             let alpha: f64 = (0..n).map(|k| inp.ext_pressure[k] * phi[k]).sum();
@@ -172,13 +226,7 @@ pub fn incompressible_boundary_local_sums(
             }
         }
         if let Some(sm) = sums.as_deref_mut() {
-            let max = (0..dim)
-                .map(|i| (0..n).map(|k| inp.slip[k][i] * phi[k]).sum::<f64>())
-                .fold(f64::MIN, f64::max);
-            for k in 0..n {
-                sm.slip[k] += phi[k] * qp.weight * max;
-                sm.weight[k] += phi[k] * qp.weight;
-            }
+            slip_sums(sm, inp, phi, qp.weight, n, dim);
         }
         for q in 0..nd {
             for (i, f) in force.iter().enumerate().take(dim) {
@@ -187,6 +235,18 @@ pub fn incompressible_boundary_local_sums(
         }
     }
     Ok(())
+}
+
+/// `Save Slip`'s sums at one point: `MAXVAL(SlipCoeff(1:dim))` and the
+/// weight against the nodal functions.
+fn slip_sums(sm: &mut SlipSums, inp: &IncompressibleBoundaryInput<'_>, phi: &[f64], w: f64, n: usize, dim: usize) {
+    let max = (0..dim)
+        .map(|i| (0..n).map(|k| inp.slip[k][i] * phi[k]).sum::<f64>())
+        .fold(f64::MIN, f64::max);
+    for k in 0..n {
+        sm.slip[k] += phi[k] * w * max;
+        sm.weight[k] += phi[k] * w;
+    }
 }
 
 /// What the `Wall Law = True` branch of `LocalBoundaryMatrix` reads for one
@@ -281,6 +341,88 @@ pub fn incompressible_wall_law(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nt_input<'a>(
+        xyz: &'a [[f64; 3]],
+        traction: &'a [[f64; 3]],
+        pressure: &'a [f64],
+        slip: &'a [[f64; 3]],
+        normal_tangential: bool,
+    ) -> IncompressibleBoundaryInput<'a> {
+        IncompressibleBoundaryInput {
+            etype: ElementType(202),
+            xyz,
+            dim: 2,
+            traction,
+            ext_pressure: pressure,
+            slip,
+            parent_center: Some([0.5, 0.5, 0.0]),
+            np: None,
+            axisymmetric: false,
+            normal_tangential,
+        }
+    }
+
+    /// On a wall along x the tangent is -x: the n-t slip coefficient 2 is
+    /// the Cartesian slip coefficient 1, entry for entry, and the normal
+    /// slip coefficient 1 the Cartesian 2.
+    #[test]
+    fn normal_tangential_slip_on_an_axis_wall_is_the_cartesian_one() {
+        let xyz = [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]];
+        let zero = [[0.0; 3]; 2];
+        let nt_slip = [[0.7, 2.0, 0.0], [0.9, 3.0, 0.0]];
+        let xy_slip = [[2.0, 0.7, 0.0], [3.0, 0.9, 0.0]];
+        let basis = elmer_fe::LagrangeBasis::new(2);
+        let quad = elmer_fe::ElmerQuadrature;
+        let mut nt = LocalSystem::zeros(6);
+        let mut xy = LocalSystem::zeros(6);
+        incompressible_boundary_local(&basis, &quad, &nt_input(&xyz, &zero, &[0.0; 2], &nt_slip, true), &mut nt).unwrap();
+        incompressible_boundary_local(&basis, &quad, &nt_input(&xyz, &zero, &[0.0; 2], &xy_slip, false), &mut xy).unwrap();
+        for (a, b) in nt.stiff.iter().zip(&xy.stiff) {
+            assert_eq!(a.abs(), b.abs());
+        }
+        assert!(nt.stiff[0] > 0.0 && nt.stiff[7] > 0.0);
+    }
+
+    /// On a tilted wall each direction's block is `slip M d d^T`, and the
+    /// pressure and traction act along the normal and the tangent.
+    #[test]
+    fn normal_tangential_terms_follow_the_directions() {
+        let (c, s) = (0.6f64, 0.8f64);
+        let xyz = [[0.0, 0.0, 0.0], [c, s, 0.0]];
+        // Parent on the left of the wall: the outward normal is (s, -c).
+        let parent = [-0.3, 0.6, 0.0];
+        let slip = [[0.0, 1.5, 0.0], [0.0, 1.5, 0.0]];
+        let traction = [[0.25, 0.5, 0.0], [0.25, 0.5, 0.0]];
+        let pressure = [0.125, 0.125];
+        let mut inp = nt_input(&xyz, &traction, &pressure, &slip, true);
+        inp.parent_center = Some(parent);
+        let basis = elmer_fe::LagrangeBasis::new(2);
+        let mut out = LocalSystem::zeros(6);
+        incompressible_boundary_local(&basis, &elmer_fe::ElmerQuadrature, &inp, &mut out).unwrap();
+        let (n, t) = ([s, -c], [-c, -s]);
+        // Length 1: the mass matrix of a linear segment is [1/3 1/6; 1/6 1/3].
+        let mass = [[1.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 3.0]];
+        for p in 0..2 {
+            for q in 0..2 {
+                for j in 0..2 {
+                    for k in 0..2 {
+                        let got = out.stiff[(p * 3 + j) * 6 + q * 3 + k];
+                        assert!((got - 1.5 * mass[p][q] * t[j] * t[k]).abs() < 1e-14);
+                    }
+                }
+            }
+        }
+        // Traction (0.25 + 0.125) along n and 0.5 along t, integrated over
+        // the half segment of each node.
+        for q in 0..2 {
+            for j in 0..2 {
+                let want = 0.5 * (0.375 * n[j] + 0.5 * t[j]);
+                assert!((out.force[q * 3 + j] - want).abs() < 1e-14);
+            }
+            assert_eq!(out.force[q * 3 + 2], 0.0);
+        }
+    }
 
     /// A wall along x: the velocity's y component is the normal one and is
     /// removed, the slip `rho uf^2 / ut` lands on the x rows only.

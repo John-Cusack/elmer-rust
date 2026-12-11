@@ -52,6 +52,7 @@ pub mod helmholtz_bem;
 pub mod helmproj;
 pub mod poisson_bem;
 pub mod layout;
+pub mod lumped3d;
 pub mod local;
 pub mod material;
 pub mod mgdyn2d;

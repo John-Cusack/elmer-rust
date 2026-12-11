@@ -51,6 +51,8 @@ pub fn register(registry: &mut SolverRegistry) {
     registry.register(lib, entry, crate::turbulence_solver::sa_factory);
     let (lib, entry) = crate::SST_PROCEDURE;
     registry.register(lib, entry, crate::turbulence_solver::sst_factory);
+    let (lib, entry) = crate::KO_PROCEDURE;
+    registry.register(lib, entry, crate::turbulence_solver::ko_factory);
     let (lib, entry) = crate::DISTANCE1_PROCEDURE;
     registry.register(lib, entry, crate::distance::distance1_factory);
 }
@@ -289,7 +291,161 @@ pub(crate) fn bulk_inputs(
             true => joule_heat(ctx, m, e, n)?,
             false => None,
         },
+        // LocalMatrixVec calls PhaseChangeElementSetup for a convected or
+        // transient element (HeatSolve.F90:1360).
+        phase_change: match (legacy, convected || dt.is_some()) {
+            (false, true) => phase_change(ctx, bp.equation, m, e, n)?,
+            _ => None,
+        },
     })
+}
+
+/// `AEPS = 10 * EPSILON(1.0_dp)`.
+const AEPS: f64 = 10.0 * f64::EPSILON;
+
+/// `PhaseChangeElementSetup` (HeatSolve.F90:1588-1689) for `Phase Change
+/// Model = Spatial 2`, the Equation's model first, else the Material's:
+/// `None` unless the element has it. The preflight refuses the other models.
+fn phase_change(
+    ctx: &SolverCtx<'_>,
+    equation: Option<&ParamMap>,
+    m: Option<&ParamMap>,
+    e: ElemId,
+    n: usize,
+) -> Result<Option<crate::PhaseChange>, SolverError> {
+    const CALLER: &str = "HeatSolver";
+    let model = |p: Option<&ParamMap>| p.and_then(|p| p.string("Phase Change Model")).map(elmer_core::normalize_key);
+    let model = model(equation).or_else(|| model(m));
+    if model.as_deref() != Some("spatial 2") {
+        return Ok(None);
+    }
+    let m = m.ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no material", e.0)))?;
+    // The nodal temperature straight from the solved field.
+    let v = ctx.primary().ok_or_else(|| SolverError::fatal(CALLER, "the solver has no variable"))?;
+    let temperature: Vec<f64> = ctx
+        .mesh
+        .element(e)
+        .nodes
+        .iter()
+        .map(|&nd| {
+            let k = match v.perm {
+                Some(p) => p.get(nd as usize).copied().filter(|&k| k != NO_DOF),
+                None => Some(nd),
+            };
+            k.map_or(0.0, |k| v.values[v.dofs * k as usize])
+        })
+        .collect();
+    if m.get("Enthalpy Fraction").is_some() {
+        ctx.warn(CALLER, "\"Enthalpy Fraction\" is not treated by Phase Change Model \"Spatial 2\"");
+    }
+    let (lo, hi) = temperature.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &t| (a.min(t), b.max(t)));
+    let specific = m.get("Specific Enthalpy").is_some();
+    let zeros = || vec![0.0; n];
+    if hi - lo > AEPS {
+        // ListGetElementReal at each node (a one-hot basis).
+        let enthalpy = if specific {
+            let h = real_at_nodes(ctx, Some(m), "Specific Enthalpy", e)?.unwrap_or_else(zeros);
+            let rho = real_at_nodes(ctx, Some(m), "Density", e)?.unwrap_or_else(zeros);
+            h.iter().zip(&rho).map(|(h, r)| h * r).collect()
+        } else {
+            real_at_nodes(ctx, Some(m), "Enthalpy", e)?.unwrap_or_else(zeros)
+        };
+        return Ok(Some(crate::PhaseChange::Gradient { temperature, enthalpy }));
+    }
+    let dt0 = m.real("Enthalpy Temperature Differential").unwrap_or(1.0e-3);
+    let cp = if specific {
+        let rho = real_at_nodes(ctx, Some(m), "Density", e)?.unwrap_or_else(zeros);
+        let d = deriv_value(ctx, m, "Specific Enthalpy", e, dt0)?;
+        rho.iter().zip(&d).map(|(r, d)| r * d).collect()
+    } else {
+        deriv_value(ctx, m, "Enthalpy", e, dt0)?
+    };
+    Ok(Some(crate::PhaseChange::Fallback { cp }))
+}
+
+/// `ListGetDerivValue(List, Name, n, NodeIndexes, dT)` (Lists.F90:9509): the
+/// slope of a tabulated keyword at the nodes of `e`, by `DerivateCurve` at
+/// the value of the variable it depends on (zero where that variable has no
+/// value, and for an absent keyword). A function of the variable (the
+/// central difference over `dT`) is not ported; other values have no
+/// derivative (Fatal).
+fn deriv_value(ctx: &SolverCtx<'_>, m: &ParamMap, key: &str, e: ElemId, _dt: f64) -> Result<Vec<f64>, SolverError> {
+    use elmer_core::DependentKind;
+    const CALLER: &str = "ListGetDerivValue";
+    let nodes = ctx.mesh.element(e).nodes;
+    let Some(v) = m.get(key) else { return Ok(vec![0.0; nodes.len()]) };
+    let d = match v {
+        Value::Dependent(d) => d,
+        _ => return Err(SolverError::fatal(CALLER, format!("No automated derivation possible for > {key} <"))),
+    };
+    let DependentKind::Table { x, y, cubic, monotone } = &d.kind else {
+        return match d.kind {
+            DependentKind::Procedure { .. } => Err(SolverError::Unsupported(format!(
+                "{CALLER}: the numerical derivative of the function \"{key}\""
+            ))),
+            _ => Err(SolverError::fatal(CALLER, format!("No automated derivation possible for > {key} <"))),
+        };
+    };
+    if d.variables.len() != 1 || d.rows * d.cols != 1 {
+        return Err(SolverError::Unsupported(format!("{CALLER}: \"{key}\" of several variables or values")));
+    }
+    let dep = &d.variables[0];
+    let var = ctx
+        .sim
+        .vars
+        .get(&elmer_core::normalize_key(dep))
+        .ok_or_else(|| SolverError::fatal("ListGetDeriveValue", format!("Cannot derivate with variable: {dep}")))?;
+    let spline = cubic.then(|| elmer_solver::elmer_expr::curve::cubic_spline(x, y, *monotone));
+    Ok(nodes
+        .iter()
+        .map(|&nd| {
+            let k = match &var.perm {
+                Some(p) => p.get(nd as usize).copied().filter(|&k| k != NO_DOF),
+                None => Some(nd),
+            };
+            k.map_or(0.0, |k| elmer_solver::elmer_expr::curve::derivate_curve(x, y, var.values[k as usize], spline.as_deref()))
+        })
+        .collect())
+}
+
+/// `CheckLatentHeatVec` (HeatSolve.F90:809-863): whether a node of a bulk
+/// element whose equation has a `Phase Change Model` (not `none`) and
+/// `Check Latent Heat Release` jumped over one of its material's `Phase
+/// Change Intervals` (columns of lower, upper) since `prev`.
+fn latent_heat_jump(ctx: &SolverCtx<'_>, prev: &[f64]) -> Result<bool, SolverError> {
+    let Some(v) = ctx.primary() else { return Ok(false) };
+    let slot = |nd: u32| match v.perm {
+        Some(p) => p.get(nd as usize).copied().filter(|&k| k != NO_DOF),
+        None => Some(nd),
+    };
+    for t in 0..ctx.mesh.n_bulk() {
+        let e = ElemId(t as u32);
+        let nodes = ctx.mesh.element(e).nodes;
+        let Some(slots) = nodes.iter().map(|&nd| slot(nd)).collect::<Option<Vec<u32>>>() else { continue };
+        let Some(bp) = ctx.body_params(e) else { continue };
+        let Some(eq) = bp.equation else { continue };
+        let phase = eq.string("Phase Change Model").is_some_and(|s| !elmer_core::normalize_key(s).starts_with("none"));
+        if !(phase && eq.logical("Check Latent Heat Release") == Some(true)) {
+            continue;
+        }
+        let intervals = bp.material.and_then(|m| m.get("Phase Change Intervals"));
+        let Some(Value::Real { rows, cols, data }) = intervals else {
+            return Err(SolverError::fatal("ListGetConstRealArray", "Requested property: [Phase Change Intervals] not found"));
+        };
+        if *rows < 2 {
+            return Err(SolverError::fatal("HeatSolver", "Phase Change Intervals needs two rows"));
+        }
+        for &i in &slots {
+            let (x, x0) = (v.values[i as usize], prev[i as usize]);
+            for j in 0..*cols {
+                let (a, b) = (data[j], data[cols + j]);
+                if (x < a && x0 > b) || (x > b && x0 < a) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `JouleHeat` (Differentials.F90:284): the field Joule heating takes, the
@@ -1176,130 +1332,158 @@ impl Solver for HeatSolver {
             ));
         }
 
-        for iter in 1..=maxiter {
-            ctx.info(CALLER, &format!("Heat solver iteration: {iter}"), 4);
-            let newton = {
+        // The substeps of `Check Latent Heat Release` (HeatSolve.F90:429,
+        // 521-536, 779-783): one pass without it, or steady. The time terms
+        // take `Solver % dt` (Default1stOrderTime), which only a halving
+        // changes: a later substep of the rest of the step, `CurrentDt`,
+        // still integrates with the last halved step. The pressure work
+        // keeps the step's `dt`.
+        let check_latent = ctx.sim.model.equations.iter().any(|q| q.get("Check Latent Heat Release").is_some());
+        let timestep = dt;
+        let mut current_dt = dt;
+        let mut solver_dt = dt;
+        let mut cumulative = 0.0;
+        let mut first_substep = true;
+        let mut relax = ctx.params().real("Nonlinear System Relaxation Factor").unwrap_or(1.0);
+        let local_nodes = match ctx.primary() {
+            Some(v) => v.perm.map_or(v.values.len(), |p| p.iter().filter(|&&k| k != NO_DOF).count()).min(v.values.len()),
+            None => 0,
+        };
+        while cumulative < timestep - 1.0e-12 || !transient {
+            if transient && !first_substep {
                 let id = ctx.solver_id();
-                ctx.sim
-                    .slots
-                    .iter()
-                    .find(|s| s.id == id)
-                    .is_some_and(|s| s.state.newton_active)
-            };
-            // `IF(Radiosity) CALL RadiationFactors( Solver, .FALSE., Newton)`.
-            if let Some(Some(dg)) = self.diffuse.as_mut() {
-                if let Some(r) = dg.radiosity_mut() {
-                    r.compute(ctx, newton, self.radiators.as_ref().and_then(Option::as_ref))?;
-                }
+                let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("the running solver has a slot");
+                ctx.sim.initialize_timestep(ix)?;
             }
-            ctx.default_initialize()?;
-            if let Some(Some(dg)) = self.diffuse.as_mut() {
-                dg.extend_topology(ctx)?;
-                if let Some(r) = dg.radiosity_mut() {
-                    r.pre_fields(ctx)?;
-                }
-            }
-            let t4 = match self.diffuse {
-                // The imported surfaces of a partitioned run too.
-                Some(Some(_)) => {
-                    let all: Vec<ElemId> = bnd.iter().copied().chain(ctx.foreign_boundary_elements()).collect();
-                    temps4(ctx, &all)?
-                }
-                _ => Default::default(),
-            };
-
-            for &e in &elems {
-                let el = ctx.mesh.element(e);
-                let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-                let n = xyz.len();
-                let mat = bulk_inputs(ctx, e, n, false, transient.then_some(dt))?;
-                bulk_cfg.stabilization = if supg && mat.convection_velocity.is_some() {
-                    let (m_k, h_k) = elmer_fe::stab_param(el.etype, &ctx.stab_xyz(e), dim, long_edge)
-                        .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
-                    Stabilization::Supg { h_k, m_k }
-                } else {
-                    Stabilization::None
+            first_substep = false;
+            let prev_solution: Vec<f64> = ctx.primary().map_or_else(Vec::new, |v| v.values[..local_nodes].to_vec());
+            for iter in 1..=maxiter {
+                ctx.info(CALLER, &format!("Heat solver iteration: {iter}"), 4);
+                let newton = {
+                    let id = ctx.solver_id();
+                    ctx.sim
+                        .slots
+                        .iter()
+                        .find(|s| s.id == id)
+                        .is_some_and(|s| s.state.newton_active)
                 };
-                let pe = p_element(ctx, e)?;
-                let (nd, nb) = pe.as_ref().map_or((n, 0), |p| (p.nd, p.nb));
-                bulk_cfg.extra_functions = nd + nb - n;
-                // LocalMatrixVec evaluates the basis with ElementInfoVec.
-                let (basis, quad): (&dyn ElementBasis, &dyn Quadrature) = match &pe {
-                    Some(p) => (&*p.basis, &p.rule),
-                    None => (&info_vec, &*self.quad),
-                };
-                heat_bulk_local_vec(
-                    basis,
-                    quad,
-                    el.etype,
-                    &xyz,
-                    &mat,
-                    &bulk_cfg,
-                    &mut self.local,
-                )?;
-                if transient && nb > 0 {
-                    // Default1stOrderTime with Nb: implicit Euler on the
-                    // whole element, the bubbles' previous values from the
-                    // history, then CondensatePTransient.
-                    check_bubble_time_integration(ctx)?;
-                    ctx.element_dofs(e, &mut dofs);
-                    let var = ctx.sim.vars.get(&var_name).ok_or_else(|| {
-                        SolverError::fatal(CALLER, "the solver variable is missing")
-                    })?;
-                    let Some(prev) = var.prev_values.first() else {
-                        return Err(SolverError::fatal(
-                            CALLER,
-                            "transient run without a previous timestep",
-                        ));
-                    };
-                    let xprev: Vec<f64> = dofs.iter().map(|&d| prev[d as usize]).collect();
-                    let x: Vec<f64> = dofs.iter().map(|&d| var.values[d as usize]).collect();
-                    let zero = vec![0.0; nb];
-                    let bprev = self.bubbles_prev.get(&e.0).unwrap_or(&zero);
-                    let cur =
-                        condensate_p_transient(&mut self.local, nd, nb, dt, &xprev, &x, bprev)?;
-                    self.bubbles.insert(e.0, cur);
-                } else {
-                    if transient {
-                        ctx.default_first_order_time(&mut self.local, e, dt)?;
+                // `IF(Radiosity) CALL RadiationFactors( Solver, .FALSE., Newton)`.
+                if let Some(Some(dg)) = self.diffuse.as_mut() {
+                    if let Some(r) = dg.radiosity_mut() {
+                        r.compute(ctx, newton, self.radiators.as_ref().and_then(Option::as_ref))?;
                     }
-                    condensate_p(&mut self.local, nd, nb)?;
                 }
-                ctx.default_update(&self.local, e)?;
-            }
-
-            ctx.default_finish_bulk_assembly()?;
-
-            for &e in &bnd {
-                ctx.element_dofs(e, &mut dofs);
-                if dofs.contains(&NO_DOF) {
-                    continue;
+                ctx.default_initialize()?;
+                if let Some(Some(dg)) = self.diffuse.as_mut() {
+                    dg.extend_topology(ctx)?;
+                    if let Some(r) = dg.radiosity_mut() {
+                        r.pre_fields(ctx)?;
+                    }
                 }
-                let mut bc = {
-                    let p = ctx.bc_params(e);
-                    // A flux of an integration-point variable, at the points.
-                    let flux_at_ips = match p {
-                        Some(p) => {
-                            let el = ctx.mesh.element(e);
-                            let uvw: Vec<[f64; 3]> =
-                                self.quad.gauss_points(el.etype, bnd_cfg.quad_points).iter().map(|q| q.uvw).collect();
-                            ctx.boundary_real_at_ips(p, "heat flux", e, &uvw)?
-                        }
-                        None => None,
+                let t4 = match self.diffuse {
+                    // The imported surfaces of a partitioned run too.
+                    Some(Some(_)) => {
+                        let all: Vec<ElemId> = bnd.iter().copied().chain(ctx.foreign_boundary_elements()).collect();
+                        temps4(ctx, &all)?
+                    }
+                    _ => Default::default(),
+                };
+
+                for &e in &elems {
+                    let el = ctx.mesh.element(e);
+                    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+                    let n = xyz.len();
+                    let mat = bulk_inputs(ctx, e, n, false, transient.then_some(dt))?;
+                    bulk_cfg.stabilization = if supg && mat.convection_velocity.is_some() {
+                        // `Element % hK`, `Element % StabilizationMK`: of the
+                        // input element for a copy made by MeshExtrude.
+                        let st = ctx.stab_element(e, dim);
+                        let (m_k, h_k) = elmer_fe::stab_param(st.etype, &st.xyz, st.cdim, long_edge)
+                            .map_err(|err| SolverError::fatal(CALLER, err.to_string()))?;
+                        Stabilization::Supg { h_k, m_k }
+                    } else {
+                        Stabilization::None
                     };
+                    let pe = p_element(ctx, e)?;
+                    let (nd, nb) = pe.as_ref().map_or((n, 0), |p| (p.nd, p.nb));
+                    bulk_cfg.extra_functions = nd + nb - n;
+                    // LocalMatrixVec evaluates the basis with ElementInfoVec.
+                    let (basis, quad): (&dyn ElementBasis, &dyn Quadrature) = match &pe {
+                        Some(p) => (&*p.basis, &p.rule),
+                        None => (&info_vec, &*self.quad),
+                    };
+                    heat_bulk_local_vec(
+                        basis,
+                        quad,
+                        el.etype,
+                        &xyz,
+                        &mat,
+                        &bulk_cfg,
+                        &mut self.local,
+                    )?;
+                    if transient && nb > 0 {
+                        // Default1stOrderTime with Nb: implicit Euler on the
+                        // whole element, the bubbles' previous values from the
+                        // history, then CondensatePTransient.
+                        check_bubble_time_integration(ctx)?;
+                        ctx.element_dofs(e, &mut dofs);
+                        let var = ctx.sim.vars.get(&var_name).ok_or_else(|| {
+                            SolverError::fatal(CALLER, "the solver variable is missing")
+                        })?;
+                        let Some(prev) = var.prev_values.first() else {
+                            return Err(SolverError::fatal(
+                                CALLER,
+                                "transient run without a previous timestep",
+                            ));
+                        };
+                        let xprev: Vec<f64> = dofs.iter().map(|&d| prev[d as usize]).collect();
+                        let x: Vec<f64> = dofs.iter().map(|&d| var.values[d as usize]).collect();
+                        let zero = vec![0.0; nb];
+                        let bprev = self.bubbles_prev.get(&e.0).unwrap_or(&zero);
+                        let cur =
+                            condensate_p_transient(&mut self.local, nd, nb, solver_dt, &xprev, &x, bprev)?;
+                        self.bubbles.insert(e.0, cur);
+                    } else {
+                        if transient {
+                            ctx.default_first_order_time(&mut self.local, e, solver_dt)?;
+                        }
+                        condensate_p(&mut self.local, nd, nb)?;
+                    }
+                    ctx.default_update(&self.local, e)?;
+                }
+
+                ctx.default_finish_bulk_assembly()?;
+
+                for &e in &bnd {
+                    ctx.element_dofs(e, &mut dofs);
+                    if dofs.contains(&NO_DOF) {
+                        continue;
+                    }
+                    let mut bc = {
+                        let p = ctx.bc_params(e);
+                        // A flux of an integration-point variable, at the points.
+                        let flux_at_ips = match p {
+                            Some(p) => {
+                                let el = ctx.mesh.element(e);
+                                let uvw: Vec<[f64; 3]> =
+                                    self.quad.gauss_points(el.etype, bnd_cfg.quad_points).iter().map(|q| q.uvw).collect();
+                                ctx.boundary_real_at_ips(p, "heat flux", e, &uvw)?
+                            }
+                            None => None,
+                        };
                     let mut bc = HeatBcAtNodes {
-                        heat_flux: match flux_at_ips {
-                            Some(_) => None,
-                            None => real_at_nodes(ctx, p, "Heat Flux", e)?,
-                        },
-                        heat_flux_at_ips: flux_at_ips,
-                        heat_transfer_coefficient: real_at_nodes(
-                            ctx,
-                            p,
-                            "Heat Transfer Coefficient",
-                            e,
-                        )?,
-                        external_temperature: real_at_nodes(ctx, p, "External Temperature", e)?,
+                            heat_flux: match flux_at_ips {
+                                Some(_) => None,
+                                None => real_at_nodes(ctx, p, "Heat Flux", e)?,
+                            },
+                            heat_flux_at_ips: flux_at_ips,
+                            heat_transfer_coefficient: real_at_nodes(
+                                ctx,
+                                p,
+                                "Heat Transfer Coefficient",
+                                e,
+                            )?,
+                            external_temperature: real_at_nodes(ctx, p, "External Temperature", e)?,
                         infinity: None,
                         constant: match p {
                             Some(p) => HeatBcConstants {
@@ -1310,86 +1494,125 @@ impl Solver for HeatSolver {
                             },
                             // No condition: a radiator's power is all the flux.
                             None => HeatBcConstants { heat_flux: true, ..Default::default() },
-                        },
+                            },
                     };
                     if let Some(p) = p.filter(|p| p.logical(&format!("infinity bc {var_name}")) == Some(true)) {
                         let (inf, [k, offset]) = infinity_bc(ctx, &*self.quad, &bnd_cfg, p, &var_name, e)?;
                         bc.infinity = Some(inf);
                         bc.constant.infinity_conductivity = k;
                         bc.constant.infinity_offset = offset;
-                    }
+                        }
                     bc
-                };
-                // Radiator BC: the radiators' power adds to the flux, unless
-                // the element is a diffuse gray one.
-                if let Some(Some(r)) = &self.radiators {
-                    if is_radiator_bc(ctx, e) && !is_diffuse_gray(ctx, e) {
-                        if let Some(q) = r.flux(e) {
-                            if bc.heat_flux_at_ips.is_some() {
+                    };
+                    // Radiator BC: the radiators' power adds to the flux, unless
+                    // the element is a diffuse gray one.
+                    if let Some(Some(r)) = &self.radiators {
+                        if is_radiator_bc(ctx, e) && !is_diffuse_gray(ctx, e) {
+                            if let Some(q) = r.flux(e) {
+                                if bc.heat_flux_at_ips.is_some() {
+                                    return Err(SolverError::Unsupported(
+                                        "HeatSolver: a radiator BC with a heat flux of integration-point variables".into(),
+                                    ));
+                                }
+                                let n = ctx.mesh.element(e).nodes.len();
+                                let flux = bc.heat_flux.get_or_insert_with(|| vec![0.0; n]);
+                                flux.iter_mut().for_each(|x| *x += q);
+                            }
+                        }
+                    }
+                    if bc.heat_flux.is_some()
+                        || bc.heat_flux_at_ips.is_some()
+                        || bc.heat_transfer_coefficient.is_some()
+                        || bc.infinity.is_some()
+                    {
+                        let el = ctx.mesh.element(e);
+                        // LocalMatrixBC spans the boundary's p DOFs, which this
+                        // nodal boundary assembly leaves out.
+                        if let (Some(d), Some(parent)) = (ctx.solver_dofs(), el.parents[0].or(el.parents[1])) {
+                            let mut ps = Vec::new();
+                            d.element_slots(parent, &mut ps);
+                            if d.dg_layout().is_none() && ps.len() > ctx.mesh.element(parent).nodes.len() {
                                 return Err(SolverError::Unsupported(
-                                    "HeatSolver: a radiator BC with a heat flux of integration-point variables".into(),
+                                    "HeatSolver: a heat flux or transfer BC on a p element beyond p:1".into(),
                                 ));
                             }
-                            let n = ctx.mesh.element(e).nodes.len();
-                            let flux = bc.heat_flux.get_or_insert_with(|| vec![0.0; n]);
-                            flux.iter_mut().for_each(|x| *x += q);
+                        }
+                        let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+                        heat_boundary_local(
+                            &*self.basis,
+                            &*self.quad,
+                            el.etype,
+                            &xyz,
+                            &bc,
+                            &bnd_cfg,
+                            &mut self.local,
+                        )?;
+                        match &dg_ix {
+                            // LocalMatrixBC of a DG solver: UpdateGlobalEquations at
+                            // TempPerm(DgRadiationIndexes).
+                            Some(ix) => {
+                                let slots = dg_radiation_slots(ctx, ix, e)?;
+                                ctx.update_global_equations(&self.local, &slots)?;
+                            }
+                            None => ctx.default_update(&self.local, e)?,
+                        }
+                    }
+                    if let Some(Some(dg)) = &self.diffuse {
+                        if is_diffuse_gray(ctx, e) {
+                            let sigma = stefan.expect("checked above");
+                            let rad = self.radiators.as_ref().and_then(Option::as_ref);
+                            dg.assemble(ctx, &*self.basis, &*self.quad, e, &t4, newton, sigma, rad)?;
                         }
                     }
                 }
-                if bc.heat_flux.is_some()
-                    || bc.heat_flux_at_ips.is_some()
-                    || bc.heat_transfer_coefficient.is_some()
-                    || bc.infinity.is_some()
-                {
-                    let el = ctx.mesh.element(e);
-                    // LocalMatrixBC spans the boundary's p DOFs, which this
-                    // nodal boundary assembly leaves out.
-                    if let (Some(d), Some(parent)) = (ctx.solver_dofs(), el.parents[0].or(el.parents[1])) {
-                        let mut ps = Vec::new();
-                        d.element_slots(parent, &mut ps);
-                        if d.dg_layout().is_none() && ps.len() > ctx.mesh.element(parent).nodes.len() {
+
+                if let Some(ix) = &dg_ix {
+                    dg_jumps(ctx, ix, &*self.basis, &*self.quad, axisym, &mut self.local)?;
+                }
+
+                ctx.default_dirichlet()?;
+                ctx.default_solve()?;
+                // HeatSolve.F90:756-777: a node that jumped over a phase change
+                // interval restores the substep's start and halves the step (or,
+                // steady, the relaxation), retrying in the same iteration loop.
+                if check_latent && latent_heat_jump(ctx, &prev_solution)? {
+                    let id = ctx.solver_id();
+                    let ix = ctx.sim.slots.iter().position(|s| s.id == id).expect("the running solver has a slot");
+                    let var = ctx.sim.slots[ix].variable.expect("the solver has a variable");
+                    ctx.sim.vars.by_id_mut(var).values[..local_nodes].copy_from_slice(&prev_solution);
+                    if transient {
+                        if ctx.sim.slots[ix].order > 1 || !self.bubbles.is_empty() {
                             return Err(SolverError::Unsupported(
-                                "HeatSolver: a heat flux or transfer BC on a p element beyond p:1".into(),
+                                "HeatSolver: latent heat release substeps of a multistep scheme or condensed bubbles".into(),
                             ));
                         }
+                        current_dt /= 2.0;
+                        solver_dt = current_dt;
+                        ctx.sim.slots[ix].dt = current_dt;
+                        let x = elmer_solver::elmer_saveio::fortran::list_real(current_dt);
+                        ctx.info(CALLER, &format!(" Latent heat release check: reducing timestep to: {x}"), 4);
+                    } else {
+                        relax /= 2.0;
+                        ctx.sim.slots[ix].params.insert("Nonlinear System Relaxation Factor", Value::real(relax));
+                        let x = elmer_solver::elmer_saveio::fortran::list_real(relax);
+                        ctx.info(CALLER, &format!(" Latent heat release check: reducing relaxation to: {x}"), 4);
                     }
-                    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-                    heat_boundary_local(
-                        &*self.basis,
-                        &*self.quad,
-                        el.etype,
-                        &xyz,
-                        &bc,
-                        &bnd_cfg,
-                        &mut self.local,
-                    )?;
-                    match &dg_ix {
-                        // LocalMatrixBC of a DG solver: UpdateGlobalEquations at
-                        // TempPerm(DgRadiationIndexes).
-                        Some(ix) => {
-                            let slots = dg_radiation_slots(ctx, ix, e)?;
-                            ctx.update_global_equations(&self.local, &slots)?;
-                        }
-                        None => ctx.default_update(&self.local, e)?,
-                    }
+                    continue;
                 }
-                if let Some(Some(dg)) = &self.diffuse {
-                    if is_diffuse_gray(ctx, e) {
-                        let sigma = stefan.expect("checked above");
-                        let rad = self.radiators.as_ref().and_then(Option::as_ref);
-                        dg.assemble(ctx, &*self.basis, &*self.quad, e, &t4, newton, sigma, rad)?;
-                    }
+                if ctx.default_converged() {
+                    break;
                 }
             }
-
-            if let Some(ix) = &dg_ix {
-                dg_jumps(ctx, ix, &*self.basis, &*self.quad, axisym, &mut self.local)?;
-            }
-
-            ctx.default_dirichlet()?;
-            ctx.default_solve()?;
-            if ctx.default_converged() {
+            if !transient {
                 break;
+            }
+            cumulative += current_dt;
+            current_dt = timestep - cumulative;
+        }
+        {
+            let id = ctx.solver_id();
+            if let Some(s) = ctx.sim.slots.iter_mut().find(|s| s.id == id) {
+                s.dt = timestep;
             }
         }
         // `DefaultFinish` (HeatSolve.F90): `Apply Explicit Control`.

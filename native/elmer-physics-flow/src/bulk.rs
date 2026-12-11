@@ -90,6 +90,12 @@ pub struct FlowBulkInput<'a> {
     /// stabilization. `out` is `2n * (dim + 1)`; FlowSolve condenses the
     /// bubbles (`NSCondensate`).
     pub bubbles: bool,
+    /// p element bubbles (`PBubbles`, NavierStokes.F90:287-290): `basis`
+    /// is the p element's, of `n + p_bubbles` functions, the bubbles after
+    /// the vertex ones; `NBasis = n + Element % BDOFs`, on the rule `quad`
+    /// gives, without stabilization. `out` is `(n + p_bubbles) * (dim +
+    /// 1)`; FlowSolve condenses the bubbles. 0 otherwise.
+    pub p_bubbles: usize,
     /// `Porous Media`: `Porous Resistivity` at the nodes, the drag `mu *
     /// Drag(i) * u_i` in momentum equation `i`.
     pub porous: Option<&'a [[f64; 3]]>,
@@ -264,6 +270,11 @@ pub fn flow_bulk_local(
     if inp.bubbles && inp.power_law.is_some() {
         return Err(FlowError::Unsupported("a power-law viscosity with legacy bubbles".into()));
     }
+    if inp.p_bubbles > 0 && (inp.bubbles || inp.power_law.is_some()) {
+        return Err(FlowError::Unsupported("p element bubbles with legacy bubbles or a power-law viscosity".into()));
+    }
+    // Bubbles of either kind: `Stabilize = .FALSE.`.
+    let condensed = inp.bubbles || inp.p_bubbles > 0 || inp.p2p1;
     if let Some(d) = inp.porous {
         check_len("porous resistivity", n, d.len())?;
     }
@@ -272,7 +283,7 @@ pub fn flow_bulk_local(
         check_len("potential coefficient", n, k.len())?;
     }
     // NBasis.
-    let nbs = if inp.bubbles { 2 * n } else { n };
+    let nbs = if inp.bubbles { 2 * n } else { n + inp.p_bubbles };
     let nd = nbs * c;
     out.n = nd;
     out.stiff.clear();
@@ -338,6 +349,11 @@ pub fn flow_bulk_local(
         // The basis of the assembly loops: the nodal one, then the bubbles.
         let (bphi, bdphi) = if inp.bubbles {
             bubble_basis(inp.etype, phi, dphi)?
+        } else if inp.p_bubbles > 0 {
+            if be.basis.len() < nbs || be.dbasis_dx.len() < nbs {
+                return Err(FlowError::Unsupported(format!("a p element basis of fewer than {nbs} functions")));
+            }
+            (be.basis[..nbs].to_vec(), be.dbasis_dx[..nbs].to_vec())
         } else {
             (phi.to_vec(), dphi.to_vec())
         };
@@ -454,7 +470,7 @@ pub fn flow_bulk_local(
         for (i, d) in dmudx.iter_mut().enumerate() {
             *d = (0..n).map(|k| inp.viscosity[k] * dphi[k][i]).sum();
         }
-        let (tau, delta) = if inp.bubbles || inp.p2p1 {
+        let (tau, delta) = if condensed {
             (0.0, 0.0)
         } else if inp.convect {
             let vnorm = velo[..dim].iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0e-12);
@@ -617,7 +633,7 @@ pub fn flow_bulk_local(
                 }
 
                 // Stabilization.
-                if inp.bubbles || inp.p2p1 {
+                if condensed {
                     continue;
                 }
                 for i in 0..c {
@@ -648,7 +664,7 @@ pub fn flow_bulk_local(
             if let Some((pressure, compress)) = pseudo {
                 out.force[at(p, dim)] += s * pressure * bphi[p] * compress;
             }
-            if inp.bubbles || inp.p2p1 {
+            if condensed {
                 continue;
             }
             for i in 0..dim {
@@ -794,7 +810,7 @@ pub fn sst_viscosity(sst: &SstViscosity<'_>, phi: &[f64], grad: &[[f64; 3]; 3], 
 /// `EffectiveViscosity` for `power law` in cartesian coordinates: replaces
 /// `mu` (the interpolated `Viscosity`) by the effective viscosity and
 /// returns its derivative `muder` with respect to `s`.
-fn power_law(pl: &PowerLaw<'_>, phi: &[f64], grad: &[[f64; 3]; 3], mu: &mut f64) -> f64 {
+pub(crate) fn power_law(pl: &PowerLaw<'_>, phi: &[f64], grad: &[[f64; 3]; 3], mu: &mut f64) -> f64 {
     let at_ip = |v: &[f64]| (0..phi.len()).fold(0.0, |acc, k| acc + phi[k] * v[k]);
     // SecondInvariant (Cartesian): sum of (dV(i,j) + dV(j,i))^2.
     let mut sec = 0.0;

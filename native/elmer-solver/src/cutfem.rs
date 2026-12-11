@@ -813,11 +813,29 @@ use std::sync::Arc;
 /// `Mesh % Next % Next`): `<mesh name><suffix>`, its node count and fields
 /// (name, values per node, equation of the solver), saved from scratch at
 /// each save as Elmer saves a mesh it has just allocated.
+///
+/// A mesh with a `name` of its own (`Mesh % Name`, IsosurfaceSolver's
+/// isosurface) saves to `<name>/<Output File>` of the working directory
+/// instead, and with a `geometry` it is also a mesh the VTU outputs write.
 #[derive(Clone, Debug)]
 pub struct ExtraMesh {
     pub suffix: String,
+    pub name: Option<String>,
     pub n_nodes: usize,
     pub fields: Vec<(String, Vec<f64>, String)>,
+    pub geometry: Option<ExtraGeometry>,
+}
+
+/// The nodes and elements of an [`ExtraMesh`] (`Mesh % MeshDim`, the node
+/// coordinates, the bulk elements of one type with 0-based nodes and their
+/// `BodyId`).
+#[derive(Clone, Debug, Default)]
+pub struct ExtraGeometry {
+    pub dim: usize,
+    pub coords: Vec<[f64; 3]>,
+    pub etype: u16,
+    pub elements: Vec<Vec<u32>>,
+    pub body: Vec<i32>,
 }
 
 /// The isoline mesh of a step: node coordinates, line elements (0-based
@@ -1553,15 +1571,23 @@ impl SolverCtx<'_> {
     pub(crate) fn cutfem_finish(&mut self) -> Result<(), SolverError> {
         let mut iso = self.cutfem_isomesh()?;
         self.cutfem_levelset_update(&mut iso)?;
-        let mut extra = vec![ExtraMesh { suffix: "-isomesh".into(), n_nodes: iso.x.len(), fields: std::mem::take(&mut iso.fields) }];
+        let mut extra = vec![ExtraMesh {
+            suffix: "-isomesh".into(),
+            name: None,
+            n_nodes: iso.x.len(),
+            fields: std::mem::take(&mut iso.fields),
+            geometry: None,
+        }];
         if self.params().logical("cutfem mesh save") == Some(true) {
             self.cutfem_cut_mesh_loops()?;
             let perm = self.cut_state()?.cut_perm.clone();
             let n = perm.iter().copied().max().unwrap_or(0) as usize;
             let fields = self.cut_mesh_fields(&perm, "project variable")?;
-            extra.push(ExtraMesh { suffix: "-cutfem".into(), n_nodes: n, fields });
+            extra.push(ExtraMesh { suffix: "-cutfem".into(), name: None, n_nodes: n, fields, geometry: None });
         }
-        self.sim.extra_meshes = extra;
+        // The meshes of other solvers stay in the list.
+        self.sim.extra_meshes.retain(|m| m.name.is_some());
+        self.sim.extra_meshes.extend(extra);
         self.cutfem_variable_finalize()
     }
 
