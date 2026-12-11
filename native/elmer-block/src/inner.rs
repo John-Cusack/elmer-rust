@@ -55,6 +55,23 @@ pub trait InnerSolver: Send {
     }
 }
 
+/// `Linear System Solver = Multigrid` for a block (`MultiGridSolve`,
+/// SolveCore.F90:1656), which the caller provides: the multigrids live with
+/// the solver. Called on the (scaled) block system; a hierarchy it builds
+/// belongs to the block's matrix (`Matrix1 % Parent`) and may be kept for
+/// the block's later solves.
+pub trait InnerMultigrid: Send {
+    fn solve(
+        &mut self,
+        block: usize,
+        params: &ParamMap,
+        a: &CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+        log: &dyn Logger,
+    ) -> Result<InnerStats, BlockError>;
+}
+
 /// The serial `SolveLinearSystem` path for a block: `Linear System Skip
 /// Scaling` / `Linear System Scaling` (default on) around the solve, the zero
 /// right-hand side shortcut, `Linear System Solver = Iterative` with the
@@ -75,6 +92,8 @@ pub struct ElmerInner<'a> {
     /// Per block, the `A % ndeg` of the matrix it solves (`Block Solvers`:
     /// the slave solver's own matrix); empty for the general product.
     ndeg: Vec<usize>,
+    /// `Linear System Solver = Multigrid`; refused without it.
+    multigrid: Option<Box<dyn InnerMultigrid + 'a>>,
 }
 
 /// A block's preconditioner or factorization and the matrix values it was
@@ -104,7 +123,14 @@ impl<'a> ElmerInner<'a> {
             global_abort,
             cache: Vec::new(),
             ndeg: Vec::new(),
+            multigrid: None,
         }
+    }
+
+    /// The solve of the blocks whose `Linear System Solver` is `multigrid`.
+    pub fn with_multigrid(mut self, multigrid: Box<dyn InnerMultigrid + 'a>) -> Self {
+        self.multigrid = Some(multigrid);
+        self
     }
 
     /// The `A % ndeg` of each block's matrix, which picks the order of the
@@ -220,6 +246,10 @@ impl<'a> ElmerInner<'a> {
                 })
             }
             "block" => Err(BlockError::Unsupported("nested block linear systems".into())),
+            "multigrid" if self.multigrid.is_some() => {
+                let log = self.log;
+                self.multigrid.as_mut().expect("checked").solve(block, p, a, b, x, log)
+            }
             other => Err(BlockError::Unsupported(format!(
                 "block {}: Linear System Solver = {other}",
                 11 * (block + 1)

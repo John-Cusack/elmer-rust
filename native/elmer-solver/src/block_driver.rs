@@ -103,7 +103,22 @@ pub(crate) fn block_solver(
                 schur: schur.as_ref(),
                 ..Default::default()
             };
-            elmer_block::block_solve(&block_section(p, scale), dofs, &sys.matrix, &sys.rhs[..n], x, &opts, log, comm)
+            // MainUtils.F90:4496, :4621: with the monolithic system scaled,
+            // `Linear System Scaling` is set false for the block solve (its
+            // inner solves do not scale again unless a namespace says so)
+            // and true after it.
+            let p_unscaled;
+            let p = if scaling.is_some() {
+                let mut q = p.clone();
+                q.insert("Linear System Scaling", Value::Logical(false));
+                p_unscaled = q;
+                &p_unscaled
+            } else {
+                p
+            };
+            // ElmerInner with the cluster multigrid for its blocks.
+            let inner = crate::cmg::elmer_inner(log, comm, opts.global_abort);
+            elmer_block::block_solve_with(p, dofs, &sys.matrix, &sys.rhs[..n], x, &opts, Box::new(inner), log, comm)
                 .map_err(crate::solver::block_error)
         };
         if let Some(rs) = scaling {
@@ -119,20 +134,6 @@ pub(crate) fn block_solver(
     log.info(CALLER, "All done", 8);
     log.info(CALLER, "-------------------------------------------------", 6);
     Ok(())
-}
-
-/// The section during the block solve: `BlockSolver` writes the plain
-/// `Linear System Scaling = False` once it has scaled the monolithic system
-/// (MainUtils.F90:4496, back to true at :4621). An inner solve that does not
-/// skip its scaling (a Schur block, `Eliminate Nested Scaling = False`,
-/// `Block Preconditioner = False`) reads it, unless a namespaced spelling
-/// answers first.
-fn block_section(p: &elmer_core::ParamMap, scaled: bool) -> elmer_core::ParamMap {
-    let mut q = p.clone();
-    if scaled {
-        q.insert("Linear System Scaling", Value::Logical(false));
-    }
-    q
 }
 
 /// `CoupledSolver` for a `Coupled Solver` or `Assembly Solver` section with a
@@ -194,20 +195,4 @@ pub(crate) fn coupled_with_procedure(
     log.info(CALLER, "All done", 8);
     log.info(CALLER, LONG_RULE, 5);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use elmer_core::ParamMap;
-
-    #[test]
-    fn inner_solves_see_scaling_off_after_the_monolithic_scaling() {
-        let view = |p: &ParamMap| elmer_block::namespace::resolve(p, &["outer:", "block:", "block 22:"], false);
-        let mut p = ParamMap::new();
-        assert_eq!(view(&block_section(&p, true)).logical("linear system scaling"), Some(false));
-        assert_eq!(view(&block_section(&p, false)).logical("linear system scaling"), None);
-        p.insert("block 22: Linear System Scaling", Value::Logical(true));
-        assert_eq!(view(&block_section(&p, true)).logical("linear system scaling"), Some(true));
-    }
 }

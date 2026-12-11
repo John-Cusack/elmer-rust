@@ -16,7 +16,7 @@ use elmer_core::{
 };
 use elmer_dist::{
     dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
-    KeptPrecond,
+    KeptPrecond, Scaling,
 };
 use elmer_krylov::Huti;
 use elmer_itermethods::IterMethodsConfig;
@@ -459,7 +459,7 @@ struct DistIterative {
     reuse: bool,
     /// The matrix is a collection matrix, which has no `ndeg`.
     collection: bool,
-    /// The diagonal and rhs scaling the HUTI solve applied, for
+    /// The diagonal and rhs scaling the solve applied, for
     /// [`after_solve`](IterativeSolver::after_solve).
     diag: Option<(Vec<f64>, f64)>,
 }
