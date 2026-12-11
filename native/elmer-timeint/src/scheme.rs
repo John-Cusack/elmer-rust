@@ -97,9 +97,11 @@ impl Scheme {
     /// Resolves the scheme for a solver from its section and the `Simulation`
     /// section, with `time_order` the solver's `Time Derivative Order` (1 or 2).
     ///
-    /// Defaults follow the Fortran: no method and no `Newmark Beta` gives
-    /// implicit Euler (first order) or Bossak with `alpha = -0.05` (second
-    /// order); `BDF Order` defaults to 2 (Fortran warns); `Generalized-alpha rinf`
+    /// Defaults follow the Fortran: no method gives implicit Euler (first
+    /// order), also with a `Newmark Beta`: AddEquationBasics then sets
+    /// `Implicit Euler` in the solver section (MainUtils.F90:1484-1486), so
+    /// InitializeTimestep never reads the beta alone; second order takes
+    /// Bossak with `alpha = -0.05`; `BDF Order` defaults to 2 (Fortran warns); `Generalized-alpha rinf`
     /// defaults to 0.75; `Adams Zeta` to 1; the predictor-corrector order to 2.
     pub fn from_params(
         solver: &dyn Params,
@@ -135,8 +137,7 @@ impl Scheme {
 
         let newmark_beta = || lookup_real(solver, simulation, "newmark beta");
         Ok(match method.as_deref() {
-            None => Scheme::NewmarkBeta(newmark_beta().unwrap_or(1.0)),
-            Some("implicit euler") | Some("generalized-alpha") | Some("bossak") => {
+            None | Some("implicit euler") | Some("generalized-alpha") | Some("bossak") => {
                 Scheme::NewmarkBeta(1.0)
             }
             Some("explicit euler") => Scheme::NewmarkBeta(0.0),

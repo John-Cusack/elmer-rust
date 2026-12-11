@@ -373,6 +373,11 @@ impl StructuredMeshMapper {
             if bdofs != 2 && bdofs != 3 {
                 return Err(fatal(format!("Invalid base displacement dimension: {bdofs}")));
             }
+            // With a mask BaseVarDisplace runs over node numbers up to the
+            // count of mapped nodes (StructuredMeshMapper.F90:874-879).
+            if self.mask.is_some() {
+                return Err(unsupported("Base Displacement Variable with a mapping mask"));
+            }
             for (i, c) in new.iter_mut().enumerate() {
                 let ibot = s.bot[i];
                 let k = match v.perm.as_deref() {

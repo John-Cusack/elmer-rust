@@ -663,6 +663,10 @@ impl ParticleDynamics {
                 }
             }
         }
+        if matches!(p.get("initial velocity"), Some(Value::Dependent(_))) {
+            // ListGetConstRealArray (ParticleUtils.F90:3317).
+            return Err(SolverError::fatal("ParticleTracker", "Initial Velocity is not an array of constants"));
+        }
         if let Some((rows, cols, data)) = real_array(p, "initial velocity") {
             if cols != dim {
                 return Err(SolverError::fatal(

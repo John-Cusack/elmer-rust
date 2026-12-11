@@ -22,11 +22,17 @@ pub fn node_real(
     Ok(xs.first().copied())
 }
 
-/// The first column of a constant real array (`ListGetConstRealArray(...)(:,1)`).
-pub fn const_array(section: &ParamMap, key: &str) -> Option<Vec<f64>> {
-    match section.get(key)? {
-        Value::Real { rows, cols, data } => Some((0..*rows).map(|i| data[i * cols]).collect()),
-        _ => None,
+/// The first column of a constant real array (`ListGetConstRealArray(...)(:,1)`);
+/// `None` without the key. A value that is no constant array has no
+/// `FValues`, which is fatal there too (Lists.F90, `ListGetConstRealArray`).
+pub fn const_array(section: &ParamMap, key: &str) -> Result<Option<Vec<f64>>, SolverError> {
+    match section.get(key) {
+        None => Ok(None),
+        Some(Value::Real { rows, cols, data }) => Ok(Some((0..*rows).map(|i| data[i * cols]).collect())),
+        Some(_) => Err(SolverError::fatal(
+            "ListGetConstRealArray",
+            format!("'{key}' must be a constant real array (a varying value goes to '{key} 1', '{key} 2', ...)"),
+        )),
     }
 }
 

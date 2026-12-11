@@ -470,10 +470,10 @@ fn boundary_3d(ctx: &mut SolverCtx<'_>, piola: bool, degree: u8, mu0: f64) -> Re
             return Err(unsupported("3D boundary terms without 'Use Global Mass Matrix'"));
         }
         if any_damp {
-            ctx.update_damp_at(&damp, &idx)?;
+            ctx.update_damp_at(&damp, &idx, b)?;
         }
         let ls = LocalSystem { n: nd, stiff: vec![0.0; nd * nd], mass: None, damp: None, force };
-        ctx.update_global_equations(&ls, &idx)?;
+        ctx.update_equations_at(&ls, &idx, b)?;
     }
     Ok(())
 }

@@ -179,6 +179,10 @@ impl AssemblyBackend for ParAssembly {
         }
     }
 
+    fn rows_owned(&self, a: &CsrMatrix<f64>) -> Option<Vec<bool>> {
+        RankContext::current()?.rows_owned(a)
+    }
+
     fn total_feti_conditions(&self, a: &CsrMatrix<f64>, conditions: &[(u32, f64)]) -> Result<(), SolverError> {
         let ctx = RankContext::current().ok_or_else(no_context)?;
         if !ctx.set_feti_conditions(a, conditions) {

@@ -156,6 +156,12 @@ fn restart_in(sim: &mut Simulation, mesh: &dyn MeshView, dir: &Path, case_dir: &
         if let Some(t) = simp.real("restart time") {
             sim.vars.set_scalar("time", t);
         }
+    } else if let Some(v) = simp.get("start time").filter(|_| simp.get("restart file").is_none() && done.contains(&false)) {
+        // ElmerSolver.F90:2669-2691: without a `Restart File` the clock
+        // starts at `Start Time`, unless each mesh had a restart of its own.
+        let t = crate::expr::eval_const(v, sim.backends.matc.as_deref())?;
+        log.info("Restart", &format!(" Found \"Start Time\" (without restart) and setting time-variable to t= {t:>24.16}"), 1);
+        sim.vars.set_scalar("time", t);
     }
     if simp.logical("restart before initial conditions") == Some(true) {
         sim.initial_conditions_after_restart(mesh, log)?;
@@ -329,6 +335,16 @@ pub fn load_restart(sim: &mut Simulation, rf: &ResultFile, k: i32, res: &ParamMa
 /// are the history columns.
 fn transient_restart(sim: &mut Simulation, loaded: &[crate::variable::VarId], log: &dyn Logger) {
     for ix in 0..sim.slots.len() {
+        let slot = &sim.slots[ix];
+        // A loaded `<name> Velocity` or `<name> Acceleration` of a second-
+        // order solver is its history column.
+        for (m, k) in slot.derivative_mirrors.clone() {
+            let Some(id) = sim.slots[ix].variable.filter(|_| loaded.contains(&m)) else { continue };
+            let col = sim.vars.by_id(m).values.clone();
+            if let Some(dst) = sim.vars.by_id_mut(id).prev_values.get_mut(k) {
+                *dst = col;
+            }
+        }
         let slot = &sim.slots[ix];
         if slot.params.logical("transient restart") != Some(true) {
             continue;

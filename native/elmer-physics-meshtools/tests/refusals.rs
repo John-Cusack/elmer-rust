@@ -37,8 +37,8 @@ fn rigid<'a>(extra: &[(&'a str, Value)]) -> Vec<(&'a str, Value)> {
 }
 
 #[test]
-fn rigid_mapper_refuses_rotor_mode_and_mesh_velocity() {
-    for key in ["Rotor Mode", "Calculate Mesh Velocity", "mmg remesh"] {
+fn rigid_mapper_refuses_rotor_mode_and_remeshing() {
+    for key in ["Rotor Mode", "mmg remesh"] {
         let m = model(
             &rigid(&[(key, lg(true))]),
             &[("Mesh Translate 1", Value::real(1.0))],
@@ -47,6 +47,18 @@ fn rigid_mapper_refuses_rotor_mode_and_mesh_velocity() {
             Err(SolverError::Unsupported(msg)) => assert!(msg.contains("RigidMeshMapper"), "{msg}"),
             other => panic!("{key}: {:?}", other.map(|_| ())),
         }
+    }
+}
+
+/// A varying `Mesh Rotate` array is fatal in `ListGetConstRealArray`; it was
+/// read as no rotation.
+#[test]
+fn rigid_mapper_stops_at_a_varying_vector_keyword() {
+    for key in ["Mesh Rotate", "Mesh Translate", "Mesh Scale", "Mesh Matrix"] {
+        let m = model(&rigid(&[]), &[(key, matc(&["coordinate 1"], "tx"))]);
+        let r = run(m, &mesh());
+        let msg = r.map(|_| ()).expect_err(key).to_string().to_lowercase();
+        assert!(msg.contains(&key.to_lowercase()), "{msg}");
     }
 }
 

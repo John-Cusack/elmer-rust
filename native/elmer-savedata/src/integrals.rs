@@ -4,12 +4,13 @@
 //! (2043).
 //!
 //! Integrals need an element basis and a quadrature rule, which come from
-//! `elmer-fe` through [`crate::install_fe`]. Everything is serial; there are
-//! no MPI reductions.
+//! `elmer-fe` through [`crate::install_fe`]. In a partitioned run each rank
+//! integrates its own elements; `SaveScalars` reduces the sums, and the
+//! means, rms and variance are reduced here.
 
 use std::f64::consts::PI;
 
-use elmer_core::{normalize_key, BasisEval, ElemId, ElementBasis, ElementType, ParamMap, Params, Quadrature};
+use elmer_core::{normalize_key, BasisEval, Communicator, ElemId, ElementBasis, ElementType, ParamMap, Params, Quadrature};
 use elmer_solver::{SolverCtx, SolverError};
 
 use crate::plan::MaskKind;
@@ -143,6 +144,17 @@ impl PField {
     }
 }
 
+/// The non-nodal dofs of `Var % Solver`: those of the solver that shares
+/// the variable's permutation, `None` when it is nodal.
+fn variable_dofs<'a>(ctx: &'a SolverCtx<'_>, view: &VarView<'_>) -> Option<&'a dyn elmer_solver::SolverDofs> {
+    let vp = view.perm?;
+    ctx.sim
+        .slots
+        .iter()
+        .find(|s| s.perm.as_deref().is_some_and(|p| std::ptr::eq(p, vp)))
+        .and_then(|s| s.solver_dofs())
+}
+
 fn is_point(t: ElementType) -> bool {
     t.0 == 101
 }
@@ -189,12 +201,18 @@ fn index_range(view: &VarView<'_>, nodal: Option<bool>, n_nodes: usize) -> std::
 
 /// `VectorStatistics`: `sum`, `max`, `mean`, `variance`, ... over the nodes
 /// of the field, the Euclidean norm per node for a vector field.
+///
+/// `owned` (a partitioned run): whether this rank owns each permutation
+/// entry; the others are skipped. `reduce` sums over the ranks what the
+/// means and the variance need (SaveScalars.F90:1974-2030).
 pub(crate) fn vector_statistics(
     view: &VarView<'_>,
     oper: &str,
     nodal: Option<bool>,
     mask: Option<&[bool]>,
     n_nodes: usize,
+    owned: Option<&[bool]>,
+    reduce: Option<&dyn Communicator>,
 ) -> f64 {
     let (mut count, mut sumx, mut sumxx, mut sumabs) = (0usize, 0.0, 0.0, 0.0);
     let (mut max, mut min) = (f64::MAX.copysign(-1.0), f64::MAX);
@@ -208,6 +226,9 @@ pub(crate) fn vector_statistics(
             continue;
         }
         let Some(slot) = view.slot(i) else { continue };
+        if owned.is_some_and(|o| !o[i]) {
+            continue;
+        }
         let x = view.magnitude(slot);
         count += 1;
         sumx += x;
@@ -222,10 +243,15 @@ pub(crate) fn vector_statistics(
             abs_min = x;
         }
     }
-    if count == 0 {
+    let mut c = count as f64;
+    if let (Some(comm), "mean" | "mean abs" | "mean square" | "variance") = (reduce, oper) {
+        let mut sums = [c, sumx, sumxx, sumabs];
+        comm.sum_f64(&mut sums);
+        [c, sumx, sumxx, sumabs] = sums;
+    }
+    if c == 0.0 {
         return 0.0;
     }
-    let c = count as f64;
     match oper {
         "sum" => sumx,
         "sum square" => sumxx,
@@ -253,14 +279,15 @@ pub(crate) fn vector_statistics(
     }
 }
 
-/// `VectorMeanDeviation`: the mean absolute deviation from the mean.
-pub(crate) fn vector_mean_deviation(view: &VarView<'_>, mask: Option<&[bool]>) -> f64 {
+/// `VectorMeanDeviation`: the mean absolute deviation from the mean, over
+/// the `owned` nodes of this rank.
+pub(crate) fn vector_mean_deviation(view: &VarView<'_>, mask: Option<&[bool]>, owned: Option<&[bool]>) -> f64 {
     let mut n = view.n_perm();
     if let Some(m) = mask {
         n = n.min(m.len());
     }
     let values: Vec<f64> = (0..n)
-        .filter(|&i| mask.is_none_or(|m| m[i]))
+        .filter(|&i| mask.is_none_or(|m| m[i]) && owned.is_none_or(|o| o[i]))
         .filter_map(|i| view.slot(i))
         .map(|s| view.magnitude(s))
         .collect();
@@ -279,6 +306,9 @@ pub(crate) struct BulkRequest<'a> {
     pub passive: Option<usize>,
     /// `Coefficient n`: the material keyword weighting the integral.
     pub coeff: Option<&'a str>,
+    /// `Parallel Reduce`: the means, the rms and the variance sum their
+    /// integrals over the ranks here (SaveScalars.F90:2378-2417).
+    pub reduce: bool,
 }
 
 /// `ListGetReal(Material, name, n, nodes)`: a scalar material keyword at
@@ -359,15 +389,7 @@ pub(crate) fn bulk_integral(
             "SaveScalars: diffusive energy of a vector field".into(),
         ));
     }
-    // `Var % Solver`'s dofs, when that solver is not nodal: the slot that
-    // shares the variable's permutation.
-    let var_dofs = view.perm.and_then(|vp| {
-        ctx.sim
-            .slots
-            .iter()
-            .find(|s| s.perm.as_deref().is_some_and(|p| std::ptr::eq(p, vp)))
-            .and_then(|s| s.solver_dofs())
-    });
+    let var_dofs = variable_dofs(ctx, view);
     // `ElementalVar` (a DG variable): `PermIndexes => Element % DgIndexes`,
     // the values interpolated over them.
     let dg = if view.dg {
@@ -503,7 +525,13 @@ pub(crate) fn bulk_integral(
             }
         }
     }
-    if hits == 0 {
+    let mut hits = hits as f64;
+    if req.reduce && matches!(req.oper, "int mean" | "int square mean" | "int abs mean" | "int rms" | "int variance") {
+        let mut sums = [hits, integral1, integral2, vol];
+        ctx.comm.sum_f64(&mut sums);
+        [hits, integral1, integral2, vol] = sums;
+    }
+    if hits == 0.0 {
         return Ok(0.0);
     }
     Ok(match req.oper {
@@ -548,41 +576,91 @@ fn flux_parent(ctx: &SolverCtx<'_>, e: ElemId, bc: &elmer_core::ParamMap, v: &Va
         .ok_or_else(|| SolverError::fatal(CALLER, "No solution available for specified boundary"))
 }
 
-/// `NormalVector(Element, Nodes, u, v, Check=.TRUE.)` of a line (2D) or a
-/// triangle/quadrilateral (3D) boundary element, pointing away from
-/// `parent`.
-fn outward_normal(xyz: &[[f64; 3]], etype: ElementType, parent_xyz: &[[f64; 3]], point: [f64; 3]) -> Result<[f64; 3], SolverError> {
-    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let mut n = match etype.0 / 100 {
-        2 => {
-            let t = sub(xyz[1], xyz[0]);
-            [t[1], -t[0], 0.0]
-        }
-        3 | 4 => {
-            let (a, b) = if etype.0 / 100 == 3 { (sub(xyz[1], xyz[0]), sub(xyz[2], xyz[0])) } else { (sub(xyz[2], xyz[0]), sub(xyz[3], xyz[1])) };
-            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-        }
-        _ => return Err(SolverError::Unsupported(format!("SaveScalars diffusive flux on boundary element {}", etype.0))),
+/// `NormalVector(Element, ElementNodes, u, v, Check=.TRUE.)`
+/// (ElementGeometry.F90:634) of boundary element `e` at its reference point
+/// `uvw`, `xyz` its nodes (with the passive coordinate zeroed).
+///
+/// The direction is that of `CheckNormalDirection` (:451-568), whichever
+/// parent the flux is taken in: out of the parent with the larger body id,
+/// or out of the only one, or into the body of `Normal Target Body`. Between
+/// two elements of one body the normal stays as the nodes order it.
+fn flux_normal(
+    ctx: &SolverCtx<'_>,
+    e: ElemId,
+    bc: &elmer_core::ParamMap,
+    xyz: &[[f64; 3]],
+    uvw: [f64; 3],
+) -> Result<[f64; 3], SolverError> {
+    let el = ctx.mesh.element(e);
+    let family = el.etype.0 / 100;
+    if !(2..=4).contains(&family) || (family == 2 && ctx.mesh.dim() > 2) {
+        return Err(SolverError::Unsupported(format!("SaveScalars flux operators on boundary element {}", el.etype.0)));
+    }
+    let shape = |code: u16| {
+        elmer_interp::shape::Shape::get(code)
+            .ok_or_else(|| SolverError::Unsupported(format!("SaveScalars flux operators on element {code}")))
+    };
+    let bshape = shape(el.etype.0)?;
+    let mut dl = vec![[0.0; 3]; xyz.len()];
+    bshape.dbasis(uvw, &mut dl);
+    let tangent = |k: usize| -> [f64; 3] { std::array::from_fn(|a| xyz.iter().zip(&dl).map(|(x, d)| x[a] * d[k]).sum()) };
+    let t = tangent(0);
+    let mut n = if family == 2 {
+        [-t[1], t[0], 0.0]
+    } else {
+        let b = tangent(1);
+        [t[1] * b[2] - t[2] * b[1], t[2] * b[0] - t[0] * b[2], t[0] * b[1] - t[1] * b[0]]
     };
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    n = [n[0] / len, n[1] / len, n[2] / len];
-    let k = parent_xyz.len() as f64;
-    let c = parent_xyz.iter().fold([0.0; 3], |a, x| [a[0] + x[0] / k, a[1] + x[1] / k, a[2] + x[2] / k]);
-    let out = sub(point, c);
-    if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0.0 {
-        n = [-n[0], -n[1], -n[2]];
+    n = n.map(|c| c / len);
+
+    let out_body = bc.integer("normal target body").filter(|&k| k > 0);
+    let body = |p: ElemId| ctx.body_params(p).map_or(0, |b| b.body_id as i32);
+    let reference = match el.parents {
+        [Some(l), Some(r)] => match out_body {
+            Some(k) => Some(if body(l) == k { r } else { l }),
+            None => match body(l).cmp(&body(r)) {
+                std::cmp::Ordering::Greater => Some(l),
+                std::cmp::Ordering::Less => Some(r),
+                std::cmp::Ordering::Equal => None,
+            },
+        },
+        [l, r] => l.or(r),
+    };
+    let Some(p) = reference else { return Ok(n) };
+    let pel = ctx.mesh.element(p);
+    let pshape = shape(pel.etype.0)?;
+    let centre = match pel.etype.0 / 100 {
+        2 | 4 | 8 => [0.0; 3],
+        3 | 7 => [1.0 / 3.0, 1.0 / 3.0, 0.0],
+        5 => [0.25; 3],
+        6 => [0.0, 0.0, 1.0 / 3.0],
+        _ => return Err(SolverError::fatal("CheckNormalDirection", "Invalid elementcode for parent element!")),
+    };
+    let mut pb = vec![0.0; pel.nodes.len()];
+    pshape.basis(centre, &mut pb);
+    let mut bb = vec![0.0; xyz.len()];
+    bshape.basis(uvw, &mut bb);
+    let d: f64 = (0..3)
+        .map(|a| {
+            let c: f64 = pel.nodes.iter().zip(&pb).map(|(&m, b)| b * ctx.mesh.coord(m)[a]).sum();
+            let x: f64 = xyz.iter().zip(&bb).map(|(x, b)| b * x[a]).sum();
+            (c - x) * n[a]
+        })
+        .sum();
+    if (d > 0.0) != (out_body == Some(body(p))) {
+        n = n.map(|c| -c);
     }
     Ok(n)
 }
 
-/// `diffusive flux` at one integration point of boundary element `e`
-/// (`EvaluateVariableAtGivenPoint(..., DoGrad, Parent)`, SaveScalars.F90
-/// :2754): the normal component of the field's gradient taken in `parent`
-/// at the point. Without `Coefficient` the energy tensor is the identity.
 /// `diffusive flux` at one integration point of boundary element `e`: the
 /// normal component of `EnergyTensor . grad u`, the gradient taken in
 /// `parent`; the tensor (`Coefficient n`, at the boundary nodes) is the
-/// identity without one.
+/// identity without one. In a p element of the field's solver the gradient
+/// is that of the p field (`EvaluateVariableAtGivenPoint(.., DoGrad, Parent)`,
+/// ElementUtils.F90:3735).
+#[allow(clippy::too_many_arguments)]
 fn diffusive_flux(
     ctx: &SolverCtx<'_>,
     fe: &Fe,
@@ -591,6 +669,7 @@ fn diffusive_flux(
     v: &VarView<'_>,
     basis: &[f64],
     tensors: Option<&[[[f64; 3]; 3]]>,
+    nrm: [f64; 3],
 ) -> Result<f64, SolverError> {
     let el = ctx.mesh.element(e);
     let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
@@ -606,18 +685,23 @@ fn diffusive_flux(
         .ok_or_else(|| SolverError::Unsupported(format!("SaveScalars diffusive flux on element {}", pel.etype.0)))?;
     let dim = ctx.mesh.dim();
     let uvw = elmer_interp::geom::global_to_local(shape, &pxyz, x, dim);
-    let mut out = BasisEval::default();
-    fe.basis
-        .eval(pel.etype, &pxyz, uvw, &mut out)
-        .map_err(|m| SolverError::fatal("ElementInfo", format!("element {}: {m}", parent.0 + 1)))?;
-    let mut grad = [0.0; 3];
-    for (k, &n) in pel.nodes.iter().enumerate() {
-        let u = v.slot(n as usize).map_or(0.0, |s| v.at(s, 0));
-        for d in 0..3 {
-            grad[d] += out.dbasis_dx[k][d] * u;
+    let grad = match variable_dofs(ctx, v).filter(|d| d.is_p_element(parent)) {
+        Some(d) => PField::new(ctx, d, parent)?.eval(v, 0, uvw)?.1,
+        None => {
+            let mut out = BasisEval::default();
+            fe.basis
+                .eval(pel.etype, &pxyz, uvw, &mut out)
+                .map_err(|m| SolverError::fatal("ElementInfo", format!("element {}: {m}", parent.0 + 1)))?;
+            let mut grad = [0.0; 3];
+            for (k, &n) in pel.nodes.iter().enumerate() {
+                let u = v.slot(n as usize).map_or(0.0, |s| v.at(s, 0));
+                for d in 0..3 {
+                    grad[d] += out.dbasis_dx[k][d] * u;
+                }
+            }
+            grad
         }
-    }
-    let nrm = outward_normal(&xyz, el.etype, &pxyz, x)?;
+    };
     let flow = match tensors {
         Some(t) => tensor_times(t, basis, &grad, dim),
         None => grad,
@@ -635,14 +719,13 @@ fn diffusive_flux(
 fn convective_flux(
     ctx: &SolverCtx<'_>,
     e: ElemId,
-    parent: ElemId,
     comps: &[&VarView<'_>],
     velo: Option<&VarView<'_>>,
     basis: &[f64],
-) -> Result<f64, SolverError> {
+    nrm: [f64; 3],
+) -> f64 {
     let el = ctx.mesh.element(e);
     let dim = ctx.mesh.dim();
-    let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
     let interp = |view: &VarView<'_>, k: usize| -> f64 {
         el.nodes.iter().zip(basis).map(|(&n, b)| b * view.slot(n as usize).map_or(0.0, |s| view.at(s, k))).sum()
     };
@@ -675,15 +758,7 @@ fn convective_flux(
             }
         }
     }
-    let mut x = [0.0; 3];
-    for (b, p) in basis.iter().zip(&xyz) {
-        for k in 0..3 {
-            x[k] += b * p[k];
-        }
-    }
-    let pxyz: Vec<[f64; 3]> = ctx.mesh.element(parent).nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
-    let nrm = outward_normal(&xyz, el.etype, &pxyz, x)?;
-    Ok((0..dim).map(|d| nrm[d] * flow[d]).sum())
+    (0..dim).map(|d| nrm[d] * flow[d]).sum()
 }
 
 /// `BoundaryIntegrals` for `boundary int`, `boundary int mean`, `area`,
@@ -788,13 +863,19 @@ pub(crate) fn boundary_integrals(
             }
             _ => None,
         };
+        // `ElementNodes`, the passive coordinate zeroed.
+        let mut xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&n| ctx.mesh.coord(n)).collect();
+        if let Some(p) = passive.filter(|p| (1..=3).contains(p)) {
+            xyz.iter_mut().for_each(|x| x[p - 1] = 0.0);
+        }
         for ip in element_points(ctx, fe, e, passive, axisym)? {
             let flux = match field {
                 None => ip.s,
                 Some(v) if parent.is_some() => {
+                    let nrm = flux_normal(ctx, e, bc, &xyz, ip.uvw)?;
                     let flux = if oper == "convective flux" {
                         if others.is_empty() {
-                            convective_flux(ctx, e, parent.unwrap(), &[v], velo.as_ref(), &ip.basis)?
+                            convective_flux(ctx, e, &[v], velo.as_ref(), &ip.basis, nrm)
                         } else {
                             // NoDofs > 1: the components as a vector, of which
                             // only the first is still read after one element.
@@ -802,10 +883,10 @@ pub(crate) fn boundary_integrals(
                             if all_components {
                                 comps.extend(others.iter());
                             }
-                            convective_flux(ctx, e, parent.unwrap(), &comps, None, &ip.basis)?
+                            convective_flux(ctx, e, &comps, None, &ip.basis, nrm)
                         }
                     } else {
-                        diffusive_flux(ctx, fe, e, parent.unwrap(), v, &ip.basis, tensors.as_deref())?
+                        diffusive_flux(ctx, fe, e, parent.unwrap(), v, &ip.basis, tensors.as_deref(), nrm)?
                     };
                     totals.range = (totals.range.0.min(flux), totals.range.1.max(flux));
                     ip.s * flux
@@ -834,14 +915,16 @@ pub(crate) fn boundary_integrals(
 }
 
 /// `BoundaryStatistics`: one value over the distinct nodes of the boundary
-/// elements whose BC has `mask_name` true. Returns the value and the number
-/// of nodes visited.
+/// elements whose BC has `mask_name` true, and over the edge and face dofs
+/// of those elements for a field of a p solver (`mGetElementDOFs(Indexes,
+/// Element, Var % Solver)`, SaveScalars.F90:2922). Returns the value and the
+/// number of dofs visited.
 pub(crate) fn boundary_statistics(
     ctx: &SolverCtx<'_>,
     view: &VarView<'_>,
     oper: &str,
     mask_name: &str,
-) -> (f64, usize) {
+) -> Result<(f64, usize), SolverError> {
     let (find_min_max, mut value) = match oper {
         "boundary min" | "boundary min abs" => (true, f64::MAX),
         "boundary max" | "boundary max abs" => (true, -f64::MAX),
@@ -852,6 +935,8 @@ pub(crate) fn boundary_statistics(
     // In a partitioned run a sum counts only the nodes this rank owns
     // (`NeighbourList(..) % Neighbours(1) == MyPE`, SaveScalars.F90:2951).
     let owned = if find_min_max { None } else { ctx.node_owned() };
+    let dofs = variable_dofs(ctx, view);
+    let mut slots = Vec::new();
     let nb = ctx.mesh.n_bulk() as u32;
     for t in nb..nb + ctx.mesh.n_boundary() as u32 {
         let e = ElemId(t);
@@ -859,12 +944,28 @@ pub(crate) fn boundary_statistics(
         if bc.logical(mask_name) != Some(true) {
             continue;
         }
-        for &n in ctx.mesh.element(e).nodes {
-            let Some(slot) = view.slot(n as usize) else { continue };
+        let nodes = ctx.mesh.element(e).nodes;
+        match dofs {
+            Some(d) => {
+                d.element_slots(e, &mut slots);
+                if owned.is_some() && slots.len() > nodes.len() {
+                    return Err(SolverError::Unsupported(format!("SaveScalars: {oper} of a p element field in parallel")));
+                }
+            }
+            None => {
+                slots.clear();
+                slots.extend(nodes.iter().map(|&n| view.slot(n as usize).map_or(elmer_core::NO_DOF, |s| s as u32)));
+            }
+        }
+        for (i, &slot) in slots.iter().enumerate() {
+            if slot == elmer_core::NO_DOF {
+                continue;
+            }
+            let slot = slot as usize;
             if seen[slot] {
                 continue;
             }
-            if owned.is_some_and(|o| !o[n as usize]) {
+            if owned.is_some_and(|o| !o[nodes[i] as usize]) {
                 continue;
             }
             seen[slot] = true;
@@ -899,7 +1000,7 @@ pub(crate) fn boundary_statistics(
     if oper == "boundary dofs" {
         value = count as f64;
     }
-    (value, count)
+    Ok((value, count))
 }
 
 #[cfg(test)]
@@ -924,5 +1025,38 @@ mod tests {
         assert_eq!(to_p_reference(ElementType(408), [0.3, -0.2, 0.0]).unwrap(), [0.3, -0.2, 0.0]);
         assert!(to_p_reference(ElementType(101), [0.0; 3]).is_ok());
         assert!(to_p_reference(ElementType(901), [0.0; 3]).is_err());
+    }
+
+    /// In a partitioned run each rank counts the entries it owns and the
+    /// mean divides the global sum by the global count
+    /// (SaveScalars.F90:1940-2010); the extrema keep every entry.
+    #[test]
+    fn statistics_over_the_owned_nodes_and_the_ranks() {
+        struct Other;
+        impl Communicator for Other {
+            fn rank(&self) -> usize {
+                0
+            }
+            fn size(&self) -> usize {
+                2
+            }
+            fn sum_f64(&self, b: &mut [f64]) {
+                // The other rank owns one node of value 6.
+                for (x, o) in b.iter_mut().zip([1.0, 6.0, 36.0, 6.0]) {
+                    *x += o;
+                }
+            }
+            fn max_f64(&self, _: &mut [f64]) {}
+            fn barrier(&self) {}
+        }
+        let v = [1.0, 2.0, 6.0];
+        let view = VarView { values: &v, perm: None, stride: 1, offset: 0, ncomp: 1, elemental: false, dg: false, ip: false };
+        let owned = [true, true, false];
+        let stat = |oper: &str| vector_statistics(&view, oper, None, None, 3, Some(&owned), Some(&Other));
+        assert_eq!(stat("sum"), 3.0);
+        assert_eq!(stat("mean"), 3.0);
+        assert_eq!(stat("mean square"), 41.0 / 3.0);
+        assert_eq!(vector_statistics(&view, "max", None, None, 3, None, Some(&Other)), 6.0);
+        assert_eq!(vector_mean_deviation(&view, None, Some(&owned)), 0.5);
     }
 }

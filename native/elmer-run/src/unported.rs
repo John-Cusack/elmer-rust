@@ -11,8 +11,6 @@ use elmer_solver::sim::parse_variable_spec;
 use elmer_solver::{Model, SolverError};
 
 enum Test {
-    // No rule tests a bare presence at the moment.
-    #[allow(dead_code)]
     Present,
     True,
 }
@@ -23,7 +21,6 @@ struct Rule {
     reason: &'static str,
 }
 
-#[allow(dead_code)]
 const fn present(key: &'static str, reason: &'static str) -> Rule {
     Rule { key, test: Test::Present, reason }
 }
@@ -32,12 +29,57 @@ const fn flag(key: &'static str, reason: &'static str) -> Rule {
     Rule { key, test: Test::True, reason }
 }
 
-const SIMULATION: &[Rule] = &[];
+const SIMULATION: &[Rule] = &[
+    // ElmerSolver.F90:468: RigidMeshMapping on the loaded mesh.
+    flag("Internal Rigid Mesh Mapping", "the rigid mesh mapping at load is not implemented"),
+    // ModelDescription.F90:3118.
+    flag("Mesh Split Levelset", "splitting the mesh along a levelset is not implemented"),
+    // CompleteModelKeywords, ModelDescription.F90:3565-3610.
+    flag("Mortar BCs Rotational", "the detection of mortar pairs is not implemented"),
+    flag("Mortar BCs Radial", "the detection of mortar pairs is not implemented"),
+    flag("Mortar BCs Axial", "the detection of mortar pairs is not implemented"),
+];
 
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
 const SOLVER: &[Rule] = &[
     flag("Adaptive Mesh Refinement", "mesh refinement is not implemented"),
+    // MainUtils.F90:1532-1533.
+    flag("Variable IP", "use `Variable = -ip ...`"),
+    flag("Variable Elemental", "use `Variable = -elem ...`"),
+    // MainUtils.F90:5307, 5504.
+    flag("Use Original Coordinates", "toggling between the original and the mapped mesh is not implemented"),
+    flag("PostSolver Active", "the `_post` routine of a solver is not implemented"),
+    // MainUtils.F90:2192, 5765, 5772 and DefUtils.F90:4804.
+    present("Matrix Vector Proc", "user matrix-vector products are not implemented"),
+    present("Boundary Element Procedure", "user element procedures are not implemented"),
+    present("Bulk Element Procedure", "user element procedures are not implemented"),
+    // CompleteModelKeywords, ModelDescription.F90:3675-3676.
+    flag("Automated Structure-Structure Coupling", "the automated coupling is not implemented"),
+    flag("Automated Fluid-Structure Coupling", "the automated coupling is not implemented"),
 ];
+
+/// `Relative Mesh Level` (ElmerSolver.F90:1624): AddSolvers reads it for the
+/// `Exec Solver = When Created` solvers only and gives them a coarser mesh;
+/// elsewhere its presence only keeps the solver on its mesh
+/// (MainUtils.F90:5681).
+fn check_relative_level(i: usize, s: &ParamMap) -> Result<(), SolverError> {
+    let created = s.string("exec solver").is_some_and(|e| normalize_key(e) == "when created");
+    if created && s.integer("relative mesh level").is_some_and(|n| n != 0) {
+        return Err(SolverError::Unsupported(format!("Solver {i}: Relative Mesh Level of a solver executed when created")));
+    }
+    Ok(())
+}
+
+/// `<keyword> Property Rotate` (SetRotatedProperties, MainUtils.F90:266-370;
+/// Lists.F90:9487): the tensor `<keyword>` turned by the angles of `Property
+/// Rotate`.
+fn check_property_rotate(section: &str, i: usize, p: &ParamMap) -> Result<(), SolverError> {
+    match p.0.keys().find(|k| k.ends_with("property rotate")) {
+        Some(k) => Err(SolverError::Unsupported(format!("{section} {i}: {k}: rotated tensor properties are not implemented"))),
+        None => Ok(()),
+    }
+}
+
 
 /// `Solver i :: Mesh`: a solver of its own mesh (`elmer_solver::multimesh`)
 /// names one mesh directory under the `Mesh DB`, optionally after
@@ -110,6 +152,7 @@ pub fn check(model: &Model) -> Result<(), SolverError> {
     scan("Simulation", 1, &model.simulation, SIMULATION)?;
     for (i, s) in model.solvers.iter().enumerate().filter(|(_, s)| runs(s)) {
         check_block_mode(i + 1, s)?;
+        check_relative_level(i + 1, s)?;
         // HeatSolve, ElasticSolve, StressSolve, StatElecSolve, StatCurrentSolve and FlowSolve refine through elmer-adaptive (its own checks refuse
         // the remeshing paths); the other solvers do not yet.
         let heat = elmer_solver::solver::procedure_of(s).is_some_and(|(l, e)| {
@@ -137,6 +180,16 @@ pub fn check(model: &Model) -> Result<(), SolverError> {
         }
         scan("Solver", i + 1, s, SOLVER)?;
         check_solver_mesh(i + 1, s)?;
+    }
+    for (name, list) in [
+        ("Body", &model.bodies),
+        ("Body Force", &model.body_forces),
+        ("Material", &model.materials),
+        ("Boundary Condition", &model.boundary_conditions),
+    ] {
+        for (i, p) in list.iter().enumerate() {
+            check_property_rotate(name, i + 1, p)?;
+        }
     }
     for (i, b) in model.body_forces.iter().enumerate() {
         scan("Body Force", i + 1, b, BODY_FORCE)?;
@@ -260,6 +313,36 @@ mod tests {
         let with_slaves = [("linear system block mode", Value::Logical(true)), ("block solvers", Value::Integer(vec![1, 2]))];
         let model = Model { solvers: vec![heat(&with_slaves)], ..Model::default() };
         assert!(check(&model).is_ok());
+    }
+
+    #[test]
+    fn keywords_without_a_port_are_refused() {
+        let on = Value::Logical(true);
+        for k in ["Internal Rigid Mesh Mapping", "Mesh Split Levelset", "Mortar BCs Rotational"] {
+            let model = Model { simulation: pm(&[(k, on.clone())]), ..Model::default() };
+            assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains(k)), "{k}");
+            let model = Model { simulation: pm(&[(k, Value::Logical(false))]), ..Model::default() };
+            assert!(check(&model).is_ok(), "{k}");
+        }
+        // Completed into `Mortar BC` pairs when the case is read (elmer-sif).
+        let model = Model { simulation: pm(&[("Use Mortar Names", on.clone())]), ..Model::default() };
+        assert!(check(&model).is_ok());
+        for (k, v) in [
+            ("Variable IP", on.clone()),
+            ("PostSolver Active", on.clone()),
+            ("Bulk Element Procedure", st("\"lib\" \"proc\"")),
+        ] {
+            let model = Model { solvers: vec![heat(&[(k, v)])], ..Model::default() };
+            assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains(k)), "{k}");
+        }
+        let rot = pm(&[("heat conductivity property rotate", on)]);
+        assert!(check(&Model { materials: vec![rot], ..Model::default() }).is_err());
+        // Read only for a solver executed when created.
+        let level = ("relative mesh level", Value::Integer(vec![-1]));
+        let model = Model { solvers: vec![heat(std::slice::from_ref(&level))], ..Model::default() };
+        assert!(check(&model).is_ok());
+        let model = Model { solvers: vec![heat(&[level, ("exec solver", st("When Created"))])], ..Model::default() };
+        assert!(check(&model).is_err());
     }
 
     #[test]

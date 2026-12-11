@@ -457,6 +457,13 @@ pub trait AssemblyBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether this rank owns each row of `a` (`A % ParallelInfo %
+    /// NeighbourList(row) % Neighbours(1) == ParEnv % MyPE`); `None` in a
+    /// serial run or for a matrix the partitioned run does not know.
+    fn rows_owned(&self, _a: &CsrMatrix<f64>) -> Option<Vec<bool>> {
+        None
+    }
+
     /// Fallible [`apply_dirichlet`](Self::apply_dirichlet).
     fn try_apply_dirichlet(
         &self,
