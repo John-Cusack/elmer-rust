@@ -272,3 +272,50 @@ fn a_thin_sheet_reports_its_current_power() {
     assert!(p > 0.0, "{p}");
     assert!((q / p - 2.0).abs() < 1e-3, "{p} {q}");
 }
+
+/// `InductionHeating3` with CalcFields and a skin layer on its boundary.
+fn layer_model(m: &mut Model) {
+    m.solvers[0].0.remove("variable");
+    m.solvers[1].insert("Skip Elemental Fields", Value::Logical(true));
+    m.boundary_conditions[0].0.clear();
+    m.boundary_conditions[0].insert("Target Boundaries", Value::Integer(vec![1]));
+    m.boundary_conditions[0].insert("Layer Electric Conductivity", Value::real(1e6));
+    elmer_physics_magneto::calcfields2d::init_section(m, 1, 2);
+}
+
+#[test]
+fn a_2d_layer_heats_the_nodal_joule_field() {
+    // CalcFields.F90:2390, 2408-2413: the projected field's integral holds
+    // the bulk's power and the layer's.
+    use elmer_core::MeshView;
+    let (mesh, sim) = simulate("InductionHeating3", "crucible.sif", 2, layer_model);
+    let jh = sim.vars.get("joule heating").unwrap();
+    let mut total = 0.0;
+    for e in 0..mesh.n_bulk() {
+        let el = mesh.element(elmer_core::ElemId(e as u32));
+        let x: Vec<[f64; 3]> = el.nodes.iter().map(|&n| mesh.coord(n)).collect();
+        let f: Vec<f64> = el.nodes.iter().map(|&n| jh.values[jh.slot(n).unwrap()]).collect();
+        let rule = elmer_fe::quadrature::gauss_points(el.etype, None).unwrap();
+        for t in 0..rule.len() {
+            let def = elmer_fe::element_type(el.etype.0).unwrap();
+            let (mut status, mut be) = Default::default();
+            elmer_fe::info::element_info(def, &x, [rule.u[t], rule.v[t], rule.w[t]], 2, &mut status, &mut be).unwrap();
+            let at = |v: &dyn Fn(usize) -> f64| be.basis.iter().enumerate().map(|(k, b)| b * v(k)).sum::<f64>();
+            total += rule.s[t] * be.det_j * at(&|k| x[k][0]) * at(&|k| f[k]);
+        }
+    }
+    let res = |k: &str| sim.model.simulation.real(k).unwrap();
+    let (bulk, layer) = (res("res: eddy current power"), res("res: surface current power"));
+    assert!(layer > 1e-6 * bulk, "{layer} {bulk}");
+    assert!((total - bulk - layer).abs() < 1e-3 * layer, "{total} {bulk} {layer}");
+}
+
+#[test]
+fn a_2d_layer_with_a_component_is_refused() {
+    let run = try_simulate("InductionHeating3", "crucible.sif", 2, |m| {
+        layer_model(m);
+        m.boundary_conditions[0].insert("Component", Value::Integer(vec![1]));
+    });
+    let err = run.err().expect("not refused").to_string();
+    assert!(err.contains("Layer Electric Conductivity"), "{err}");
+}

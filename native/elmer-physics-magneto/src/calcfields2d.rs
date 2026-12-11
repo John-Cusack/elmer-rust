@@ -1352,20 +1352,21 @@ pub fn solve(ctx: &mut SolverCtx<'_>, t: Target, dt: f64, transient: bool) -> Re
     // own `B` (CalcFields.F90:1718), after Newton's perturbed calls.
     ctx.apply_assignments()?;
     let surf_power = if vdofs == 2 && ctx.sim.model.boundary_conditions.iter().any(|b| b.get("layer electric conductivity").is_some()) {
-        if dim == 3 {
-            // FORCE(:,jh_k): the Joule heating column after the fields
-            // before it.
-            let mut jh_col = 0;
-            for f in [&mfd, &mfs, &vp, &ef, &cd, &mperm] {
-                if f.any() {
-                    jh_col += f.m;
-                }
+        // FORCE(:,jh_k): the Joule heating column after the fields before it.
+        let mut jh_col = 0;
+        for f in [&mfd, &mfs, &vp, &ef, &cd, &mperm] {
+            if f.any() {
+                jh_col += f.m;
             }
-            let jh_load = if nodal_fields && jh.any() { gforce.get_mut(jh_col) } else { None };
+        }
+        let jh_load = if nodal_fields && jh.any() { gforce.get_mut(jh_col) } else { None };
+        if dim == 3 {
             let last = Stale { wbase: &last_wbase, element: elems.last().copied() };
             Some(layer_surface_3d(ctx, pvar, omega, harm_power, lagrange.as_deref(), last, jh.nodal.is_some(), jh_load)?)
         } else {
-            Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi)?)
+            // `FORCE` is only filled for the nodal `Joule Heating`.
+            let jh_load = jh_load.filter(|_| jh.nodal.is_some());
+            Some(layer_surface_power(ctx, pvar, &psp, omega, harm_power, axi, jh_load)?)
         }
     } else {
         None
@@ -3212,8 +3213,19 @@ fn layer_surface_3d(
 /// REAL(1/Zs) * |E|^2` over each boundary element, with `E_z = omega
 /// (A_im, -A_re)` plus `omega` times the boundary's Lagrange multipliers
 /// when it has a `Flux Integral BC`, `Zs = (1+i)/(sigma delta)` and the
-/// skin depth `delta = SQRT(2/(sigma omega 4 pi 1e-7 mu_r))`.
-fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &ParamMap, omega: f64, harm_power: f64, axi: bool) -> Result<f64, SolverError> {
+/// skin depth `delta = SQRT(2/(sigma omega 4 pi 1e-7 mu_r))`. The point's
+/// power times `Basis(p)` goes to `jh_load`, the nodal Joule heating
+/// column, at the boundary nodes (:2390, :2408-2413). Refused: a BC with a
+/// `Component` (the 3D massive coil's E).
+fn layer_surface_power(
+    ctx: &SolverCtx<'_>,
+    pvar: elmer_solver::VarId,
+    psp: &ParamMap,
+    omega: f64,
+    harm_power: f64,
+    axi: bool,
+    mut jh_load: Option<&mut Vec<f64>>,
+) -> Result<f64, SolverError> {
     if flip_active(ctx, pvar) {
         return Err(unsupported("layer conductivity with antiperiodic conforming dofs"));
     }
@@ -3229,9 +3241,9 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
     if flux_bcs > 1 || (flux_bcs == 1 && other_constraints) {
         return Err(unsupported("surface current power with several constraint blocks (MortarBCs rowoffset)"));
     }
-    let lname = elmer_core::normalize_key(&format!("lagrange multiplier {}", psp.string("equation").unwrap_or("")));
-    let lagrange = ctx.sim.vars.get(&lname).map(|v| v.values.to_vec());
+    let lagrange = ctx.sim.vars.get(&crate::circuits::lagrange_multiplier_name(psp)).map(|v| v.values.to_vec());
     let pv = ctx.sim.vars.by_id(pvar);
+    let mut own = Vec::new();
     let mut total = 0.0;
     let mut status = MetricStatus::default();
     let nb = ctx.mesh.n_bulk();
@@ -3243,7 +3255,11 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
         let slots: Option<Vec<usize>> = el.nodes.iter().map(|&k| pv.slot(k)).collect();
         let Some(slots) = slots else { continue };
         let Some(c_ip) = ctx.creal(bc, "layer electric conductivity")? else { continue };
+        if bc.integer("component").is_some() {
+            return Err(unsupported("a 2D 'Layer Electric Conductivity' boundary with a circuit 'Component'"));
+        }
         let mu_r = ctx.creal(bc, "layer relative permeability")?.unwrap_or(1.0);
+        ctx.element_slots(e, &mut own);
         let mut lm = [0.0f64; 2];
         if let Some(l) = &lagrange {
             if logical(bc, "flux integral bc") == Some(true) {
@@ -3255,7 +3271,8 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
         let xyz: Vec<[f64; 3]> = el.nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
         let sol: [Vec<f64>; 2] = std::array::from_fn(|c| slots.iter().map(|&s| pv.values[2 * s + c]).collect());
         let def = elmer_fe::element_type(etype.0).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
-        let rule = elmer_fe::quadrature::gauss_points(etype, None).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
+        // EdgeElementGaussPoints(2): two points, whatever the element's order.
+        let rule = elmer_fe::quadrature::gauss_points_1d(2).map_err(|m| SolverError::fatal(CALLER, m.to_string()))?;
         for t in 0..rule.len() {
             let mut be = BasisEval::default();
             elmer_fe::info::element_info(def, &xyz, [rule.u[t], rule.v[t], rule.w[t]], 2, &mut status, &mut be)
@@ -3286,7 +3303,15 @@ fn layer_surface_power(ctx: &SolverCtx<'_>, pvar: elmer_solver::VarId, psp: &Par
             // SUM(E(1,:)**2) + SUM(E(2,:)**2), the x and y parts zero.
             let e1sq = (0.0 + 0.0) + e1 * e1;
             let e2sq = (0.0 + 0.0) + e2 * e2;
-            total += harm_power * inv_zs * (e1sq + e2sq) * s;
+            let coeff = harm_power * inv_zs * (e1sq + e2sq) * s;
+            total += coeff;
+            if let Some(g) = jh_load.as_deref_mut() {
+                for (&r, bp) in own.iter().zip(b) {
+                    if r != NO_DOF {
+                        g[r as usize] += bp * coeff;
+                    }
+                }
+            }
         }
     }
     Ok(total)
