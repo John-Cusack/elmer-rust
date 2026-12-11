@@ -38,7 +38,6 @@ const SIMULATION: &[Rule] = &[
     flag("Mortar BCs Rotational", "the detection of mortar pairs is not implemented"),
     flag("Mortar BCs Radial", "the detection of mortar pairs is not implemented"),
     flag("Mortar BCs Axial", "the detection of mortar pairs is not implemented"),
-    flag("Use Mortar Names", "mortar pairs by boundary name are not implemented"),
 ];
 
 /// Read by the solver's own procedure; skipped for `Exec Solver = Never`.
@@ -319,12 +318,15 @@ mod tests {
     #[test]
     fn keywords_without_a_port_are_refused() {
         let on = Value::Logical(true);
-        for k in ["Internal Rigid Mesh Mapping", "Mesh Split Levelset", "Mortar BCs Rotational", "Use Mortar Names"] {
+        for k in ["Internal Rigid Mesh Mapping", "Mesh Split Levelset", "Mortar BCs Rotational"] {
             let model = Model { simulation: pm(&[(k, on.clone())]), ..Model::default() };
             assert!(matches!(check(&model), Err(SolverError::Unsupported(m)) if m.contains(k)), "{k}");
             let model = Model { simulation: pm(&[(k, Value::Logical(false))]), ..Model::default() };
             assert!(check(&model).is_ok(), "{k}");
         }
+        // Completed into `Mortar BC` pairs when the case is read (elmer-sif).
+        let model = Model { simulation: pm(&[("Use Mortar Names", on.clone())]), ..Model::default() };
+        assert!(check(&model).is_ok());
         for (k, v) in [
             ("Variable IP", on.clone()),
             ("PostSolver Active", on.clone()),
