@@ -21,6 +21,7 @@ use elmer_solver::results::add_result;
 use elmer_solver::{SolverCtx, SolverError};
 
 use crate::material::PI;
+use crate::mgdyn2d::{rotor_periods, torque_range};
 
 /// `PI*4.0d-7`.
 const MU0: f64 = PI * 4.0e-7;
@@ -33,15 +34,6 @@ pub struct SteadyLumped {
     /// `zmin` and `zmax` of the torque elements.
     z: (f64, f64),
     ctorq: f64,
-}
-
-fn any_body(ctx: &SolverCtx<'_>, key: &str) -> Result<Option<f64>, SolverError> {
-    for b in &ctx.sim.model.bodies {
-        if let Some(v) = ctx.creal(b, key)? {
-            return Ok(Some(v));
-        }
-    }
-    Ok(None)
 }
 
 fn any_true(sections: &[ParamMap], key: &str) -> bool {
@@ -285,17 +277,9 @@ fn axial_force_surface(ctx: &SolverCtx<'_>, pot: &Potential, values: &[f64], dof
 /// step size `dt` of `dA/dt`.
 pub fn steady(ctx: &mut SolverCtx<'_>, st: &mut SteadyLumped, dt: f64) -> Result<(), SolverError> {
     const CALLER: &str = "WhitneyAVSolver";
-    let sim = &ctx.sim.model.simulation;
-    let (rinner, router, rmean, rdiff, have_range, calc_torque) = match any_body(ctx, "r inner")? {
-        Some(ri) => {
-            let ro = any_body(ctx, "r outer")?.unwrap_or(0.0);
-            (ri, ro, (ri + ro) / 2.0, ro - ri, true, true)
-        }
-        None => match ctx.creal(sim, "rotor radius")? {
-            Some(rm) => (0.0, 0.0, rm, ctx.creal(sim, "rotor air gap width")?.unwrap_or(f64::from(1.0e-3f32) * rm), false, true),
-            None => (0.0, 0.0, 0.0, 0.0, false, false),
-        },
-    };
+    let range = torque_range(ctx, CALLER)?;
+    let calc_torque = range.is_some();
+    let (rmean, rdiff) = range.as_ref().map_or((0.0, 0.0), |r| (r.mean, r.width));
     let calc_pot = any_true(&ctx.sim.model.body_forces, "calculate potential");
     let calc_inert = calc_torque && !st.visited;
     if !(calc_torque || calc_pot) {
@@ -306,17 +290,12 @@ pub fn steady(ctx: &mut SolverCtx<'_>, st: &mut SteadyLumped, dt: f64) -> Result
     let pot = Potential::new(ctx, false, CALLER)?;
     let elems = active(ctx);
 
-    if !st.visited && calc_torque {
+    if let Some(range) = range.as_ref().filter(|_| !st.visited) {
         let (mut zmin, mut zmax) = (f64::MAX, -f64::MAX);
         st.torque_elem = vec![false; elems.len()];
         for (sel, &e) in st.torque_elem.iter_mut().zip(&elems) {
             let xyz = pot.elem(ctx, e).xyz;
-            *sel = if have_range {
-                let r = centre_radius(&xyz);
-                r >= rinner && r <= router
-            } else {
-                xyz.iter().any(|p| ((p[0] * p[0] + p[1] * p[1]).sqrt() - rmean).abs() < rdiff / 2.0)
-            };
+            *sel = range.takes(&xyz);
             if *sel {
                 for p in &xyz {
                     zmin = zmin.min(p[2]);
@@ -422,7 +401,7 @@ pub fn steady(ctx: &mut SolverCtx<'_>, st: &mut SteadyLumped, dt: f64) -> Result
             if area[0] > f64::EPSILON {
                 st.ctorq = 2.0 * PI * rmean * rdiff * (st.z.1 - st.z.0) / area[0];
                 ctx.info(CALLER, &format!("Air gap correction initial:{:8.4}", st.ctorq), 4);
-                let periods = ctx.sim.model.simulation.integer("rotor periods").unwrap_or(0);
+                let periods = rotor_periods(ctx);
                 if periods > 1 {
                     ctx.info(CALLER, &format!("Air gap correction rotor periods: {periods}"), 4);
                     st.ctorq /= f64::from(periods);

@@ -162,7 +162,8 @@ pub(crate) fn torque_range(ctx: &SolverCtx<'_>, caller: &str) -> Result<Option<T
         return Ok(None);
     }
     let mean = r[0];
-    let width = ctx.creal(ctx.simulation_params(), "rotor air gap width")?.unwrap_or(1.0e-3 * mean);
+    // `1.0e-3 * rmean`, a single precision literal.
+    let width = ctx.creal(ctx.simulation_params(), "rotor air gap width")?.unwrap_or(f64::from(1.0e-3f32) * mean);
     Ok(Some(TorqueRange { inner: 0.0, outer: 0.0, mean, width, have_range: false }))
 }
 
