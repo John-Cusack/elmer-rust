@@ -724,8 +724,7 @@ impl Solver for EmPort {
         let eps0 = c.real("permittivity of vacuum").unwrap_or(8.854187817e-12);
         // GetActiveElement with `EFamily > 4` cycled.
         let active: Vec<ElemId> = ctx.active_elements().filter(|&e| ctx.mesh.element(e).etype.0 / 100 <= 4).collect();
-        let first = *active.first().ok_or_else(|| SolverError::fatal(CALLER, "no active elements"))?;
-        let omega = crate::calcfields2d::angular_frequency(ctx, &sp, first)?.ok_or_else(|| SolverError::fatal(CALLER, "Angular frequency required"))?;
+        let omega = crate::vectorhelmholtz::angular_frequency(ctx, None)?.ok_or_else(|| SolverError::fatal(CALLER, "Angular frequency required"))?;
 
         // `Variable Output = False` (EMPortSolver_Init0).
         if sp.logical("variable output") == Some(false) {
