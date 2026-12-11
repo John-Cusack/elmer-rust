@@ -1,0 +1,63 @@
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "square"
+End
+Simulation
+  Max Output Level = 5
+  Coordinate System = Cartesian
+  Simulation Type = Steady
+  Steady State Max Iterations = 1
+End
+Constants
+  Permittivity of Vacuum = 1.0
+End
+Body 1
+  Equation = 1
+  Material = 1
+End
+Body 2
+  Equation = 1
+  Material = 1
+End
+Equation 1
+  Active Solvers(1) = 1
+End
+Material 1
+  Density = 1.0
+  Heat Conductivity = 1.0
+  Relative Permittivity = 1.0
+  Viscosity = 1.0
+End
+Solver 1
+  Equation = Heat Equation
+  Procedure = "HeatSolve" "HeatSolver"
+  Legacy Assembly = Logical True
+  Variable = Temperature
+  Nonlinear System Max Iterations = 1
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Preconditioning = ILU0
+  Linear System Max Iterations = 1000
+  Linear System Convergence Tolerance = 1.0e-13
+  Linear System Abort Not Converged = False
+End
+Boundary Condition 1
+  Target Boundaries = 1
+  Temperature = 0
+End
+Boundary Condition 2
+  Target Boundaries = 3
+  Heat Flux BC = Logical True
+  Heat Flux = Real 1.0
+End
+Boundary Condition 3
+  Target Boundaries = 4
+  Heat Flux BC = Logical True
+  Heat Flux = Real 1.0
+End
+Boundary Condition 4
+  Target Boundaries = 5
+  Heat Flux BC = Logical True
+  Heat Transfer Coefficient = Real 1.0
+  External Temperature = Real 1.0
+End

@@ -947,7 +947,8 @@ fn dg_jumps(
         key.sort_unstable();
         bc_of.insert(key, ElemId(t as u32));
     }
-    let active: std::collections::HashSet<ElemId> = ctx.active_elements().collect();
+    // ActiveBoundaryElement: the halo elements are numbered too.
+    let active: std::collections::HashSet<ElemId> = ctx.equation_elements().into_iter().collect();
     for (l, r, nodes) in elmer_solver::dg_interfaces(ctx.mesh)? {
         if !active.contains(&l) || !active.contains(&r) {
             continue;
@@ -959,6 +960,7 @@ fn dg_jumps(
         if bc.logical("Heat Gap") != Some(true) {
             continue;
         }
+        let Some(share) = ctx.partition_share([Some(l), Some(r)]) else { continue };
         let n = nodes.len();
         let etype = ElementType(match n {
             2 => 202,
@@ -1027,9 +1029,18 @@ fn dg_jumps(
                 local.force[p + n] += beta / 2.0 * b[p] * s;
             }
         }
+        // BCAssemblyFraction: a face between partitions is half on each.
+        if share != 1.0 {
+            scale(local, share);
+        }
         ctx.update_global_equations(local, &slots)?;
     }
     Ok(())
+}
+
+/// `FORCE = AssFrac * FORCE; STIFF = AssFrac * STIFF`.
+fn scale(local: &mut LocalSystem, share: f64) {
+    local.stiff.iter_mut().chain(&mut local.force).for_each(|v| *v *= share);
 }
 
 /// One element's integration rule as a [`Quadrature`].
@@ -1466,6 +1477,7 @@ impl Solver for HeatSolver {
                     if dofs.contains(&NO_DOF) {
                         continue;
                     }
+                    let Some(share) = ctx.partition_share(ctx.mesh.element(e).parents) else { continue };
                     let mut bc = {
                         let p = ctx.bc_params(e);
                         // A flux of an integration-point variable, at the points.
@@ -1554,6 +1566,12 @@ impl Solver for HeatSolver {
                             &bnd_cfg,
                             &mut self.local,
                         )?;
+                        // BCAssemblyFraction (HeatSolve.F90:2490, 2664): on a
+                        // face between partitions half, on top of the half
+                        // DefaultUpdateEquations takes (so a quarter on each).
+                        if share != 1.0 {
+                            scale(&mut self.local, share);
+                        }
                         match &dg_ix {
                             // LocalMatrixBC of a DG solver: UpdateGlobalEquations at
                             // TempPerm(DgRadiationIndexes).
@@ -1568,6 +1586,11 @@ impl Solver for HeatSolver {
                         if is_diffuse_gray(ctx, e) {
                             let sigma = stefan.expect("checked above");
                             let rad = self.radiators.as_ref().and_then(Option::as_ref);
+                            if share != 1.0 {
+                                return Err(SolverError::Unsupported(
+                                    "HeatSolver: diffuse gray radiation on a boundary between a partition and its halo".into(),
+                                ));
+                            }
                             dg.assemble(ctx, &*self.basis, &*self.quad, e, &t4, newton, sigma, rad)?;
                         }
                     }
