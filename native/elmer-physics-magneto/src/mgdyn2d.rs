@@ -670,6 +670,31 @@ impl Solver for MagnetoDynamics2DHarmonic {
     }
 
     fn solve(&mut self, ctx: &mut SolverCtx<'_>, _dt: f64, transient: bool) -> Result<(), SolverError> {
+        // `TransientSolverInd` (MagnetoDynamics2D.F90:1775-1796, 1890): with
+        // another solver of the module the `harmonic:` keywords stand for
+        // the plain ones during the visit.
+        let other = ctx.sim.model.solvers.iter().position(shares_the_module);
+        let Some(i) = other else { return self.run(ctx, transient) };
+        ctx.info(CALLER, &format!("Transient solver index found: {}", i + 1), 8);
+        let saved = ctx.sim.push_namespace("harmonic:", ctx.log);
+        let done = self.run(ctx, transient);
+        ctx.sim.pop_namespace(saved);
+        done
+    }
+}
+
+/// Whether `Procedure` names `MagnetoDynamics2D` but not
+/// `MagnetoDynamics2DHarmonic` (`INDEX` over the whole value, so any other
+/// routine of the module counts, bSolver too).
+fn shares_the_module(p: &ParamMap) -> bool {
+    elmer_solver::solver::procedure_of(p).is_some_and(|(l, e)| {
+        let has = |name: &str| l.contains(name) || e.contains(name);
+        has("MagnetoDynamics2D") && !has("MagnetoDynamics2DHarmonic")
+    })
+}
+
+impl MagnetoDynamics2DHarmonic {
+    fn run(&mut self, ctx: &mut SolverCtx<'_>, transient: bool) -> Result<(), SolverError> {
         if transient {
             return Err(unsupported("a transient simulation"));
         }
@@ -895,9 +920,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
         ctx.default_finish()?;
         Ok(())
     }
-}
 
-impl MagnetoDynamics2DHarmonic {
     /// `CalculateLumpedHarmonic()` (MagnetoDynamics2D.F90:1906-2224), its
     /// sums over the partitions: per body force
     /// with `Calculate Potential` its area and mean `i omega A`, the air gap
@@ -1274,6 +1297,39 @@ mod tests {
         let want = with(50.0, 50.0);
         assert_eq!(with(50.0, 5000.0), want);
         assert_ne!(with(5000.0, 5000.0), want);
+    }
+
+    /// With a MagnetoDynamics2D solver in the model the `harmonic:` keywords
+    /// replace the plain ones, for the harmonic solver only; without one
+    /// they are not read.
+    #[test]
+    fn the_harmonic_namespace() {
+        let mut twice = harmonic();
+        twice.body_forces[0].insert("Current Density", Value::real(2.0e6));
+        let scoped = |other: Option<(&str, &str)>| {
+            let mut m = harmonic();
+            m.body_forces[0].insert("harmonic: Current Density", Value::real(2.0e6));
+            if let Some((l, e)) = other {
+                let mut s = ParamMap::new();
+                s.insert("Equation", Value::Str("other".into()));
+                s.insert("Procedure", Value::Str(format!("\"{l}\" \"{e}\"")));
+                s.insert("Exec Solver", Value::Str("Never".into()));
+                s.insert("Variable", Value::Str("A".into()));
+                m.solvers.push(s);
+            }
+            let (_, sim) = run(m).unwrap();
+            assert_eq!(sim.model.body_forces[0].real("current density"), Some(1.0e6));
+            sim.vars.get("potential").unwrap().values.to_vec()
+        };
+        assert_eq!(scoped(None), potential(harmonic()));
+        assert_eq!(scoped(Some(("MagnetoDynamics2D", "MagnetoDynamics2D"))), potential(twice));
+        let of = |l: &str, e: &str| {
+            let mut s = ParamMap::new();
+            s.insert("Procedure", Value::Str(format!("\"{l}\" \"{e}\"")));
+            shares_the_module(&s)
+        };
+        assert!(of("MagnetoDynamics2D", "bSolver"));
+        assert!(!of("MagnetoDynamics2D", "MagnetoDynamics2DHarmonic") && !of("MagnetoDynamics", "WhitneyAVSolver"));
     }
 
     /// `MagnetoDynamics2DHarmonic_Init0` and `_Init`: the defaults leave
