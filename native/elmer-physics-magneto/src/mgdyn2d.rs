@@ -690,13 +690,15 @@ impl Solver for MagnetoDynamics2DHarmonic {
         let elems: Vec<ElemId> = ctx.active_elements().collect();
         let bnd: Vec<ElemId> = ctx.boundary_elements().collect();
         let maxiter = ctx.params().integer("nonlinear system max iterations").map_or(1, |n| n.max(1));
+        // `Omega = GetAngularFrequency()` (:1798), which LocalMatrixSkinBC
+        // takes; LocalMatrix has one of its own per element.
+        let solver_omega = solver_angular_frequency(ctx)?;
         let mut local = LocalSystem::zeros(0);
         let mut dofs = Vec::new();
         // The `Pre Solvers` (the circuit solver bound to this one, say).
         ctx.default_start()?;
         for _ in 0..maxiter {
             ctx.default_initialize()?;
-            let mut omega = 0.0;
             for &e in &elems {
                 let el = ctx.mesh.element(e);
                 let etype = el.etype;
@@ -710,7 +712,7 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         .ok_or_else(|| SolverError::fatal(CALLER, format!("element {} has no material", e.0)))?,
                     bp.body_force,
                 );
-                omega = angular_frequency(ctx, e)?;
+                let omega = angular_frequency(ctx, e)?;
                 let zero = || vec![0.0; n];
                 let at = |p: Option<&ParamMap>, k: &str| -> Result<Vec<f64>, SolverError> {
                     Ok(match p {
@@ -807,7 +809,9 @@ impl Solver for MagnetoDynamics2DHarmonic {
                         }
                     }
                 } else if let Some(cond) = ctx.real_at_nodes(bc, "layer electric conductivity", e)? {
-                    // LocalMatrixSkinBC (:2675), with the last bulk element's omega.
+                    // LocalMatrixSkinBC (:2675).
+                    let omega = solver_omega
+                        .ok_or_else(|| SolverError::fatal(CALLER, "Layer Electric Conductivity requires a frequency!"))?;
                     let mu = ctx.real_at_nodes(bc, "layer relative permeability", e)?.unwrap_or_else(|| vec![0.0; nd]);
                     let mu_vacuum = 4.0 * std::f64::consts::PI * 1e-7;
                     let imu = Complex64::new(0.0, 1.0);
@@ -1246,6 +1250,30 @@ mod tests {
         })
         .unwrap();
         close(solver.ctorq, 2.0 * std::f64::consts::PI * 32.0 / 4.0 / 4.0, 1e-12);
+    }
+
+    fn potential(m: elmer_solver::Model) -> Vec<f64> {
+        run(m).unwrap().1.vars.get("potential").unwrap().values.to_vec()
+    }
+
+    /// `LocalMatrixSkinBC` takes the frequency of the solver (here its first
+    /// active element's material), not the last bulk element's.
+    #[test]
+    fn the_skin_condition_takes_the_solvers_frequency() {
+        let with = |first: f64, last: f64| {
+            let mut m = harmonic();
+            m.simulation.0.remove("frequency");
+            m.materials[0].insert("Frequency", Value::real(first));
+            m.materials[1].insert("Frequency", Value::real(last));
+            // Only the skin condition sees the second body's frequency.
+            m.materials[1].insert("Electric Conductivity", Value::real(0.0));
+            m.boundary_conditions[1].insert("Layer Electric Conductivity", Value::real(1.0e6));
+            m.boundary_conditions[1].insert("Layer Relative Permeability", Value::real(1.0));
+            potential(m)
+        };
+        let want = with(50.0, 50.0);
+        assert_eq!(with(50.0, 5000.0), want);
+        assert_ne!(with(5000.0, 5000.0), want);
     }
 
     /// `MagnetoDynamics2DHarmonic_Init0` and `_Init`: the defaults leave
