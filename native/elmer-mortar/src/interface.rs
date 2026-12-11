@@ -68,6 +68,15 @@ impl InterfaceMesh {
         InterfaceMesh { coords, inv_perm, elems }
     }
 
+    /// The mesh edges of each element of [`InterfaceMesh::from_elements`].
+    #[cfg(test)]
+    pub(crate) fn with_edges(mut self, edges: &[Vec<u32>]) -> Self {
+        for (e, k) in self.elems.iter_mut().zip(edges) {
+            e.edges = k.clone();
+        }
+        self
+    }
+
     /// A node set without elements (the Gauss points `WeightedProjector`
     /// puts in place of `BMesh1 % Nodes`).
     pub fn points(coords: Vec<[f64; 3]>) -> Self {

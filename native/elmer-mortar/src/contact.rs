@@ -838,6 +838,22 @@ const FIELDS: [&str; 8] = [
     "lagrange multiplier",
 ];
 
+/// `DistOffset` of `NormalContactSet` (ContactUtils.F90:1694-1702): the
+/// initial depths at the first call, else `Contact Depth Offset`, each a
+/// `ListGetCReal`, so it may follow the time or another variable.
+fn contact_depth_offset(
+    first_time: bool,
+    creal: &dyn Fn(&str) -> Result<Option<f64>, SolverError>,
+) -> Result<f64, SolverError> {
+    let initial = ["mortar bc initial contact depth", "contact depth offset initial"];
+    for key in initial.iter().filter(|_| first_time).chain(&["contact depth offset"]) {
+        if let Some(x) = creal(key)? {
+            return Ok(x);
+        }
+    }
+    Ok(0.0)
+}
+
 /// `DetermineContact( Solver )` for the ported subset. The loops index the
 /// projector rows and several fields together, as the Fortran does.
 #[allow(clippy::needless_range_loop)]
@@ -1318,11 +1334,7 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 
         // NormalContactSet.
         let bc = &ctx.sim.model.boundary_conditions[bc_ind - 1];
-        let mut found = None;
-        if first_time {
-            found = bc.real("mortar bc initial contact depth").or_else(|| bc.real("contact depth offset initial"));
-        }
-        let offset = found.or_else(|| bc.real("contact depth offset")).unwrap_or(0.0);
+        let offset = contact_depth_offset(first_time, &|key| ctx.creal(bc, key))?;
         let (mut added, mut removed) = (0usize, 0usize);
         for i in 0..rows {
             let j = projector.inv_perm[i];
@@ -1496,6 +1508,24 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The contact depths are evaluated (`ListGetCReal`), the initial ones
+    /// at the first call only, and a failing evaluation is not a zero.
+    #[test]
+    fn contact_depth_offset_evaluates_its_keywords() {
+        let time = std::cell::Cell::new(2.0);
+        let get = |key: &str| match key {
+            "contact depth offset initial" => Ok(Some(5.0)),
+            "contact depth offset" => Ok(Some(0.5 * time.get())),
+            _ => Ok(None),
+        };
+        assert_eq!(contact_depth_offset(true, &get).unwrap(), 5.0);
+        assert_eq!(contact_depth_offset(false, &get).unwrap(), 1.0);
+        time.set(3.0);
+        assert_eq!(contact_depth_offset(false, &get).unwrap(), 1.5);
+        assert_eq!(contact_depth_offset(true, &|_| Ok(None)).unwrap(), 0.0);
+        assert!(contact_depth_offset(false, &|_| Err(fatal("no such variable"))).is_err());
+    }
 
     /// MortarUtils.F90:7955 and 8092: a detected plane normal goes into the
     /// boundary condition once and a stored one is kept; the flat coordinate
