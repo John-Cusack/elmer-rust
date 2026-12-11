@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use elmer_core::{BasisEval, ElemId, ElementRef, FieldKind, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
+use elmer_core::{normalize_key, BasisEval, ElemId, ElementRef, FieldKind, MeshView, NullLogger, ParamMap, Params, Value, NO_DOF};
 use elmer_fe::{element_info, element_type, gauss_points, MetricStatus};
 use elmer_solver::{SolverCtx, SolverError, Variable};
 
@@ -668,6 +668,19 @@ impl elmer_solver::ContactBackend for MortarContact {
                 tvalues: c.tvalues,
             }
         });
+        // ProjectorUtils.F90:956-984: the multipliers of the previous set
+        // follow their dofs to the new rows, as the next initial guess.
+        let mult = multiplier_name(ctx.params());
+        if let (Some(prev), Some(new)) = (ctx.generated_constraints().map(|p| p.inv_perm.clone()), &c) {
+            if let Some(v) = ctx.sim.vars.get_mut(&mult) {
+                let k = carry_multipliers(&prev, &new.inv_perm, &mut v.values);
+                ctx.info(
+                    "GenerateConstraintMatrix",
+                    &format!("Previous Lagrange multipliers utilized: {k} out of {}", new.inv_perm.len()),
+                    8,
+                );
+            }
+        }
         ctx.set_generated_constraints(c);
         Ok(())
     }
@@ -676,6 +689,73 @@ impl elmer_solver::ContactBackend for MortarContact {
 /// `ComponentName( name, k )` of a field with several dofs.
 fn component_names(name: &str, dofs: usize) -> Vec<String> {
     (1..=dofs).map(|k| format!("{name} {k}")).collect()
+}
+
+/// `LagrangeMultiplierName` (SolverBasics.F90:1329-1347).
+fn multiplier_name(p: &dyn Params) -> String {
+    match p.string("lagrange multiplier name") {
+        Some(n) => normalize_key(n),
+        None => normalize_key(&format!("lagrange multiplier {}", p.string("equation").unwrap_or(""))),
+    }
+}
+
+/// The redistribution of the multipliers when the constraint rows change
+/// (ProjectorUtils.F90:966-979): row `i` takes the value of the first
+/// previous row of the same dof, 0 without one. The number of rows found.
+fn carry_multipliers(prev: &[u32], new: &[u32], values: &mut Vec<f64>) -> usize {
+    let mut first: HashMap<u32, usize> = HashMap::new();
+    for (j, &d) in prev.iter().enumerate() {
+        first.entry(d).or_insert(j);
+    }
+    let old = std::mem::take(values);
+    values.resize(old.len().max(new.len()), 0.0);
+    let mut k = 0;
+    for (v, d) in values.iter_mut().zip(new) {
+        if let Some(&x) = first.get(d).and_then(|&j| old.get(j)) {
+            *v = x;
+            k += 1;
+        }
+    }
+    k
+}
+
+/// The loop of PickLagrangeMultiplier (CU:644-656): the multipliers of the
+/// rows of the first component, into `out` over the contact nodes
+/// (`bperm`). The Fortran takes the row's place in the matrix, not its
+/// node, as the index of `Perm`; the two are the same only for a solver
+/// without bandwidth optimization. That is kept.
+fn pick_multipliers(inv_perm: &[u32], dofs: usize, bperm: &[u32], lin: &[f64], out: &mut [f64]) {
+    out.iter_mut().for_each(|v| *v = 0.0);
+    for (&j, &x) in inv_perm.iter().zip(lin) {
+        if j == NO_DOF || !(j as usize).is_multiple_of(dofs) {
+            continue;
+        }
+        if let Some(&k) = bperm.get(j as usize / dofs).filter(|&&k| k != NO_DOF) {
+            out[k as usize] = x;
+        }
+    }
+}
+
+/// PickLagrangeMultiplier (CU:594-664): `<var> Lagrange Multiplier` from the
+/// multipliers of the last solve (`Export Lagrange Multiplier`), whose rows
+/// are those of the constraint matrix it was solved with.
+fn pick_lagrange_multiplier(ctx: &mut SolverCtx<'_>, name: &str, dofs: usize) -> Result<(), SolverError> {
+    ctx.info(CALLER, "Pick lagrange coefficient from the active set to whole set", 10);
+    let Some(lin) = ctx.sim.vars.get(&multiplier_name(ctx.params())).map(|v| v.values.clone()) else {
+        ctx.info(CALLER, &format!("No Lagrange multiplier field to pick from, skipping: {name}"), 8);
+        return Ok(());
+    };
+    let inv_perm = ctx.generated_constraints().map(|c| c.inv_perm.clone());
+    let v = ctx
+        .sim
+        .vars
+        .get_mut(&format!("{name} lagrange multiplier"))
+        .ok_or_else(|| fatal(format!("No Lagrange multiplier field associated with: {name}")))?;
+    let inv_perm = inv_perm.ok_or_else(|| fatal(format!("No constraint matrix associated with: {name}")))?;
+    let bperm = v.perm.clone().ok_or_else(|| fatal("contact fields have no permutation"))?;
+    pick_multipliers(&inv_perm, dofs, &bperm, &lin, &mut v.values);
+    v.values_changed = true;
+    Ok(())
 }
 
 /// What `SetSlideFriction` takes from `DetermineContact`'s boundary loop.
@@ -928,6 +1008,8 @@ fn determine_contact(ctx: &mut SolverCtx<'_>, s: &mut SolverContact, first_time:
     } else {
         None
     };
+
+    pick_lagrange_multiplier(ctx, &name, dofs)?;
 
     // GetContactFields: on the first call the fields over the nodes of the
     // mortar boundaries and their targets.
@@ -1715,8 +1797,36 @@ mod tests {
 
     /// CU:1074-1106 by hand: frames (3,4)/5 and (1,0) with weights 5 and -2
     /// sum to the normal (1, 4) and the tangent (-4, 1), both over sqrt(17).
+    /// Rows of the dofs (slot 2, x), (slot 2, y) and (slot 0, x) of a
+    /// 2-dof field; contact nodes 0 and 2. Only the x rows are picked.
     #[test]
-    fn names_of_the_components() {
+    fn the_first_components_multipliers_are_picked() {
+        let mut out = vec![9.0; 2];
+        pick_multipliers(&[4, 5, 0, NO_DOF], 2, &[0, NO_DOF, 1], &[3.0, 4.0, 5.0, 6.0], &mut out);
+        assert_eq!(out, vec![5.0, 3.0]);
+        // Slot 1 is no contact node.
+        pick_multipliers(&[2], 2, &[0, NO_DOF, 1], &[7.0], &mut out);
+        assert_eq!(out, vec![0.0, 0.0]);
+    }
+
+    /// Dof 4 moves from row 0 to row 1, dof 8 leaves and dof 6 is new.
+    #[test]
+    fn multipliers_follow_their_dofs() {
+        let mut v = vec![1.0, 2.0];
+        assert_eq!(carry_multipliers(&[4, 8], &[6, 4, 10], &mut v), 1);
+        assert_eq!(v, vec![0.0, 1.0, 0.0]);
+        // A smaller set leaves zeros behind.
+        assert_eq!(carry_multipliers(&[6, 4, 10], &[4], &mut v), 1);
+        assert_eq!(v, vec![1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn multiplier_and_component_names() {
+        let mut p = ParamMap::new();
+        p.insert("Equation", Value::Str("Elast Solver".into()));
+        assert_eq!(multiplier_name(&p), "lagrange multiplier elast solver");
+        p.insert("Lagrange Multiplier Name", Value::Str("LM".into()));
+        assert_eq!(multiplier_name(&p), "lm");
         assert_eq!(component_names("disp contact load", 2), ["disp contact load 1", "disp contact load 2"]);
     }
 
