@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use elmer_core::{ElemId, Params, Value};
+use elmer_core::{ElemId, ParamMap, Params, Value};
 use elmer_solver::{SolverCtx, SolverError};
 use crate::factor_mesh::{factor_nodes, FactorOrder};
 use elmer_viewfactors::{
@@ -123,7 +123,31 @@ pub(crate) fn symmetry_planes(ctx: &SolverCtx<'_>) -> Result<Vec<(usize, f64)>, 
     Ok(planes)
 }
 
+/// The list of radiators: the first body force that has one, else the solver
+/// section.
+fn radiator_list<'a>(ctx: &'a SolverCtx<'_>) -> &'a ParamMap {
+    ctx.sim
+        .model
+        .body_forces
+        .iter()
+        .find(|b| b.get("Radiator Coordinates").is_some())
+        .unwrap_or_else(|| ctx.params())
+}
+
+/// `Radiator Power i` of the `n` radiators, zero where absent.
+fn read_powers(ctx: &SolverCtx<'_>, list: &ParamMap, n: usize) -> Result<Vec<f64>, SolverError> {
+    (1..=n).map(|i| Ok(ctx.creal(list, &format!("Radiator Power {i}"))?.unwrap_or(0.0))).collect()
+}
+
 impl Radiators {
+    /// Reads the powers again: the boundary assembly of every nonlinear
+    /// iteration does (HeatSolve.F90:605-623), so a power that depends on
+    /// time or on a variable follows it. The factors stay.
+    pub(crate) fn update_powers(&mut self, ctx: &SolverCtx<'_>) -> Result<(), SolverError> {
+        self.powers = read_powers(ctx, radiator_list(ctx), self.powers.len())?;
+        Ok(())
+    }
+
     /// Computes the factors when a `Radiator BC` is present.
     pub(crate) fn setup(ctx: &SolverCtx<'_>, bnd: &[ElemId]) -> Result<Option<Self>, SolverError> {
         // The Radiators program runs on the whole mesh: in a partitioned run
@@ -145,15 +169,7 @@ impl Radiators {
                 "radiators on a mesh that is neither two nor three dimensional".into(),
             ));
         }
-        // The list of radiators: the first body force that has one, else the
-        // solver section.
-        let list = ctx
-            .sim
-            .model
-            .body_forces
-            .iter()
-            .find(|b| b.get("Radiator Coordinates").is_some())
-            .unwrap_or_else(|| ctx.params());
+        let list = radiator_list(ctx);
         let Some(Value::Real { rows, cols, data }) = list.get("Radiator Coordinates") else {
             return Err(SolverError::fatal(
                 CALLER,
@@ -176,13 +192,7 @@ impl Radiators {
                 ))
             }
         };
-        let mut powers = Vec::with_capacity(*rows);
-        for i in 1..=*rows {
-            powers.push(
-                ctx.creal(list, &format!("Radiator Power {i}"))?
-                    .unwrap_or(0.0),
-            );
-        }
+        let powers = read_powers(ctx, list, *rows)?;
 
         // The node order of the mesh the factor program ran on, when the
         // mesh was rewritten after it (crate::factor_mesh): the factors

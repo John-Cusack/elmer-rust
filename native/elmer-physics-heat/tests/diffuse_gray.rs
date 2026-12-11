@@ -6,7 +6,7 @@
 
 mod support;
 
-use elmer_core::Value;
+use elmer_core::{Dependent, DependentKind, Value};
 use elmer_solver::Model;
 use support::backends::SimMesh;
 use support::cases::{bicgstab_ilu0, data, heat_solver, ints, norm, run, sec, st};
@@ -132,4 +132,73 @@ fn view_factor_method_keywords() {
     assert!(err.contains("Unknown \"Viewfactor Shadowing\": magic"), "{err}");
     let err = with("Viewfactor Volume Shadow Mesh", st("coarse")).unwrap_err();
     assert!(err.contains("Shadow Mesh"), "{err}");
+}
+
+/// An emissivity that is no plain constant (RadiationFactors.F90:1140-1230):
+/// the first Gebhart factors take `Initial Emissivity`, else the solver's
+/// `Constant Emissivity`, else 0.5, and stay unless `Update Gebhart Factors`
+/// computes them again at the true one. The tables here are flat, so the true
+/// emissivities are the constant case's.
+#[test]
+fn variable_emissivity_in_the_gebhart_factors() {
+    let mesh = SimMesh::new(read_elmer_mesh(&data("radiation"), 2));
+    let table = |e: f64| {
+        Value::Dependent(Dependent {
+            variables: vec!["Temperature".into()],
+            kind: DependentKind::Table { x: vec![0.0, 1000.0], y: vec![e, e], cubic: false, monotone: false },
+            rows: 1,
+            cols: 1,
+        })
+    };
+    let with = |initial: Option<[f64; 2]>, solver: &[(&str, Value)]| {
+        let mut m = model();
+        for (i, e) in [(0, 0.6), (1, 0.1)] {
+            m.boundary_conditions[i].insert("Emissivity", table(e));
+            if let Some(init) = initial {
+                m.boundary_conditions[i].insert("Initial Emissivity", Value::real(init[i]));
+            }
+        }
+        for (k, v) in solver {
+            m.solvers[0].insert(k, v.clone());
+        }
+        norm(&run(m, &mesh).unwrap(), "temperature")
+    };
+    let want = norm(&run(model(), &mesh).unwrap(), "temperature");
+    let same = |x: f64, y: f64| (x - y).abs() <= 1e-10 * y;
+    assert!(same(with(Some([0.6, 0.1]), &[]), want));
+    assert!(same(with(None, &[("Update Gebhart Factors", Value::Logical(true))]), want));
+    assert!(same(with(None, &[("Update Gebhardt Factors", Value::Logical(true))]), want));
+    let half = with(Some([0.5, 0.5]), &[]);
+    assert!(!same(half, want), "{half} {want}");
+    assert!(same(with(None, &[]), half));
+    assert!(same(
+        with(None, &[("Constant Emissivity", Value::real(0.3))]),
+        with(Some([0.3, 0.3]), &[])
+    ));
+}
+
+/// The factor keywords that would change the result stop the run, at the
+/// value that does.
+#[test]
+fn factor_keywords_not_ported_are_refused() {
+    let mesh = SimMesh::new(read_elmer_mesh(&data("radiation"), 2));
+    let with = |keys: &[(&str, Value)]| {
+        let mut m = model();
+        for (k, v) in keys {
+            m.solvers[0].insert(k, v.clone());
+        }
+        run(m, &mesh).map(|s| norm(&s, "temperature")).map_err(|e| e.to_string())
+    };
+    let (yes, no) = (Value::Logical(true), Value::Logical(false));
+    let base = with(&[]).unwrap();
+    for key in ["Update View Factors", "Update Radiator Factors", "Save Gebhardt Factors", "Gebhardt Factors Solver Iterative"] {
+        assert!(with(&[(key, yes.clone())]).is_err(), "{key}");
+        assert_eq!(with(&[(key, no.clone())]).unwrap(), base, "{key}");
+    }
+    let err = with(&[("Implicit Gebhardt Factor Fraction", Value::real(0.5))]).unwrap_err();
+    assert!(err.contains("Implicit Gebhart Factor Fraction"), "{err}");
+    assert!(with(&[("radiation: Linear System Solver", st("iterative"))]).is_err());
+    // The flag decides before the namespace's solver does.
+    let direct = [("radiation: Linear System Solver", st("iterative")), ("Gebhart Factors Solver Iterative", no)];
+    assert_eq!(with(&direct).unwrap(), base);
 }

@@ -7,7 +7,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use elmer_core::Value;
+use elmer_core::{Dependent, DependentKind, Value};
 use elmer_solver::Model;
 use support::backends::SimMesh;
 use support::cases::{bicgstab_ilu0, heat_solver, ints, norm, run, sec, st};
@@ -79,4 +79,37 @@ fn cube_with_two_radiators_matches_elmer() {
         (got - 53.9315397).abs() <= 1e-4 * 53.9315397,
         "norm {got} vs 53.9315397"
     );
+}
+
+/// `Radiator Power i` is read in every nonlinear iteration
+/// (HeatSolve.F90:605-623): powers that double from the first time step to
+/// the second give the second step's. The steps are long enough for the
+/// steady solution, which is `radiator3d`'s at the second.
+#[test]
+fn radiator_powers_follow_time() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../elmer-viewfactors/tests/data/radiator3d");
+    let mesh = SimMesh::new(read_elmer_mesh(&dir, 3));
+    let mut m = model();
+    let sim = &mut m.simulation;
+    sim.insert("Simulation Type", st("transient"));
+    sim.insert("Timestep Intervals", ints(&[2]));
+    sim.insert("Timestep Sizes", Value::real(1e9));
+    sim.insert("BDF Order", ints(&[1]));
+    sim.insert("Timestepping Method", st("bdf"));
+    m.materials[0].insert("Heat Capacity", Value::real(1.0));
+    for (i, p) in [(1, 100.0), (2, 200.0)] {
+        m.body_forces[0].insert(
+            &format!("Radiator Power {i}"),
+            Value::Dependent(Dependent {
+                variables: vec!["time".into()],
+                kind: DependentKind::Table { x: vec![1e9, 2e9], y: vec![0.5 * p, p], cubic: false, monotone: false },
+                rows: 1,
+                cols: 1,
+            }),
+        );
+    }
+    let sim = run(m, &mesh).unwrap();
+    let got = norm(&sim, "temperature");
+    assert!((got - 53.9315397).abs() <= 1e-4 * 53.9315397, "norm {got} vs 53.9315397");
 }

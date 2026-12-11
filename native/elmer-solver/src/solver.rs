@@ -353,9 +353,12 @@ impl<'a> SolverCtx<'a> {
     /// partition assembles (`DefaultUpdateEquations` in parallel,
     /// DefUtils.F90:4815): `None` when its parents are all on other
     /// partitions, `0.5` when one of two is, else `1.0`. Always `1.0`
-    /// without halo elements.
+    /// without halo elements, and on a solver's own mesh (the halo flags are
+    /// the first mesh's).
     pub fn partition_share(&self, parents: [Option<ElemId>; 2]) -> Option<f64> {
-        let Some(h) = self.sim.halo_elements() else { return Some(1.0) };
+        let Some(h) = self.sim.halo_elements().filter(|_| self.sim.slots[self.slot].mesh_ix == 0) else {
+            return Some(1.0);
+        };
         let halo = |e: ElemId| h[e.0 as usize];
         match parents {
             [Some(l), Some(r)] => match (halo(l), halo(r)) {
@@ -366,6 +369,21 @@ impl<'a> SolverCtx<'a> {
             [Some(p), None] | [None, Some(p)] => (!halo(p)).then_some(1.0),
             [None, None] => Some(1.0),
         }
+    }
+
+    /// The share of element `e`'s local system that every
+    /// `DefaultUpdate...` adds: [`partition_share`](Self::partition_share)
+    /// of a boundary element's parents (its own partition does not matter),
+    /// nothing for another partition's bulk element (DefUtils.F90:4815-4845,
+    /// and the same block in DefaultUpdatePrec, -Mass, -Damp, -Force).
+    pub(crate) fn element_share(&self, e: ElemId) -> Option<f64> {
+        if self.sim.halo_elements().is_none() {
+            return Some(1.0);
+        }
+        if (e.0 as usize) < self.mesh.n_bulk() {
+            return self.partition_share([Some(e), None]);
+        }
+        self.partition_share(self.mesh.element(e).parents)
     }
 
     /// Bulk elements the solver is active on, in mesh order
@@ -1313,21 +1331,23 @@ impl<'a> SolverCtx<'a> {
         if self.is_passive(e)? {
             return Ok(());
         }
+        let Some(share) = self.element_share(e) else { return Ok(()) };
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
         let flips = self.conforming_flips(e);
-        self.add_damp(damp, &idx, flips.as_deref())
+        self.add_damp(&shared(damp, share), &idx, flips.as_deref())
     }
 
     /// [`default_update_damp`](Self::default_update_damp) at the slots
     /// given (`DefaultUpdateDamp(B, UElement=Face)` of a mesh face whose
     /// DOFs the solver gathered from the parent). Refused with an active
     /// `PeriodicFlip`: the slots do not say which couplings change sign.
-    pub fn update_damp_at(&mut self, damp: &[f64], idx: &[u32]) -> Result<(), SolverError> {
+    pub fn update_damp_at(&mut self, damp: &[f64], idx: &[u32], e: ElemId) -> Result<(), SolverError> {
         if self.sim.slots[self.slot].conforming_flip {
             return Err(SolverError::Unsupported("DefaultUpdateDamp of a mesh face with antisymmetric conforming couplings".into()));
         }
-        self.add_damp(damp, idx, None)
+        let Some(share) = self.element_share(e) else { return Ok(()) };
+        self.add_damp(&shared(damp, share), idx, None)
     }
 
     fn add_damp(&mut self, damp: &[f64], idx: &[u32], flips: Option<&[bool]>) -> Result<(), SolverError> {
@@ -1374,6 +1394,8 @@ impl<'a> SolverCtx<'a> {
         if self.is_passive(e)? {
             return Ok(());
         }
+        let Some(share) = self.element_share(e) else { return Ok(()) };
+        let mass = &*shared(mass, share);
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
         let flips = self.conforming_flips(e);
@@ -1598,11 +1620,37 @@ impl<'a> SolverCtx<'a> {
         Ok(())
     }
 
+    /// `DefaultUpdateEquations(STIFF, FORCE, UElement=e)` of an element whose
+    /// dofs the solver gathered itself (a face with its parent's edge dofs):
+    /// [`update_global_equations`](Self::update_global_equations) with `e`'s
+    /// share in a partitioned run with halo elements.
+    pub fn update_equations_at(&mut self, local: &LocalSystem, slots: &[u32], e: ElemId) -> Result<(), SolverError> {
+        match self.element_share(e) {
+            None => Ok(()),
+            Some(1.0) => self.update_global_equations(local, slots),
+            Some(share) => self.update_global_equations(&shared_system(local, share), slots),
+        }
+    }
+
+    /// `DefaultUpdateEquations`: adds the element's local system to the
+    /// solver's matrix and force. In a partitioned run with halo elements a
+    /// boundary element with one parent of this partition and one of another
+    /// is on both and adds half on each; one without a parent here adds
+    /// nothing (DefUtils.F90:4815-4832).
     pub fn default_update(&mut self, local: &LocalSystem, e: ElemId) -> Result<(), SolverError> {
         // UpdateGlobalEquations: a passive element adds nothing.
         if self.is_passive(e)? {
             return Ok(());
         }
+        let halved;
+        let local = match self.element_share(e) {
+            None => return Ok(()),
+            Some(1.0) => local,
+            Some(share) => {
+                halved = shared_system(local, share);
+                &halved
+            }
+        };
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
         // DefUtils.F90:4874: UseLocalMatrixStorage before anything else.
@@ -1645,6 +1693,7 @@ impl<'a> SolverCtx<'a> {
         if self.is_passive(e)? {
             return Ok(());
         }
+        let Some(share) = self.element_share(e) else { return Ok(()) };
         let mut idx = Vec::new();
         self.element_slots(e, &mut idx);
         let flips = self.conforming_flips(e);
@@ -1668,7 +1717,7 @@ impl<'a> SolverCtx<'a> {
         // The system matrix's pattern with the preconditioning values; the
         // force goes nowhere.
         let mut zero = LocalSystem::zeros(local.n);
-        zero.stiff.copy_from_slice(&local.stiff);
+        zero.stiff.copy_from_slice(&shared(&local.stiff, share));
         std::mem::swap(&mut sys.matrix.values, prec);
         let mut scratch = vec![0.0; sys.rhs.len()];
         backend.add_local(&mut sys.matrix, &mut scratch, &idx, &zero);
@@ -1678,8 +1727,10 @@ impl<'a> SolverCtx<'a> {
 
     /// `DefaultUpdatePrec` at the slots given, as
     /// [`update_global_equations`](Self::update_global_equations) adds the
-    /// system's (a boundary face's terms at its parent's dofs).
-    pub fn update_global_prec(&mut self, local: &LocalSystem, slots: &[u32]) -> Result<(), SolverError> {
+    /// system's (a boundary face's terms at its parent's dofs),
+    /// with element `e`'s share in a run with halo elements.
+    pub fn update_prec_at(&mut self, local: &LocalSystem, slots: &[u32], e: ElemId) -> Result<(), SolverError> {
+        let Some(share) = self.element_share(e) else { return Ok(()) };
         if !sizes_match(local.n, slots.len()) {
             return Err(SolverError::fatal("DefaultUpdatePrec", "local system and index list sizes differ"));
         }
@@ -1696,7 +1747,7 @@ impl<'a> SolverCtx<'a> {
             .ok_or_else(|| SolverError::fatal("DefaultUpdatePrec", "call default_initialize first"))?;
         let prec = slot.asm.prec.get_or_insert_with(|| vec![0.0; sys.matrix.values.len()]);
         let mut zero = LocalSystem::zeros(local.n);
-        zero.stiff.copy_from_slice(&local.stiff);
+        zero.stiff.copy_from_slice(&shared(&local.stiff, share));
         std::mem::swap(&mut sys.matrix.values, prec);
         let mut scratch = vec![0.0; sys.rhs.len()];
         backend.add_local(&mut sys.matrix, &mut scratch, slots, &zero);
@@ -4855,6 +4906,27 @@ fn back_rotate_with_loads(sim: &mut Simulation, slot: usize, id: crate::variable
     }
 }
 
+/// A matrix times a partition's share; itself at share 1.
+fn shared(v: &[f64], share: f64) -> std::borrow::Cow<'_, [f64]> {
+    if share == 1.0 {
+        v.into()
+    } else {
+        v.iter().map(|x| share * x).collect()
+    }
+}
+
+/// A local system times a partition's share (`G = G/2; F = F/2`).
+pub(crate) fn shared_system(local: &LocalSystem, share: f64) -> LocalSystem {
+    let times = |v: &[f64]| shared(v, share).into_owned();
+    LocalSystem {
+        n: local.n,
+        stiff: times(&local.stiff),
+        mass: local.mass.as_deref().map(times),
+        damp: local.damp.as_deref().map(times),
+        force: times(&local.force),
+    }
+}
+
 /// `Mesh % PeriodicPerm` when the solver of `slot` has `Apply Conforming
 /// BCs` (BackRotateNTSystem's skip of the mapped nodes).
 fn conforming_of(sim: &Simulation, slot: usize) -> Option<Arc<crate::conforming::ConformingMap>> {
@@ -4935,4 +5007,3 @@ mod eliminate_tests {
         }
     }
 }
-
