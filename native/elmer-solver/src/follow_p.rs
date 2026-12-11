@@ -10,14 +10,14 @@
 //! The circle or cylinder is the one the mesh-load follow kept in the BC
 //! (`Cylinder Center`, `Cylinder Radius`, the given `Cylinder Normal`), as
 //! `CylinderFit` reuses them from the list. Boundary elements without p
-//! dofs (`Nd == n`) are skipped. Refused: a cylinder with p dofs on its
-//! boundary (the mode-2 fit is ported, but on CurvedBoundaryCylPH it
-//! leaves the potential 2.6e-5 off Elmer's, cause not found), and the
+//! dofs (`Nd == n`) are skipped. The coefficients go to the element's own
+//! dofs in its own order (`mGetElementDOFs`): edge `k` joins its nodes `k`
+//! and `k + 1`, which the mesh face's edges need not follow. Refused: the
 //! other `Follow` modes.
 
 use std::collections::BTreeMap;
 
-use elmer_core::{BasisEval, ElemId, Params, Value};
+use elmer_core::{BasisEval, ElemId, Params, Value, NO_DOF};
 
 use crate::error::SolverError;
 use crate::solver::SolverCtx;
@@ -154,24 +154,6 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
             let (Some(nrm), Some(orig), Some(r)) = (vec3("cylinder normal"), vec3("cylinder center"), bc.real("cylinder radius")) else {
                 return Err(SolverError::fatal(CALLER, "the cylinder of the mesh-load follow is missing"));
             };
-            // Refused while the 3D fit is unexplained: on CurvedBoundaryCylPH
-            // this mode-2 fit leaves the potential 2.6e-5 off Elmer's (both
-            // edge-sharing orders, the Vec basis and a curved boundary metric
-            // were tried; the fields agree to 4e-15 with the curvature off).
-            let mut extra = Vec::new();
-            let p_dofs = (nb..nb + ctx.mesh.n_boundary())
-                .map(|t| ElemId(t as u32))
-                .filter(|&e| ctx.bc_id(e) == Some(b + 1))
-                .any(|e| {
-                    d.boundary_extra_slots(e, &mut extra);
-                    !extra.is_empty()
-                });
-            if p_dofs {
-                return Err(SolverError::Unsupported(format!(
-                    "Boundary Condition {}: Follow P Curvature on a cylinder with p dofs on its boundary (the 3D fit is 2.6e-5 off Elmer's on CurvedBoundaryCylPH)",
-                    b + 1
-                )));
-            }
             let (t1, t2) = crate::nt::tangent_directions(nrm);
             Shape::Cylinder { orig, nrm, t1, t2, r }
         } else {
@@ -183,21 +165,22 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
             }
             continue;
         };
-        let mut extra = Vec::new();
+        let mut slots = Vec::new();
         let mut ev = BasisEval::default();
         for t in nb..nb + ctx.mesh.n_boundary() {
             let e = ElemId(t as u32);
             if ctx.bc_id(e) != Some(b + 1) {
                 continue;
             }
-            d.boundary_extra_slots(e, &mut extra);
-            if extra.is_empty() {
+            // mGetElementDOFs( pIndexes, Element, CurrentModel % Solver )
+            d.element_slots(e, &mut slots);
+            let nodes = d.element_nodes(e);
+            let n = nodes.len();
+            let nd = slots.len();
+            if nd <= n {
                 continue;
             }
             let etype = ctx.mesh.element(e).etype;
-            let nodes = d.element_nodes(e);
-            let n = nodes.len();
-            let nd = n + extra.len();
             let xyz: Vec<[f64; 3]> = nodes.iter().map(|&k| ctx.mesh.coord(k)).collect();
             let basis = d.element_basis_scalar(e).map_err(|m| SolverError::fatal("ElementInfo", m))?;
             let rule = d.element_rule(e).map_err(|m| SolverError::fatal("GaussPoints", m))?;
@@ -239,8 +222,8 @@ pub fn follow_p_curvature(ctx: &mut SolverCtx<'_>) -> Result<(), SolverError> {
             }
             for (a, f) in force.iter_mut().enumerate() {
                 lu_solve(&mass, nd, f, &pivot);
-                for (k, &s) in extra.iter().enumerate() {
-                    geometry.entry(s).or_insert([0.0; 3])[a] = f[n + k];
+                for (k, &s) in slots.iter().enumerate().skip(n).filter(|&(_, &s)| s != NO_DOF) {
+                    geometry.entry(s).or_insert([0.0; 3])[a] = f[k];
                 }
             }
         }

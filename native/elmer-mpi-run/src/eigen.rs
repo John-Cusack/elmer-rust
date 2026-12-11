@@ -232,7 +232,7 @@ fn arpack_eigen_solve(
                         let stats = match &itermethod {
                             None => dist_solve(ex, layout, kk, &b, &mut x, &opts, None)
                                 .map_err(dist_err)?,
-                            Some(c) => itermethod_solve(ex, layout, kk, &b, &mut x, &opts, c)?,
+                            Some(c) => itermethod_solve(ex, layout, kk, &b, &mut x, &opts, c)?.0,
                         };
                         if opts.huti.abort_not_converged
                             && matches!(
