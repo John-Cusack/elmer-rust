@@ -24,7 +24,7 @@ use elmer_solver::elmer_eigen::Complex64;
 use elmer_solver::linsys::{pair_up, solve_complex_iterative, solve_complex_iterative_with, to_complex};
 use elmer_solver::SolverError;
 
-use crate::backend::{dist_err, scaling_of, RankAlone};
+use crate::backend::{dist_err, row_equilibration_of, scaling_of, RankAlone};
 use crate::context::RankContext;
 
 /// One neighbour's interface block: its rank, complex row pointers, owned
@@ -251,7 +251,7 @@ pub(crate) fn complex_solve(
     let mut pv: Option<Vec<f64>> = prec.filter(|v| v.len() == a.values.len()).map(<[f64]>::to_vec);
     let mut asc = a.clone();
     let mut bsc = b.to_vec();
-    if scaling_of(p) && p.logical("linear system row equilibration") == Some(true) {
+    if scaling_of(p) && row_equilibration_of(p) {
         return Err(SolverError::Unsupported("Linear System Row Equilibration with Linear System Complex in parallel".into()));
     }
     let scaling = if scaling_of(p) && p.string("linear system scaling method").is_none_or(|m| normalize_key(m) == "diagonal") {
