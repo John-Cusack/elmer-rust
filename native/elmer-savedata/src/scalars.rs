@@ -16,7 +16,7 @@ use elmer_interp::shape::Shape;
 use elmer_saveio::fortran::{fortran_es_e, fortran_i};
 use elmer_saveio::savedata::{append_text, scalar_column_name, NamesMeta, ScalarScope, ScalarsWriter};
 use elmer_solver::fortran_fmt::g;
-use elmer_solver::{Solver, SolverCtx, SolverError, VarId, Variable};
+use elmer_solver::{Solver, SolverCtx, SolverError, VarHandle, VarId, Variable};
 
 use crate::integrals::{
     bc_is_active, boundary_integrals, boundary_statistics, bulk_integral, node_mask, vector_mean_deviation,
@@ -71,17 +71,38 @@ fn oper_to_par_oper(oper: &str) -> Option<&'static str> {
 
 /// The permutation entries of `view` this rank counts in `VectorStatistics`
 /// of `name` in a partitioned run: `NeighbourList(j) % Neighbours(1) ==
-/// MyPE` of the variable's solver's matrix (SaveScalars.F90:1940-1948). That
-/// list is indexed by matrix dof, yet `j` is the node's slot, so it is the
-/// node's owner only for a one-dof solver; the other cases are refused.
+/// MyPE` of the matrix of the variable's solver (SaveScalars.F90:1894-1902,
+/// 1940-1948). That list is indexed by matrix row, yet `j` is the entry's
+/// slot: with several dofs per slot the owner of row `j` decides, as here,
+/// not that of the slot's own rows. Other variables are refused.
 fn owned_entries(ctx: &SolverCtx<'_>, name: &str, oper: &str, view: &VarView<'_>) -> Result<Option<Vec<bool>>, SolverError> {
     let Some(owned) = ctx.node_owned() else { return Ok(None) };
-    if !solver_variable(ctx, name) || view.ncomp != 1 || view.stride != 1 || view.n_perm() > owned.len() {
-        return Err(SolverError::Unsupported(format!(
-            "SaveScalars: operator {oper} of '{name}' in parallel (only for the nodal one-dof variable of a solver with a matrix)"
-        )));
+    if solver_variable(ctx, name) && view.ncomp == 1 && view.stride == 1 && view.n_perm() <= owned.len() {
+        return Ok(Some(owned.to_vec()));
     }
-    Ok(Some(owned.to_vec()))
+    let rows = solver_matrix(ctx, name).and_then(|a| ctx.sim.backends.assembly.as_ref()?.rows_owned(a));
+    match rows {
+        Some(rows) => Ok(Some(entries_by_row(view, &rows))),
+        None => Err(SolverError::Unsupported(format!(
+            "SaveScalars: operator {oper} of '{name}' in parallel (only for a variable of a solver with a matrix)"
+        ))),
+    }
+}
+
+/// Per permutation entry, whether the matrix row of its slot's number is
+/// owned (`rows`); an entry without a slot counts for nothing.
+fn entries_by_row(view: &VarView<'_>, rows: &[bool]) -> Vec<bool> {
+    (0..view.n_perm()).map(|i| view.slot(i).is_some_and(|j| rows.get(j).copied().unwrap_or(true))).collect()
+}
+
+/// `Var % Solver % Matrix` of a solver's own variable or one of its
+/// components.
+fn solver_matrix<'a>(ctx: &'a SolverCtx<'_>, name: &str) -> Option<&'a elmer_core::CsrMatrix<f64>> {
+    let id = match ctx.sim.vars.resolve(name)? {
+        VarHandle::Primary(id) | VarHandle::Component { parent: id, .. } => id,
+    };
+    let slot = ctx.sim.slots.iter().find(|s| s.variable == Some(id) && s.system.is_some())?;
+    slot.system.as_ref().map(|s| &s.matrix)
 }
 
 /// `OperToParOperMap` for the mesh and meta operators: the counts sum over
@@ -1329,4 +1350,23 @@ pub(crate) fn closest_element_in_mesh(ctx: &SolverCtx<'_>, c: [f64; 3]) -> Resul
         }
     }
     Ok(if hit { l } else { None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SaveScalars.F90:1936-1943: an entry in slot `j` (1-based) counts by
+    /// `nlist(j)`, the owner of matrix row `j`, whatever the dofs per slot.
+    #[test]
+    fn a_component_counts_by_the_owner_of_the_row_numbered_as_its_slot() {
+        let values = [1.0, -1.0, 2.0, -2.0, 4.0, -4.0];
+        let perm = [2, elmer_core::NO_DOF, 0, 1];
+        let view = VarView { values: &values, perm: Some(&perm), stride: 2, offset: 0, ncomp: 1, elemental: false, dg: false, ip: false };
+        // Rows 1 and 2 (slot 1) are ours, rows 3 to 6 are not.
+        let rows = [true, true, false, false, false, false];
+        let owned = entries_by_row(&view, &rows);
+        assert_eq!(owned, [false, false, true, true]);
+        assert_eq!(vector_statistics(&view, "sum", None, None, 4, Some(&owned), None), 3.0);
+    }
 }
