@@ -2016,6 +2016,11 @@ impl<'a> SolverCtx<'a> {
         self.sim.slots[self.slot].constraints = c;
     }
 
+    /// `Solver % Matrix % ConstraintMatrix`: the constraints last set.
+    pub fn generated_constraints(&self) -> Option<&crate::constraints::ConstraintMatrix> {
+        self.sim.slots[self.slot].constraints.as_ref()
+    }
+
     /// DefaultFinishAssembly's `CopyBulkMatrix(A)` of `Nonlinear
     /// Timestepping` (DefUtils.F90:7983): the system as assembled, for the
     /// next step's residual. Kept apart from the `Calculate Loads` bulk

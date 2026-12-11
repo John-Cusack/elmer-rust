@@ -19,7 +19,7 @@ use elmer_core::{
 use elmer_expr::MatcEngine;
 use elmer_solver::backend::LinearSolverChoice;
 use elmer_solver::linsys::elmer_registry;
-use elmer_solver::{ElementAssembly, Model, ParMatrixVector, Simulation, SolverCtx, SolverError, SolverRegistry};
+use elmer_solver::{ElementAssembly, Model, NodeInterface, ParMatrixVector, Simulation, SolverCtx, SolverError, SolverRegistry};
 use support::mesh::FileMesh;
 use support::poisson::poisson;
 use support::{i, r, s, sec, Capture};
@@ -204,6 +204,56 @@ fn residual_mode_uses_the_parallel_product() {
     assert_eq!(parallel.slots[0].times_visited, 2);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(potential(&serial), potential(&parallel));
+}
+
+/// The other partition of a run split at mesh node 28: its owner there has
+/// the nodal load 1, and nothing else is shared.
+struct OwnerOfNode28;
+
+impl NodeInterface for OwnerOfNode28 {
+    fn sum_shared(&self, v: &mut [f64]) -> Result<(), SolverError> {
+        v[28] += 1.0;
+        Ok(())
+    }
+    fn min_shared(&self, _: &mut [f64]) -> Result<(), SolverError> {
+        Ok(())
+    }
+    fn max_shared(&self, _: &mut [f64]) -> Result<(), SolverError> {
+        Ok(())
+    }
+}
+
+/// DetermineSoftLimiter (SolveCore.F90:7912) decides on CalculateLoads,
+/// which gives every copy of a shared dof its owner's load (:419-490). The
+/// free solution passes the limit 1 in the second steady iteration; in the
+/// third the local loads of element 10 (nodes 27 to 30, cubic) are all
+/// `-f < 0` and would keep it fixed, the owner's load 1 releases node 28.
+/// With the element's other nodes at the limit the released value is
+/// `1 + f / K = 1 + (3h/8) / (432/(40h)) = 1 + 5 h^2 / 144`, `h = pi/20`.
+#[test]
+fn the_soft_limiter_takes_the_owners_load() {
+    let mut model = poisson_model(false, &[("Apply Limiter", Value::Logical(true))]);
+    model.simulation.insert("Steady State Min Iterations", i(&[3]));
+    model.simulation.insert("Steady State Max Iterations", i(&[3]));
+    model.body_forces[0].insert("Potential Upper Limit", r(1.0));
+    let by_node = |sim: &Simulation| -> Vec<f64> {
+        let v = sim.vars.get("potential").unwrap();
+        (0..61).map(|n| v.values[v.slot(n).unwrap()]).collect()
+    };
+    let serial = by_node(&run(model.clone(), |_| {}));
+    assert!(serial[27..=30].iter().all(|&u| (u - 1.0).abs() < 1e-12), "{:?}", &serial[27..=30]);
+    let split = run(model, |sim| {
+        sim.backends.matvec = Some(Box::new(CountedProduct(Arc::new(AtomicUsize::new(0)))));
+        sim.backends.nodes = Some(Box::new(OwnerOfNode28));
+        sim.set_node_owned((0..61).map(|n| n != 28).collect());
+    });
+    let split = by_node(&split);
+    let h = std::f64::consts::PI / 20.0;
+    let want = 1.0 + 5.0 * h * h / 144.0;
+    assert!((split[28] - want).abs() < 1e-10, "{} vs {want}", split[28]);
+    for n in [27, 29, 30] {
+        assert!((split[n] - 1.0).abs() < 1e-12, "node {n}: {}", split[n]);
+    }
 }
 
 /// `n x n` tridiagonal `[-0.5, 4, -0.5]`: diagonally dominant, and its

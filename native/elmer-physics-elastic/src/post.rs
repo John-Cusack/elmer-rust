@@ -249,9 +249,12 @@ pub fn stress_strain_local_p(
         return Err(StressError::Input(format!("element {} needs {n} nodes and {nd} displacements", inp.etype.0)));
     }
     let dim = if axi { 3 } else { cdim };
-    let plane_stress = inp.plane_stress && !axi && cdim == 2 && inp.pressure.is_none() && inp.mixed_pressure.is_none();
     let ncomp = output_components(cdim);
     let isotropic = matches!(inp.law, ElasticLaw::Isotropic { .. });
+    // ElasticSolve.F90:5998-6040: read for an isotropic law in any dimension,
+    // for an anisotropic one in the plane only.
+    let plane_stress =
+        inp.plane_stress && (isotropic || dim == 2) && inp.pressure.is_none() && inp.mixed_pressure.is_none();
     if inp.neo_hookean && !isotropic {
         return Err(StressError::Unsupported("the neo-Hookean material with an anisotropic Youngs Modulus".into()));
     }

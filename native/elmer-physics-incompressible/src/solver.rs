@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use elmer_core::{ElemId, ElementBasis, FieldKind, LocalSystem, ParamMap, Params, Quadrature, Value, NO_DOF};
 use elmer_solver::sim::parse_variable_spec;
-use elmer_solver::{Solver, SolverCtx, SolverError, SolverRegistry};
+use elmer_solver::{LineSearch, Solver, SolverCtx, SolverError, SolverRegistry};
 
 use crate::boundary::{
     incompressible_boundary_local, incompressible_boundary_local_sums, incompressible_wall_law, IncompressibleBoundaryInput,
@@ -366,7 +366,6 @@ fn check_solver_params(p: &ParamMap, pdofs: bool) -> Result<(), SolverError> {
     for (key, what) in [
         ("newtonian viscosity condition", "Newtonian Viscosity Condition"),
         ("constant-viscosity start", "Constant-Viscosity Start"),
-        ("nonlinear system linesearch", "nonlinear line search"),
         ("bubbles in global system", "bubbles in the global system"),
         ("create schur matrix approximation", "Schur matrix approximation"),
     ] {
@@ -1098,7 +1097,13 @@ impl Solver for IncompressibleNsSolver {
         }
         let mut pressure_mass = Vec::new();
         let mut schur_local = LocalSystem::zeros(0);
-        for iter in 1..=max_iter {
+        let mut iter = 0;
+        // The line search rejected the step: assemble the iteration again.
+        let mut rejected = false;
+        while rejected || iter < max_iter {
+            if !rejected {
+                iter += 1;
+            }
             ctx.info(CALLER, "--------------------------------------------------------", 4);
             ctx.info(CALLER, &format!("Nonlinear iteration: {iter:>4}"), 4);
             ctx.info(CALLER, "--------------------------------------------------------", 4);
@@ -1535,6 +1540,13 @@ impl Solver for IncompressibleNsSolver {
             ctx.apply_dirichlet_values_with_rows(&fixed, &rows)?;
             if block_prec {
                 ctx.child_dirichlet(SCHUR)?;
+            }
+            let search = ctx.default_linesearch()?;
+            rejected = search == LineSearch::Rejected;
+            match search {
+                LineSearch::Rejected => continue,
+                LineSearch::Converged if iter >= min_iter => break,
+                _ => {}
             }
             ctx.default_solve()?;
 

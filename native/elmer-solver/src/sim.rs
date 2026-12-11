@@ -545,6 +545,8 @@ pub struct Simulation {
     /// `ControlNonlinearSystem`'s saved state, and each `-rpar` keyword's
     /// value as read and its `ptr % coeff` (by index into `model.rpar`).
     pub(crate) nl_control: crate::control::NlControl,
+    /// The `SAVE`d state of `CheckStepSize` and `DefaultLinesearch`.
+    pub(crate) linesearch: crate::linesearch::LineSearchState,
     /// The `Output File` writer ([`Simulation::set_save_current`]).
     pub(crate) save_current: Option<Box<dyn SaveCurrent>>,
     /// Whether this rank owns each mesh node ([`Simulation::set_node_owned`]).
@@ -791,6 +793,7 @@ impl Simulation {
             flux_shared_warned: false,
             keywords_normalized: false,
             nl_control: Default::default(),
+            linesearch: Default::default(),
             block_tot: None,
             save_current: None,
             node_owned: None,
