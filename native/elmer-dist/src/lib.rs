@@ -34,7 +34,7 @@ pub use feti::{feti_solve, FetiOptions, FetiSystem};
 pub use layout::{owners_by_lowest_rank, DofLayout};
 pub use linsys::{read_rank_system, RankSystem};
 pub use matrix::{DistCsr, DistOperator};
-pub use solve::{dist_solve, dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scale_diagonal, scaling_round_trip, DistPrecond, DistSolveOptions, KeptPrecond};
+pub use solve::{dist_solve, dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scale_diagonal, scaling_round_trip, DistPrecond, DistSolveOptions, KeptPrecond, Scaling};
 
 /// Errors from distributed setup and solves. Setup is collective: when one
 /// rank fails, every rank returns an error rather than waiting forever.

@@ -324,6 +324,41 @@ impl<'a> DofLayout<'a> {
         }
     }
 
+    /// `mGetElementDOFs( Indexes, Mesh % Faces(face), notDG )` (ElemInfo.F90:
+    /// 9375) of boundary element `e`'s mesh face `face`, local face `local`
+    /// (1-based) of bulk element `parent`: the nodes in the face's order,
+    /// its edges', its own dofs.
+    pub fn face_dofs(&self, e: usize, face: usize, parent: usize, local: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let pm = self.mesh;
+        let (f, par) = (&pm.faces[face], &pm.elements[parent]);
+        let fam = usize::from(f.code / 100);
+        let id = self.dof_body(e);
+        let ndofs = self.defs.get(fam, id, Kind::Nodal).max(0) as usize;
+        for &node in &f.nodes {
+            out.extend((0..ndofs).map(|j| (pm.max_ndofs * node as usize + j) as u32));
+        }
+        let p = self.defs.get(fam, id, Kind::P);
+        let edofs = match self.defs.get(fam, id, Kind::Edge) {
+            d if d >= 0 => d as usize,
+            _ if p > 1 => (p - 1) as usize,
+            _ => 0,
+        };
+        for &g in &f.edges {
+            out.extend((1..=edofs).map(|i| self.edge_slot(g, i)));
+        }
+        let pp = self.defs.get(par.family(), id, Kind::P);
+        let fdofs = if pp > 1 {
+            pm.face_dofs_of(parent, pp, local)
+        } else {
+            match self.defs.get(fam, id, Kind::Face).max(0) {
+                0 => self.face_bubble_def(face).max(0) as usize,
+                k => k as usize,
+            }
+        };
+        out.extend((1..=fdofs).map(|i| self.face_slot(face as u32, i)));
+    }
+
     /// `mGetBoundaryIndexesFromParent`: a boundary element's nodes, then
     /// the edge DOF slots of the parent's local edge (`Element % BDOFs` of
     /// them, 2D parents) or of the parent's local face's edges and the

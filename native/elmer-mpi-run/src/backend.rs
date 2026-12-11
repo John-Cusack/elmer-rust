@@ -16,7 +16,7 @@ use elmer_core::{
 };
 use elmer_dist::{
     dist_solve_kept, rhs_round_trip, row_equilibrate, row_round_trip, scaling_round_trip, DistCsr, DistError, DistPrecond, DistSolveOptions, DofLayout, Exchange,
-    KeptPrecond,
+    KeptPrecond, Scaling,
 };
 use elmer_krylov::Huti;
 use elmer_itermethods::IterMethodsConfig;
@@ -392,7 +392,7 @@ struct DistIterative {
     reuse: bool,
     /// The matrix is a collection matrix, which has no `ndeg`.
     collection: bool,
-    /// The diagonal and rhs scaling the HUTI solve applied, for
+    /// The diagonal and rhs scaling the solve applied, for
     /// [`after_solve`](IterativeSolver::after_solve).
     diag: Option<(Vec<f64>, f64)>,
 }
@@ -450,7 +450,11 @@ impl IterativeSolver<f64> for DistIterative {
                 self.diag = diag;
                 stats
             }
-            Some(cfg) => itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?,
+            Some(cfg) => {
+                let (stats, diag) = itermethod_solve(&*ctx.ex, &layout, &self.a, b, x, &opts, cfg)?;
+                self.diag = diag;
+                stats
+            }
         };
         // IterSolve.F90:1652-1659.
         if self.opts.huti.abort_not_converged && matches!(stats.status, SolveStatus::MaxIterations | SolveStatus::Diverged) {
@@ -485,7 +489,8 @@ impl IterativeSolver<f64> for DistIterative {
 /// `dist_solve` with an IterativeMethods.F90 method in place of HUTI: the
 /// zero-rhs shortcut, `ScaleLinearSystem` with the summed diagonal and rhs
 /// scaling, the split matrix and block-local preconditioner, the method on
-/// owned dofs, then back-scaling and the ghost update. Collective.
+/// owned dofs, then back-scaling and the ghost update. Returns the scaling it
+/// applied, as `dist_solve_kept` does. Collective.
 pub(crate) fn itermethod_solve(
     ex: &dyn Exchange,
     layout: &DofLayout,
@@ -494,7 +499,7 @@ pub(crate) fn itermethod_solve(
     x: &mut [f64],
     opts: &DistSolveOptions,
     cfg: &IterMethodsConfig,
-) -> Result<SolveStats, LinalgError> {
+) -> Result<(SolveStats, Option<Scaling>), LinalgError> {
     let n = layout.n_local();
     if b.len() != n || x.len() != n || a.nrows != n {
         return Err(LinalgError::Dim(format!("rhs {}, x {}, matrix {} for {n} local dofs", b.len(), x.len(), a.nrows)));
@@ -504,7 +509,7 @@ pub(crate) fn itermethod_solve(
     ex.sum_f64(&mut bb);
     if bb[0].sqrt() <= f64::MIN_POSITIVE {
         x.fill(0.0);
-        return Ok(SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged });
+        return Ok((SolveStats { iterations: 0, residual: 0.0, status: SolveStatus::Converged }, None));
     }
 
     let mut a = a.clone();
@@ -537,7 +542,7 @@ pub(crate) fn itermethod_solve(
             *xi = *xi * di * rhs_scaling;
         }
     }
-    Ok(stats)
+    Ok((stats, opts.scaling.then_some((d, rhs_scaling))))
 }
 
 /// `ScaleLinearSystem` (MatrixScaling.F90:84-350) of a rank's piece:
